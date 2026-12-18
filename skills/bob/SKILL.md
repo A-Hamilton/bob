@@ -30,8 +30,8 @@ Bob reads a script (`.pipe`), builds each named part, checks it, and writes file
 
 ## Common mistakes
 
-- Two solids that only touch along a face or an edge give `components: 2` after `add`. Overlap them
-  a little.
+- Two solids that touch only along an edge give a non-manifold edge, so `watertight: false`. Overlap
+  them a little, or move them apart.
 - A handle or stem placed beside a body, not into it, stays a separate component.
 - Coplanar faces in a `cut` are handled, but cutters that end exactly on a face are slower. Push
   them a little past it.
@@ -44,7 +44,8 @@ Bob reads a script (`.pipe`), builds each named part, checks it, and writes file
 - Light with one large `area` light as key and one or two dimmer ones as fill. `power` is in watts.
 - `camera(at, look, fov=)` frames the shot. Without one, `render(view=iso)` picks a view.
 - `render(spp=64)` is a good preview; 256 and up for a final picture. The denoiser is on by default.
-- `--scene` with `--out x.glb` also writes the lights and camera, which three.js and Blender read.
+- `--out x.glb` writes the last part built; add `--scene` to write every part. A GLB also carries
+  the script's lights and camera, which three.js and Blender read.
 
 ## Using the GLB in three.js
 
