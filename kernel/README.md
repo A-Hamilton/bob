@@ -2,7 +2,6 @@
 
 The part of Bob written in plain Rattle (`.rt`), with contracts that the compiler proves when it builds
 the crate. Everything else in Bob is in `../src`, also plain Rattle, with its proofs not yet written.
-Every overflow, out-of-range index and division by zero there is checked and stops the program.
 
 | Function | Contract |
 |---|---|
