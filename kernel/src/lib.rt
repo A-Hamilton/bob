@@ -1,0 +1,154 @@
+// Bob's kernel: the parts whose results other programs rely on, written in plain Rattle with
+// contracts. Building this crate proves each `ensures` below, for every input.
+//
+// - `is_closed` is the check behind "watertight: ok". When it says yes, every edge of the mesh is
+//   shared by exactly two triangles that run it in opposite directions, so the surface encloses a
+//   volume with no gaps and no extra sheets.
+// - `glb` lays out a glTF binary container exactly as the glTF 2.0 specification says.
+
+#![targets("x86_64-linux")]
+
+ghost { from std.List use Mem, Nodup };
+
+// ------------------------------------------------------------------------------------------------
+// Closed solids
+
+/// One directed edge from `a` to `b`, as a single number, so that edges sort and compare as integers.
+#[total]
+#[inline(always)]
+pub fn pack(a: u32, b: u32) -> u64
+    ensures { result ≡ specs.pack a b }
+{
+    (a as u64) * 4294967296 + (b as u64)
+}
+
+/// The same edge, run the other way.
+#[total]
+#[inline(always)]
+pub fn flip(edge: u64) -> u64
+    ensures { result ≡ specs.flip edge }
+{
+    (edge % 4294967296) * 4294967296 + edge / 4294967296
+}
+
+/// The three directed edges of each triangle, in order.
+#[total]
+pub fn edges(tris: &[[u32; 3]]) -> Vec<u64>
+    ensures { result ≡ specs.edges tris.now }
+{
+    let mut out = Vec::new();
+    for t in tris {
+        out.push(pack(t[0], t[1]));
+        out.push(pack(t[1], t[2]));
+        out.push(pack(t[2], t[0]));
+    }
+    out
+}
+
+/// Whether every corner of every triangle names one of the first `vertex_count` vertices.
+#[total]
+pub fn in_range(tris: &[[u32; 3]], vertex_count: u32) -> bool
+    ensures { result ≡ true ↔ specs.InRange vertex_count tris.now }
+{
+    for t in tris {
+        if t[0] >= vertex_count || t[1] >= vertex_count || t[2] >= vertex_count {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `key` is in `sorted`, which is in increasing order. A yes is checked before it is given,
+/// so it holds whatever the search does.
+#[total]
+fn contains(sorted: &[u64], key: u64) -> bool
+    ensures { result ≡ true → Mem key sorted.now }
+{
+    match sorted.binary_search(&key) {
+        Ok(at) => sorted[at] == key,
+        Err(_) => false,
+    }
+}
+
+/// Whether the triangles form closed, edge-manifold surfaces over the first `vertex_count` vertices:
+/// no directed edge appears twice, and each one is matched by its reverse.
+#[total]
+pub fn is_closed(tris: &[[u32; 3]], vertex_count: u32) -> bool
+    ensures { result ≡ true → specs.Closed vertex_count tris.now }
+{
+    if !in_range(tris, vertex_count) {
+        return false;
+    }
+    let mut keys = edges(tris);
+    keys.sort_unstable();
+    // In increasing order, a repeat would sit next to itself.
+    let mut i = 1;
+    while i < keys.len() {
+        if keys[i - 1] == keys[i] {
+            return false;
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < keys.len() {
+        let back = flip(keys[j]);
+        // An edge from a vertex to itself would be its own reverse.
+        if back == keys[j] || !contains(&keys, back) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+// ------------------------------------------------------------------------------------------------
+// The glTF binary container
+
+/// `value` as four bytes, lowest first.
+#[total]
+fn push_u32(out: &mut Vec<u8>, value: u32)
+    ensures { out.new ≡ out.old ++ specs.le32 value }
+{
+    out.push((value % 256) as u8);
+    out.push((value / 256 % 256) as u8);
+    out.push((value / 65536 % 256) as u8);
+    out.push((value / 16777216) as u8);
+}
+
+/// Appends `fill` until the length is a multiple of four.
+#[total]
+fn pad(bytes: &mut Vec<u8>, fill: u8)
+    ensures { bytes.new ≡ bytes.old ++ specs.padding (length bytes.old) fill }
+{
+    while bytes.len() % 4 != 0 {
+        bytes.push(fill);
+    }
+}
+
+/// A GLB file: the 12-byte header, a JSON chunk padded with spaces and a BIN chunk padded with zeros.
+/// Returns `None` if the file would pass the format's limit of 2^32 - 1 bytes.
+#[total]
+pub fn glb(mut json: Vec<u8>, mut bin: Vec<u8>) -> Option<Vec<u8>>
+    ensures { result ≡ specs.glb json bin }
+{
+    if json.len() > 4000000000 || bin.len() > 4000000000 {
+        return None;
+    }
+    pad(&mut json, 32);
+    pad(&mut bin, 0);
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    if total > 4294967295 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    push_u32(&mut out, 0x46546C67); // "glTF"
+    push_u32(&mut out, 2);
+    push_u32(&mut out, total as u32);
+    push_u32(&mut out, json.len() as u32);
+    push_u32(&mut out, 0x4E4F534A); // "JSON"
+    out.extend_from_slice(&json);
+    push_u32(&mut out, bin.len() as u32);
+    push_u32(&mut out, 0x004E4942); // "BIN\0"
+    out.extend_from_slice(&bin);
+    Some(out)
+}
