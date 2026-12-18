@@ -220,3 +220,80 @@ impl Rng {
         (self.next_u32() as f64) * (1.0 / 4294967296.0)
     }
 }
+
+/// Order-preserving u64 key for an f64 (-0.0 and 0.0 map to the same key).
+pub fn fkey(x: f64) -> u64 {
+    let b = (x + 0.0).to_bits();
+    if b >> 63 == 1 {
+        !b
+    } else {
+        b | (1u64 << 63)
+    }
+}
+
+/// Pack an ordered pair of u32 into one sortable u64 key.
+pub fn pkey(a: u32, b: u32) -> u64 {
+    ((a as u64) << 32) | b as u64
+}
+
+/// Stable sort permutation: the indices of `keys` in ascending key order.
+/// One shared sort instantiation keeps the binary small.
+pub fn sort_order(keys: &Vec<u64>) -> Vec<usize> {
+    let mut v: Vec<u128> = Vec::with_capacity(keys.len());
+    let mut i = 0;
+    while i < keys.len() {
+        v.push(((keys[i] as u128) << 64) | i as u128);
+        i += 1;
+    }
+    v.sort_unstable();
+    let mut out: Vec<usize> = Vec::with_capacity(v.len());
+    for x in &v {
+        out.push(*x as u64 as usize);
+    }
+    out
+}
+
+/// Sort and dedup u64 keys in place.
+pub fn sort_dedup(v: &mut Vec<u64>) {
+    let mut w: Vec<u128> = Vec::with_capacity(v.len());
+    for x in v.iter() {
+        w.push(*x as u128);
+    }
+    w.sort_unstable();
+    v.clear();
+    for x in &w {
+        let k = *x as u64;
+        if v.is_empty() || *v.last().unwrap() != k {
+            v.push(k);
+        }
+    }
+}
+
+/// Sort and dedup small u32 lists (insertion sort; falls back for long ones).
+pub fn sort_dedup_u32(v: &mut Vec<u32>) {
+    let n = v.len();
+    if n > 32 {
+        let mut ks: Vec<u64> = Vec::with_capacity(n);
+        for x in v.iter() {
+            ks.push(*x as u64);
+        }
+        sort_dedup(&mut ks);
+        v.clear();
+        for k in &ks {
+            v.push(*k as u32);
+        }
+        return;
+    }
+    let mut i = 1;
+    while i < n {
+        let x = v[i];
+        let mut j = i;
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1];
+            j -= 1;
+        }
+        v[j] = x;
+        i += 1;
+    }
+    v.dedup();
+}

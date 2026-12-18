@@ -796,7 +796,18 @@ pub fn report(m: &Mesh) -> Report {
             und.push((e.1, e.0, -1));
         }
     }
-    und.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    {
+        let mut ks: Vec<u64> = Vec::with_capacity(und.len());
+        for x in &und {
+            ks.push(pkey(x.0, x.1));
+        }
+        let ord = sort_order(&ks);
+        let mut s: Vec<(u32, u32, i32)> = Vec::with_capacity(und.len());
+        for i in &ord {
+            s.push(und[*i]);
+        }
+        und = s;
+    }
     let mut boundary = 0;
     let mut nonman = 0;
     let mut n_edges = 0i64;
