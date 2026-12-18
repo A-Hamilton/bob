@@ -287,7 +287,7 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
             for line in text.lines() {
                 let t = line.trim();
                 if t.starts_with("vertex") {
-                    let xs: Vec<f64> = t.split_whitespace().skip(1).filter_map(|s| s.parse::<f64>().ok()).collect();
+                    let xs: Vec<f64> = t.split_whitespace().skip(1).filter_map(|s| parse_f64(s)).collect();
                     if xs.len() == 3 {
                         f.push(m.add_vert(v3(xs[0], xs[1], xs[2])));
                     }
@@ -302,7 +302,7 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
         for line in text.lines() {
             let t = line.trim();
             if t.starts_with("v ") {
-                let xs: Vec<f64> = t.split_whitespace().skip(1).filter_map(|s| s.parse::<f64>().ok()).collect();
+                let xs: Vec<f64> = t.split_whitespace().skip(1).filter_map(|s| parse_f64(s)).collect();
                 if xs.len() >= 3 {
                     m.add_vert(v3(xs[0], xs[1], xs[2]));
                 }

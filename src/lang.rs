@@ -165,7 +165,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
 }
 
 fn parse_num(s: &str) -> Option<f64> {
-    s.parse::<f64>().ok()
+    parse_f64(s)
 }
 
 // ------------------------------------------------------------------ parser
