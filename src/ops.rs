@@ -165,6 +165,49 @@ pub fn bevel(m: &Mesh, sel: &str, w: f64, segs: usize) -> Mesh {
                 polys = clip_convex(polys, n, w);
             }
         }
+        if segs == 1 {
+            // Chamfer corners: where three chamfered edges meet, cut the
+            // triangle through the face corners where two chamfers meet (as Blender does).
+            let mut ends: Vec<(V3, V3)> = Vec::new();
+            for (pa, pb, _, _) in &es {
+                let d = pb.sub(*pa);
+                let l = d.len();
+                if l > 1e-12 {
+                    ends.push((*pa, d.mul(1.0 / l)));
+                    ends.push((*pb, d.mul(-1.0 / l)));
+                }
+            }
+            let mut used = vec![false; ends.len()];
+            let mut i = 0;
+            while i < ends.len() {
+                if !used[i] {
+                    let v = ends[i].0;
+                    let mut dirs: Vec<V3> = Vec::new();
+                    let mut j = i;
+                    while j < ends.len() {
+                        if !used[j] && ends[j].0.sub(v).len() <= tol {
+                            used[j] = true;
+                            dirs.push(ends[j].1);
+                        }
+                        j += 1;
+                    }
+                    if dirs.len() == 3 {
+                        let p0 = v.add(dirs[0].add(dirs[1]).mul(w));
+                        let p1 = v.add(dirs[1].add(dirs[2]).mul(w));
+                        let p2 = v.add(dirs[2].add(dirs[0]).mul(w));
+                        let mut n = p1.sub(p0).cross(p2.sub(p0));
+                        if n.len() > 1e-14 {
+                            n = n.norm();
+                            if n.dot(v.sub(p0)) < 0.0 {
+                                n = n.neg();
+                            }
+                            polys = clip_convex(polys, n, n.dot(p0));
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
         let mut out = Mesh::new();
         out.mat = m.mat.clone();
         out.smooth = m.smooth;
