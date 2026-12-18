@@ -453,7 +453,9 @@ fn voronoi(p: V3) -> f64 {
 
 /// Scalar pattern in [0, 1] for the named shader.
 fn pattern(kind: &str, p: V3, scale: f64) -> f64 {
-    let q = p.mul(scale);
+    // The tiny offset keeps faces lying exactly on a cell boundary (the
+    // ground plane at z = 0) from flickering between two cells.
+    let q = p.mul(scale).add(V3::splat(1.234e-4));
     match kind {
         "checker" => {
             let s = (q.x.floor() + q.y.floor() + q.z.floor()) as i64;
@@ -1382,10 +1384,11 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
     let mut color = vec![V3::zero(); w * h];
     let mut alb = vec![V3::zero(); w * h];
     let mut nrm = vec![V3::zero(); w * h];
+    let mut var = vec![0.0; w * h];
     {
         let ctx_ref = &ctx;
         let cam_ref = &cam;
-        let results: Vec<Vec<(usize, Vec<V3>, Vec<V3>, Vec<V3>)>> = std::thread::scope(|scope| {
+        let results: Vec<Vec<(usize, Vec<V3>, Vec<V3>, Vec<V3>, Vec<f64>)>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             let mut tid = 0;
             while tid < threads {
@@ -1397,12 +1400,14 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
                         let mut rc = Vec::with_capacity(w);
                         let mut ra = Vec::with_capacity(w);
                         let mut rn = Vec::with_capacity(w);
+                        let mut rv = Vec::with_capacity(w);
                         let mut x = 0;
                         while x < w {
                             let mut rng = Rng::new(sc.render.seed.wrapping_mul(0x9E3779B97F4A7C15) ^ ((y * w + x) as u64), (y * w + x) as u64 + 1);
                             let mut acc = V3::zero();
                             let mut aa = V3::zero();
                             let mut an = V3::zero();
+                            let mut l2 = 0.0;
                             let mut s = 0;
                             while s < spp {
                                 let px = (x as f64 + rng.f()) / (w as f64) * 2.0 - 1.0;
@@ -1432,6 +1437,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
                                 let (c, a, n) = trace(ctx_ref, o, d, &mut rng);
                                 let cc = if c.x.is_finite() && c.y.is_finite() && c.z.is_finite() { c } else { V3::zero() };
                                 acc = acc.add(cc);
+                                l2 += cc.lum() * cc.lum();
                                 aa = aa.add(a);
                                 an = an.add(n);
                                 s += 1;
@@ -1440,9 +1446,12 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
                             rc.push(acc.mul(inv));
                             ra.push(aa.mul(inv));
                             rn.push(an.mul(inv));
+                            // Variance of the pixel mean (luminance).
+                            let ml = acc.lum() * inv;
+                            rv.push(fmax(l2 * inv - ml * ml, 0.0) * inv);
                             x += 1;
                         }
-                        rows.push((y, rc, ra, rn));
+                        rows.push((y, rc, ra, rn, rv));
                         y += threads;
                     }
                     rows
@@ -1456,12 +1465,13 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
             out
         });
         for part in results {
-            for (y, rc, ra, rn) in part {
+            for (y, rc, ra, rn, rv) in part {
                 let mut x = 0;
                 while x < w {
                     color[y * w + x] = rc[x];
                     alb[y * w + x] = ra[x];
                     nrm[y * w + x] = rn[x];
+                    var[y * w + x] = rv[x];
                     x += 1;
                 }
             }
@@ -1469,7 +1479,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
     }
     let t_trace = t_start.elapsed().as_secs_f64() * 1000.0;
     if rs.denoise && spp < 4096 {
-        color = denoise(&color, &alb, &nrm, w, h, spp, threads);
+        color = denoise(&color, &alb, &nrm, &var, w, h, threads);
     }
     let t_dn = t_start.elapsed().as_secs_f64() * 1000.0;
     let exp = (2.0f64).powf(rs.exposure);
@@ -1496,24 +1506,30 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
 
 /// Edge-aware a-trous wavelet filter guided by albedo and normals. Lighting
 /// is filtered on demodulated irradiance so textures stay sharp.
-fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, w: usize, h: usize, spp: usize, threads: usize) -> Vec<V3> {
+fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<f64>, w: usize, h: usize, threads: usize) -> Vec<V3> {
     let n = w * h;
     // Firefly rejection: a pixel far brighter than all 8 neighbours is
     // pulled down to the brightest neighbour before filtering.
     let lum: Vec<f64> = c.iter().map(|v| v.lum()).collect();
     let mut irr: Vec<V3> = Vec::with_capacity(n);
+    let mut sd: Vec<f64> = Vec::with_capacity(n);
     let mut i = 0;
     while i < n {
         let (x, y) = (i % w, i / w);
         let mut nmax = 0.0;
+        let mut vs = 0.0;
         let mut dy = -1i64;
         while dy <= 1 {
             let mut dx = -1i64;
             while dx <= 1 {
                 let xx = x as i64 + dx;
                 let yy = y as i64 + dy;
-                if (dx != 0 || dy != 0) && xx >= 0 && yy >= 0 && xx < w as i64 && yy < h as i64 {
-                    nmax = fmax(nmax, lum[yy as usize * w + xx as usize]);
+                if xx >= 0 && yy >= 0 && xx < w as i64 && yy < h as i64 {
+                    let j = yy as usize * w + xx as usize;
+                    vs += var[j];
+                    if dx != 0 || dy != 0 {
+                        nmax = fmax(nmax, lum[j]);
+                    }
                 }
                 dx += 1;
             }
@@ -1523,17 +1539,19 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, w: usize, h: usize, spp: u
         let ci = if lum[i] > lim { c[i].mul(lim / lum[i]) } else { c[i] };
         let a = alb[i];
         irr.push(v3(ci.x / fmax(a.x, 0.01), ci.y / fmax(a.y, 0.01), ci.z / fmax(a.z, 0.01)));
+        // Standard error of the demodulated pixel, from the 3x3 mean variance.
+        sd.push((vs / 9.0).sqrt() / fmax(a.lum(), 0.01));
         i += 1;
     }
-    let iters = if spp >= 256 { 2 } else if spp >= 64 { 3 } else { 4 };
-    let sigma_c = 0.6 * (16.0 / (spp as f64)).sqrt().max(0.15);
     let mut cur = irr;
+    let iters = 4;
     let mut it = 0;
     while it < iters {
         let step = 1usize << it;
         let mut next = vec![V3::zero(); n];
         {
             let cr = &cur;
+            let sr = &sd;
             // Rows are filtered in parallel, interleaved across threads.
             let parts: Vec<Vec<(usize, Vec<V3>)>> = std::thread::scope(|scope| {
                 let mut hs = Vec::new();
@@ -1544,7 +1562,7 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, w: usize, h: usize, spp: u
                         let mut rows = Vec::new();
                         let mut y = t0;
                         while y < h {
-                            rows.push((y, atrous_row(cr, nrm, alb, w, h, y, step, sigma_c)));
+                            rows.push((y, atrous_row(cr, sr, nrm, alb, w, h, y, step)));
                             y += threads;
                         }
                         rows
@@ -1560,6 +1578,10 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, w: usize, h: usize, spp: u
             }
         }
         cur = next;
+        // Each pass averages ~4 effective samples: the noise halves.
+        for v in sd.iter_mut() {
+            *v *= 0.7;
+        }
         it += 1;
     }
     let mut out = Vec::with_capacity(n);
@@ -1573,7 +1595,7 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, w: usize, h: usize, spp: u
 }
 
 /// One row of one a-trous pass, weighted by normal, albedo and luminance.
-fn atrous_row(cur: &Vec<V3>, nrm: &Vec<V3>, alb: &Vec<V3>, w: usize, h: usize, y: usize, step: usize, sigma_c: f64) -> Vec<V3> {
+fn atrous_row(cur: &Vec<V3>, sd: &Vec<f64>, nrm: &Vec<V3>, alb: &Vec<V3>, w: usize, h: usize, y: usize, step: usize) -> Vec<V3> {
     let kernel = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
     let mut out = Vec::with_capacity(w);
     let mut x = 0;
@@ -1583,7 +1605,8 @@ fn atrous_row(cur: &Vec<V3>, nrm: &Vec<V3>, alb: &Vec<V3>, w: usize, h: usize, y
         let pn = nrm[ci];
         let pa = alb[ci];
         let pl = p.lum();
-        let inv_s = 1.0 / (sigma_c * (pl + 0.05));
+        // Luminance edge-stopping scaled by the local noise level (SVGF).
+        let inv_s = 1.0 / (4.0 * sd[ci] + 0.02 * pl + 1e-4);
         let mut sum = V3::zero();
         let mut ws = 0.0;
         let mut dy = 0;
@@ -1604,7 +1627,7 @@ fn atrous_row(cur: &Vec<V3>, nrm: &Vec<V3>, alb: &Vec<V3>, w: usize, h: usize, y
                         wn *= wn; // ^32
                         let da = pa.sub(alb[qi]).len2();
                         let dl = (pl - q.lum()).abs() * inv_s;
-                        let wgt = kernel[dx] * kernel[dy] * wn * (-(da * 50.0) - dl * dl).exp();
+                        let wgt = kernel[dx] * kernel[dy] * wn * (-(da * 50.0) - dl).exp();
                         sum = sum.add(q.mul(wgt));
                         ws += wgt;
                     }
