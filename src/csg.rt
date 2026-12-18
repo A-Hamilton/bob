@@ -656,7 +656,8 @@ fn flip_all(ps: Vec<Poly>) -> Vec<Poly> {
 pub fn boolean(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
     let prof = std::env::var("BOB_PROF").is_ok();
     let t0 = std::time::Instant::now();
-    let r = boolean_checked(a, b, op, prof);
+    let mut r = boolean_checked(a, b, op, prof);
+    split_nonmanifold(&mut r);
     if prof {
         eprintln!("boolean {:?}: {} + {} faces -> {} faces in {:.2}ms", op as u8, a.faces.len(), b.faces.len(), r.faces.len(), t0.elapsed().as_secs_f64() * 1000.0);
     }
@@ -1428,6 +1429,99 @@ fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: f64) -> Option<Vec<Vec<V3
 }
 
 /// Weld, repair T-junctions and drop slivers.
+/// Solids that touch only along an edge or at a vertex share that edge or
+/// vertex after welding, which leaves a non-manifold surface (an edge with
+/// four faces, or a vertex whose faces form two separate fans). Gives every
+/// fan of faces around a vertex its own copy of the vertex, so such pieces
+/// become separate closed shells. Only applied when every edge is balanced
+/// (as many a->b as b->a half-edges); open or inconsistent meshes are left as is.
+pub fn split_nonmanifold(m: &mut Mesh) {
+    use std::collections::HashMap;
+    let mut cnt: HashMap<(u32, u32), i32> = HashMap::new();
+    let mut corners: Vec<(usize, usize)> = Vec::new();
+    for (fi, f) in m.faces.iter().enumerate() {
+        let k = f.len();
+        let mut i = 0;
+        while i < k {
+            let a = f[i];
+            let b = f[(i + 1) % k];
+            *cnt.entry((a, b)).or_insert(0) += 1;
+            corners.push((fi, i));
+            i += 1;
+        }
+    }
+    let mut nonman = false;
+    for (e, c) in &cnt {
+        let r = *cnt.get(&(e.1, e.0)).unwrap_or(&0);
+        if *c != r {
+            return; // boundary or inconsistent winding: not ours to fix
+        }
+        if *c != 1 {
+            nonman = true;
+        }
+    }
+    let manifold = |a: u32, b: u32| -> bool { cnt.get(&(a, b)) == Some(&1) && cnt.get(&(b, a)) == Some(&1) };
+    // Corner ids: out_of[(v, next)] and into[(prev, v)] for the corner at v.
+    let mut out_of: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut into: HashMap<(u32, u32), usize> = HashMap::new();
+    for (ci, (fi, i)) in corners.iter().enumerate() {
+        let f = &m.faces[*fi];
+        let k = f.len();
+        let v = f[*i];
+        out_of.insert((v, f[(*i + 1) % k]), ci);
+        into.insert((f[(*i + k - 1) % k], v), ci);
+    }
+    let mut parent: Vec<usize> = (0..corners.len()).collect();
+    fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
+        while p[x] != x {
+            let g = p[p[x]];
+            p[x] = g;
+            x = g;
+        }
+        x
+    }
+    for (e, _) in &cnt {
+        if manifold(e.0, e.1) {
+            // The corner at e.0 leaving along e.0->e.1 and the corner at e.0
+            // entered along e.1->e.0 lie in the same fan.
+            if let (Some(a), Some(b)) = (out_of.get(&(e.0, e.1)), into.get(&(e.1, e.0))) {
+                let ra = find(&mut parent, *a);
+                let rb = find(&mut parent, *b);
+                if ra != rb {
+                    parent[ra] = rb;
+                }
+            }
+        }
+    }
+    // One vertex copy per (vertex, fan root).
+    let mut first_root: Vec<usize> = vec![usize::MAX; m.verts.len()];
+    let mut copies: HashMap<(u32, usize), u32> = HashMap::new();
+    let mut split = false;
+    let mut ci = 0;
+    while ci < corners.len() {
+        let (fi, i) = corners[ci];
+        let v = m.faces[fi][i];
+        let r = find(&mut parent, ci);
+        if first_root[v as usize] == usize::MAX {
+            first_root[v as usize] = r;
+        } else if first_root[v as usize] != r {
+            let nv = match copies.get(&(v, r)) {
+                Some(x) => *x,
+                None => {
+                    let p = m.verts[v as usize];
+                    let x = m.add_vert(p);
+                    copies.insert((v, r), x);
+                    x
+                }
+            };
+            m.faces[fi][i] = nv;
+            split = true;
+        }
+        ci += 1;
+    }
+    let _ = nonman || split;
+}
+
 pub fn cleanup(m: &mut Mesh) {
     let (lo, hi) = m.bbox();
     let diag = hi.sub(lo).len();

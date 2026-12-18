@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Bob regression suite: the 32 benchmark tasks against Sculta, 20 handmade
+# degenerate scenes (bench/cases), then a block of seeded fuzz cases
+# (bench/fuzz.py). Exits nonzero on any failure.
+# Known-failing minimized repros in bench/regress/ are reported (XFAIL/XPASS)
+# but do not affect the exit status unless STRICT_REGRESS=1.
+#
+#   bench/tests.sh                 # tasks + seeds 0:300
+#   FUZZ_SEEDS=1000:1600 bench/tests.sh
+#   SKIP_BUILD=1 bench/tests.sh
+set -u
+cd "$(dirname "$0")/.."
+export SCULTA="${SCULTA:-/home/user/ext/sculta/target/release/sculta}"
+export BOB="${BOB:-$PWD/target/release/bob}"
+export FUZZ_TIMEOUT="${FUZZ_TIMEOUT:-5}"
+SEEDS="${FUZZ_SEEDS:-0:300}"
+JOBS="${FUZZ_JOBS:-2}"
+status=0
+
+if [ -z "${SKIP_BUILD:-}" ]; then
+    cargo build --release -j "$JOBS" 2>&1 | tail -1 || exit 1
+fi
+
+echo "== tasks (bench/tasks vs Sculta)"
+out=$(REPS=1 python3 bench/compare.py)
+echo "$out" | grep -E '^(FAIL|.*BOB FAILED)' || true
+summary=$(echo "$out" | grep -E '^[0-9]+/[0-9]+ match')
+echo "$summary"
+read -r got total <<<"$(echo "$summary" | sed -E 's#^([0-9]+)/([0-9]+).*#\1 \2#')"
+if [ "$got" != "$total" ]; then status=1; fi
+
+echo "== handmade degenerate cases (bench/cases)"
+if ! python3 bench/fuzz.py check --expect pass bench/cases/*.pipe; then status=1; fi
+
+echo "== fuzz seeds $SEEDS"
+if ! python3 bench/fuzz.py run --seeds "$SEEDS" --jobs "$JOBS"; then status=1; fi
+
+if ls bench/regress/*.pipe >/dev/null 2>&1; then
+    echo "== known-bug repros (bench/regress, expected to fail)"
+    python3 bench/fuzz.py check bench/regress/*.pipe | sed 's/^FAIL /XFAIL /'
+    if [ "${PIPESTATUS[0]}" != 0 ] && [ -n "${STRICT_REGRESS:-}" ]; then status=1; fi
+fi
+
+echo "== result: $([ $status = 0 ] && echo PASS || echo FAIL)"
+exit $status
