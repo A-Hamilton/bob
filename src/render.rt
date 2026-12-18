@@ -1393,10 +1393,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
     let threads = if rs.threads > 0 {
         rs.threads
     } else {
-        match std::thread::available_parallelism() {
-            Ok(n) => n.get(),
-            Err(_) => 4,
-        }
+        cpu_count()
     };
     let aspect = w as f64 / h as f64;
     // Render rows interleaved across threads.
@@ -1659,4 +1656,64 @@ fn atrous_row(cur: &Vec<V3>, sd: &Vec<f64>, nrm: &Vec<V3>, alb: &Vec<V3>, w: usi
         x += 1;
     }
     out
+}
+
+/// CPUs this process may use: the affinity list, capped by a cgroup CPU
+/// quota when one is set. A light stand-in for available_parallelism, which
+/// links ~14 KB of cgroup discovery code.
+fn cpu_count() -> usize {
+    let mut n = 0usize;
+    if let Ok(st) = std::fs::read_to_string("/proc/self/status") {
+        for line in st.lines() {
+            if line.starts_with("Cpus_allowed_list:") {
+                for r in line[18..].trim().split(',') {
+                    let mut it = r.split('-');
+                    let a = it.next().unwrap_or("").trim().parse::<usize>();
+                    let b = match it.next() {
+                        Some(x) => x.trim().parse::<usize>(),
+                        None => a.clone(),
+                    };
+                    if let (Ok(a), Ok(b)) = (a, b) {
+                        if b >= a {
+                            n += b - a + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if n == 0 {
+        n = 4;
+    }
+    if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in cg.lines() {
+            let mut files: Vec<String> = Vec::new();
+            if line.starts_with("0::") {
+                files.push(format!("/sys/fs/cgroup{}/cpu.max", &line[3..]));
+            } else if line.contains(":cpu,cpuacct:") || line.contains(":cpu:") {
+                let p = &line[line.rfind(':').unwrap_or(0) + 1..];
+                files.push(format!("/sys/fs/cgroup/cpu{}/cpu.cfs_quota_us", p));
+                files.push(format!("/sys/fs/cgroup/cpu{}/cpu.cfs_period_us", p));
+            }
+            let mut vals: Vec<f64> = Vec::new();
+            for f in &files {
+                if let Ok(t) = std::fs::read_to_string(f) {
+                    for w in t.split_whitespace() {
+                        vals.push(match w.parse::<i64>() {
+                            Ok(v) => v as f64,
+                            Err(_) => -1.0,
+                        });
+                    }
+                }
+            }
+            if vals.len() >= 2 && vals[0] > 0.0 && vals[1] > 0.0 {
+                let lim = (vals[0] / vals[1]) as usize;
+                let lim = if lim < 1 { 1 } else { lim };
+                if lim < n {
+                    n = lim;
+                }
+            }
+        }
+    }
+    n
 }

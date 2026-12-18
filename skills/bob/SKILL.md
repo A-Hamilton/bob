@@ -1,0 +1,59 @@
+---
+name: bob
+description: Model 3D parts and scenes with Bob, a headless modeler and path tracer. Use to make solid parts for printing, GLB models for three.js or Blender, or rendered product shots, from a short script.
+---
+
+# Modeling with Bob
+
+Bob reads a script (`.pipe`), builds each named part, checks it, and writes files. Run
+`bob spec` once to get the whole language; this page adds what the spec leaves you to find out.
+
+## The loop
+
+1. Write the script. Units are metres, Z is up, and angles are degrees.
+2. Run `bob eval --json SCRIPT`. Each part prints one JSON line.
+3. Read `watertight`, `boundary_edges`, `non_manifold_edges`, `components` and `volume`. A part to
+   print or to cut further must be `watertight: true` with `components: 1`, unless you meant more.
+4. Fix and rerun. A run takes milliseconds, so check after each change.
+5. Export with `--out part.glb` (or `.stl`, `.obj`) and, for a picture, `--render shot.png`.
+
+## Building parts
+
+- Chain operations with `|`. A line that starts with `|` continues the one above.
+- `at=` takes one point or a list of points, so one `cut` can drill a whole bolt pattern.
+- A cutter must pass right through: make it longer than the part is thick, or the cut leaves a skin.
+- Names that start with `_` are helpers and are not exported.
+- `def f(a=1) = expr` and list comprehensions keep repeated features short.
+- `bevel(vertical, w)` rounds the vertical edges. Use `segs=1` for a chamfer, and more for a round.
+- `shell(t)` hollows a solid; `open_top=true` leaves the top open, as for a cup or box.
+- `subsurf(n)` smooths a coarse cage. Keep cages simple; each level quadruples the faces.
+
+## Common mistakes
+
+- Two solids that touch only along an edge give a non-manifold edge, so `watertight: false`. Overlap
+  them a little, or move them apart.
+- A handle or stem placed beside a body, not into it, stays a separate component.
+- Coplanar faces in a `cut` are handled, but cutters that end exactly on a face are slower. Push
+  them a little past it.
+- `scale` with one number scales all three axes; give three to scale one.
+
+## Scenes and rendering
+
+- `mat(...)` sets the material of the part it follows. Presets such as `steel`, `glass` and `walnut`
+  work by name.
+- Light with one large `area` light as key and one or two dimmer ones as fill. `power` is in watts.
+- `camera(at, look, fov=)` frames the shot. Without one, `render(view=iso)` picks a view.
+- `render(spp=64)` is a good preview; 256 and up for a final picture. The denoiser is on by default.
+- `--out x.glb` writes the last part built; add `--scene` to write every part. A GLB also carries
+  the script's lights and camera, which three.js and Blender read.
+
+## Using the GLB in three.js
+
+```js
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+new GLTFLoader().load('part.glb', (gltf) => scene.add(gltf.scene));
+```
+
+Bob writes Y-up glTF as the format requires, with metallic-roughness PBR materials, so
+`MeshStandardMaterial` lighting in three.js matches Bob's own renders closely. Set
+`renderer.physicallyCorrectLights` (or use three.js r155 and later) for its light units.
