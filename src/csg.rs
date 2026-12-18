@@ -16,6 +16,7 @@ struct Poly {
 }
 
 impl Poly {
+    #[inline]
     fn from_pts(v: Vec<V3>) -> Option<Poly> {
         // Newell normal for robustness.
         let mut n = V3::zero();
@@ -430,6 +431,7 @@ fn poly_area(p: &Poly) -> f64 {
     s.len() * 0.5
 }
 
+#[inline]
 fn poly_box(p: &Poly) -> (V3, V3) {
     let mut lo = V3::splat(1e300);
     let mut hi = V3::splat(-1e300);
@@ -440,6 +442,7 @@ fn poly_box(p: &Poly) -> (V3, V3) {
     (lo, hi)
 }
 
+#[inline]
 fn boxes_overlap(alo: V3, ahi: V3, blo: V3, bhi: V3, pad: f64) -> bool {
     !(ahi.x < blo.x - pad || bhi.x < alo.x - pad || ahi.y < blo.y - pad || bhi.y < alo.y - pad || ahi.z < blo.z - pad || bhi.z < alo.z - pad)
 }
@@ -491,6 +494,7 @@ impl Grid {
         }
         g
     }
+    #[inline]
     fn coord(&self, p: V3) -> (usize, usize, usize) {
         let f = |v: f64, lo: f64, c: f64| -> usize {
             let k = ((v - lo) / c).floor();
@@ -1528,7 +1532,7 @@ pub fn fix_tjunctions(m: &mut Mesh, eps: f64) {
                     }
                 }
                 if !hits.is_empty() {
-                    {
+                    if hits.len() > 1 {
                         let mut ks: Vec<u64> = Vec::with_capacity(hits.len());
                         for h in &hits {
                             ks.push(fkey(h.0));
@@ -1767,6 +1771,7 @@ fn split_local(p: Poly, others: &Vec<&Poly>, eps: f64) -> Vec<(Poly, u8)> {
 
 /// Whether two convex polygons may cross: boxes overlap and each spans or
 /// touches the other's plane.
+#[inline]
 fn may_cross(p: &Poly, pb: &(V3, V3), q: &Poly, qb: &(V3, V3), eps: f64) -> bool {
     if !boxes_overlap(pb.0, pb.1, qb.0, qb.1, eps) {
         return false;
@@ -1809,6 +1814,7 @@ fn may_cross(p: &Poly, pb: &(V3, V3), q: &Poly, qb: &(V3, V3), eps: f64) -> bool
     true
 }
 
+#[inline]
 fn centroid(p: &Poly) -> V3 {
     // Area-weighted centroid of a convex polygon (robust for slivers).
     let k = p.v.len();

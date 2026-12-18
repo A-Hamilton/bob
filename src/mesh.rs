@@ -97,6 +97,7 @@ impl Mesh {
         c
     }
 
+    #[inline]
     pub fn bbox(&self) -> (V3, V3) {
         let mut lo = V3::splat(1e300);
         let mut hi = V3::splat(-1e300);
@@ -655,9 +656,11 @@ impl PGrid {
         }
         PGrid { h: if h > 0.0 { h } else { 1.0 }, keys: Vec::new(), slot: vec![u32::MAX; cap], buckets: Vec::new(), mask: cap - 1 }
     }
+    #[inline]
     pub fn key(&self, p: V3) -> (i64, i64, i64) {
         ((p.x / self.h).floor() as i64, (p.y / self.h).floor() as i64, (p.z / self.h).floor() as i64)
     }
+    #[inline]
     fn hash(k: (i64, i64, i64)) -> usize {
         let mut h = (k.0 as u64).wrapping_mul(0x9E3779B97F4A7C15);
         h ^= (k.1 as u64).wrapping_mul(0xC2B2AE3D27D4EB4F);
@@ -665,6 +668,7 @@ impl PGrid {
         h ^= h >> 29;
         h as usize
     }
+    #[inline]
     fn find(&self, k: (i64, i64, i64)) -> usize {
         let mut i = PGrid::hash(k) & self.mask;
         loop {
@@ -675,6 +679,7 @@ impl PGrid {
             i = (i + 1) & self.mask;
         }
     }
+    #[inline]
     pub fn get(&self, k: (i64, i64, i64)) -> Option<&Vec<u32>> {
         let s = self.slot[self.find(k)];
         if s == u32::MAX { None } else { Some(&self.buckets[s as usize]) }
@@ -883,6 +888,7 @@ pub fn report(m: &Mesh) -> Report {
     }
 }
 
+#[inline]
 fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
     while p[x] != x {
         let g = p[p[x]];

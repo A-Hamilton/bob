@@ -237,36 +237,87 @@ pub fn pkey(a: u32, b: u32) -> u64 {
 }
 
 /// Stable sort permutation: the indices of `keys` in ascending key order.
-/// One shared sort instantiation keeps the binary small.
+/// Insertion sort for short lists, LSD radix sort (skipping constant bytes)
+/// otherwise; no generic sort instantiations, which keeps the binary small.
 pub fn sort_order(keys: &Vec<u64>) -> Vec<usize> {
-    let mut v: Vec<u128> = Vec::with_capacity(keys.len());
+    let n = keys.len();
+    let mut idx: Vec<usize> = Vec::with_capacity(n);
     let mut i = 0;
-    while i < keys.len() {
-        v.push(((keys[i] as u128) << 64) | i as u128);
+    while i < n {
+        idx.push(i);
         i += 1;
     }
-    v.sort_unstable();
-    let mut out: Vec<usize> = Vec::with_capacity(v.len());
-    for x in &v {
-        out.push(*x as u64 as usize);
+    if n <= 24 {
+        let mut i = 1;
+        while i < n {
+            let x = idx[i];
+            let kx = keys[x];
+            let mut j = i;
+            while j > 0 && keys[idx[j - 1]] > kx {
+                idx[j] = idx[j - 1];
+                j -= 1;
+            }
+            idx[j] = x;
+            i += 1;
+        }
+        return idx;
     }
-    out
+    let mut diff = 0u64;
+    for k in keys {
+        diff |= *k ^ keys[0];
+    }
+    let mut kk: Vec<u64> = keys.clone();
+    let mut kt: Vec<u64> = vec![0; n];
+    let mut it: Vec<usize> = vec![0; n];
+    let mut count = [0usize; 256];
+    let mut sh = 0;
+    while sh < 64 {
+        if (diff >> sh) & 255 != 0 {
+            let mut c = 0;
+            while c < 256 {
+                count[c] = 0;
+                c += 1;
+            }
+            for k in &kk {
+                count[((*k >> sh) & 255) as usize] += 1;
+            }
+            let mut sum = 0;
+            let mut c = 0;
+            while c < 256 {
+                let t = count[c];
+                count[c] = sum;
+                sum += t;
+                c += 1;
+            }
+            let mut i = 0;
+            while i < n {
+                let k = kk[i];
+                let d = ((k >> sh) & 255) as usize;
+                let p = count[d];
+                count[d] = p + 1;
+                kt[p] = k;
+                it[p] = idx[i];
+                i += 1;
+            }
+            std::mem::swap(&mut kk, &mut kt);
+            std::mem::swap(&mut idx, &mut it);
+        }
+        sh += 8;
+    }
+    idx
 }
 
 /// Sort and dedup u64 keys in place.
 pub fn sort_dedup(v: &mut Vec<u64>) {
-    let mut w: Vec<u128> = Vec::with_capacity(v.len());
-    for x in v.iter() {
-        w.push(*x as u128);
-    }
-    w.sort_unstable();
-    v.clear();
-    for x in &w {
-        let k = *x as u64;
-        if v.is_empty() || *v.last().unwrap() != k {
-            v.push(k);
+    let ord = sort_order(v);
+    let mut w: Vec<u64> = Vec::with_capacity(v.len());
+    for i in &ord {
+        let k = v[*i];
+        if w.is_empty() || *w.last().unwrap() != k {
+            w.push(k);
         }
     }
+    *v = w;
 }
 
 /// Sort and dedup small u32 lists (insertion sort; falls back for long ones).
