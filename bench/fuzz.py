@@ -26,7 +26,7 @@ import argparse, copy, json, math, os, random, re, resource, subprocess, sys, te
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BOB = os.environ.get("BOB", os.path.join(HERE, "..", "target", "release", "bob"))
+BOB = os.environ.get("BOB", os.path.join(HERE, "..", "bazel-bin", "bob"))
 SCULTA = os.environ.get("SCULTA", "/home/user/ext/sculta/target/release/sculta")
 TIMEOUT = float(os.environ.get("FUZZ_TIMEOUT", "10"))
 MEM_LIMIT = int(os.environ.get("FUZZ_MEM_MB", "800")) << 20

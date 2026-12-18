@@ -11,14 +11,14 @@
 set -u
 cd "$(dirname "$0")/.."
 export SCULTA="${SCULTA:-/home/user/ext/sculta/target/release/sculta}"
-export BOB="${BOB:-$PWD/target/release/bob}"
+export BOB="${BOB:-$PWD/bazel-bin/bob}"
 export FUZZ_TIMEOUT="${FUZZ_TIMEOUT:-5}"
 SEEDS="${FUZZ_SEEDS:-0:300}"
 JOBS="${FUZZ_JOBS:-2}"
 status=0
 
 if [ -z "${SKIP_BUILD:-}" ]; then
-    cargo build --release -j "$JOBS" 2>&1 | tail -1 || exit 1
+    bazel build //:bob 2>&1 | tail -1 || exit 1
 fi
 
 echo "== tasks (bench/tasks vs Sculta)"
