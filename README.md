@@ -2,11 +2,12 @@
 
 ## Building with Rattle
 
-Bob is written to be built by [Rattle](https://github.com/anthropics/rattle), Anthropic's verified
-systems language.
+Bob is written in [Rattle](https://github.com/anthropics/rattle), Anthropic's verified systems
+language. Every source file is `.rt`.
 
-- `src/*.rs`: the modeller, booleans, exporters and path tracer. Rattle compiles these as its Rust
-  dialect, with run-time checks on every overflow and index.
+- `src/*.rt`: the modeller, booleans, exporters and path tracer. `src/main.rt` puts them in Rattle's
+  Rust dialect (`#![dialect(Rust)]`), so every overflow, bad index and division by zero is checked and
+  stops the program.
 - `kernel/`: plain Rattle (`.rt`) with proved contracts, for the closed-solid check and the GLB
   container. See [kernel/README.md](kernel/README.md) for what is proved so far.
 
@@ -16,5 +17,6 @@ bazel build //:bob                         # optimized, proofs skipped
 bazel build //:bob_proved                  # proves the kernel's contracts and the whole program safe
 ```
 
-`cargo build --release` still builds the same sources with rustc. That build swaps the kernel for
-plain Rust versions of the two functions, and is the one the benchmarks above used.
+Until a Rattle compiler is at hand, `cargo build --release` builds the same `src/*.rt` files with
+rustc through [tools/rustc](tools/rustc/README.md), with an unproved Rust copy of the kernel. The
+benchmarks so far used that build.
