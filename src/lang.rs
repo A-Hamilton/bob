@@ -1585,13 +1585,19 @@ pub fn show(v: &Value) -> String {
 }
 
 fn apply_material(m: &mut Material, a: &Args, first: usize) -> Result<(), String> {
+    let mut preset_emit = false;
     if let Some(Value::Str(n)) = a.get(first, "name") {
         m.name = n.clone();
         preset(m, &n.clone());
+        preset_emit = m.emissive.max_comp() > 0.0;
     }
     if let Some(c) = a.kw("color") {
         let c3 = to_v3(c).ok_or(String::from("mat: color must be (r,g,b)"))?;
         m.color = c3;
+        // An emissive preset glows in the colour given with it.
+        if preset_emit {
+            m.emissive = c3;
+        }
         if let Value::List(xs) = c {
             if xs.len() == 4 {
                 if let Value::Num(al) = xs[3] {

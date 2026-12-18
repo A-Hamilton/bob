@@ -465,17 +465,18 @@ fn pattern(kind: &str, p: V3, scale: f64) -> f64 {
         }
         "noise" => fbm(q, 5),
         "marble" => {
+            // Thin dark veins where the turbulent phase crosses zero.
             let t = q.x * 0.6 + q.z * 0.4 + 6.0 * fbm(q.mul(0.8), 6);
-            let s = 0.5 + 0.5 * t.sin();
-            s.powf(3.0)
+            (1.0 - t.sin().abs()).powi(6) * 0.85 + 0.15 * fbm(q.mul(3.0), 3)
         }
         "wood" => {
-            let r = (q.x * q.x + q.y * q.y).sqrt() + 0.6 * fbm(q.mul(0.5), 4) + 0.15 * q.z;
+            // Rings around an axis along x, offset from the part: boards
+            // show long flat-sawn grain instead of a target pattern.
+            let r = ((q.y + 3.7) * (q.y + 3.7) + (q.z * 1.6 + 2.3) * (q.z * 1.6 + 2.3)).sqrt() + 0.5 * fbm(q.hadamard(v3(0.15, 0.8, 0.8)), 4) + 0.1 * fbm(q.mul(0.6), 2);
             let f = r * 3.0;
             let ring = f - f.floor();
             smooth_t(ring) * 0.85 + 0.15 * fbm(q.mul(6.0), 3)
         }
-        "gradient" => clamp(p.z * scale * 0.25 + 0.5, 0.0, 1.0),
         "brick" => {
             let row = q.z.floor();
             let off = if (row as i64).rem_euclid(2) == 0 { 0.0 } else { 0.5 };
@@ -515,15 +516,19 @@ struct Mat {
     sheen: f64,
     emit: V3,
     alpha: f64,
+    cc_a: f64, // clearcoat GGX alpha
 }
 
-fn eval_material(m: &Material, p: V3, n: V3) -> (Mat, V3) {
+/// `tex` = (part centre, half height): patterns live in object space so
+/// they stick to the part, and the gradient spans the part's height.
+fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, f64)) -> (Mat, V3) {
     let mut base = m.color;
     let mut rough = m.roughness;
     let mut nn = n;
     if !m.shader.is_empty() {
         let k = m.shader.as_str();
-        let s = pattern(k, p, m.shader_scale);
+        let p = pw.sub(tex.0);
+        let s = if k == "gradient" { clamp(0.5 + 0.5 * p.z / fmax(tex.1, 1e-9), 0.0, 1.0) } else { pattern(k, p, m.shader_scale) };
         base = m.color.lerp(m.color2, s);
         if k == "marble" || k == "wood" {
             rough = clamp(rough + (s - 0.5) * 0.1, 0.02, 1.0);
@@ -549,6 +554,7 @@ fn eval_material(m: &Material, p: V3, n: V3) -> (Mat, V3) {
             sheen: clamp(m.sheen, 0.0, 1.0),
             emit: m.emissive.mul(m.emission_strength),
             alpha: clamp(m.alpha, 0.0, 1.0),
+            cc_a: 0.0025,
         },
         nn,
     )
@@ -633,7 +639,7 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
     }
     let mut out = diff.add(spec).mul(nl);
     if m.clearcoat > 0.0 {
-        let ac = 0.05 * 0.05;
+        let ac = m.cc_a;
         let fc = 0.04 + 0.96 * (1.0 - vh).powi(5);
         let dc = ggx_d(nh, ac);
         let gc = smith_g1(nl, ac) * smith_g1(nv, ac);
@@ -655,8 +661,6 @@ fn lobe_probs(m: &Mat, nv: f64) -> (f64, f64, f64) {
     (pd, ps, pc)
 }
 
-const CLEARCOAT_A: f64 = 0.05 * 0.05;
-
 fn ggx_pdf(n: V3, wo: V3, h: V3, a: f64) -> f64 {
     let nh = fmax(n.dot(h), 0.0);
     ggx_d(nh, a) * nh / (4.0 * fmax(wo.dot(h), 1e-6))
@@ -671,7 +675,7 @@ fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> f64 {
     let h = wo.add(wi).norm();
     let mut p = pd * nl / PI + ps * ggx_pdf(n, wo, h, m.rough * m.rough);
     if pc > 0.0 {
-        p += pc * ggx_pdf(n, wo, h, CLEARCOAT_A);
+        p += pc * ggx_pdf(n, wo, h, m.cc_a);
     }
     p
 }
@@ -869,6 +873,12 @@ struct Ctx<'a> {
     bounces: usize,
     clamp: f64,
     opaque: &'a Vec<bool>,
+    tex: &'a Vec<(V3, f64)>,
+    // Emissive triangles: bvh index, radiance, cumulative lum * area.
+    emit_tri: Vec<u32>,
+    emit_le: Vec<V3>,
+    emit_cdf: Vec<f64>,
+    emit_total: f64,
 }
 
 fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: f64) -> Option<(f64, Surf)> {
@@ -926,6 +936,42 @@ fn shadow(c: &Ctx, o: V3, d: V3, tmax: f64) -> V3 {
     tr
 }
 
+/// Picks an emissive triangle by emitted power and a uniform point on it:
+/// (direction, distance, radiance, solid-angle pdf).
+fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, f64, V3, f64)> {
+    let u = rng.f() * c.emit_total;
+    // Binary search in the cumulative power table.
+    let (mut lo, mut hi) = (0usize, c.emit_cdf.len() - 1);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if c.emit_cdf[mid] < u {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let k = c.emit_tri[lo] as usize;
+    let t = &c.bvh.tris[k];
+    let le = c.emit_le[lo];
+    let r1 = rng.f().sqrt();
+    let r2 = rng.f();
+    let q = t.p0.add(t.e1.mul(r1 * (1.0 - r2))).add(t.e2.mul(r1 * r2));
+    let ng = t.e1.cross(t.e2).norm();
+    let dv = q.sub(p);
+    let dist2 = dv.len2();
+    if dist2 < 1e-12 {
+        return None;
+    }
+    let dist = dist2.sqrt();
+    let wi = dv.mul(1.0 / dist);
+    let cos_l = -ng.dot(wi);
+    if cos_l <= 1e-6 {
+        return None; // emitters glow from their front side only
+    }
+    let pdf = le.lum() * dist2 / (c.emit_total * cos_l);
+    Some((wi, dist * (1.0 - 1e-5), le, pdf))
+}
+
 /// Adds a path contribution; indirect light is clamped like Cycles'
 /// "Clamp Indirect" (10 by default) to keep caustic fireflies in check.
 fn acc(l: V3, v: V3, indirect: bool, clampv: f64) -> V3 {
@@ -947,6 +993,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
     let mut tint = V3::splat(1.0);
     let mut prev_pdf = 0.0; // solid-angle pdf of the last BSDF sample, 0 = specular
     let mut after_opaque = false;
+    let mut blur = 0.0;
     let mut bounce = 0;
     loop {
         let hit = intersect_scene(c, o, d, 1e30);
@@ -972,7 +1019,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
                 l = acc(l, beta.hadamard(le).mul(w), bounce >= 2, c.clamp);
             }
         }
-        let (_, s) = match hit {
+        let (th, s) = match hit {
             None => {
                 let sk = sky(c.world, d);
                 l = acc(l, beta.hadamard(sk), bounce >= 2, c.clamp);
@@ -985,7 +1032,14 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
             Some(h) => h,
         };
         let raw = &c.mats[s.mat];
-        let (m, n) = eval_material(raw, s.p, s.n);
+        let (mut m, n) = eval_material(raw, s.p, s.n, c.tex[s.mat]);
+        if blur > 0.0 && m.transmission <= 0.0 {
+            // Path regularisation (like Cycles' Filter Glossy): glossy
+            // lobes seen after a diffuse bounce are blurred, which removes
+            // most diffuse-glossy-light fireflies.
+            m.rough = fmax(m.rough, blur);
+            m.cc_a = fmax(m.cc_a, blur * blur);
+        }
         let n = if n.dot(s.ng) < 0.0 { s.n } else { n };
         let mirror = (m.transmission > 0.5 || m.metallic > 0.5) && m.rough < 0.15;
         if guide && (!mirror || bounce >= 3) {
@@ -993,9 +1047,14 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
             normal = n;
             guide = false;
         }
-        // Emission (emissive meshes are found by BSDF sampling only).
-        if m.emit.max_comp() > 0.0 && s.front {
-            l = acc(l, beta.hadamard(m.emit), bounce >= 2, c.clamp);
+        // Emission, MIS-weighted against emissive-triangle sampling.
+        if m.emit.max_comp() > 0.0 && s.front && !(prev_pdf == 0.0 && after_opaque) {
+            let mut w = 1.0;
+            if prev_pdf > 0.0 && c.emit_total > 0.0 {
+                let lpdf = m.emit.lum() * th * th / (c.emit_total * fmax(-s.ng.dot(d), 1e-9));
+                w = power_heuristic(prev_pdf, lpdf);
+            }
+            l = acc(l, beta.hadamard(m.emit).mul(w), bounce >= 2, c.clamp);
         }
         if bounce >= c.bounces {
             break;
@@ -1067,13 +1126,29 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
                 }
             }
         }
+        // One sample of the emissive triangles, chosen by power.
+        if c.emit_total > 0.0 {
+            if let Some((wi, dist, le, lpdf)) = sample_emitter(c, s.p, rng) {
+                if wi.dot(s.ng) > 0.0 {
+                    let f = eval_opaque(&m, n, wo, wi);
+                    if f.max_comp() > 0.0 {
+                        let tr = shadow(c, po, wi, dist);
+                        if tr.max_comp() > 0.0 {
+                            let w = power_heuristic(lpdf, pdf_opaque(&m, n, wo, wi));
+                            l = acc(l, beta.hadamard(f).hadamard(le).hadamard(tr).mul(w / lpdf), bounce >= 1, c.clamp);
+                        }
+                    }
+                }
+            }
+        }
         // Sample the BSDF for the next direction.
         let (pd, ps, _) = lobe_probs(&m, n.dot(wo));
         let r = rng.f();
         let wi = if r < pd {
+            blur = 0.3;
             cosine_sample(n, rng.f(), rng.f())
         } else {
-            let a = if r < pd + ps { m.rough * m.rough } else { CLEARCOAT_A };
+            let a = if r < pd + ps { m.rough * m.rough } else { m.cc_a };
             let h = ggx_sample_h(n, a, rng.f(), rng.f());
             h.mul(2.0 * wo.dot(h)).sub(wo).norm()
         };
@@ -1197,9 +1272,9 @@ fn studio_rig(lo: V3, hi: V3) -> Vec<Light> {
     };
     let s = r * r;
     vec![
-        mk("area", c.add(v3(-2.2, -2.6, 2.8).mul(r)), 900.0 * s, r * 1.6, v3(1.0, 0.96, 0.9)),
-        mk("area", c.add(v3(3.0, -1.6, 1.2).mul(r)), 300.0 * s, r * 2.0, v3(0.85, 0.9, 1.0)),
-        mk("area", c.add(v3(0.6, 3.0, 2.4).mul(r)), 500.0 * s, r * 1.2, v3(1.0, 1.0, 1.0)),
+        mk("area", c.add(v3(-2.2, -2.6, 2.8).mul(r)), 100.0 * s, r * 1.6, v3(1.0, 0.96, 0.9)),
+        mk("area", c.add(v3(3.0, -1.6, 1.2).mul(r)), 25.0 * s, r * 2.0, v3(0.85, 0.9, 1.0)),
+        mk("area", c.add(v3(0.6, 3.0, 2.4).mul(r)), 60.0 * s, r * 1.2, v3(1.0, 1.0, 1.0)),
     ]
 }
 
@@ -1211,6 +1286,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
     // Build geometry.
     let mut tris: Vec<Tri> = Vec::new();
     let mut attrs: Vec<TriAttr> = Vec::new();
+    let mut tex: Vec<(V3, f64)> = Vec::new();
     let mut mats: Vec<Material> = Vec::new();
     let mut lo = V3::splat(1e300);
     let mut hi = V3::splat(-1e300);
@@ -1218,6 +1294,8 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
         let sh = shade(m);
         let mi = mats.len() as u32;
         mats.push(m.mat.clone());
+        let (plo, phi) = m.bbox();
+        tex.push((plo.add(phi).mul(0.5), (phi.z - plo.z) * 0.5));
         let mut k = 0;
         while k + 2 < sh.idx.len() {
             let a = sh.idx[k] as usize;
@@ -1240,14 +1318,21 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
     let t_bvh = t_start.elapsed().as_secs_f64() * 1000.0;
     let ground = if rs.ground {
         mats.push(rs.ground_mat.clone());
+        tex.push((V3::zero(), 1.0));
         Some((lo.z, mats.len() - 1))
     } else {
         None
     };
     // Auto studio rig when nothing lights the scene, or on request.
     let mut lights = sc.lights.clone();
+    let mut world = sc.world.clone();
     if rs.studio || (lights.is_empty() && sc.world.sun_strength <= 0.0 && sc.world.sky) {
         lights.extend(studio_rig(lo, hi));
+        if world.sky {
+            // The default sky becomes a dim studio environment so the rig
+            // shapes the part instead of flat sky fill.
+            world.strength *= 0.3;
+        }
     }
     let mut rlights: Vec<RLight> = Vec::with_capacity(lights.len() + 1);
     for lt in &lights {
@@ -1269,7 +1354,20 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
     }
     let cam = frame_camera(sc, lo, hi, w as f64 / h as f64);
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= 1.0 && (m.transmission <= 0.0 || m.metallic >= 1.0)).collect();
-    let ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &sc.world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_cdf: Vec::new(), emit_total: 0.0 };
+    let mut k = 0;
+    while k < bvh.tris.len() {
+        let m = &mats[bvh.attrs[k].mat as usize];
+        let le = m.emissive.mul(m.emission_strength);
+        let pw = le.lum() * bvh.tris[k].e1.cross(bvh.tris[k].e2).len() * 0.5;
+        if pw > 0.0 {
+            ctx.emit_total += pw;
+            ctx.emit_tri.push(k as u32);
+            ctx.emit_le.push(le);
+            ctx.emit_cdf.push(ctx.emit_total);
+        }
+        k += 1;
+    }
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 {
         rs.threads

@@ -310,18 +310,24 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
     if let Some(sc) = scene {
         let mut li = 0;
         for l in &sc.lights {
+            // Area lights have no glTF equivalent: a 90 degree spot that
+            // radiates the same power into its hemisphere.
             let ty = match l.kind.as_str() {
-                "sun" => "directional",
-                "spot" => "spot",
+                "sun" | "directional" => "directional",
+                "spot" | "area" => "spot",
                 _ => "point",
             };
             if !lights_json.is_empty() {
                 lights_json.push(',');
             }
-            // glTF point lights are in candela; W -> cd with 683 lm/W / 4pi.
-            let intensity = if ty == "directional" { l.power } else { l.power * 683.0 / (4.0 * PI) };
+            // Units stay consistent with the sun (strength in W/m2 written
+            // as-is): point and spot intensity is P / 4pi per steradian, so a
+            // viewer with physically based lights keeps Bob's light balance.
+            let area = l.kind == "area";
+            let intensity = if ty == "directional" { l.power } else if area { l.power / (2.0 * PI) } else { l.power / (4.0 * PI) };
+            let (inner, outer) = if area { (0.0, 1.5707) } else { (deg(l.angle * 0.5) * (1.0 - l.blend), fmin(deg(l.angle * 0.5), 1.5707)) };
             let spot = if ty == "spot" {
-                format!(",\"spot\":{{\"innerConeAngle\":{},\"outerConeAngle\":{}}}", jf(deg(l.angle * 0.5) * (1.0 - l.blend)), jf(deg(l.angle * 0.5)))
+                format!(",\"spot\":{{\"innerConeAngle\":{},\"outerConeAngle\":{}}}", jf(inner), jf(outer))
             } else {
                 String::new()
             };
@@ -397,17 +403,36 @@ fn yup(p: V3) -> V3 {
     v3(p.x, p.z, -p.y)
 }
 
-/// Quaternion (x, y, z, w) rotating -Z onto `d` (glTF lights and cameras look down -Z).
+/// Quaternion (x, y, z, w) of a node looking along `d` with no roll
+/// (glTF cameras and lights look down -Z with +Y up).
 fn quat_look(d: V3) -> [f64; 4] {
-    let from = v3(0.0, 0.0, -1.0);
-    let c = from.dot(d);
-    if c < -0.999999 {
-        return [0.0, 1.0, 0.0, 0.0];
+    let f = d.norm();
+    let mut r = f.cross(v3(0.0, 1.0, 0.0));
+    if r.len() < 1e-6 {
+        r = v3(1.0, 0.0, 0.0);
     }
-    let ax = from.cross(d);
-    let w = 1.0 + c;
-    let l = (ax.len2() + w * w).sqrt();
-    [ax.x / l, ax.y / l, ax.z / l, w / l]
+    let r = r.norm();
+    let u = r.cross(f);
+    // Rotation matrix columns: X = r, Y = u, Z = -f.
+    let (m00, m01, m02) = (r.x, u.x, -f.x);
+    let (m10, m11, m12) = (r.y, u.y, -f.y);
+    let (m20, m21, m22) = (r.z, u.z, -f.z);
+    let tr = m00 + m11 + m22;
+    let q = if tr > 0.0 {
+        let s = (tr + 1.0).sqrt() * 2.0;
+        [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s]
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s]
+    };
+    let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
 }
 
 // ------------------------------------------------------------------ PNG
