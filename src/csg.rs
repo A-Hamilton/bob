@@ -16,7 +16,6 @@ struct Poly {
 }
 
 impl Poly {
-    #[inline]
     fn from_pts(v: Vec<V3>) -> Option<Poly> {
         // Newell normal for robustness.
         let mut n = V3::zero();
@@ -431,7 +430,6 @@ fn poly_area(p: &Poly) -> f64 {
     s.len() * 0.5
 }
 
-#[inline]
 fn poly_box(p: &Poly) -> (V3, V3) {
     let mut lo = V3::splat(1e300);
     let mut hi = V3::splat(-1e300);
@@ -494,7 +492,6 @@ impl Grid {
         }
         g
     }
-    #[inline]
     fn coord(&self, p: V3) -> (usize, usize, usize) {
         let f = |v: f64, lo: f64, c: f64| -> usize {
             let k = ((v - lo) / c).floor();
@@ -1814,7 +1811,6 @@ fn may_cross(p: &Poly, pb: &(V3, V3), q: &Poly, qb: &(V3, V3), eps: f64) -> bool
     true
 }
 
-#[inline]
 fn centroid(p: &Poly) -> V3 {
     // Area-weighted centroid of a convex polygon (robust for slivers).
     let k = p.v.len();
