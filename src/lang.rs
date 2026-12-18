@@ -1625,7 +1625,7 @@ fn apply_material(m: &mut Material, a: &Args, first: usize) -> Result<(), String
 
 /// Named material presets, applied before explicit parameters.
 fn preset(m: &mut Material, name: &str) {
-    let n = name.to_lowercase();
+    let n = name.to_ascii_lowercase();
     if n.contains("steel") || n.contains("chrome") || n.contains("aluminum") || n.contains("aluminium") || n.contains("metal") {
         m.metallic = 1.0;
         m.roughness = if n.contains("brushed") { 0.3 } else if n.contains("chrome") { 0.05 } else { 0.2 };
