@@ -220,3 +220,406 @@ impl Rng {
         (self.next_u32() as f64) * (1.0 / 4294967296.0)
     }
 }
+
+/// Order-preserving u64 key for an f64 (-0.0 and 0.0 map to the same key).
+pub fn fkey(x: f64) -> u64 {
+    let b = (x + 0.0).to_bits();
+    if b >> 63 == 1 {
+        !b
+    } else {
+        b | (1u64 << 63)
+    }
+}
+
+/// Pack an ordered pair of u32 into one sortable u64 key.
+pub fn pkey(a: u32, b: u32) -> u64 {
+    ((a as u64) << 32) | b as u64
+}
+
+/// Stable sort permutation: the indices of `keys` in ascending key order.
+/// Insertion sort for short lists, LSD radix sort (skipping constant bytes)
+/// otherwise; no generic sort instantiations, which keeps the binary small.
+pub fn sort_order(keys: &Vec<u64>) -> Vec<usize> {
+    let n = keys.len();
+    let mut idx: Vec<usize> = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        idx.push(i);
+        i += 1;
+    }
+    if n <= 24 {
+        let mut i = 1;
+        while i < n {
+            let x = idx[i];
+            let kx = keys[x];
+            let mut j = i;
+            while j > 0 && keys[idx[j - 1]] > kx {
+                idx[j] = idx[j - 1];
+                j -= 1;
+            }
+            idx[j] = x;
+            i += 1;
+        }
+        return idx;
+    }
+    let mut diff = 0u64;
+    for k in keys {
+        diff |= *k ^ keys[0];
+    }
+    let mut kk: Vec<u64> = keys.clone();
+    let mut kt: Vec<u64> = vec![0; n];
+    let mut it: Vec<usize> = vec![0; n];
+    let mut count = [0usize; 256];
+    let mut sh = 0;
+    while sh < 64 {
+        if (diff >> sh) & 255 != 0 {
+            let mut c = 0;
+            while c < 256 {
+                count[c] = 0;
+                c += 1;
+            }
+            for k in &kk {
+                count[((*k >> sh) & 255) as usize] += 1;
+            }
+            let mut sum = 0;
+            let mut c = 0;
+            while c < 256 {
+                let t = count[c];
+                count[c] = sum;
+                sum += t;
+                c += 1;
+            }
+            let mut i = 0;
+            while i < n {
+                let k = kk[i];
+                let d = ((k >> sh) & 255) as usize;
+                let p = count[d];
+                count[d] = p + 1;
+                kt[p] = k;
+                it[p] = idx[i];
+                i += 1;
+            }
+            std::mem::swap(&mut kk, &mut kt);
+            std::mem::swap(&mut idx, &mut it);
+        }
+        sh += 8;
+    }
+    idx
+}
+
+/// Sort and dedup u64 keys in place.
+pub fn sort_dedup(v: &mut Vec<u64>) {
+    let ord = sort_order(v);
+    let mut w: Vec<u64> = Vec::with_capacity(v.len());
+    for i in &ord {
+        let k = v[*i];
+        if w.is_empty() || *w.last().unwrap() != k {
+            w.push(k);
+        }
+    }
+    *v = w;
+}
+
+/// Sort and dedup small u32 lists (insertion sort; falls back for long ones).
+pub fn sort_dedup_u32(v: &mut Vec<u32>) {
+    let n = v.len();
+    if n > 32 {
+        let mut ks: Vec<u64> = Vec::with_capacity(n);
+        for x in v.iter() {
+            ks.push(*x as u64);
+        }
+        sort_dedup(&mut ks);
+        v.clear();
+        for k in &ks {
+            v.push(*k as u32);
+        }
+        return;
+    }
+    let mut i = 1;
+    while i < n {
+        let x = v[i];
+        let mut j = i;
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1];
+            j -= 1;
+        }
+        v[j] = x;
+        i += 1;
+    }
+    v.dedup();
+}
+
+fn big_mul_add(a: &mut Vec<u32>, m: u32, c: u32) {
+    let mut carry = c as u64;
+    let mut i = 0;
+    while i < a.len() {
+        let t = a[i] as u64 * m as u64 + carry;
+        a[i] = t as u32;
+        carry = t >> 32;
+        i += 1;
+    }
+    if carry > 0 {
+        a.push(carry as u32);
+    }
+}
+
+fn big_bits(a: &Vec<u32>) -> i64 {
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        if a[i] != 0 {
+            return i as i64 * 32 + 32 - a[i].leading_zeros() as i64;
+        }
+    }
+    0
+}
+
+fn big_shl(a: &Vec<u32>, s: i64) -> Vec<u32> {
+    let w = (s / 32) as usize;
+    let b = (s % 32) as u32;
+    let mut out = vec![0u32; w];
+    let mut carry = 0u32;
+    for x in a {
+        if b == 0 {
+            out.push(*x);
+        } else {
+            out.push((*x << b) | carry);
+            carry = *x >> (32 - b);
+        }
+    }
+    out.push(carry);
+    out
+}
+
+/// a >= b ? (subtracting b from a when so)
+fn big_sub_if_ge(a: &mut Vec<u32>, b: &Vec<u32>) -> bool {
+    let n = if a.len() > b.len() { a.len() } else { b.len() };
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let x = if i < a.len() { a[i] } else { 0 };
+        let y = if i < b.len() { b[i] } else { 0 };
+        if x != y {
+            if x < y {
+                return false;
+            }
+            break;
+        }
+    }
+    let mut borrow = 0i64;
+    let mut i = 0;
+    while i < a.len() {
+        let y = if i < b.len() { b[i] as i64 } else { 0 };
+        let t = a[i] as i64 - y - borrow;
+        borrow = if t < 0 { 1 } else { 0 };
+        a[i] = (t + (borrow << 32)) as u32;
+        i += 1;
+    }
+    true
+}
+
+/// q * 2^e2 (plus a nonzero tail when sticky), correctly rounded to f64.
+fn round_f64(q: u128, sticky: bool, e2: i64) -> f64 {
+    let l = 128 - q.leading_zeros() as i64;
+    let ue = l - 1 + e2;
+    if ue > 1023 {
+        return f64::INFINITY;
+    }
+    let p = if ue >= -1022 { 53 } else { 53 - (-1022 - ue) };
+    let drop = l - p;
+    let mut m: u128;
+    if drop <= 0 {
+        m = q << (-drop);
+    } else if drop > 127 {
+        m = 0;
+    } else {
+        m = q >> drop;
+        let rem = q & ((1u128 << drop) - 1);
+        let half = 1u128 << (drop - 1);
+        if rem > half || (rem == half && (sticky || m & 1 == 1)) {
+            m += 1;
+        }
+    }
+    let mut x = m as f64;
+    let mut k = e2 + drop;
+    while k > 1023 {
+        x *= f64::from_bits(2046u64 << 52);
+        k -= 1023;
+    }
+    while k < -1022 {
+        x *= f64::from_bits(1u64 << 52);
+        k += 1022;
+    }
+    x * f64::from_bits(((k + 1023) as u64) << 52)
+}
+
+/// Decimal string to f64, correctly rounded (same results as str::parse);
+/// small enough to avoid linking std's float parser and its tables.
+pub fn parse_f64(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    let rest = s[i..].to_ascii_lowercase();
+    if rest == "inf" || rest == "infinity" || rest == "nan" {
+        let v = if rest == "nan" { f64::NAN } else { f64::INFINITY };
+        return Some(if neg { -v } else { v });
+    }
+    // Significant digits (leading zeros dropped) and the decimal exponent.
+    let mut digs: Vec<u8> = Vec::new();
+    let mut e10: i64 = 0;
+    let mut any = false;
+    let mut dot = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'.' && !dot {
+            dot = true;
+        } else if c >= b'0' && c <= b'9' {
+            any = true;
+            if !(digs.is_empty() && c == b'0') {
+                digs.push(c - b'0');
+            }
+            if dot {
+                e10 -= 1;
+            }
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    if !any {
+        return None;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        let mut eneg = false;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            eneg = b[i] == b'-';
+            i += 1;
+        }
+        let mut ex: i64 = 0;
+        let mut ed = false;
+        while i < b.len() && b[i] >= b'0' && b[i] <= b'9' {
+            if ex < 100000 {
+                ex = ex * 10 + (b[i] - b'0') as i64;
+            }
+            ed = true;
+            i += 1;
+        }
+        if !ed {
+            return None;
+        }
+        e10 += if eneg { -ex } else { ex };
+    }
+    if i != b.len() {
+        return None;
+    }
+    // Digits after the dot counted in e10 include dropped leading zeros, so
+    // e10 is relative to the last digit read: value = digs * 10^e10.
+    while !digs.is_empty() && *digs.last().unwrap() == 0 {
+        digs.pop();
+        e10 += 1;
+    }
+    let sign = if neg { -1.0 } else { 1.0 };
+    let nd = digs.len() as i64;
+    if nd == 0 || nd + e10 < -342 {
+        return Some(sign * 0.0);
+    }
+    if nd + e10 > 310 {
+        return Some(sign * f64::INFINITY);
+    }
+    // Exact fast path.
+    if nd <= 15 && e10 >= -22 && e10 <= 22 {
+        let mut w = 0.0;
+        for d in &digs {
+            w = w * 10.0 + *d as f64;
+        }
+        let mut p = 1.0;
+        let mut k = 0;
+        while k < e10.abs() {
+            p *= 10.0;
+            k += 1;
+        }
+        return Some(sign * if e10 < 0 { w / p } else { w * p });
+    }
+    // Exact big-integer path. Beyond 800 digits only a sticky digit matters.
+    let mut sticky_tail = false;
+    if digs.len() > 800 {
+        let cut = digs.len() - 800;
+        digs.truncate(800);
+        e10 += cut as i64;
+        sticky_tail = true;
+    }
+    let mut n: Vec<u32> = vec![0];
+    for d in &digs {
+        big_mul_add(&mut n, 10, *d as u32);
+    }
+    if sticky_tail {
+        big_mul_add(&mut n, 10, 1);
+        e10 -= 1;
+    }
+    let mut p10: Vec<u32> = vec![1];
+    let mut k = 0;
+    while k < e10.abs() {
+        big_mul_add(&mut p10, 10, 0);
+        k += 1;
+    }
+    let v = if e10 >= 0 {
+        let mut x: Vec<u32> = vec![0];
+        let mut j = 0;
+        // x = n * p10
+        while j < p10.len() {
+            let mut t = n.clone();
+            big_mul_add(&mut t, p10[j], 0);
+            let ts = big_shl(&t, 32 * j as i64);
+            let mut carry = 0u64;
+            let mut i = 0;
+            while i < ts.len() || carry > 0 {
+                if i >= x.len() {
+                    x.push(0);
+                }
+                let s2 = x[i] as u64 + if i < ts.len() { ts[i] as u64 } else { 0 } + carry;
+                x[i] = s2 as u32;
+                carry = s2 >> 32;
+                i += 1;
+            }
+            j += 1;
+        }
+        let l = big_bits(&x);
+        let sh = if l > 120 { l - 120 } else { 0 };
+        // Top 120 bits plus sticky.
+        let mut q: u128 = 0;
+        let mut st = false;
+        let mut bit = l - 1;
+        while bit >= 0 {
+            let on = (x[(bit / 32) as usize] >> (bit % 32)) & 1 == 1;
+            if bit >= sh {
+                q = (q << 1) | on as u128;
+            } else if on {
+                st = true;
+            }
+            bit -= 1;
+        }
+        round_f64(q, st, sh)
+    } else {
+        // Scale so the quotient has 66-67 bits.
+        let s2 = big_bits(&p10) + 66 - big_bits(&n);
+        let mut r = big_shl(&n, if s2 > 0 { s2 } else { 0 });
+        let den = big_shl(&p10, if s2 < 0 { -s2 } else { 0 });
+        let mut q: u128 = 0;
+        let mut bit: i64 = 70;
+        while bit >= 0 {
+            let d = big_shl(&den, bit);
+            if big_sub_if_ge(&mut r, &d) {
+                q |= 1u128 << bit;
+            }
+            bit -= 1;
+        }
+        let st = big_bits(&r) > 0;
+        round_f64(q, st, -s2)
+    };
+    Some(sign * v)
+}
