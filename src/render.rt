@@ -36,12 +36,14 @@ struct Node {
     right: u32,
 }
 
+#[derive(Drop)]
 struct Bvh {
     nodes: Vec<Node>,
     tris: Vec<Tri>,
     attrs: Vec<TriAttr>,
 }
 
+#[derive(Drop)]
 struct Hit {
     t: f64,
     u: f64,
@@ -357,7 +359,7 @@ fn slab(lo: V3, hi: V3, o: V3, inv: V3, tmax: f64) -> f64 {
 
 // ------------------------------------------------------------------ shading
 
-#[derive(Clone)]
+#[derive(Drop, Clone)]
 struct Surf {
     p: V3,
     n: V3,  // shading normal, facing the ray's side
@@ -508,6 +510,7 @@ fn pattern(kind: &str, p: V3, scale: f64) -> f64 {
     }
 }
 
+#[derive(Drop)]
 struct Mat {
     base: V3,
     metallic: f64,
@@ -718,6 +721,7 @@ const L_AREA: u8 = 2;
 const L_SUN: u8 = 3;
 
 /// Render-time light with precomputed sampling constants.
+#[derive(Drop)]
 struct RLight {
     kind: u8,
     pos: V3,
@@ -776,6 +780,7 @@ fn prep_light(l: &Light, camera: bool) -> RLight {
     r
 }
 
+#[derive(Drop)]
 struct LightSample {
     wi: V3,
     dist: f64,
@@ -878,6 +883,7 @@ fn sky(w: &World, d: V3) -> V3 {
 
 // ------------------------------------------------------------------ tracer
 
+#[derive(Drop)]
 pub struct Image {
     pub w: usize,
     pub h: usize,
@@ -885,6 +891,7 @@ pub struct Image {
     pub stats: String,
 }
 
+#[derive(Drop)]
 struct Ctx<'a> {
     bvh: &'a Bvh,
     mats: &'a Vec<Material>,
@@ -1214,6 +1221,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
 
 // ------------------------------------------------------------------ camera
 
+#[derive(Drop)]
 pub struct Cam {
     pos: V3,
     fwd: V3,
@@ -1308,11 +1316,13 @@ fn studio_rig(lo: V3, hi: V3) -> Vec<Light> {
     ]
 }
 
-pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
+/// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
+/// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
+pub fn render<C: Fn() -> f64 + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
     let rs = &sc.render;
     let w = if rs.width < 8 { 8 } else { rs.width };
     let h = if rs.height < 8 { 8 } else { rs.height };
-    let t_start = std::time::Instant::now();
+    let t_start = clock();
     // Build geometry.
     let mut tris: Vec<Tri> = Vec::new();
     let mut attrs: Vec<TriAttr> = Vec::new();
@@ -1345,7 +1355,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
     }
     let ntris = tris.len();
     let bvh = Bvh::build(tris, attrs);
-    let t_bvh = t_start.elapsed().as_secs_f64() * 1000.0;
+    let t_bvh = clock() - t_start;
     let ground = if rs.ground {
         mats.push(rs.ground_mat.clone());
         tex.push((V3::zero(), 1.0));
@@ -1399,11 +1409,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
         k += 1;
     }
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
-    let threads = if rs.threads > 0 {
-        rs.threads
-    } else {
-        cpu_count()
-    };
+    let threads = if rs.threads > 0 { rs.threads } else { 1 };
     let aspect = w as f64 / h as f64;
     // Render rows interleaved across threads.
     let mut color = vec![V3::zero(); w * h];
@@ -1491,11 +1497,11 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>) -> Image {
             y += 1;
         }
     }
-    let t_trace = t_start.elapsed().as_secs_f64() * 1000.0;
+    let t_trace = clock() - t_start;
     if rs.denoise && spp < 4096 {
         color = denoise(&color, &alb, &nrm, &var, w, h, threads);
     }
-    let t_dn = t_start.elapsed().as_secs_f64() * 1000.0;
+    let t_dn = clock() - t_start;
     let exp = (2.0f64).powf(rs.exposure);
     let mut rgb = Vec::with_capacity(w * h * 3);
     for c in &color {
@@ -1639,65 +1645,6 @@ fn atrous_row(cur: &Vec<V3>, sd: &Vec<f64>, nrm: &Vec<V3>, alb: &Vec<V3>, w: usi
     out
 }
 
-/// CPUs this process may use: the affinity list, capped by a cgroup CPU
-/// quota when one is set. A light stand-in for available_parallelism, which
-/// links ~14 KB of cgroup discovery code.
-fn cpu_count() -> usize {
-    let mut n = 0usize;
-    if let Ok(st) = std::fs::read_to_string("/proc/self/status") {
-        for line in st.lines() {
-            if line.starts_with("Cpus_allowed_list:") {
-                for r in line[18..].trim().split(',') {
-                    let mut it = r.split('-');
-                    let a = it.next().unwrap_or("").trim().parse::<usize>();
-                    let b = match it.next() {
-                        Some(x) => x.trim().parse::<usize>(),
-                        None => a.clone(),
-                    };
-                    if let (Ok(a), Ok(b)) = (a, b) {
-                        if b >= a {
-                            n += b - a + 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if n == 0 {
-        n = 4;
-    }
-    if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") {
-        for line in cg.lines() {
-            let mut files: Vec<String> = Vec::new();
-            if line.starts_with("0::") {
-                files.push(format!("/sys/fs/cgroup{}/cpu.max", &line[3..]));
-            } else if line.contains(":cpu,cpuacct:") || line.contains(":cpu:") {
-                let p = &line[line.rfind(':').unwrap_or(0) + 1..];
-                files.push(format!("/sys/fs/cgroup/cpu{}/cpu.cfs_quota_us", p));
-                files.push(format!("/sys/fs/cgroup/cpu{}/cpu.cfs_period_us", p));
-            }
-            let mut vals: Vec<f64> = Vec::new();
-            for f in &files {
-                if let Ok(t) = std::fs::read_to_string(f) {
-                    for w in t.split_whitespace() {
-                        vals.push(match w.parse::<i64>() {
-                            Ok(v) => v as f64,
-                            Err(_) => -1.0,
-                        });
-                    }
-                }
-            }
-            if vals.len() >= 2 && vals[0] > 0.0 && vals[1] > 0.0 {
-                let lim = (vals[0] / vals[1]) as usize;
-                let lim = if lim < 1 { 1 } else { lim };
-                if lim < n {
-                    n = lim;
-                }
-            }
-        }
-    }
-    n
-}
 
 /// Runs f on every row 0..h, rows interleaved across threads; returns the
 /// rows in order. One non-generic helper keeps the binary small.

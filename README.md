@@ -64,9 +64,9 @@ checks to read and the common mistakes.
 Bob is written in [Rattle](https://github.com/anthropics/rattle), Anthropic's verified systems
 language. Every source file is `.rt`.
 
-- `src/*.rt`: the modeller, booleans, exporters and path tracer. `src/main.rt` puts them in Rattle's
-  Rust dialect (`#![dialect(Rust)]`), so every overflow, bad index and division by zero is checked and
-  stops the program.
+- `src/*.rt`: the modeller, booleans, exporters and path tracer, in plain Rattle. Only `cli.rt` does
+  IO; every other module is confined. Their proofs (no overflow, index out of range or NaN) are not
+  written yet, so `bazel build //:bob` skips them.
 - `kernel/`: plain Rattle (`.rt`) with proved contracts, for the closed-solid check and the GLB
   container. See [kernel/README.md](kernel/README.md) for what is proved so far.
 
