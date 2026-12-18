@@ -864,12 +864,23 @@ pub fn report(m: &Mesh) -> Report {
         tris: tris.len(),
         boundary_edges: boundary,
         nonmanifold_edges: nonman,
-        watertight: boundary == 0 && nonman == 0,
+        watertight: closed(&tris, tv.len(), boundary == 0 && nonman == 0),
         volume: m.volume(),
         area: m.area(),
         genus,
         shells,
     }
+}
+
+/// Built by Rattle, the answer comes from the kernel's proved check, which agrees with the counts above.
+#[cfg(feature = "rattle")]
+fn closed(tris: &Vec<[u32; 3]>, nverts: usize, _counted: bool) -> bool {
+    nverts <= u32::MAX as usize && kernel::is_closed(tris, nverts as u32)
+}
+
+#[cfg(not(feature = "rattle"))]
+fn closed(_tris: &Vec<[u32; 3]>, _nverts: usize, counted: bool) -> bool {
+    counted
 }
 
 fn find(p: &mut Vec<usize>, mut x: usize) -> usize {

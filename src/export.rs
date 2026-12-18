@@ -375,7 +375,21 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
         node_ids, nodes, meshes, materials, accessors, views, bin.len(),
         if lights_json.is_empty() { String::new() } else { format!(",\"extensions\":{{\"KHR_lights_punctual\":{{\"lights\":[{}]}}}}", lights_json) }
     );
-    let mut jb = json.into_bytes();
+    glb_container(json.into_bytes(), bin)
+}
+
+/// Built by Rattle, the container comes from the kernel, whose layout is proved against the glTF spec.
+#[cfg(feature = "rattle")]
+fn glb_container(json: Vec<u8>, bin: Vec<u8>) -> Vec<u8> {
+    kernel::glb(json, bin).expect("model is too large for one GLB file")
+}
+
+#[cfg(not(feature = "rattle"))]
+fn glb_container(json: Vec<u8>, mut bin: Vec<u8>) -> Vec<u8> {
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let mut jb = json;
     while jb.len() % 4 != 0 {
         jb.push(b' ');
     }
