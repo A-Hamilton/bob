@@ -627,6 +627,7 @@ pub struct World {
     pub horizon: V3,
     pub bottom: V3,
     pub strength: f64,
+    /// True until world()/sky() is called: the default sky gets a studio rig.
     pub sky: bool,
     pub sun_dir: V3,
     pub sun_color: V3,
@@ -651,6 +652,8 @@ pub struct RenderSettings {
     pub threads: usize,
     pub studio: bool,
     pub seed: u64,
+    /// Clamp for indirect light contributions (0 = off).
+    pub clamp: f64,
 }
 
 pub struct Scene {
@@ -712,6 +715,7 @@ impl Scene {
                 threads: 0,
                 studio: false,
                 seed: 1,
+                clamp: 10.0,
             },
             units: String::from("m"),
             log: Vec::new(),
@@ -1470,12 +1474,12 @@ impl Interp {
             }
             "world" | "sky" => {
                 let w = &mut self.scene.world;
+                w.sky = false;
                 if let Some(c) = a.kw("color") {
                     let c = to_v3(c).unwrap_or(w.top);
                     w.top = c;
                     w.horizon = c;
                     w.bottom = c;
-                    w.sky = false;
                 }
                 w.top = a.vec3(99, "top", w.top)?;
                 w.horizon = a.vec3(99, "horizon", w.horizon)?;
@@ -1521,6 +1525,7 @@ impl Interp {
                 r.threads = a.num(99, "threads", r.threads as f64)? as usize;
                 r.studio = a.boolean(99, "studio", r.studio);
                 r.seed = a.num(99, "seed", r.seed as f64)? as u64;
+                r.clamp = a.num(99, "clamp", r.clamp)?;
                 Ok(Value::None)
             }
             "ground" | "floor" => {
@@ -2142,6 +2147,6 @@ Materials (Principled BSDF): mat(name, color=(r,g,b[,a]), metallic=, roughness=,
  presets by name: steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon
 Lighting: light("point"|"spot"|"area"|"sun", at=, dir=|look=, color=, power=W, radius=, angle=deg, blend=, size=) sun(dir, strength=)
  world(top=, horizon=, bottom=, color=, strength=, sun=(x,y,z), sun_strength=, fog=) camera(at, look, fov=40, aperture=, focus=)
- render(size=(w,h), spp=32, bounces=6, denoise=true, exposure=0, ground=true, view=iso|front|top|right, tonemap=aces|filmic|none, studio=false)
+ render(size=(w,h), spp=32, bounces=6, denoise=true, exposure=0, ground=true, view=iso|front|top|right, tonemap=aces|filmic|none, studio=false, clamp=10)
  ground(color=, roughness=, shader=...)
 CLI: bob eval [--json] [--out f.glb|.stl|.obj] [--render f.png] [--scene] script   bob spec   bob inspect f.stl"#;
