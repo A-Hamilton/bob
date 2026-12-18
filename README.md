@@ -50,7 +50,8 @@ over the parts. Full method and per-part tables are in [bench/results/BLENDER.md
 | Program size | 0.94 MB | 4.06 MB | 79 MB, plus 466 MB of libraries |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
-`python3 bench/compare.py` checks every part against Sculta (volume, watertightness, components,
+The figures above were measured before the move to Rattle, on a build of the same sources made with
+rustc; they will be re-measured on the Rattle build. `python3 bench/compare.py` checks every part against Sculta (volume, watertightness, components,
 genus) and times both. `python3 bench/blender_bench.py` adds Blender.
 
 ## For agents
@@ -74,7 +75,3 @@ ln -s /path/to/rattle third_party/rattle   # a checkout of anthropics/rattle, wi
 bazel build //:bob                         # optimized, proofs skipped
 bazel build //:bob_proved                  # proves the kernel's contracts and the whole program safe
 ```
-
-Until a Rattle compiler is at hand, `cargo build --release` builds the same `src/*.rt` files with
-rustc through [tools/rustc](tools/rustc/README.md), with an unproved Rust copy of the kernel. The
-benchmarks so far used that build.

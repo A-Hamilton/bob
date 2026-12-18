@@ -5,7 +5,7 @@ topology, volume and bounding box."""
 import json, os, re, subprocess, sys, glob, statistics
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BOB = os.environ.get("BOB", os.path.join(HERE, "..", "target", "release", "bob"))
+BOB = os.environ.get("BOB", os.path.join(HERE, "..", "bazel-bin", "bob"))
 SCULTA = os.environ.get("SCULTA", "sculta")
 
 
