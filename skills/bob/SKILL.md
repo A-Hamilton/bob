@@ -57,6 +57,8 @@ also shows you the PNG) and `inspect`.
 - `deform("bend", axis=z, angle=55)` bends a part into an arc; `"twist"` turns it by `angle`
   along the axis, `"taper"` scales it by `1 + factor` at the far end, and
   `deform("lattice", corners=[...])` maps its box onto 8 corners in (x, y, z) bit order.
+- `text3d("SN-042", size=9, depth=2.5)` makes block letters (A-Z, 0-9, space, `- . _ :`) lying on
+  z = 0, centred; add them to a plate for a label, or cut them in to engrave.
 - Involute gears are a few `def`s: see `examples/gear_train.pipe`. `examples/` also has an office
   chair, guitar, teapot, bicycle, table lamp, sneaker and V8 engine built this way.
 

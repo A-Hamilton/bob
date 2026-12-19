@@ -154,7 +154,7 @@ More scenes are in [examples/](examples).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
-operations Bob has run unchanged. Bob does not have Sculta's `text3d` or `deform("curve")` yet,
+operations Bob has run unchanged. Bob does not have Sculta's `deform("curve")`, `gear` or `thread` yet,
 so some larger Sculta scenes don't run (see [Limits](#limits)).
 
 ## Animation
@@ -237,7 +237,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop. The Windows installer has not yet been
   tried on a real PC.
-- **Not all of Sculta:** no `text3d`, `gear`, `thread`, `nurbs` or `deform("curve")` yet. On
+- **Not all of Sculta:** no `gear`, `thread`, `nurbs` or `deform("curve")` yet. On
   Sculta's own scripts, docs and tests, 596 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
 - **Denoising:** Bob's denoiser is simple; for final frames Blender's OIDN denoiser is likely
