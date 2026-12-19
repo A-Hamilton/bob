@@ -117,8 +117,32 @@ redraws the PDF. `bench/tests.sh` runs the regression suite (tasks, handmade cas
 
 ## For agents
 
-[skills/bob/SKILL.md](skills/bob/SKILL.md) is a skill file that teaches an agent the language, the
-checks to read and the common mistakes.
+### Install it in your agent
+
+Paste this to your coding agent (Claude Code, Codex, Cursor, or any agent with a shell):
+
+```
+Install Bob from github.com/bndrwe/bob: download bob-linux-x86_64 from the latest release into
+~/.local/bin/bob and make it executable, then save skills/bob/SKILL.md from the repo as a skill
+(for Claude Code: ~/.claude/skills/bob/SKILL.md). Run `bob spec` to learn the language.
+```
+
+Or run it yourself:
+
+```sh
+mkdir -p ~/.local/bin ~/.claude/skills/bob
+curl -L -o ~/.local/bin/bob https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64
+chmod +x ~/.local/bin/bob
+curl -L -o ~/.claude/skills/bob/SKILL.md https://raw.githubusercontent.com/bndrwe/bob/main/skills/bob/SKILL.md
+bob version
+```
+
+For agents other than Claude Code, put SKILL.md wherever that agent reads instructions (or paste
+it into its context). The binary is for 64-bit Linux; on macOS or Windows, run it in Linux, WSL or
+a container, or [build it](#building-with-rattle).
+
+[skills/bob/SKILL.md](skills/bob/SKILL.md) teaches an agent the language, the checks to read and
+the common mistakes. `bob spec` prints the whole language on one screen.
 
 ## Building with Rattle
 
