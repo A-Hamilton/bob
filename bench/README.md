@@ -5,14 +5,17 @@
 - `python3 bench/blender_bench.py` adds Blender and writes `results/BLENDER.md` and `results/blender.json`.
 - `python3 bench/figures.py` redraws `results/figures/benchmarks.pdf`, and
   `python3 bench/summary_card.py` redraws `results/figures/summary.png`.
+- `python3 bench/compat.py` runs Sculta's own examples, doc snippets and test scripts (from a
+  Sculta checkout in `SCULTA_SRC`) plus fuzz parts through both engines and prints the share
+  that match, grouped by why the rest do not.
 - `bench/tests.sh` runs the regression suite: tasks, handmade cases in `bench/cases` and fuzz seeds.
 
 ## Prerequisites
 
 - Python packages for the figure scripts: `pip install -r bench/requirements.txt` (matplotlib;
   numpy and Pillow only for `docs/render_compare/run_compare.py`'s side-by-side images).
-- A Sculta binary: point `SCULTA` at it. `compare.py` defaults to `sculta` on your PATH; `tests.sh`
-  and `fuzz.py` default to a path under `/home/user`, so set the variable elsewhere.
+- A Sculta binary: point `SCULTA` at it. `compare.py` defaults to `sculta` on your PATH; `tests.sh`,
+  `fuzz.py` and `compat.py` default to a path under `/home/user`, so set the variable elsewhere.
 - Blender benchmarks: Blender 4.0.2 and GNU time (`apt install blender time`). `fuzz.py` and
   `blender_bench.py` are Linux-only (resource limits, `wait4`, `ldd`).
 - HDR examples (`examples/hdri_lighting.pipe`, `examples/wear_and_dirt.pipe`, `bench/photoreal/*.pipe`)
