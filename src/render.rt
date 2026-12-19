@@ -384,13 +384,13 @@ fn smooth_t(t: Real) -> Real {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn value_noise(p: V3) -> Real {
+/// Value noise and its gradient.
+fn value_noise(p: V3) -> (Real, V3) {
     let xi = p.x.floor();
     let yi = p.y.floor();
     let zi = p.z.floor();
-    let fx = smooth_t(p.x - xi);
-    let fy = smooth_t(p.y - yi);
-    let fz = smooth_t(p.z - zi);
+    let (tx, ty, tz) = (p.x - xi, p.y - yi, p.z - zi);
+    let (fx, fy, fz) = (smooth_t(tx), smooth_t(ty), smooth_t(tz));
     let (x, y, z) = (xi.to_i64() as i64, yi.to_i64() as i64, zi.to_i64() as i64);
     let c000 = hash3(x, y, z);
     let c100 = hash3(x.plus(1), y, z);
@@ -400,27 +400,45 @@ fn value_noise(p: V3) -> Real {
     let c101 = hash3(x.plus(1), y, z.plus(1));
     let c011 = hash3(x, y.plus(1), z.plus(1));
     let c111 = hash3(x.plus(1), y.plus(1), z.plus(1));
-    let x00 = c000 + (c100 - c000) * fx;
-    let x10 = c010 + (c110 - c010) * fx;
-    let x01 = c001 + (c101 - c001) * fx;
-    let x11 = c011 + (c111 - c011) * fx;
-    let y0 = x00 + (x10 - x00) * fy;
-    let y1 = x01 + (x11 - x01) * fy;
-    y0 + (y1 - y0) * fz
+    let k1 = c100 - c000;
+    let k2 = c010 - c000;
+    let k3 = c001 - c000;
+    let k4 = c110 - c010 - k1;
+    let k5 = c011 - c001 - k2;
+    let k6 = c101 - c001 - k1;
+    let k7 = c111 - c011 - c101 + c001 - k4;
+    let v = c000 + k1 * fx + k2 * fy + k3 * fz + k4 * fx * fy + k5 * fy * fz + k6 * fz * fx + k7 * fx * fy * fz;
+    let g = v3(
+        6.0 * tx * (1.0 - tx) * (k1 + k4 * fy + k6 * fz + k7 * fy * fz),
+        6.0 * ty * (1.0 - ty) * (k2 + k4 * fx + k5 * fz + k7 * fx * fz),
+        6.0 * tz * (1.0 - tz) * (k3 + k5 * fy + k6 * fx + k7 * fx * fy),
+    );
+    (v, g)
 }
 
-fn fbm(p: V3, oct: usize) -> Real {
+/// Fractal noise in [0, 1] and its gradient.
+fn fbm_d(p: V3, oct: usize) -> (Real, V3) {
     let mut s = rl(0.0);
+    let mut g = V3::zero();
     let mut a = rl(0.5);
+    let mut f = rl(1.0);
     let mut q = p;
     let mut i = 0;
     while i < oct {
-        s += a * value_noise(q);
+        let (v, dv) = value_noise(q);
+        s += a * v;
+        g = g.add(dv.mul(a * f));
         q = q.mul(rl(2.03)).add(vf(1.7, 9.2, 3.1));
         a *= 0.5;
+        f *= 2.03;
         i += 1;
     }
-    s / (1.0 - 2.0 * a)
+    let k = 1.0 / (1.0 - 2.0 * a);
+    (s * k, g.mul(k))
+}
+
+fn fbm(p: V3, oct: usize) -> Real {
+    fbm_d(p, oct).0
 }
 
 fn voronoi(p: V3) -> Real {
@@ -539,17 +557,29 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real)) -> (Mat, V3) {
     if !m.shader.is_empty() {
         let k = m.shader.as_str();
         let p = pw.sub(tex.0);
-        let s = if k == "gradient" { clamp(0.5 + 0.5 * p.z / fmax(tex.1, rl(1e-9)), rl(0.0), rl(1.0)) } else { pattern(k, p, m.shader_scale) };
+        // Noise comes with its exact gradient for the bump below.
+        let (s, gn) = if k == "gradient" {
+            (clamp(0.5 + 0.5 * p.z / fmax(tex.1, rl(1e-9)), rl(0.0), rl(1.0)), V3::zero())
+        } else if k == "noise" {
+            fbm_d(p.mul(m.shader_scale).add(V3::splat(rl(1.234e-4))), 5)
+        } else {
+            (pattern(k, p, m.shader_scale), V3::zero())
+        };
         base = m.color.lerp(m.color2, s);
         if k == "marble" || k == "wood" {
             rough = clamp(rough + (s - 0.5) * 0.1, rl(0.02), rl(1.0));
         }
         if m.bump > rl(0.0) {
             let e = 0.5 / fmax(m.shader_scale, rl(1e-3)) * 0.05;
-            let gx = (pattern(k, p.add(v3(e, rl(0.0), rl(0.0))), m.shader_scale) - s) / e;
-            let gy = (pattern(k, p.add(v3(rl(0.0), e, rl(0.0))), m.shader_scale) - s) / e;
-            let gz = (pattern(k, p.add(v3(rl(0.0), rl(0.0), e)), m.shader_scale) - s) / e;
-            let g = v3(gx, gy, gz);
+            let g = if k == "noise" {
+                gn.mul(m.shader_scale)
+            } else {
+                v3(
+                    (pattern(k, p.add(v3(e, rl(0.0), rl(0.0))), m.shader_scale) - s) / e,
+                    (pattern(k, p.add(v3(rl(0.0), e, rl(0.0))), m.shader_scale) - s) / e,
+                    (pattern(k, p.add(v3(rl(0.0), rl(0.0), e)), m.shader_scale) - s) / e,
+                )
+            };
             let gt = g.sub(n.mul(g.dot(n)));
             nn = n.sub(gt.mul(m.bump * 0.02 / fmax(m.shader_scale, rl(1e-3)) * m.shader_scale)).norm();
         }
