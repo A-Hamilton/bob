@@ -165,7 +165,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         let two = if i + 1 < b.len() { src.span(i, i + 2) } else { "" };
-        if two == "//" || two == "**" || two == "==" || two == "!=" || two == "<=" || two == ">=" {
+        if two.len() == 2 && sym_op(two, OP_FLOOR_DIV, OP_GE).is_some() {
             out.push(Token { t: Tok::Sym(st(two)), line });
             i += 2;
             continue;
@@ -234,7 +234,8 @@ pub enum Expr {
     Comp(Box<Expr>, Vec<String>, Box<Expr>, Option<Box<Expr>>),
     /// A comprehension whose items are lists, joined into one list (nested `for`).
     Flat(Box<Expr>),
-    Bin(String, Box<Expr>, Box<Expr>),
+    /// An OP_ operator on two operands.
+    Bin(u8, Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Call(String, Vec<Expr>, Vec<(String, Expr)>),
@@ -254,7 +255,7 @@ impl Clone for Expr {
                 None => None,
             }),
             Expr::Flat(a) => Expr::Flat(bxc(a)),
-            Expr::Bin(op, a, b) => Expr::Bin(st(op), bxc(a), bxc(b)),
+            Expr::Bin(op, a, b) => Expr::Bin(*op, bxc(a), bxc(b)),
             Expr::Neg(a) => Expr::Neg(bxc(a)),
             Expr::Not(a) => Expr::Not(bxc(a)),
             Expr::Call(f, xs, kw) => Expr::Call(st(f), xs.clone(), kw.clone()),
@@ -303,6 +304,14 @@ impl Parser {
             self.pos = self.pos.plus(1);
         }
         t
+    }
+    /// The OP_ operator in lo..=hi that the next token is.
+    #[inline(never)]
+    fn op_at(&self, lo: u8, hi: u8) -> Option<u8> {
+        match self.peek() {
+            Tok::Sym(x) => sym_op(x, lo, hi),
+            _ => None,
+        }
     }
     fn is_sym(&self, s: &str) -> bool {
         match self.peek() {
@@ -428,7 +437,7 @@ impl Parser {
         while self.is_id("or") {
             self.next();
             let b = self.and_expr()?;
-            a = Expr::Bin(st("or"), bx(a), bx(b));
+            a = Expr::Bin(OP_OR, bx(a), bx(b));
         }
         Ok(a)
     }
@@ -438,7 +447,7 @@ impl Parser {
         while self.is_id("and") {
             self.next();
             let b = self.not_expr()?;
-            a = Expr::Bin(st("and"), bx(a), bx(b));
+            a = Expr::Bin(OP_AND, bx(a), bx(b));
         }
         Ok(a)
     }
@@ -454,12 +463,10 @@ impl Parser {
 
     fn cmp(&mut self) -> Result<Expr, String> {
         let a = self.sum()?;
-        for op in ["==", "!=", "<=", ">=", "<", ">"] {
-            if self.is_sym(op) {
-                self.next();
-                let b = self.sum()?;
-                return Ok(Expr::Bin(st(op), bx(a), bx(b)));
-            }
+        if let Some(op) = self.op_at(OP_EQ, OP_GE) {
+            self.next();
+            let b = self.sum()?;
+            return Ok(Expr::Bin(op, bx(a), bx(b)));
         }
         Ok(a)
     }
@@ -467,11 +474,8 @@ impl Parser {
     fn sum(&mut self) -> Result<Expr, String> {
         let mut a = self.term()?;
         loop {
-            if self.is_sym("+") || self.is_sym("-") {
-                let op = match self.next() {
-                    Tok::Sym(s) => s,
-                    _ => String::new(),
-                };
+            if let Some(op) = self.op_at(OP_ADD, OP_SUB) {
+                self.next();
                 let b = self.term()?;
                 a = Expr::Bin(op, bx(a), bx(b));
             } else {
@@ -484,11 +488,8 @@ impl Parser {
     fn term(&mut self) -> Result<Expr, String> {
         let mut a = self.unary()?;
         loop {
-            if self.is_sym("*") || self.is_sym("/") || self.is_sym("//") || self.is_sym("%") {
-                let op = match self.next() {
-                    Tok::Sym(s) => s,
-                    _ => String::new(),
-                };
+            if let Some(op) = self.op_at(OP_MUL, OP_MOD) {
+                self.next();
                 let b = self.unary()?;
                 a = Expr::Bin(op, bx(a), bx(b));
             } else {
@@ -513,10 +514,10 @@ impl Parser {
 
     fn power(&mut self) -> Result<Expr, String> {
         let a = self.postfix()?;
-        if self.is_sym("**") {
+        if self.op_at(OP_POW, OP_POW).is_some() {
             self.next();
             let b = self.unary()?;
-            return Ok(Expr::Bin(st("**"), bx(a), bx(b)));
+            return Ok(Expr::Bin(OP_POW, bx(a), bx(b)));
         }
         Ok(a)
     }
@@ -1169,6 +1170,57 @@ fn mesh_val(m: Mesh) -> Value {
     Value::Mesh(Box::new(m))
 }
 
+const OP_ADD: u8 = 0;
+const OP_SUB: u8 = 1;
+const OP_MUL: u8 = 2;
+const OP_DIV: u8 = 3;
+const OP_FLOOR_DIV: u8 = 4;
+const OP_MOD: u8 = 5;
+const OP_POW: u8 = 6;
+const OP_EQ: u8 = 7;
+const OP_NE: u8 = 8;
+const OP_LT: u8 = 9;
+const OP_GT: u8 = 10;
+const OP_LE: u8 = 11;
+const OP_GE: u8 = 12;
+const OP_AND: u8 = 13;
+const OP_OR: u8 = 14;
+
+/// How binary operator `op` (an OP_ constant) is written.
+#[inline(never)]
+fn op_name(op: u8) -> &'static str {
+    match op {
+        OP_ADD => "+",
+        OP_SUB => "-",
+        OP_MUL => "*",
+        OP_DIV => "/",
+        OP_FLOOR_DIV => "//",
+        OP_MOD => "%",
+        OP_POW => "**",
+        OP_EQ => "==",
+        OP_NE => "!=",
+        OP_LT => "<",
+        OP_GT => ">",
+        OP_LE => "<=",
+        OP_GE => ">=",
+        OP_AND => "and",
+        _ => "or",
+    }
+}
+
+/// The operator in lo..=hi (OP_ constants) written `s`.
+#[inline(never)]
+fn sym_op(s: &str, lo: u8, hi: u8) -> Option<u8> {
+    let mut k = lo;
+    while k <= hi {
+        if op_name(k) == s {
+            return Some(k);
+        }
+        k = k.plus(1);
+    }
+    None
+}
+
 /// A boxed expression, for the parser.
 #[inline(never)]
 fn bx(e: Expr) -> Box<Expr> {
@@ -1390,14 +1442,14 @@ impl Interp {
                 }
             }
             Expr::Bin(op, a, b) => {
-                if op == "and" {
+                if *op == OP_AND {
                     let av = self.eval(a)?;
                     if !truthy(&av) {
                         return Ok(av);
                     }
                     return self.eval(b);
                 }
-                if op == "or" {
+                if *op == OP_OR {
                     let av = self.eval(a)?;
                     if truthy(&av) {
                         return Ok(av);
@@ -1406,7 +1458,7 @@ impl Interp {
                 }
                 let av = self.eval(a)?;
                 let bv = self.eval(b)?;
-                binop(op, av, bv)
+                binop(*op, av, bv)
             }
             Expr::Call(name, args, kwargs) => {
                 let mut pos = Vec::with_capacity(args.len());
@@ -2145,69 +2197,69 @@ pub fn point_tri_dist(p: V3, a: V3, b: V3, c: V3) -> Real {
     p.sub(a.add(ab.mul(v)).add(ac.mul(w))).len()
 }
 
-fn binop(op: &str, a: Value, b: Value) -> Result<Value, String> {
+fn binop(op: u8, a: Value, b: Value) -> Result<Value, String> {
     match (a, b) {
         (Value::Num(x), Value::Num(y)) => {
             let r = match op {
-                "+" => x + y,
-                "-" => x - y,
-                "*" => x * y,
-                "/" => {
+                OP_ADD => x + y,
+                OP_SUB => x - y,
+                OP_MUL => x * y,
+                OP_DIV => {
                     if y == rl(0.0) {
                         return Err(st("division by zero"));
                     }
                     x / y
                 }
-                "//" => {
+                OP_FLOOR_DIV => {
                     if y == rl(0.0) {
                         return Err(st("division by zero"));
                     }
                     (x / y).floor()
                 }
-                "%" => {
+                OP_MOD => {
                     if y == rl(0.0) {
                         return Err(st("modulo by zero"));
                     }
                     x - y * (x / y).floor()
                 }
-                "**" => x.powf(y),
-                "==" => bool_num(x == y),
-                "!=" => bool_num(x != y),
-                "<" => bool_num(x < y),
-                ">" => bool_num(x > y),
-                "<=" => bool_num(x <= y),
-                ">=" => bool_num(x >= y),
-                _ => return Err(cat!("unknown operator ", op)),
+                OP_POW => x.powf(y),
+                OP_EQ => bool_num(x == y),
+                OP_NE => bool_num(x != y),
+                OP_LT => bool_num(x < y),
+                OP_GT => bool_num(x > y),
+                OP_LE => bool_num(x <= y),
+                OP_GE => bool_num(x >= y),
+                _ => return Err(cat!("unknown operator ", op_name(op))),
             };
             Ok(Value::Num(r))
         }
-        (Value::Str(x), y) if op == "+" => Ok(Value::Str(cat!(x, show(&y)))),
-        (x, Value::Str(y)) if op == "+" => Ok(Value::Str(cat!(show(&x), y))),
-        (Value::Str(x), Value::Str(y)) if op == "==" => Ok(Value::Num(bool_num(x == y))),
-        (Value::Sym(x), Value::Sym(y)) if op == "==" => Ok(Value::Num(bool_num(x == y))),
-        (Value::List(mut x), Value::List(y)) if op == "+" => {
+        (Value::Str(x), y) if op == OP_ADD => Ok(Value::Str(cat!(x, show(&y)))),
+        (x, Value::Str(y)) if op == OP_ADD => Ok(Value::Str(cat!(show(&x), y))),
+        (Value::Str(x), Value::Str(y)) if op == OP_EQ => Ok(Value::Num(bool_num(x == y))),
+        (Value::Sym(x), Value::Sym(y)) if op == OP_EQ => Ok(Value::Num(bool_num(x == y))),
+        (Value::List(mut x), Value::List(y)) if op == OP_ADD => {
             for v in y {
                 x.push(v);
             }
             Ok(Value::List(x))
         }
-        (Value::List(x), Value::Num(s)) if op == "*" || op == "/" => {
+        (Value::List(x), Value::Num(s)) if op == OP_MUL || op == OP_DIV => {
             let mut out = Vec::new();
             for v in x {
                 match v {
-                    Value::Num(n) => out.push(Value::Num(if op == "*" { n * s } else { n / s })),
+                    Value::Num(n) => out.push(Value::Num(if op == OP_MUL { n * s } else { n / s })),
                     _ => return Err(st("vector arithmetic needs numbers")),
                 }
             }
             Ok(Value::List(out))
         }
         (Value::Mesh(x), Value::Mesh(y)) => match op {
-            "+" => Ok(mesh_val(boolean(&x, &y, Op::Union))),
-            "-" => Ok(mesh_val(boolean(&x, &y, Op::Subtract))),
-            "*" => Ok(mesh_val(boolean(&x, &y, Op::Intersect))),
-            _ => Err(cat!("cannot apply ", op, " to meshes")),
+            OP_ADD => Ok(mesh_val(boolean(&x, &y, Op::Union))),
+            OP_SUB => Ok(mesh_val(boolean(&x, &y, Op::Subtract))),
+            OP_MUL => Ok(mesh_val(boolean(&x, &y, Op::Intersect))),
+            _ => Err(cat!("cannot apply ", op_name(op), " to meshes")),
         },
-        (a, b) => Err(cat!("cannot apply '", op, "' to a ", a.kind(), " and a ", b.kind())),
+        (a, b) => Err(cat!("cannot apply '", op_name(op), "' to a ", a.kind(), " and a ", b.kind())),
     }
 }
 
