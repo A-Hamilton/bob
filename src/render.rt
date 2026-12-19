@@ -678,6 +678,9 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real) 
             nn = n.sub(gt.mul(m.bump * 0.02 / fmax(m.shader_scale, rl(1e-3)) * m.shader_scale)).norm();
         }
     }
+    if m.fx.y > rl(0.0) {
+        (base, rough, nn) = wear(m.fx.y, pw.sub(tex.0), fp, base, rough, nn);
+    }
     (
         Mat {
             base,
@@ -693,6 +696,16 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real) 
         },
         nn,
     )
+}
+
+/// Use marks: smudges dull the gloss and tone in patches; a fine grain tilts the normal, its
+/// slope fading once a pixel's footprint `fp` covers it (no moire far away).
+#[inline(never)]
+fn wear(w: Real, q: V3, fp: Real, base: V3, rough: Real, n: V3) -> (V3, Real, V3) {
+    let sm = fbm(q.mul(rl(25.0)).add(vf(3.1, 7.7, 1.3)), 4);
+    let g = value_noise(q.mul(rl(700.0))).1;
+    let gt = g.sub(n.mul(g.dot(n)));
+    (base.mul(1.0 - 0.12 * w * sm), rough + w * 0.25 * smooth_step(rl(0.4), rl(0.8), sm), n.sub(gt.mul(w * 0.08 * clamp(1.0 - fp * 700.0, rl(0.0), rl(1.0)))).norm())
 }
 
 fn onb(n: V3) -> (V3, V3) {
@@ -1179,7 +1192,7 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
         if at.edge != u32::MAX {
             // Rounded edges: within `round` of a hard edge the normal turns toward the
             // neighbouring face's, reaching the mean of the two on the edge itself.
-            let r = (*c.mats.at(at.mat as usize)).round;
+            let r = (*c.mats.at(at.mat as usize)).fx.x;
             let a2 = t.e1.cross(t.e2).len();
             let bs = [w, h.u, h.v];
             let ls = [t.e2.sub(t.e1).len(), t.e2.len(), t.e1.len()];
@@ -1399,6 +1412,16 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             m.cc_a = fmax(m.cc_a, blur * blur);
         }
         let n = if n.dot(s.ng) < rl(0.0) { s.n } else { n };
+        if raw.fx.z > rl(0.0) && bounce < 2 {
+            // Dirt settles where the surface is hemmed in: one short occlusion ray (half the
+            // part's half-height, 5 mm to 20 cm) darkens and dulls crevices and corners.
+            let r = clamp((*c.tex.at(s.mat)).1 * 0.5, rl(0.005), rl(0.2));
+            if let Some((t, _)) = intersect_scene(c, s.p.add(s.ng.mul(1e-5 * (1.0 + s.p.len()))), cosine_sample(n, rng.f(), rng.f()), r, st) {
+                let k = fmin(raw.fx.z * 2.0 * (1.0 - t / r), rl(1.0));
+                m.base = m.base.lerp(m.base.hadamard(vf(0.3, 0.26, 0.2)), k);
+                m.rough += (1.0 - m.rough) * k;
+            }
+        }
         // Dark glossy dielectrics (night water, black paint) show mostly reflection too.
         let mirror = (m.transmission > rl(0.5) || m.metallic > rl(0.5) || m.base.max_comp() < rl(0.03)) && m.rough < rl(0.15);
         if guide && (!mirror || bounce >= 3) {
@@ -1740,11 +1763,11 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         let sh = shade(m);
         let mi = mats.len().u32();
         let mut mt = m.mat.clone();
-        if mt.round <= rl(0.0) {
-            mt.round = rs.round;
+        if mt.fx.x <= rl(0.0) {
+            mt.fx.x = rs.round;
         }
         let mut eb = u32::MAX;
-        if mt.round > rl(0.0) {
+        if mt.fx.x > rl(0.0) {
             let (_, ts) = m.tri_mesh();
             let nt = ts.len();
             let fnr = |t: usize| (*sh.pos.at(t.times(3).plus(1))).sub((*sh.pos.at(t.times(3)))).cross((*sh.pos.at(t.times(3).plus(2))).sub((*sh.pos.at(t.times(3))))).norm();
