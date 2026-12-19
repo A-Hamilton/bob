@@ -9,7 +9,7 @@ solid, exports GLB, STL or OBJ for other tools, and renders a physically based p
 of the scene.
 
 - **Small:** a single static binary of 1,019,456 bytes.
-- **Fast:** 220x faster than Blender and 2.0x faster than Sculta on 31 benchmark parts ([numbers](#benchmarks)).
+- **Fast:** up to 497x faster than Blender (220x on average) and up to 2.9x faster than Sculta (2.0x on average) on 31 benchmark parts ([numbers](#benchmarks)).
 - **Photoreal:** a path tracer with HDRI and physical skies, real metals, glass, photo textures, depth of field and lens effects.
 - **Made for agents:** the whole language fits on one screen (`bob spec`), and every part comes back with checks an agent can read.
 
@@ -134,7 +134,7 @@ it is not the same job. Every engine starts, builds the part and saves a GLB.
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
 Bob is faster than Sculta on all 31 parts (1.45x to 2.94x) and faster than Blender on every part's
-whole run. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+whole run (70x to 497x). Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
 To run them: `python3 bench/compare.py` checks and times every part against Sculta,
