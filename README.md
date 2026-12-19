@@ -144,7 +144,8 @@ More scenes are in [examples/](examples).
   and photo textures mapped onto any mesh with no UVs (`tools/totex.py` converts photos).
 - **Light and rendering:** point, spot, area and sun lights, HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
-  mapping.
+  mapping. An experimental [CUDA/OptiX tool](tools/optix/README.md) renders PNG stills on
+  NVIDIA GPUs with a subset of these features.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
