@@ -1775,31 +1775,62 @@ pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
         i += 1;
     }
     let verts = &m.verts;
-    let mut new_faces: Vec<Vec<u32>> = Vec::with_capacity(m.faces.len());
-    let mut hits: Vec<(Real, u32)> = Vec::new();
+    // Corners in face order; corner c's edge runs from its vertex to the next.
+    // Both directions of an edge see the same candidate vertices, so the
+    // corners are grouped by undirected edge and the grid is searched once.
+    let mut ca: Vec<u32> = Vec::new();
+    let mut cb: Vec<u32> = Vec::new();
+    let mut keys: Vec<u64> = Vec::new();
     for f in &m.faces {
         let k = f.len();
-        let mut nf: Vec<u32> = Vec::with_capacity(k + 2);
         let mut e = 0;
         while e < k {
             let ia = f[e];
             let ib = f[(e + 1) % k];
-            nf.push(ia);
+            ca.push(ia);
+            cb.push(ib);
+            keys.push(if ia < ib { pkey(ia, ib) } else { pkey(ib, ia) });
+            e += 1;
+        }
+    }
+    let nc = keys.len();
+    let ord = sort_order(&keys);
+    // Hits of corner c: hitv[hs[c]..hs[c] + hl[c]], in order along the edge.
+    let mut hs: Vec<usize> = vec![0; nc];
+    let mut hl: Vec<usize> = vec![0; nc];
+    let mut hitv: Vec<u32> = Vec::new();
+    let mut cand: Vec<u32> = Vec::new();
+    let mut hits: Vec<(Real, u32)> = Vec::new();
+    let mut r = 0;
+    while r < nc {
+        let key = (*keys.at((*ord.at(r))));
+        let mut re = r.plus(1);
+        while re < nc && (*keys.at((*ord.at(re)))) == key {
+            re = re.plus(1);
+        }
+        let mut shared = false;
+        let mut q = r;
+        while q < re {
+            let c = (*ord.at(q));
+            let ia = (*ca.at(c));
+            let ib = (*cb.at(c));
             let a = (*verts.at(ia as usize));
             let b = (*verts.at(ib as usize));
             let d = b.sub(a);
             let l2 = d.len2();
-            if l2 > eps * eps {
-                hits.clear();
+            // The search box is the same both ways unless a coordinate is NaN.
+            let finite = a.dot(b) == a.dot(b);
+            if l2 > eps * eps && !(shared && finite) {
+                cand.clear();
                 let lo = a.min(b).sub(V3::splat(eps));
                 let hi = a.max(b).add(V3::splat(eps));
-                let (x0, y0, z0) = grid.key(lo);
-                let (x1, y1, z1) = grid.key(hi);
-                let cells = (x1.minus(x0).plus(1)).times(y1.minus(y0).plus(1)).times(z1.minus(z0).plus(1));
                 // A hit lies within 2 eps of the segment, so inside its box grown by
                 // 3 eps (the extra eps covers rounding); cheaper than the projection.
                 let flo = a.min(b).sub(V3::splat(eps * 3.0));
                 let fhi = a.max(b).add(V3::splat(eps * 3.0));
+                let (x0, y0, z0) = grid.key(lo);
+                let (x1, y1, z1) = grid.key(hi);
+                let cells = (x1.minus(x0).plus(1)).times(y1.minus(y0).plus(1)).times(z1.minus(z0).plus(1));
                 if cells <= 4096 {
                     let mut x = x0;
                     while x <= x1 {
@@ -1817,13 +1848,7 @@ pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
                                         if p.x < flo.x || p.x > fhi.x || p.y < flo.y || p.y > fhi.y || p.z < flo.z || p.z > fhi.z {
                                             continue;
                                         }
-                                        let t = p.sub(a).dot(d) / l2;
-                                        if t > rl(1e-9) && t < rl(1.0) - 1e-9 {
-                                            let proj = a.add(d.mul(t));
-                                            if proj.sub(p).len2() <= eps * eps * 4.0 {
-                                                hits.push((t, vi));
-                                            }
-                                        }
+                                        cand.push(vi);
                                     }
                                 }
                                 z = z.plus(1);
@@ -1836,38 +1861,66 @@ pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
                     let mut vi = 0u32;
                     while (vi as usize) < n {
                         if vi != ia && vi != ib {
-                            let p = verts[vi as usize];
-                            let t = p.sub(a).dot(d) / l2;
-                            if t > rl(1e-9) && t < rl(1.0) - 1e-9 {
-                                let proj = a.add(d.mul(t));
-                                if proj.sub(p).len2() <= eps * eps * 4.0 {
-                                    hits.push((t, vi));
-                                }
-                            }
+                            cand.push(vi);
                         }
                         vi = vi.plus(1);
                     }
                 }
-                if !hits.is_empty() {
-                    if hits.len() > 1 {
-                        let mut ks: Vec<u64> = Vec::with_capacity(hits.len());
-                        for h in &hits {
-                            ks.push(fkey(h.0));
-                        }
-                        let ord = sort_order(&ks);
-                        let mut s: Vec<(Real, u32)> = Vec::with_capacity(hits.len());
-                        for i in &ord {
-                            s.push((*hits.at(*i)));
-                        }
-                        hits = s;
-                    }
-                    for h in hits.iter() {
-                        if *nf.last().unwrap() != h.1 {
-                            nf.push(h.1);
+                shared = finite;
+            }
+            if l2 > eps * eps {
+                hits.clear();
+                for vi in &cand {
+                    let vi = *vi;
+                    let p = (*verts.at(vi as usize));
+                    let t = p.sub(a).dot(d) / l2;
+                    if t > rl(1e-9) && t < rl(1.0) - 1e-9 {
+                        let proj = a.add(d.mul(t));
+                        if proj.sub(p).len2() <= eps * eps * 4.0 {
+                            hits.push((t, vi));
                         }
                     }
                 }
+                if hits.len() > 1 {
+                    let mut ks: Vec<u64> = Vec::with_capacity(hits.len());
+                    for h in &hits {
+                        ks.push(fkey(h.0));
+                    }
+                    let ord = sort_order(&ks);
+                    let mut s: Vec<(Real, u32)> = Vec::with_capacity(hits.len());
+                    for i in &ord {
+                        s.push((*hits.at(*i)));
+                    }
+                    hits = s;
+                }
+                (*hs.at_mut(c)) = hitv.len();
+                (*hl.at_mut(c)) = hits.len();
+                for h in &hits {
+                    hitv.push(h.1);
+                }
             }
+            q = q.plus(1);
+        }
+        r = re;
+    }
+    let mut new_faces: Vec<Vec<u32>> = Vec::with_capacity(m.faces.len());
+    let mut c = 0usize;
+    for f in &m.faces {
+        let k = f.len();
+        let mut nf: Vec<u32> = Vec::with_capacity(k + 2);
+        let mut e = 0;
+        while e < k {
+            nf.push(f[e]);
+            let s0 = (*hs.at(c));
+            let mut h = 0;
+            while h < (*hl.at(c)) {
+                let v = (*hitv.at(s0.plus(h)));
+                if *nf.last().unwrap() != v {
+                    nf.push(v);
+                }
+                h = h.plus(1);
+            }
+            c = c.plus(1);
             e += 1;
         }
         new_faces.push(nf);
