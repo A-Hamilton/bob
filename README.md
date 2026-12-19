@@ -92,3 +92,7 @@ bazel build //:bob                         # optimized, proofs skipped
 bazel build //:bob_with_symbols            # the same program with its function names, for profilers
 bazel build //:bob_proved                  # proves the kernel's contracts and the whole program safe
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
