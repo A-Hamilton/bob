@@ -9,6 +9,8 @@
   Sculta checkout in `SCULTA_SRC`) plus fuzz parts through both engines and prints the share
   that match, grouped by why the rest do not.
 - `bench/tests.sh` runs the regression suite: tasks, handmade cases in `bench/cases` and fuzz seeds.
+- `bench/fp_jitter.patch` makes every float operation 1 to 4 ulp off (see its header), to check that
+  the suite still passes when arithmetic comes out slightly differently, as on another CPU or emulator.
 
 ## Prerequisites
 
