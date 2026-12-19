@@ -1046,8 +1046,8 @@ fn sky(w: &World, d: V3) -> V3 {
 }
 
 
-/// An equirectangular HDR image lighting the scene (Blender's mapping); without one, the
-/// procedural sky.
+/// An equirectangular HDR image lighting the scene (Blender's mapping), importance-sampled by
+/// luminance times the pixel's solid angle; without one, the procedural sky.
 #[derive(Drop)]
 struct Env<'a> {
     w: usize,
@@ -1055,6 +1055,7 @@ struct Env<'a> {
     img: &'a [V3],
     k: Real,
     rot: Real,
+    cdf: Vec<Real>,
 }
 
 impl<'a> Env<'a> {
@@ -1064,7 +1065,24 @@ impl<'a> Env<'a> {
             Some(i) => (i.w, i.h, i.px.as_slice()),
             None => (1, 1, &[][..]),
         };
-        Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot) }
+        let n = w.times(h);
+        let mut e = Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot), cdf: vec![rl(0.0); n] };
+        let mut tot = rl(0.0);
+        let mut i = 0;
+        while i < px.len().min(n) {
+            tot += fmax((*px.at(i)).lum(), rl(0.0)) * (PI * ((i / w) as f64 + 0.5) / h as f64).sin() + 1e-9;
+            (*e.cdf.at_mut(i)) = tot;
+            i += 1;
+        }
+        e
+    }
+
+    /// Direction of continuous pixel coordinates.
+    #[inline(never)]
+    fn dir(&self, fx: Real, fy: Real) -> V3 {
+        let th = PI * fy / self.h.f64();
+        let ph = (0.5 - fx / self.w.f64()) * 2.0 * PI + self.rot;
+        v3(th.sin() * ph.cos(), th.sin() * ph.sin(), th.cos())
     }
 
     #[inline(never)]
@@ -1086,6 +1104,31 @@ impl<'a> Env<'a> {
         let at = |x: i64, y: Real| (*self.img.at(y.to_usize().min(self.h - 1).times(self.w).plus(x.rem_euclid(w).usize())));
         let xi = x0.to_i64();
         at(xi, y0).lerp(at(xi.plus(1), y0), tx).lerp(at(xi, y0 + 1.0).lerp(at(xi.plus(1), y0 + 1.0), tx), ty).mul(self.k)
+    }
+
+    /// Solid-angle density of `sample` for direction d.
+    #[inline(never)]
+    fn pdf(&self, d: V3) -> Real {
+        let (fx, fy) = self.pix(d);
+        let i = fy.to_usize().min(self.h - 1).times(self.w).plus(fx.to_usize().min(self.w - 1));
+        let f = (*self.cdf.at(i)) - if i > 0 { (*self.cdf.at(i - 1)) } else { rl(0.0) };
+        f / (*self.cdf.at(self.cdf.len() - 1)) * (self.cdf.len()).f64() / (2.0 * PI * PI * fmax((1.0 - d.z * d.z).sqrt(), rl(1e-6)))
+    }
+
+    #[inline(never)]
+    fn sample(&self, rng: &mut Rng) -> (V3, Real) {
+        let u = rng.f() * (*self.cdf.at(self.cdf.len() - 1));
+        let (mut lo, mut hi) = (0usize, self.cdf.len() - 1);
+        while lo < hi {
+            let mid = (lo.plus(hi)) / 2;
+            if (*self.cdf.at(mid)) < u {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let d = self.dir(rng.f() + (lo % self.w) as f64, rng.f() + (lo / self.w) as f64);
+        (d, self.pdf(d))
     }
 
 }
@@ -1302,7 +1345,14 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         let (th, s) = match hit {
             None => {
                 let sk = c.env.le(c.world, d);
-                l = acc(l, beta.hadamard(sk), bounce >= 2, c.clamp);
+                // With an image, light seen through glass after an opaque vertex was counted by
+                // that vertex's transmissive shadow ray; otherwise MIS against image sampling.
+                if c.env.img.is_empty() {
+                    l = acc(l, beta.hadamard(sk), bounce >= 2, c.clamp);
+                } else if !(prev_pdf == rl(0.0) && after_opaque) {
+                    let w = if prev_pdf > rl(0.0) { power_heuristic(prev_pdf, c.env.pdf(d)) } else { rl(1.0) };
+                    l = acc(l, beta.hadamard(sk).mul(w), bounce >= 2, c.clamp);
+                }
                 if guide {
                     albedo = tint.hadamard(sk);
                     normal = d.neg();
@@ -1442,6 +1492,18 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 if tr.max_comp() > rl(0.0) {
                     let w = if ls.pdf > rl(0.0) { power_heuristic(ls.pdf, pdf_opaque(&m, n, wo, ls.wi, lp)) } else { rl(1.0) };
                     l = acc(l, beta.hadamard(f).hadamard(ls.radiance).hadamard(tr).mul(w), bounce >= 1, c.clamp);
+                }
+            }
+        }
+        // One sample of the environment image.
+        if !c.env.img.is_empty() {
+            let (wi, epdf) = c.env.sample(rng);
+            if epdf > rl(0.0) && wi.dot(s.ng) > rl(0.0) {
+                let f = eval_opaque(&m, n, wo, wi);
+                let tr = shadow(c, po, wi, rl(1e30));
+                if f.max_comp() > rl(0.0) && tr.max_comp() > rl(0.0) {
+                    let w = power_heuristic(epdf, pdf_opaque(&m, n, wo, wi, lp));
+                    l = acc(l, beta.hadamard(f).hadamard(c.env.le(c.world, wi)).hadamard(tr).mul(w / epdf), bounce >= 1, c.clamp);
                 }
             }
         }
