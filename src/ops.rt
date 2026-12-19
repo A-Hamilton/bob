@@ -305,14 +305,14 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     }
     // A straight z prism without holes is rebuilt from its outline, as Sculta does it:
     // rounded corners for the vertical edges, inset rings for the rims, both for all.
+    let (top, bot) = match sel {
+        "top_rim" | "top" => (true, false),
+        "bottom_rim" | "bottom" => (false, true),
+        "outer_rim" | "rims" | "rim" | "all" => (true, true),
+        _ => (false, false),
+    };
     if let Some((pts, z0, z1)) = if es.is_empty() { None } else { z_prism(m) } {
         let segs = if segs < 1 { 1 } else { segs };
-        let (top, bot) = match sel {
-            "top_rim" | "top" => (true, false),
-            "bottom_rim" | "bottom" => (false, true),
-            "outer_rim" | "rims" | "rim" | "all" => (true, true),
-            _ => (false, false),
-        };
         // all: the vertical edges rounded first, then both rims of the rounded outline.
         // all (as chamfers): the walls follow the outline with its corners cut, and the caps
         // the outline set in, each cap point repeated for its corner's points on the wall.
@@ -335,6 +335,11 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
             o.smooth = m.smooth;
             return o;
         }
+    }
+    if let Some(mut o) = if !es.is_empty() && (top || bot) && sel != "all" { holed_rims(m, w, if segs < 1 { 1 } else { segs }, top, bot) } else { None } {
+        o.mat = m.mat.clone();
+        o.smooth = m.smooth;
+        return o;
     }
     let mut cutters: Vec<(Mesh, bool)> = Vec::new();
     let tris = tri_list(m);
@@ -429,6 +434,75 @@ fn z_prism(m: &Mesh) -> Option<(Vec<(Real, Real)>, Real, Real)> {
         i = i.plus(1);
     }
     if ring.len() > 2 && zt > rl(1e-12) && !crosses(&ring) { Some((ring, lo.z, hi.z)) } else { None }
+}
+
+/// The outline (counter-clockwise), the holes as prisms reaching past both caps, and the z
+/// range of a straight z prism whose caps may be many faces, from the top edges of its walls.
+#[inline(never)]
+fn z_foot(m: &Mesh) -> Option<(Vec<(Real, Real)>, Mesh, Real, Real)> {
+    let (lo, hi) = m.bbox();
+    let zt = (hi.z - lo.z) * 1e-4;
+    let nv = m.verts.len();
+    let mut nx: Vec<usize> = vec![usize::MAX; nv];
+    for f in &m.faces {
+        let nz = m.face_normal(f).z;
+        let k = f.len();
+        let (mut up, mut down, mut wall) = (true, true, true);
+        let mut j = 0;
+        while j < k {
+            let (a, b) = ((*f.at(j)) as usize, (*f.at(j.plus(1) % k)) as usize);
+            let (za, zb) = ((*m.verts.at(a)).z, (*m.verts.at(b)).z);
+            let (t, d) = ((za - hi.z).abs() < zt, (za - lo.z).abs() < zt);
+            up = up && t;
+            down = down && d;
+            wall = wall && (t || d);
+            if nz.abs() < rl(0.02) && t && (zb - hi.z).abs() < zt {
+                if (*nx.at(b)) != usize::MAX {
+                    return None;
+                }
+                (*nx.at_mut(b)) = a;
+            }
+            j = j.plus(1);
+        }
+        if !(up && nz > rl(0.99)) && !(down && nz < rl(-0.99)) && !(wall && nz.abs() < rl(0.02)) {
+            return None;
+        }
+    }
+    let mut outer: Vec<(Real, Real)> = Vec::new();
+    let mut holes = Mesh::new();
+    let mut ok = zt > rl(1e-12);
+    let mut i = 0;
+    while i < nv {
+        let mut l: Vec<(Real, Real)> = Vec::new();
+        let mut v = i;
+        while v < nv && (*nx.at(v)) != usize::MAX {
+            let p = (*m.verts.at(v));
+            l.push((p.x, p.y));
+            let n = (*nx.at(v));
+            (*nx.at_mut(v)) = usize::MAX;
+            v = n;
+        }
+        if !l.is_empty() {
+            ok = ok && v == i && l.len() > 2 && !crosses(&l);
+            if area2(&l) > rl(0.0) {
+                ok = ok && outer.is_empty();
+                outer = l;
+            } else {
+                holes.append(&extrude2d(&l, lo.z + lo.z - hi.z, hi.z + hi.z - lo.z));
+            }
+        }
+        i = i.plus(1);
+    }
+    if ok && !outer.is_empty() { Some((outer, holes, lo.z, hi.z)) } else { None }
+}
+
+/// Top and/or bottom rims of a z prism with holes (or caps of many faces), as Sculta does
+/// them: the prism of the outline alone beveled, with the holes then cut straight through.
+#[inline(never)]
+fn holed_rims(m: &Mesh, w: Real, segs: usize, top: bool, bot: bool) -> Option<Mesh> {
+    let (outer, holes, z0, z1) = z_foot(m)?;
+    let o = rim_rings(&outer, z0, z1, w, segs, top, bot, &Vec::new())?;
+    Some(boolean(&o, &holes, Op::Subtract))
 }
 
 /// Corner i of a ring: the point, unit vectors to the previous and next points, and
