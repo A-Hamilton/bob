@@ -62,6 +62,13 @@ harness are in [bench/steps](bench/steps).
 genus) and times both. `python3 bench/blender_bench.py` adds Blender, and `python3 bench/figures.py`
 redraws the PDF. `bench/tests.sh` runs the regression suite (tasks, handmade cases, fuzz seeds).
 
+### Bench prerequisites
+
+- Python packages for the figure scripts: `pip install -r bench/requirements.txt` (matplotlib; numpy/Pillow only for `docs/render_compare/run_compare.py`'s side-by-side images).
+- A Sculta binary: point `SCULTA` at it (`compare.py` defaults to `sculta` on your PATH; `tests.sh` and `fuzz.py` default to a path under `/home/user`, so set the env var elsewhere).
+- Blender benchmarks: Blender 4.0.2 and GNU time (`apt install blender time`). `fuzz.py` and `blender_bench.py` are Linux-only (resource limits, `wait4`, `ldd`).
+- HDR examples (`examples/hdri_lighting.pipe`, `examples/wear_and_dirt.pipe`, `bench/photoreal/*.pipe`) need the environment maps from `bench/photoreal/fetch_hdr.sh`, which downloads them into the gitignored `bench/photoreal/hdr/`.
+
 ## For agents
 
 [skills/bob/SKILL.md](skills/bob/SKILL.md) is a skill file that teaches an agent the language, the
