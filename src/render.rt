@@ -3,6 +3,8 @@
 // point/spot/area/sun lights, sky, procedural shaders with bump mapping,
 // an edge-aware denoiser and filmic tone mapping.
 
+use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
+use crate::at::{At, AtMut};
 use crate::export::shade;
 use crate::lang::*;
 use crate::math::*;
@@ -94,18 +96,18 @@ impl Bvh {
             let mut chi = V3::splat(rl(-1e300));
             let mut k = s;
             while k < e {
-                lo = lo.min(blo[idx[k]]);
-                hi = hi.max(bhi[idx[k]]);
-                clo = clo.min(cent[idx[k]]);
-                chi = chi.max(cent[idx[k]]);
+                lo = lo.min((*blo.at((*idx.at(k)))));
+                hi = hi.max((*bhi.at((*idx.at(k)))));
+                clo = clo.min((*cent.at((*idx.at(k)))));
+                chi = chi.max((*cent.at((*idx.at(k)))));
                 k += 1;
             }
-            nodes[ni].lo = lo;
-            nodes[ni].hi = hi;
-            let count = e - s;
+            (*nodes.at_mut(ni)).lo = lo;
+            (*nodes.at_mut(ni)).hi = hi;
+            let count = e.minus(s);
             if count <= 4 {
-                nodes[ni].start = s as u32;
-                nodes[ni].count = count as u32;
+                (*nodes.at_mut(ni)).start = s.u32();
+                (*nodes.at_mut(ni)).count = count as u32;
                 continue;
             }
             // Binned SAH.
@@ -124,14 +126,14 @@ impl Bvh {
                     let scale = (B as f64) / (ch - cl);
                     let mut k = s;
                     while k < e {
-                        let t = idx[k];
-                        let mut b = (((cent[t].axis(axis) - cl) * scale).to_usize()) as usize;
+                        let t = (*idx.at(k));
+                        let mut b = ((((*cent.at(t)).axis(axis) - cl) * scale).to_usize());
                         if b >= B {
                             b = B - 1;
                         }
-                        bc[b] += 1;
-                        bl[b] = bl[b].min(blo[t]);
-                        bh[b] = bh[b].max(bhi[t]);
+                        bc[b] = bc[b].plus(1);
+                        (*bl.at_mut(b)) = (*bl.at(b)).min((*blo.at(t)));
+                        (*bh.at_mut(b)) = (*bh.at(b)).max((*bhi.at(t)));
                         k += 1;
                     }
                     let mut split = 1;
@@ -148,17 +150,17 @@ impl Bvh {
                                 if b < split {
                                     l_lo = l_lo.min(bl[b]);
                                     l_hi = l_hi.max(bh[b]);
-                                    lc += bc[b];
+                                    lc = lc.plus(bc[b]);
                                 } else {
                                     r_lo = r_lo.min(bl[b]);
                                     r_hi = r_hi.max(bh[b]);
-                                    rc += bc[b];
+                                    rc = rc.plus(bc[b]);
                                 }
                             }
                             b += 1;
                         }
                         if lc > 0 && rc > 0 {
-                            let cost = area_of(l_lo, l_hi) * (lc as f64) + area_of(r_lo, r_hi) * (rc as f64);
+                            let cost = area_of(l_lo, l_hi) * (lc.f64()) + area_of(r_lo, r_hi) * (rc.f64());
                             if cost < best_cost {
                                 best_cost = cost;
                                 best_axis = axis;
@@ -170,22 +172,22 @@ impl Bvh {
                 }
                 axis += 1;
             }
-            let leaf_cost = area_of(lo, hi) * (count as f64);
+            let leaf_cost = area_of(lo, hi) * (count.f64());
             if best_cost >= leaf_cost * 1.2 && count <= 16 || best_cost >= rl(1e299) {
                 if best_cost >= rl(1e299) && count > 16 {
                     // All centroids coincide: split in the middle.
-                    let mid = (s + e) / 2;
+                    let mid = (s.plus(e)) / 2;
                     let l = nodes.len();
                     nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0, right: 0 });
                     nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0, right: 0 });
-                    nodes[ni].start = l as u32;
-                    nodes[ni].right = (l + 1) as u32;
+                    (*nodes.at_mut(ni)).start = l.u32();
+                    (*nodes.at_mut(ni)).right = (l + 1).u32();
                     stack.push((l, s, mid));
                     stack.push((l + 1, mid, e));
                     continue;
                 }
-                nodes[ni].start = s as u32;
-                nodes[ni].count = count as u32;
+                (*nodes.at_mut(ni)).start = s.u32();
+                (*nodes.at_mut(ni)).count = count.u32();
                 continue;
             }
             let cl = clo.axis(best_axis);
@@ -194,8 +196,8 @@ impl Bvh {
             let mut a = s;
             let mut b = e;
             while a < b {
-                let t = idx[a];
-                let mut bin = (((cent[t].axis(best_axis) - cl) * scale).to_usize()) as usize;
+                let t = (*idx.at(a));
+                let mut bin = ((((*cent.at(t)).axis(best_axis) - cl) * scale).to_usize());
                 if bin >= B {
                     bin = B - 1;
                 }
@@ -210,16 +212,16 @@ impl Bvh {
             let l = nodes.len();
             nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0, right: 0 });
             nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0, right: 0 });
-            nodes[ni].start = l as u32;
-            nodes[ni].right = (l + 1) as u32;
+            (*nodes.at_mut(ni)).start = l.u32();
+            (*nodes.at_mut(ni)).right = (l + 1).u32();
             stack.push((l, s, mid));
             stack.push((l + 1, mid, e));
         }
         let mut ordered: Vec<Tri> = Vec::with_capacity(n);
         let mut oattrs: Vec<TriAttr> = Vec::with_capacity(n);
         for i in &idx {
-            ordered.push(tris[*i]);
-            oattrs.push(attrs[*i]);
+            ordered.push((*tris.at(*i)));
+            oattrs.push((*attrs.at(*i)));
         }
         tris.clear();
         Bvh { nodes, tris: ordered, attrs: oattrs }
@@ -237,18 +239,18 @@ impl Bvh {
         let mut tbest = tmax;
         let mut stack: [(u32, Real); 64] = [(0, rl(0.0)); 64];
         let mut sp = 0usize;
-        let root = &self.nodes[0];
+        let root = &(*self.nodes.at(0));
         if slab(root.lo, root.hi, o, inv, tbest) >= rl(1e300) {
             return None;
         }
         let mut cur = 0u32;
         loop {
-            let node = &self.nodes[cur as usize];
+            let node = &(*self.nodes.at(cur as usize));
             if node.count > 0 {
                 let mut k = node.start as usize;
                 let end = k + node.count as usize;
                 while k < end {
-                    let t = &self.tris[k];
+                    let t = &(*self.tris.at(k));
                     let pv = d.cross(t.e2);
                     let det = t.e1.dot(pv);
                     if det.abs() > rl(1e-14) {
@@ -267,11 +269,11 @@ impl Bvh {
                                             best = Some(Hit { t: tt, u, v, tri: k });
                                         }
                                         Some((opaque, mats)) => {
-                                            let mi = self.attrs[k].mat as usize;
-                                            if opaque[mi] {
+                                            let mi = (*self.attrs.at(k)).mat as usize;
+                                            if (*opaque.at(mi)) {
                                                 return Some(Hit { t: tt, u, v, tri: k });
                                             }
-                                            *tr = tr.hadamard(pass_through(&mats[mi], t.e1.cross(t.e2).norm(), d));
+                                            *tr = tr.hadamard(pass_through(&(*mats.at(mi)), t.e1.cross(t.e2).norm(), d));
                                             if tr.max_comp() < rl(1e-3) {
                                                 return Some(Hit { t: tt, u, v, tri: k });
                                             }
@@ -287,8 +289,8 @@ impl Bvh {
                 // Test both children, descend into the nearer, defer the other.
                 let l = node.start;
                 let r = node.right;
-                let ln = &self.nodes[l as usize];
-                let rn = &self.nodes[r as usize];
+                let ln = &(*self.nodes.at(l as usize));
+                let rn = &(*self.nodes.at(r as usize));
                 let tl = slab(ln.lo, ln.hi, o, inv, tbest);
                 let tr2 = slab(rn.lo, rn.hi, o, inv, tbest);
                 if tl < rl(1e300) && tr2 < rl(1e300) {
@@ -311,8 +313,8 @@ impl Bvh {
             let mut found = false;
             while sp > 0 {
                 sp -= 1;
-                if stack[sp].1 < tbest {
-                    cur = stack[sp].0;
+                if (*stack.at(sp)).1 < tbest {
+                    cur = (*stack.at(sp)).0;
                     found = true;
                     break;
                 }
@@ -391,13 +393,13 @@ fn value_noise(p: V3) -> Real {
     let fz = smooth_t(p.z - zi);
     let (x, y, z) = (xi.to_i64() as i64, yi.to_i64() as i64, zi.to_i64() as i64);
     let c000 = hash3(x, y, z);
-    let c100 = hash3(x + 1, y, z);
-    let c010 = hash3(x, y + 1, z);
-    let c110 = hash3(x + 1, y + 1, z);
-    let c001 = hash3(x, y, z + 1);
-    let c101 = hash3(x + 1, y, z + 1);
-    let c011 = hash3(x, y + 1, z + 1);
-    let c111 = hash3(x + 1, y + 1, z + 1);
+    let c100 = hash3(x.plus(1), y, z);
+    let c010 = hash3(x, y.plus(1), z);
+    let c110 = hash3(x.plus(1), y.plus(1), z);
+    let c001 = hash3(x, y, z.plus(1));
+    let c101 = hash3(x.plus(1), y, z.plus(1));
+    let c011 = hash3(x, y.plus(1), z.plus(1));
+    let c111 = hash3(x.plus(1), y.plus(1), z.plus(1));
     let x00 = c000 + (c100 - c000) * fx;
     let x10 = c010 + (c110 - c010) * fx;
     let x01 = c001 + (c101 - c001) * fx;
@@ -432,13 +434,13 @@ fn voronoi(p: V3) -> Real {
         while dy <= 1 {
             let mut dz = -1;
             while dz <= 1 {
-                let cx = xi + dx;
-                let cy = yi + dy;
-                let cz = zi + dz;
+                let cx = xi.plus(dx);
+                let cy = yi.plus(dy);
+                let cz = zi.plus(dz);
                 let fp = v3(
-                    cx as f64 + hash3(cx, cy, cz),
-                    cy as f64 + hash3(cy, cz, cx + 7),
-                    cz as f64 + hash3(cz, cx, cy + 13),
+                    cx.f64() + hash3(cx, cy, cz),
+                    cy.f64() + hash3(cy, cz, cx.plus(7)),
+                    cz.f64() + hash3(cz, cx, cy.plus(13)),
                 );
                 let d = fp.sub(p).len();
                 if d < best {
@@ -914,8 +916,8 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real) -> Option<(Real, Surf)> {
     let mut surf: Option<Surf> = None;
     let mut dummy = V3::zero();
     if let Some(h) = c.bvh.traverse(o, d, tmax, None, &mut dummy) {
-        let t = &c.bvh.tris[h.tri];
-        let at = &c.bvh.attrs[h.tri];
+        let t = &(*c.bvh.tris.at(h.tri));
+        let at = &(*c.bvh.attrs.at(h.tri));
         let p = o.add(d.mul(h.t));
         let w = 1.0 - h.u - h.v;
         let ng = t.e1.cross(t.e2).norm();
@@ -952,7 +954,7 @@ fn shadow(c: &Ctx, o: V3, d: V3, tmax: Real) -> V3 {
     if let Some((gz, gm)) = c.ground {
         if d.z.abs() > rl(1e-12) {
             let t = (gz - o.z) / d.z;
-            if t > rl(1e-7) && t < tmax && c.opaque[gm] {
+            if t > rl(1e-7) && t < tmax && (*c.opaque.at(gm)) {
                 return V3::zero();
             }
         }
@@ -969,18 +971,18 @@ fn shadow(c: &Ctx, o: V3, d: V3, tmax: Real) -> V3 {
 fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)> {
     let u = rng.f() * c.emit_total;
     // Binary search in the cumulative power table.
-    let (mut lo, mut hi) = (0usize, c.emit_cdf.len() - 1);
+    let (mut lo, mut hi) = (0usize, c.emit_cdf.len().minus(1));
     while lo < hi {
-        let mid = (lo + hi) / 2;
-        if c.emit_cdf[mid] < u {
+        let mid = (lo.plus(hi)) / 2;
+        if (*c.emit_cdf.at(mid)) < u {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
-    let k = c.emit_tri[lo] as usize;
-    let t = &c.bvh.tris[k];
-    let le = c.emit_le[lo];
+    let k = (*c.emit_tri.at(lo)) as usize;
+    let t = &(*c.bvh.tris.at(k));
+    let le = (*c.emit_le.at(lo));
     let r1 = rng.f().sqrt();
     let r2 = rng.f();
     let q = t.p0.add(t.e1.mul(r1 * (1.0 - r2))).add(t.e2.mul(r1 * r2));
@@ -1068,8 +1070,8 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
             }
             Some(h) => h,
         };
-        let raw = &c.mats[s.mat];
-        let (mut m, n) = eval_material(raw, s.p, s.n, c.tex[s.mat]);
+        let raw = &(*c.mats.at(s.mat));
+        let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)));
         if blur > rl(0.0) && m.transmission <= rl(0.0) {
             // Path regularisation (like Cycles' Filter Glossy): glossy
             // lobes seen after a diffuse bounce are blurred, which removes
@@ -1332,21 +1334,21 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
     let mut hi = V3::splat(rl(-1e300));
     for m in parts {
         let sh = shade(m);
-        let mi = mats.len() as u32;
+        let mi = mats.len().u32();
         mats.push(m.mat.clone());
         let (plo, phi) = m.bbox();
         tex.push((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
         let mut k = 0;
-        while k + 2 < sh.idx.len() {
-            let a = sh.idx[k] as usize;
-            let b = sh.idx[k + 1] as usize;
-            let cc = sh.idx[k + 2] as usize;
-            let p0 = sh.pos[a];
-            lo = lo.min(p0).min(sh.pos[b]).min(sh.pos[cc]);
-            hi = hi.max(p0).max(sh.pos[b]).max(sh.pos[cc]);
-            tris.push(Tri { p0, e1: sh.pos[b].sub(p0), e2: sh.pos[cc].sub(p0) });
-            attrs.push(TriAttr { n0: sh.nrm[a], n1: sh.nrm[b], n2: sh.nrm[cc], mat: mi });
-            k += 3;
+        while k.plus(2) < sh.idx.len() {
+            let a = (*sh.idx.at(k)) as usize;
+            let b = (*sh.idx.at(k.plus(1))) as usize;
+            let cc = (*sh.idx.at(k.plus(2))) as usize;
+            let p0 = (*sh.pos.at(a));
+            lo = lo.min(p0).min((*sh.pos.at(b))).min((*sh.pos.at(cc)));
+            hi = hi.max(p0).max((*sh.pos.at(b))).max((*sh.pos.at(cc)));
+            tris.push(Tri { p0, e1: (*sh.pos.at(b)).sub(p0), e2: (*sh.pos.at(cc)).sub(p0) });
+            attrs.push(TriAttr { n0: (*sh.nrm.at(a)), n1: (*sh.nrm.at(b)), n2: (*sh.nrm.at(cc)), mat: mi });
+            k = k.plus(3);
         }
     }
     if tris.is_empty() {
@@ -1392,17 +1394,17 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
         };
         rlights.push(prep_light(&ws, true));
     }
-    let cam = frame_camera(sc, lo, hi, rl(w as f64 / h as f64));
+    let cam = frame_camera(sc, lo, hi, rl(w.f64() / h.f64()));
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
     let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0) };
     let mut k = 0;
     while k < bvh.tris.len() {
-        let m = &mats[bvh.attrs[k].mat as usize];
+        let m = &(*mats.at((*bvh.attrs.at(k)).mat as usize));
         let le = m.emissive.mul(m.emission_strength);
         let pw = le.lum() * bvh.tris[k].e1.cross(bvh.tris[k].e2).len() * 0.5;
         if pw > rl(0.0) {
             ctx.emit_total += pw;
-            ctx.emit_tri.push(k as u32);
+            ctx.emit_tri.push(k.u32());
             ctx.emit_le.push(le);
             ctx.emit_cdf.push(ctx.emit_total);
         }
@@ -1410,10 +1412,10 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
     }
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
-    let aspect = w as f64 / h as f64;
+    let aspect = w.f64() / h.f64();
     // Render rows interleaved across threads.
-    let mut color = vec![V3::zero(); w * h];
-    let mut alb = vec![V3::zero(); w * h];
+    let mut color = vec![V3::zero(); w.times(h)];
+    let mut alb = vec![V3::zero(); w.times(h)];
     let mut nrm = vec![V3::zero(); w * h];
     let mut var = vec![rl(0.0); w * h];
     {
@@ -1421,21 +1423,21 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
         let cam_ref = &cam;
         // One row: colour, albedo, normal and (variance, 0, 0) per pixel.
         let row = |y: usize| -> Vec<V3> {
-                let mut rc = Vec::with_capacity(w * 4);
+                let mut rc = Vec::with_capacity(w.times(4));
                 let mut ra = Vec::with_capacity(w);
                 let mut rn = Vec::with_capacity(w);
                 let mut rv = Vec::with_capacity(w);
                 let mut x = 0;
                 while x < w {
-                    let mut rng = Rng::new(sc.render.seed.wrapping_mul(0x9E3779B97F4A7C15) ^ ((y * w + x) as u64), (y * w + x) as u64 + 1);
+                    let mut rng = Rng::new(sc.render.seed.wrapping_mul(0x9E3779B97F4A7C15) ^ ((y.times(w).plus(x)) as u64), (y.times(w).plus(x)) as u64 + 1);
                     let mut acc = V3::zero();
                     let mut aa = V3::zero();
                     let mut an = V3::zero();
                     let mut l2 = rl(0.0);
                     let mut s = 0;
                     while s < spp {
-                        let px = (x as f64 + rng.f()) / (w as f64) * 2.0 - 1.0;
-                        let py = 1.0 - (y as f64 + rng.f()) / (h as f64) * 2.0;
+                        let px = (x.f64() + rng.f()) / (w.f64()) * 2.0 - 1.0;
+                        let py = 1.0 - (y.f64() + rng.f()) / (h.f64()) * 2.0;
                         let (o, d) = if cam_ref.ortho {
                             let o = cam_ref
                                 .pos
@@ -1466,7 +1468,7 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
                         an = an.add(n);
                         s += 1;
                     }
-                    let inv = 1.0 / (spp as f64);
+                    let inv = 1.0 / (spp.f64());
                     rc.push(acc.mul(rl(inv)));
                     ra.push(aa.mul(rl(inv)));
                     rn.push(an.mul(rl(inv)));
@@ -1485,13 +1487,13 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
         let rows = par_rows(h, threads, &row);
         let mut y = 0;
         while y < h {
-            let r = &rows[y];
+            let r = &(*rows.at(y));
             let mut x = 0;
             while x < w {
-                color[y * w + x] = r[x];
-                alb[y * w + x] = r[w + x];
-                nrm[y * w + x] = r[2 * w + x];
-                var[y * w + x] = r[3 * w + x].x;
+                (*color.at_mut(y * w + x)) = (*r.at(x));
+                (*alb.at_mut(y * w + x)) = (*r.at(w + x));
+                (*nrm.at_mut(y * w + x)) = (*r.at(2 * w + x));
+                (*var.at_mut(y * w + x)) = (*r.at(3 * w + x)).x;
                 x += 1;
             }
             y += 1;
@@ -1527,7 +1529,7 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
 /// Edge-aware a-trous wavelet filter guided by albedo and normals. Lighting
 /// is filtered on demodulated irradiance so textures stay sharp.
 fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize, h: usize, threads: usize) -> Vec<V3> {
-    let n = w * h;
+    let n = w.times(h);
     // Firefly rejection: a pixel far brighter than all 8 neighbours is
     // pulled down to the brightest neighbour before filtering.
     let lum: Vec<Real> = c.iter().map(|v| v.lum()).collect();
@@ -1542,13 +1544,13 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
         while dy <= 1 {
             let mut dx = -1i64;
             while dx <= 1 {
-                let xx = x as i64 + dx;
-                let yy = y as i64 + dy;
-                if xx >= 0 && yy >= 0 && xx < w as i64 && yy < h as i64 {
+                let xx = x.i64().plus(dx);
+                let yy = y.i64().plus(dy);
+                if xx >= 0 && yy >= 0 && xx < w.i64() && yy < h.i64() {
                     let j = yy as usize * w + xx as usize;
-                    vs += var[j];
+                    vs += (*var.at(j));
                     if dx != 0 || dy != 0 {
-                        nmax = fmax(nmax, lum[j]);
+                        nmax = fmax(nmax, (*lum.at(j)));
                     }
                 }
                 dx += 1;
@@ -1556,8 +1558,8 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
             dy += 1;
         }
         let lim = nmax * 2.0 + 0.02;
-        let ci = if lum[i] > lim { c[i].mul(lim / lum[i]) } else { c[i] };
-        let a = alb[i];
+        let ci = if (*lum.at(i)) > lim { (*c.at(i)).mul(lim / (*lum.at(i))) } else { (*c.at(i)) };
+        let a = (*alb.at(i));
         irr.push(v3(ci.x / fmax(a.x, rl(0.01)), ci.y / fmax(a.y, rl(0.01)), ci.z / fmax(a.z, rl(0.01))));
         // Standard error of the demodulated pixel, from the 3x3 mean variance.
         sd.push((vs / 9.0).sqrt() / fmax(a.lum(), rl(0.01)));
@@ -1576,7 +1578,7 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
             let rows = par_rows(h, threads, &f);
             let mut y = 0;
             while y < h {
-                next[y * w..(y + 1) * w].copy_from_slice(&rows[y]);
+                next[y * w..(y + 1) * w].copy_from_slice(&(*rows.at(y)));
                 y += 1;
             }
         }
@@ -1590,8 +1592,8 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
     let mut out = Vec::with_capacity(n);
     let mut i = 0;
     while i < n {
-        let a = alb[i];
-        out.push(v3(cur[i].x * fmax(a.x, rl(0.01)), cur[i].y * fmax(a.y, rl(0.01)), cur[i].z * fmax(a.z, rl(0.01))));
+        let a = (*alb.at(i));
+        out.push(v3((*cur.at(i)).x * fmax(a.x, rl(0.01)), (*cur.at(i)).y * fmax(a.y, rl(0.01)), (*cur.at(i)).z * fmax(a.z, rl(0.01))));
         i += 1;
     }
     out
@@ -1603,32 +1605,32 @@ fn atrous_row(cur: &Vec<V3>, sd: &Vec<Real>, nrm: &Vec<V3>, alb: &Vec<V3>, w: us
     let mut out = Vec::with_capacity(w);
     let mut x = 0;
     while x < w {
-        let ci = y * w + x;
-        let p = cur[ci];
-        let pn = nrm[ci];
-        let pa = alb[ci];
+        let ci = y.times(w).plus(x);
+        let p = (*cur.at(ci));
+        let pn = (*nrm.at(ci));
+        let pa = (*alb.at(ci));
         let pl = p.lum();
         // Luminance edge-stopping scaled by the local noise level (SVGF).
-        let inv_s = 1.0 / (4.0 * sd[ci] + 0.02 * pl + 1e-4);
+        let inv_s = 1.0 / (4.0 * (*sd.at(ci)) + 0.02 * pl + 1e-4);
         let mut sum = V3::zero();
         let mut ws = rl(0.0);
         let mut dy = 0;
         while dy < 5 {
-            let yy = y as i64 + (dy as i64 - 2) * step as i64;
-            if yy >= 0 && yy < h as i64 {
+            let yy = y.i64() + (dy.i64().minus(2)) * step.i64();
+            if yy >= 0 && yy < h.i64() {
                 let mut dx = 0;
                 while dx < 5 {
-                    let xx = x as i64 + (dx as i64 - 2) * step as i64;
-                    if xx >= 0 && xx < w as i64 {
+                    let xx = x.i64() + (dx.i64().minus(2)) * step.i64();
+                    if xx >= 0 && xx < w.i64() {
                         let qi = yy as usize * w + xx as usize;
-                        let q = cur[qi];
-                        let mut wn = fmax(pn.dot(nrm[qi]), rl(0.0));
+                        let q = (*cur.at(qi));
+                        let mut wn = fmax(pn.dot((*nrm.at(qi))), rl(0.0));
                         wn *= wn;
                         wn *= wn;
                         wn *= wn;
                         wn *= wn;
                         wn *= wn; // ^32
-                        let da = pa.sub(alb[qi]).len2();
+                        let da = pa.sub((*alb.at(qi))).len2();
                         let dl = (pl - q.lum()).abs() * inv_s;
                         let wgt = kernel[dx] * kernel[dy] * wn * (-(da * 50.0) - dl).exp();
                         sum = sum.add(q.mul(wgt));
@@ -1664,13 +1666,13 @@ fn par_rows(h: usize, threads: usize, f: &(dyn Fn(usize) -> Vec<V3> + Sync)) -> 
                 }
                 rows
             }));
-            t += 1;
+            t = t.plus(1);
         }
         hs.into_iter().map(|hd| hd.join()).collect()
     });
     let mut y = 0;
     while y < h {
-        out.push(parts[y % threads][y / threads].clone());
+        out.push((*(*parts.at(y % threads)).at(y / threads)).clone());
         y += 1;
     }
     out
