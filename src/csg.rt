@@ -1578,53 +1578,76 @@ fn split_fans(m: &mut Mesh, radial: bool) -> bool {
 /// as a manifold edge would. Two solids that touch along an edge then split
 /// into separate fans at the edge's pinched ends only, instead of opening up
 /// wherever the edge ends at a vertex that also joins them.
+/// The run of entries equal to k in a sorted list.
+fn key_range(sk: &Vec<u64>, k: u64) -> (usize, usize) {
+    let mut lo = 0;
+    while lo < sk.len() && (*sk.at(lo)) < k {
+        lo = lo.plus(1);
+    }
+    let mut hi = lo;
+    while hi < sk.len() && (*sk.at(hi)) == k {
+        hi = hi.plus(1);
+    }
+    (lo, hi)
+}
+
 fn pair_radial(m: &Mesh, cnt: &std::collections::HashMap<(u32, u32), i32>, corners: &Vec<(usize, usize)>, parent: &mut Vec<usize>) {
-    use std::collections::HashMap;
     let mut start: Vec<usize> = Vec::with_capacity(m.faces.len());
     let mut acc = 0usize;
     for f in &m.faces {
         start.push(acc);
         acc = acc.plus(f.len());
     }
-    // Corners leaving along each non-manifold directed edge.
-    let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    // Corners leaving along a non-manifold directed edge, sorted by edge.
+    let mut keys: Vec<u64> = Vec::new();
+    let mut cis: Vec<usize> = Vec::new();
     let mut ci = 0;
     while ci < corners.len() {
         let (fi, i) = (*corners.at(ci));
         let f = &(*m.faces.at(fi));
-        let k = f.len();
         let a = (*f.at(i));
-        let b = (*f.at((i.plus(1)).modulo(k)));
+        let b = (*f.at((i.plus(1)).modulo(f.len())));
         if *cnt.get(&(a, b)).unwrap_or(&0) > 1 {
-            by_edge.entry((a, b)).or_insert(Vec::new()).push(ci);
+            keys.push(pkey(a, b));
+            cis.push(ci);
         }
         ci = ci.plus(1);
     }
-    for ((a, b), fwd) in &by_edge {
-        if *a > *b {
+    let ord = sort_order(&keys);
+    let mut sk: Vec<u64> = Vec::with_capacity(ord.len());
+    let mut sc: Vec<usize> = Vec::with_capacity(ord.len());
+    for j in &ord {
+        sk.push((*keys.at(*j)));
+        sc.push((*cis.at(*j)));
+    }
+    let mut r = 0;
+    while r < sk.len() {
+        let (f0, f1) = key_range(&sk, (*sk.at(r)));
+        r = f1;
+        let a = ((*sk.at(f0)) >> 32).u32();
+        let b = ((*sk.at(f0)) & 0xffff_ffff) as u32;
+        if a > b {
             continue;
         }
-        let bwd = match by_edge.get(&(*b, *a)) {
-            Some(x) => x,
-            None => continue,
-        };
-        let pa = (*m.verts.at(*a as usize));
-        let d = (*m.verts.at(*b as usize)).sub(pa).norm();
+        let (b0, b1) = key_range(&sk, pkey(b, a));
+        let pa = (*m.verts.at(a as usize));
+        let d = (*m.verts.at(b as usize)).sub(pa).norm();
         let u = if d.x.abs() < rl(0.9) { v3(rl(1.0), rl(0.0), rl(0.0)) } else { v3(rl(0.0), rl(1.0), rl(0.0)) };
         let u = u.sub(d.mul(u.dot(d))).norm();
         let w = d.cross(u);
-        // (angle key, corner, runs a->b)
+        // Angle of each face around the edge; corners f0..f1 run a->b.
         let mut ks: Vec<u64> = Vec::new();
         let mut cs: Vec<(usize, bool)> = Vec::new();
-        for (list, is_fwd) in [(fwd, true), (bwd, false)] {
-            for c in list {
-                let fi = (*corners.at(*c)).0;
-                let n = m.face_normal(&(*m.faces.at(fi)));
-                // Direction from the edge into the face.
-                let t = if is_fwd { n.cross(d) } else { d.cross(n) };
-                ks.push(fkey(t.dot(w).atan2(t.dot(u))));
-                cs.push((*c, is_fwd));
-            }
+        let mut j = f0;
+        while j < f1.plus(b1).minus(b0) {
+            let is_fwd = j < f1;
+            let c = (*sc.at(if is_fwd { j } else { j.minus(f1).plus(b0) }));
+            let n = m.face_normal(&(*m.faces.at((*corners.at(c)).0)));
+            // Direction from the edge into the face.
+            let t = if is_fwd { n.cross(d) } else { d.cross(n) };
+            ks.push(fkey(t.dot(w).atan2(t.dot(u))));
+            cs.push((c, is_fwd));
+            j = j.plus(1);
         }
         let ord = sort_order(&ks);
         let nn = ord.len();
@@ -1634,35 +1657,32 @@ fn pair_radial(m: &Mesh, cnt: &std::collections::HashMap<(u32, u32), i32>, corne
         while ok && j < nn {
             let p = (*ord.at(j));
             let q = (*ord.at((j.plus(1)).modulo(nn)));
-            if (*cs.at(p)).1 == (*cs.at(q)).1 || (*ks.at(p)) == (*ks.at(q)) {
-                ok = false;
-            }
+            ok = (*cs.at(p)).1 != (*cs.at(q)).1 && (*ks.at(p)) != (*ks.at(q));
             j = j.plus(1);
         }
-        if !ok {
-            continue;
-        }
         let mut j = 0;
-        while j < nn {
+        while ok && j < nn {
             let (cf, is_fwd) = (*cs.at((*ord.at(j))));
             if is_fwd {
                 // The solid lies on the side of decreasing angle.
                 let (cg, _) = (*cs.at((*ord.at((j.plus(nn).minus(1)).modulo(nn)))));
                 let (ff, fi_) = (*corners.at(cf));
                 let (gf, gi) = (*corners.at(cg));
-                let kf = (*m.faces.at(ff)).len();
-                let kg = (*m.faces.at(gf)).len();
-                // F: a at fi_, b at fi_+1. G: b at gi, a at gi+1.
-                let f_a = (*start.at(ff)).plus(fi_);
-                let f_b = (*start.at(ff)).plus((fi_.plus(1)).modulo(kf));
-                let g_b = (*start.at(gf)).plus(gi);
-                let g_a = (*start.at(gf)).plus((gi.plus(1)).modulo(kg));
-                for (x, y) in [(f_a, g_a), (f_b, g_b)] {
+                // F: a at fi_, b at fi_+1. G: b at gi, a at gi+1. Join the corners at a, then at b.
+                let fs = (*start.at(ff));
+                let gs = (*start.at(gf));
+                let mut x = fs.plus(fi_);
+                let mut y = gs.plus((gi.plus(1)).modulo((*m.faces.at(gf)).len()));
+                let mut s2 = 0;
+                while s2 < 2 {
                     let rx = uf_find(parent, x);
                     let ry = uf_find(parent, y);
                     if rx != ry {
                         (*parent.at_mut(rx)) = ry;
                     }
+                    x = fs.plus((fi_.plus(1)).modulo((*m.faces.at(ff)).len()));
+                    y = gs.plus(gi);
+                    s2 = s2.plus(1);
                 }
             }
             j = j.plus(1);
