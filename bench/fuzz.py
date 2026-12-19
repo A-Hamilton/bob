@@ -660,6 +660,24 @@ def check_cli(src, how, ok=False):
     return [("renders" if ok else "error", how, f"exit {out[0]}: {out[1]}")]
 
 
+def check_warns(src, want):
+    """'# check: warns N': eval must succeed and print exactly N near-miss warnings on stderr."""
+    with tempfile.NamedTemporaryFile("w", suffix=".pipe", delete=False) as f:
+        f.write(src)
+        path = f.name
+    try:
+        p = subprocess.run([BOB, "eval", "--json", path], capture_output=True, text=True, timeout=TIMEOUT,
+                           preexec_fn=_limit)
+        out = (p.returncode, [l for l in p.stderr.splitlines() if "almost touch" in l])
+    except subprocess.TimeoutExpired:
+        out = ("timeout", [])
+    finally:
+        os.unlink(path)
+    if out[0] == 0 and len(out[1]) == want:
+        return []
+    return [("warns", str(want), f"exit {out[0]}: {out[1]}")]
+
+
 def check_y4m(src, size):
     """'# check: y4m BYTES': the script renders (frames from the script) to a .y4m of exactly BYTES."""
     with tempfile.TemporaryDirectory() as d:
@@ -754,6 +772,8 @@ def check_file(path):
         return check_luma(src, part)
     if kind == "normals":
         return check_normals(src)
+    if kind == "warns":
+        return check_warns(src, int(part))
     lm = re.search(r"^# loose: (.*)$", src, re.M)
     loose = set(lm.group(1).split()) if lm else set()
     b, s = run_script(src)

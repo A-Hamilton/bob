@@ -893,6 +893,12 @@ impl Scene {
         }
     }
 
+    /// Whether no other part was made from part `name` (so it shows in renders).
+    #[inline(never)]
+    pub fn shown(&self, name: &str) -> bool {
+        !self.used.iter().any(|u| is(u, name))
+    }
+
     #[inline(never)]
     pub fn part(&self, name: &str) -> Option<&Mesh> {
         for (n, m) in &self.parts {
@@ -1314,7 +1320,7 @@ impl Interp {
             Expr::Name(n) => {
                 if let Some(v) = self.lookup(n) {
                     if let Value::Mesh(_) = v {
-                        if self.scene.part(n).is_some() && !self.scene.used.iter().any(|u| u == n) {
+                        if self.scene.part(n).is_some() && self.scene.shown(n) {
                             self.scene.used.push(st(n));
                         }
                     }
@@ -1591,7 +1597,7 @@ impl Interp {
             "clearance" => {
                 let m1 = a.mesh(0, "a")?;
                 let m2 = a.mesh(1, "b")?;
-                let d = clearance(&m1, &m2);
+                let d = clearance(&m1, &m2, rl(1e300));
                 self.scene.log.push(cat!("clearance: ", Fixed(d, 4)));
                 Ok(Value::Num(d))
             }
@@ -2137,24 +2143,72 @@ fn preset(m: &mut Material, name: &str) {
     }
 }
 
-fn clearance(a: &Mesh, b: &Mesh) -> Real {
-    // Point-to-triangle distance from the vertices of each mesh to the other.
+/// Warns on stderr about each pair of shown parts (not used in another) that come within
+/// 2% of the smaller one's size without touching or overlapping, like a handle ending just
+/// off its cup: most likely a mistake. Skipped above 8 shown parts and for large meshes.
+#[unconfined]
+#[inline(never)]
+pub fn near_misses(sc: &Scene) {
+    let ps = &sc.parts;
+    let few = ps.iter().filter(|p| sc.shown(&p.0)).count() <= 8;
+    let mut i = 0;
+    while few && i < ps.len() {
+        let (na, a) = ps.at(i);
+        let mut j = i.plus(1);
+        while j < ps.len() {
+            let (nb, b) = ps.at(j);
+            let (al, ah) = a.bbox();
+            let (bl, bh) = b.bbox();
+            let t = fmin(ah.sub(al).len(), bh.sub(bl).len()) * 0.02;
+            if sc.shown(na)
+                && sc.shown(nb)
+                && boxes_overlap(al, ah, bl, bh, t)
+                && a.verts.len().times(b.verts.len()) < 1000000
+            {
+                let d = clearance(a, b, t);
+                if d > t * 1e-4 && d < t && !any_inside(a, b) && !any_inside(b, a) {
+                    let w = cat!("warning: parts \"", na, "\" and \"", nb, "\" almost touch (gap ", Fixed(d, 4), "); join them with add() or move one\n");
+                    let _ = std::io::Write::write_all(&mut std::io::stderr(), w.as_bytes());
+                }
+            }
+            j = j.plus(1);
+        }
+        i = i.plus(1);
+    }
+}
+
+/// Whether some vertex of `p` lies inside `q`.
+#[inline(never)]
+fn any_inside(p: &Mesh, q: &Mesh) -> bool {
+    let t = tri_list(q);
+    p.verts.iter().any(|v| inside(*v, &t))
+}
+
+/// The smallest distance from a vertex of either mesh to a triangle of the other, or `cap`
+/// if none is smaller; vertices farther than that from the other mesh's box are skipped.
+fn clearance(a: &Mesh, b: &Mesh, cap: Real) -> Real {
     let (va, ta) = a.tri_mesh();
     let (vb, tb) = b.tri_mesh();
-    let mut best = rl(1e300);
+    let (alo, ahi) = a.bbox();
+    let (blo, bhi) = b.bbox();
+    let mut best = cap;
     for p in &va {
-        for t in &tb {
-            let d = point_tri_dist(*p, (*vb.at((*t.at(0)) as usize)), (*vb.at((*t.at(1)) as usize)), (*vb.at((*t.at(2)) as usize)));
-            if d < best {
-                best = d;
+        if boxes_overlap(*p, *p, blo, bhi, best) {
+            for t in &tb {
+                let d = point_tri_dist(*p, (*vb.at((*t.at(0)) as usize)), (*vb.at((*t.at(1)) as usize)), (*vb.at((*t.at(2)) as usize)));
+                if d < best {
+                    best = d;
+                }
             }
         }
     }
     for p in &vb {
-        for t in &ta {
-            let d = point_tri_dist(*p, (*va.at((*t.at(0)) as usize)), (*va.at((*t.at(1)) as usize)), (*va.at((*t.at(2)) as usize)));
-            if d < best {
-                best = d;
+        if boxes_overlap(*p, *p, alo, ahi, best) {
+            for t in &ta {
+                let d = point_tri_dist(*p, (*va.at((*t.at(0)) as usize)), (*va.at((*t.at(1)) as usize)), (*va.at((*t.at(2)) as usize)));
+                if d < best {
+                    best = d;
+                }
             }
         }
     }
