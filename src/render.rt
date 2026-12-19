@@ -984,8 +984,41 @@ fn hit_light(l: &RLight, o: V3, d: V3, tmax: Real) -> Option<(Real, V3, Real)> {
     None
 }
 
+/// Clear-air transmittance toward elevation cosine z: Rayleigh and Mie (scaled by `k`, for
+/// light that scattered high up) and ozone over a Kasten-Young air mass.
+#[inline(never)]
+fn sky_tr(w: &World, z: Real, k: Real) -> V3 {
+    let z = fmax(z, rl(0.0)) * 800.0;
+    let am = (z * z + 1601.0).sqrt() - z;
+    vexp(vf(0.046, 0.108, 0.265).add(V3::splat(0.023 * w.physical)).mul(k).add(vf(0.03, 0.035, 0.002)).mul(-am))
+}
+
+#[inline(never)]
+fn vexp(v: V3) -> V3 {
+    v3(v.x.exp(), v.y.exp(), v.z.exp())
+}
+
 fn sky(w: &World, d: V3) -> V3 {
     let z = d.z;
+    if w.physical > rl(0.0) {
+        // Single scattering: Rayleigh + Henyey-Greenstein Mie phase, lit by the sun as seen
+        // through the air, fading as the sun sinks into the Earth's shadow.
+        let s = w.sun_dir;
+        let cg = d.dot(s);
+        let mie = 0.021 * w.physical;
+        let hg = 1.5776 - 1.52 * cg;
+        let pm = mie * 0.0337 / (hg * hg.sqrt());
+        let ray = vf(0.046, 0.108, 0.265);
+        let sc = ray.mul(0.0597 * (1.0 + cg * cg)).add(V3::splat(pm));
+        let bt = ray.add(V3::splat(mie * 1.1));
+        let tv = sky_tr(w, z, rl(1.0));
+        // Light scattered higher up crossed less air; a second, short path stands in for
+        // multiple scattering, which keeps the sky blue as the sun sets.
+        let k = 1.0 - clamp(z, rl(0.0), rl(1.0));
+        let ts = sky_tr(w, s.z, k * k * k * k).add(sky_tr(w, s.z, rl(0.15)).mul(rl(0.2)));
+        let c = v3(sc.x / bt.x, sc.y / bt.y, sc.z / bt.z).hadamard(V3::splat(rl(1.0)).sub(tv)).hadamard(ts).mul(4.0 * w.sun_strength * w.strength * smooth_step(rl(-0.12), rl(0.0), s.z));
+        return c.lerp(w.bottom.mul(c.lum()), fmax(-z, rl(0.0)).sqrt());
+    }
     let c = if z >= rl(0.0) {
         let t = z.powf(rl(0.6));
         w.horizon.lerp(w.top, t)
@@ -1168,9 +1201,17 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
             beta = beta.hadamard(absorb(sig, tmax));
         }
         // Homogeneous distance fog: world(fog=density per metre, fog_color=).
-        if c.world.fog > rl(0.0) {
-            let tr = (-c.world.fog * tmax).exp();
-            l = l.add(beta.hadamard(c.world.fog_color.mul(c.world.strength * (1.0 - tr))));
+        let wd = c.world;
+        if wd.fog > rl(0.0) {
+            // Height fog thins as exp(-z / fog_height); the integral along the ray is closed form.
+            let mut od = wd.fog * tmax;
+            if wd.fog_height > rl(0.0) {
+                let a = fmax(d.z * tmax / wd.fog_height, rl(-700.0));
+                od *= (-o.z / wd.fog_height).exp() * if a.abs() < rl(1e-6) { rl(1.0) } else { (1.0 - (-a).exp()) / a };
+            }
+            let tr = (-od).exp();
+            let fc = if wd.physical > rl(0.0) { sky(wd, v3(d.x, d.y, fmax(d.z, rl(0.03))).norm()) } else { wd.fog_color.mul(wd.strength) };
+            l = l.add(beta.hadamard(fc.mul(1.0 - tr)));
             beta = beta.mul(tr);
             if tr < rl(1e-4) {
                 break;
@@ -1573,7 +1614,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             kind: String::from("sun"),
             pos: V3::zero(),
             dir: sc.world.sun_dir.neg(),
-            color: sc.world.sun_color,
+            color: if sc.world.physical > rl(0.0) { sc.world.sun_color.hadamard(sky_tr(&sc.world, sc.world.sun_dir.z, rl(1.0))).mul(smooth_step(rl(-0.03), rl(0.01), sc.world.sun_dir.z)) } else { sc.world.sun_color },
             power: sc.world.sun_strength,
             radius: sc.world.sun_size,
             angle: rl(0.0),
