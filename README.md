@@ -2,23 +2,22 @@
 
 **A 3D modeling, lighting and rendering engine for AI agents.** One 1.02 MB file, no dependencies.
 
-> **Bob is built for AI agents.** You tell your agent (Claude Code, Codex, Cursor, or any agent with
-> a shell) what you want, the agent writes a short Bob script, reads the checks Bob sends back,
-> fixes its own mistakes and hands you the model, picture or video. When you want to edit by hand,
-> open Bob's files in Blender or any 3D tool.
+> **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
+> reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
+> To edit by hand, open Bob's files in Blender or any 3D tool.
 
-If you want to support future work on Bob, you can [buy me a coffee](https://buymeacoffee.com/bndrw88).
+**[Download the latest release](https://github.com/bndrwe/bob/releases/latest)** or [install in one
+line](#how-to-use-it). If you want to support future work on Bob,
+[buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-**Download:** [latest release](https://github.com/bndrwe/bob/releases/latest) ([all releases](https://github.com/bndrwe/bob/releases)), or install with one line below.
-
-From the agent's script, Bob builds solid parts, checks that each one is a closed
-solid, exports GLB, STL or OBJ for other tools, and renders a physically based picture or animation
-of the scene.
-
-- **Small:** a single static binary of 1,019,408 bytes.
-- **Fast:** up to 497x faster than Blender (220x on average) and up to 2.9x faster than Sculta (2.0x on average) on 31 benchmark parts ([numbers](#benchmarks)).
-- **Photoreal:** a path tracer with HDRI and physical skies, real metals, glass, photo textures, depth of field and lens effects.
-- **Made for agents:** the whole language fits on one screen (`bob spec`) so it fits in an agent's context, and every part comes back with machine-readable checks (closed solid, genus, volume, near-miss warnings) so the agent can see and fix its own mistakes.
+- **Small:** one static binary of 1,019,408 bytes, no dependencies.
+- **Fast:** up to 497x faster than Blender (220x on average) and up to 2.9x faster than Sculta
+  (2.0x on average) on 31 benchmark parts ([numbers](#benchmarks)).
+- **Photoreal:** a path tracer with HDRI and physical skies, real metals, glass, subsurface
+  scattering, photo textures, depth of field and lens effects.
+- **Made for agents:** the whole language fits on one screen (`bob spec`), and every part comes
+  back with checks an agent can read (closed solid, holes, volume, parts that almost touch), so it
+  can see and fix its own mistakes. Works from the shell or as an [MCP server](tools/mcp/README.md).
 
 ![Bob against Sculta and Blender](bench/results/figures/summary.png)
 
@@ -34,11 +33,9 @@ Install Bob from github.com/bndrwe/bob by running its installer: tools/install.s
 macOS, tools/install.ps1 in PowerShell on Windows. Then run `bob spec` to learn the language.
 ```
 
-Cloud agents and Linux run Bob natively. On your own Mac or Windows PC the installer runs it
-through Docker or WSL.
-
-In Claude Desktop, Cursor or any other MCP client, add Bob's MCP server, which the installer also
-sets up; it prints the line to add ([details](tools/mcp/README.md)).
+It works on Linux, macOS and Windows, and natively in cloud agents. Using Claude Desktop, Cursor
+or another MCP app? The installer also sets up Bob's [MCP server](tools/mcp/README.md) and prints
+the line to add.
 
 **2. Ask for what you want, in plain words.**
 
@@ -91,17 +88,14 @@ irm https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.ps1 | iex
 ```
 
 Bob is a 64-bit Linux program (its compiler, Rattle, only targets x86-64 Linux), which is where
-most agents already run: cloud agents (Claude Code on the web, Codex cloud, Devin, Copilot's
-coding agent), CI and dev containers all run Bob natively. On your own Mac the installer runs it
-through Docker (Docker Desktop, OrbStack or Colima), and on Windows through WSL, so the `bob`
-command works the same everywhere. Both installers also save
-`skills/bob/SKILL.md` as a Claude Code skill; for other agents, put it wherever the agent reads its
-instructions.
+most agents run anyway: cloud agents, CI and dev containers run it natively. On a Mac the installer
+runs it through Docker (Docker Desktop, OrbStack or Colima), on Windows through WSL, so `bob`
+works the same everywhere. The installers also save `skills/bob/SKILL.md` as a Claude Code skill;
+for other agents, put it wherever the agent reads its instructions.
 
-To download the binary by hand, take `bob-linux-x86_64` and `SHA256SUMS` from the
-[latest release](https://github.com/bndrwe/bob/releases/latest). A new release is published
-automatically every time a new build lands on `main`; the same build is also kept in
-[`dist/`](dist).
+To download the binary by hand, take it from the
+[latest release](https://github.com/bndrwe/bob/releases/latest). Every new build on `main` is
+published as a release automatically and kept in [`dist/`](dist).
 
 ```sh
 curl -LO https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64
@@ -144,14 +138,15 @@ More scenes are in [examples/](examples).
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, so an agent can see its own mistakes and fix them.
 - **Materials:** a Principled-style BSDF (metal, roughness, glass, clearcoat, sheen, emission) with
-  energy-conserving rough metals, measured metal edge tints and brushed metal. Procedural shaders
+  energy-conserving rough metals, measured metal edge tints, brushed metal and subsurface
+  scattering for porcelain, marble and wax. Procedural shaders
   (wood and floor planks, marble, brick, noise, voronoi, water ripples, wear and dirt, and more)
   and photo textures mapped onto any mesh with no UVs (`tools/totex.py` converts photos).
 - **Light and rendering:** point, spot, area and sun lights, HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
   mapping.
-- **Animation:** the script runs once per frame with the time `t` set, so anything can move. Bob
-  writes PNG frames, a looping GIF or a Y4M video.
+- **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
+  ([below](#animation)).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
 
 The language is compatible with Sculta-Pipe, so scripts for Sculta (formerly Forma) run unchanged.
@@ -195,7 +190,7 @@ Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so
 their base colour, with the shader's settings stored in the material's `extras`. For Blender,
 the add-on `tools/blender/bob_import.py` rebuilds those shaders as editable node materials and
 sets up Bob's camera, lights, sky and ground. Install it with Edit > Preferences > Add-ons >
-Install, then use File > Import > Bob scene, on a `--scene` GLB or straight on a `.pipe`
+Install, then use File > Import > Bob scene on a `--scene` GLB or a `.pipe`
 ([details](tools/blender/README.md)).
 
 ## Benchmarks
