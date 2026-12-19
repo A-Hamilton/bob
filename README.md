@@ -11,9 +11,9 @@ line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
 - **Small:** one static binary of 1,019,408 bytes, no dependencies.
-- **Fast:** up to 497x faster than Blender (220x on average) and up to 2.9x faster than Sculta
-  (2.0x on average) on 31 benchmark parts ([numbers](#benchmarks)).
-- **Photoreal:** a path tracer with HDRI and physical skies, real metals, glass, subsurface
+- **Fast:** on Bob's 31-part benchmark set, up to 497x faster than Blender (220x on average) and
+  up to 2.9x faster than Sculta (2.0x on average) ([numbers and limits](#benchmarks)).
+- **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
   scattering, photo textures, depth of field and lens effects.
 - **Made for agents:** the whole language fits on one screen (`bob spec`), and every part comes
   back with checks an agent can read (closed solid, holes, volume, parts that almost touch), so it
@@ -33,7 +33,7 @@ Install Bob from github.com/bndrwe/bob by running its installer: tools/install.s
 macOS, tools/install.ps1 in PowerShell on Windows. Then run `bob spec` to learn the language.
 ```
 
-It works on Linux, macOS and Windows, and natively in cloud agents. Using Claude Desktop, Cursor
+It runs natively on Linux and in cloud agents, and on macOS and Windows through Docker or WSL. Using Claude Desktop, Cursor
 or another MCP app? The installer also sets up Bob's [MCP server](tools/mcp/README.md) and prints
 the line to add.
 
@@ -47,7 +47,7 @@ the line to add.
 > A 5 second camera orbit around a brass desk lamp, as a looping GIF.
 
 **3. Your agent builds it with Bob.** It writes a few lines of Bob script and runs it. Bob builds
-every part in milliseconds and reports back on each one: is it a closed solid, how many pieces,
+each part, usually in milliseconds, and reports back on each one: is it a closed solid, how many pieces,
 how many holes, its volume and size, and whether two parts almost touch without being joined.
 That last one catches mistakes a person would only notice in the picture:
 
@@ -69,7 +69,7 @@ One solid part with one hole through it (`g=1`, the handle loop). Then Bob rende
 for Blender, a 3D printer, a game engine or a web page.
 
 **5. Change it by asking.** "Make the mug blue and the handle thicker." The agent edits the script
-and Bob rebuilds it in a few milliseconds. To edit by hand, open the GLB in Blender; Bob's add-on
+and Bob rebuilds it, usually in well under a second. To edit by hand, open the GLB in Blender; Bob's add-on
 brings in its materials, camera and lights ([details](#using-bobs-files-in-other-tools)).
 
 <details>
@@ -149,7 +149,9 @@ More scenes are in [examples/](examples).
   ([below](#animation)).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
 
-The language is compatible with Sculta-Pipe, so scripts for Sculta (formerly Forma) run unchanged.
+The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
+operations Bob has run unchanged. Bob does not have Sculta's `loft`, `sweep`, `sheet`, `deform`,
+`inst` or `text3d` yet, so many larger Sculta scenes don't run (see [Limits](#limits)).
 
 ## Animation
 
@@ -210,12 +212,26 @@ it is not the same job. Every engine starts, builds the part and saves a GLB.
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
 Bob is faster than Sculta on all 31 parts (1.45x to 2.94x) and faster than Blender on every part's
-whole run (70x to 497x). Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+whole run (70x to 497x). These are Bob's own test parts, small and quick to build, so Blender's
+startup time dominates its numbers; on a large scene (Shanghai, 62 meshes) Bob built it about 7x
+faster than Blender. Outside this set, an outside test found Bob about 1.5x faster than Sculta on
+random parts without bevels, and much slower on parts with large bevels (being fixed). Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
 To run them: `python3 bench/compare.py` checks and times every part against Sculta,
 `python3 bench/blender_bench.py` adds Blender, and `bench/tests.sh` runs the regression suite.
 Prerequisites are in [bench/README.md](bench/README.md).
+
+## Limits
+
+- **CPU only:** the renderer runs on the CPU, with no GPU support. A 1280x720 still takes from a
+  few seconds to a couple of minutes depending on the scene and machine.
+- **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL;
+  those installers have not yet been tried on a real Mac or Windows PC.
+- **Not all of Sculta:** no `loft`, `sweep`, `sheet`, `deform`, `inst` or `text3d` yet, unknown
+  options are not yet rejected, and bevels on outlines with many points are slow.
+- **Denoising:** Bob's denoiser is simple; for final frames Blender's OIDN denoiser is likely
+  better.
 
 ## Building
 
