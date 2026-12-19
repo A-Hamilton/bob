@@ -5,112 +5,70 @@ description: Model 3D parts and scenes with Bob, a headless modeler and path tra
 
 # Modeling with Bob
 
-Bob reads a script (`.pipe`), builds each named part, checks it, and writes files. Run
-`bob spec` once to get the whole language; this page adds what the spec leaves you to find out.
-Through MCP (`tools/mcp/bob-mcp.py`) the same steps are the tools `spec`, `eval`, `render` (which
-also shows you the PNG) and `inspect`.
+Run `bob spec` first. It is short and complete: the grammar, every shape and operation with its
+arguments, materials, lights, the pitfalls and an example scene that runs as is. Read
+`bob spec materials`, `scene`, `anim`, `sculta` or `cli` only when you need that part. Through MCP
+the same steps are the tools `spec`, `eval`, `render` (it shows you the PNG) and `inspect`.
 
 ## The loop
 
-1. Write the script. Units are metres, Z is up, and angles are degrees.
-2. Run `bob eval --json SCRIPT`. Each part prints one JSON line.
-3. Read `watertight`, `boundary_edges`, `non_manifold_edges`, `components` and `volume`. A part to
-   print or to cut further must be `watertight: true` with `components: 1`, unless you meant more.
-   A leaky part also has `open_at`, a point on its first open edge. The `log` names the line and
-   the place of an `add` that touched nothing.
-4. Fix and rerun. A run takes milliseconds, so check after each change.
-5. Export with `--out part.glb` (or `.stl`, `.obj`) and, for a picture, `--render shot.png`.
+1. Write the script (`.pipe`). Metres, Z up, degrees. Shapes are centred on the origin: use `z0=`.
+2. `bob eval --json s.pipe` (milliseconds). Each part reports `watertight`, `components`, `genus`
+   (holes through it: a mug with a handle has 1), `volume`, `bbox_min` and `bbox_max`, and a
+   `warnings` list names likely mistakes: a cut that misses, an add that leaves pieces apart,
+   parts that almost touch, an empty part, a material name that is no preset.
+3. Fix until every part is watertight, in as many pieces as you meant, with no warnings. Check
+   sizes, layout and contact from the boxes (a cup stands on a table when its `bbox_min` z equals
+   the table's `bbox_max` z): no render needed for that.
+4. Look once: `bob eval --preview --render s.png s.pipe` (400 px, 8 samples, under a second).
+5. Final: `bob eval --render s.png --out s.glb s.pipe`. `--out` writes the last part; add
+   `--scene` to write every part, with the lights and camera.
 
-## Building parts
+An error gives the line and column and what is wrong: fix exactly that and rerun.
 
-- Chain operations with `|`. A line that starts with `|` continues the one above.
-- Arguments go by position or by name, and Sculta's names work too (`radius=`, `segments=`,
-  `width=`): `sphere(1, 16)` is `sphere(r=1, segs=16)`. A misspelt keyword is an error that names
-  the closest valid one, so read the message rather than guessing.
-- `at=` takes one point or a list of points, so one `cut` can drill a whole bolt pattern.
-- A cutter must pass right through: make it longer than the part is thick, or the cut leaves a skin.
-- Names that start with `_` are helpers and are not exported.
-- `def f(r, h=r * 2) = expr` and list comprehensions keep repeated features short; a default
-  can use the parameters before it.
-- `bevel(vertical, w)` rounds the vertical edges. Use `segs=1` for a chamfer, and more for a round.
-  On an extruded outline it rounds the inside corners too, as Sculta does.
-- `shell(t)` hollows a solid; `open_top=true` leaves the top open, as for a cup or box.
-- `subsurf(n)` smooths a coarse cage. Keep cages simple; each level quadruples the faces.
+## Two more examples
 
-## Curved and organic shapes
-
-- `spline(pts, n)` turns a few control points into a smooth curve. Pass it to `revolve` for a vase or
-  teapot body, to `extrude2d` for a guitar outline, and to `tube` or `sweep` for a bent path.
-- `tube(path, [r0, r1])` tapers from start to end (a spout, a fork leg); more radii shape it on the way.
-- `sweep(profile, path)` carries any closed 2D profile along a path: a rounded rectangle for a chair
-  leg, a fluted star with `twist=180` for a column. Twist and scale act at path points, so give a
-  dense path (a spline, or many points) for a smooth twist.
-- `loft(sections)` skins cross-sections in order: a shoe upper, a saddle, a lampshade. Every section
-  needs the same number of points, starting on the same side; write them with one comprehension
-  (`def sec(z, w) = [(w * cos(radians(a)), w * sin(radians(a)), z) for a in range(0, 360, 10)]`).
-  A section of one point closes the end in a tip. Sculta's form `loft([(z, [(x, y), ...]), ...])`
-  also works: sections may differ in point count, and `t=` makes an open wall (a skirt, a lampshade).
-- `sheet(rows, t=0.02)` thickens a grid of 3D points into a thin solid: cloth, a leaf, a cushion top.
-  `wrap_u=true` joins each row's ends (a poncho, a drum).
-- `gear(teeth, module=1, h=1, pressure_angle=20, bore=0)` is an involute spur gear centred on z=0
-  with tooth 0 on +x. Two gears of one module mesh at centre distance `module * (z1 + z2) / 2`, the
-  second turned `180 / z2` degrees when `z2` is even. `examples/` also has an office chair, guitar, teapot, bicycle, table lamp, sneaker and V8 engine built this way.
-
-## Common mistakes
-
-- Two solids that touch only along an edge give a non-manifold edge, so `watertight: false`. Overlap
-  them a little, or move them apart.
-- A handle or stem placed beside a body, not into it, stays a separate component. When two shown
-  parts come within 2% of the smaller one's size without touching, `eval` prints
-  `warning: parts "a" and "b" almost touch (gap ...)` on stderr.
-- Coplanar faces in a `cut` are handled, but cutters that end exactly on a face are slower. Push
-  them a little past it.
-- An `extrude2d` outline or `revolve` profile that crosses itself is an error, since the surface
-  would pass through itself. A `revolve` profile that ends where it starts makes a ring.
-- Every part needs a name: a part built on a line of its own would be thrown away, so it is an
-  error, as is setting a part to an undefined name or giving an axis other than x, y or z.
-- `scale` with one number scales all three axes; give three to scale one.
-
-## Scenes and rendering
-
-- `mat(...)` sets the material of the part it follows. Presets such as `steel`, `glass` and `walnut`
-  work by name. `subsurface=1, sss_radius=0.002` lets light soak into porcelain, marble, wax or
-  skin (radius in metres, or `(r,g,b)` for warm skin); the `ceramic` and `marble` presets use it.
-- Light with one large `area` light as key and one or two dimmer ones as fill. `power` is in watts.
-- `camera(at, look, fov=)` frames the shot. Without one, `render(view=iso)` picks a view.
-- `render(spp=64)` is a good preview; 256 and up for a final picture. The denoiser is on by default.
-- Landscapes: `terrain(sx, sy, height, res=250, ridged=true, falloff=0.15)` with `mat("alpine",
-  snow=z)`, lit by `world(physical=1, sun=(x,y,z))`; a low sun z gives a sunset. Add `fog=0.01,
-  fog_height=5` so distant ranges turn hazy blue. `flat=(x,y,r)` carves a lake basin.
-- Night cities: `box(...) | mat("windows", lit=0.5)` lights offices floor by floor and fades to a
-  smooth glow far away. For blue hour use a deep blue `world(top=, horizon=)` with
-  `glow=(0.09, 0.05, 0.03)` for city light over the skyline. Water that streaks lights like a real
-  river: `mat(color=(0.004, 0.008, 0.015), roughness=0.03, shader="ripple", scale=0.3, bump=8)`.
-  Bloom turns on by itself in a dark world (`render(bloom=0)` turns it off); `tonemap="agx"` keeps
-  bright lights from clipping.
-- Photo textures look far more real than procedural ones: `mat(texture="oak.hdr",
-  rough_tex="oak_rough.hdr", bump_tex="oak_bump.hdr", bump=1, tscale=2)` boxes the maps onto any
-  mesh in world space, tiles `tscale` metres wide. Convert photos with `tools/totex.py in.jpg
-  out.hdr` (`--linear` for roughness and bump maps); `examples/textures/fetch.sh` gets CC0 wood
-  and brick.
-- Animation: `render(frames=48, fps=24)` reruns the script for every frame with `t` (seconds),
-  `frame`, `frames` and `fps` set, so write motion as plain expressions: `| rot(0, 0, 90 * t)`,
-  `camera((4 * cos(t), 4 * sin(t), 2), (0, 0, 0))`, `power=lerp(20, 80, ease(t))`. The extension
-  picks the output: `--render clip.gif` (plays anywhere), `clip.y4m` (raw video; `ffmpeg -i
-  clip.y4m clip.mp4`) or `f.png` (frames `f_0000.png`...). Preview with `--size 320x180 --spp 8`
-  and a few `--frames` before the full clip; every frame costs a full render.
-- `--out x.glb` writes the last part built; add `--scene` to write every part. A GLB also carries
-  the script's lights and camera, which three.js and Blender read.
-- When the user wants the whole scene in another tool, always export with `--scene`. For Blender,
-  point them to `tools/blender/bob_import.py`, which rebuilds Bob's shaders as node materials.
-
-## Using the GLB in three.js
-
-```js
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-new GLTFLoader().load('part.glb', (gltf) => scene.add(gltf.scene));
+```
+vase = revolve(spline([(0,0), (0.05,0), (0.09,0.06), (0.06,0.18), (0.035,0.24), (0.045,0.28)], 8), segs=64)
+  | shell(0.003) | smooth() | mat("ceramic", color=(0.2,0.35,0.6))
+render(size=(800,800), spp=64)
 ```
 
-Bob writes Y-up glTF as the format requires, with metallic-roughness PBR materials, so
-`MeshStandardMaterial` lighting in three.js matches Bob's own renders closely. Set
-`renderer.physicallyCorrectLights` (or use three.js r155 and later) for its light units.
+```
+house = box(6, 4, 3, z0=0) | add(extrude2d([(-3.2,0), (3.2,0), (0,2)], 0, 4.4) | rot(90,0,0) | move(0,2.2,3))
+  | cut(box(1, 1, 2, at=(0,-2,1)))
+  | mat(color=(0.85,0.8,0.7), roughness=0.9)
+lawn = box(40, 40, 0.1, z0=-0.1) | mat(color=(0.25,0.45,0.15), roughness=1)
+world(physical=2, sun=(-0.5,-1,0.35))
+camera((12,-14,4), (0,0,2), fov=40)
+render(size=(1280,720), spp=64)
+```
+
+Light `power` is in watts and falls off with distance: about 10 W for an area light half a metre
+from a small part, 300 W at 2 to 3 metres for a table, and a `world(sun=...)` for outdoors.
+
+## Shapes worth knowing
+
+- `revolve` a list of `(r, z)` points for anything round: vases, pawns, bottles. `spline(pts, n)`
+  smooths a few control points first.
+- `tube(path, [r0, r1])` tapers along a 3D path (a spout, a leg). `sweep(profile, path)` carries
+  any 2D outline along a path; give a dense path for `twist=`. `loft` skins cross-sections, and
+  `sheet(rows, t=)` thickens a grid of points (cloth, a leaf). See `bob spec sculta`.
+- `bevel(vertical, w)` rounds vertical edges (`segs=1` chamfers); `shell(t)` hollows, open at the
+  top by default; `subsurf(n)` smooths a coarse cage (each level quadruples the faces).
+- `inst(_peg, at=[...], rot=, scale=)` copies a part as parts `peg_0`, `peg_1`, ...;
+  `deform("bend"|"twist"|"taper", axis=z, angle=)` bends, twists or tapers a part, and
+  `text3d("SN-042", size=, depth=)` makes block letters to add as a label or cut in to engrave.
+- `at=` takes a list of points, so one `cut` drills a whole bolt pattern. Names starting with `_`
+  are helpers. `def f(r, h=r * 2) = expr` and comprehensions keep repeated parts short.
+- `gear(teeth, module=1, h=1, pressure_angle=20, bore=0)` is an involute spur gear centred on z=0
+  with tooth 0 on +x; two gears of one module mesh at centre distance `module * (z1 + z2) / 2`, the
+  second turned `180 / z2` degrees when `z2` is even.
+- `examples/` has a gear train, office chair, guitar, teapot, bicycle, lamp, sneaker and V8 engine.
+
+## Other tools
+
+Bob writes Y-up glTF with metallic-roughness materials, so three.js
+(`new GLTFLoader().load('s.glb', g => scene.add(g.scene))`) and Blender read it directly. For
+Blender, `tools/blender/bob_import.py` imports a `--scene` GLB or a `.pipe` with Bob's shaders
+rebuilt as node materials.

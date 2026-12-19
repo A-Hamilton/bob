@@ -6,8 +6,8 @@ It speaks MCP over stdio and runs the `bob` command, so it works wherever `bob` 
 Linux, through Docker on macOS and through WSL on Windows, as the installers set it up.
 
 The installers (`tools/install.sh`, `tools/install.ps1`) put `bob-mcp.py` next to `bob` (in
-`~/.local/bin`, or `%USERPROFILE%\.local\bin` on Windows) and print the lines below with your
-paths filled in. They do not edit any client's config for you.
+`~/.local/bin`, or `%USERPROFILE%\.local\bin` on Windows) and print the Claude Code line below
+with your paths filled in. They do not edit any client's config for you.
 
 ## Add it to your client
 
@@ -48,16 +48,18 @@ On macOS it also adds the usual Docker folders (`/usr/local/bin`, `/opt/homebrew
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
-| `spec` | none | the language reference (`bob spec`) |
-| `eval` | `script`, optional `out` (list of `.glb`/`.stl`/`.obj`), `scene`, `cwd` | the JSON report for every part, with any warnings (such as parts that almost touch) |
-| `render` | `script`, `out` (`.png`/`.gif`/`.y4m`), optional `size` (`WxH`), `spp`, `frames`, `cwd` | the written paths, the part report and, for PNG, the picture itself |
+| `spec` | optional `topic` (`materials`, `scene`, `anim`, `sculta`, `cli`, `all`) | the language reference (`bob spec`) |
+| `eval` | `script`, optional `out` (list of `.glb`/`.stl`/`.obj`), `scene`, `cwd` | the compact JSON report for every part, with any warnings (such as parts that almost touch) |
+| `render` | `script`, `out` (`.png`/`.gif`/`.y4m`), optional `preview`, `size` (`WxH`), `spp`, `frames`, `show`, `cwd` | the written paths, the part report and, for PNG, the picture itself |
 | `inspect` | `path` (`.stl`/`.obj`), optional `cwd` | the checks for an existing mesh |
 
 - Scripts go to `bob eval --json` on stdin, so no script files are needed.
 - Errors from Bob (a syntax error, a render that is too large) come back as tool results marked
   as errors, which the agent reads and fixes.
-- `render` sends PNGs back as images. One over 1568 pixels or 700 KB is shrunk for the agent (the
-  file on disk keeps its full size). For animations it shows the first frame.
+- `render` sends PNGs back as images, shrunk to about 512 pixels wide (`show` sets the width, 0
+  sends none), since a picture costs the agent many tokens; the file on disk keeps its full size.
+  `preview: true` renders 400 pixels wide at 8 samples, to check a scene's composition quickly.
+  For animations it shows the first frame.
 - `eval` without `scene` exports only the last part, as `bob eval --out` does.
 
 ## Paths

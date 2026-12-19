@@ -1,0 +1,64 @@
+// The same Owen-scrambled Sobol pairs as Bob (math.rs). The fallback PCG
+// stream persists across batches, so changing their size doesn't change noise.
+inline uint hash32(uint x) {
+    x = (x ^ (x >> 16)) * 0x7feb352du;
+    x = (x ^ (x >> 15)) * 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
+inline uint scramble(uint v, uint seed) {
+    v += seed;
+    v ^= v * 0x6c50b47cu;
+    v ^= v * 0xb82f1e52u;
+    v ^= v * 0xc7afe638u;
+    return v ^ (v * 0x8d22f6e6u);
+}
+
+struct Rng {
+    ulong state, inc;
+    uint key, idx, dim, next;
+
+    void init(uint2 raw, uint pixel, uint first, uint2 saved) {
+        ulong seed = ((ulong(raw.y) << 32) | raw.x) * 0x9E3779B97F4A7C15ul ^ pixel;
+        inc = 2ul * (pixel + 1u) + 1ul;
+        key = uint(seed ^ (seed >> 32));
+        state = (first == 0) ? (inc + seed) * 6364136223846793005ul + inc
+                             : (ulong(saved.y) << 32) | saved.x;
+        next = 0u;
+    }
+    void start(uint sampleIndex) {
+        idx = sampleIndex;
+        dim = 0u;
+    }
+    float f() {
+        uint u;
+        if (dim < 24u) {
+            uint d = dim++;
+            if (d & 1u) {
+                u = next;
+            } else {
+                uint ps = hash32(key ^ hash32(d));
+                uint z = reverse_bits(scramble(reverse_bits(idx), ps));
+                uint y = z;
+                y ^= (y >> 1) & 0x55555555u;
+                y ^= (y >> 2) & 0x33333333u;
+                y ^= (y >> 4) & 0x0f0f0f0fu;
+                y ^= (y >> 8) & 0x00ff00ffu;
+                y ^= y >> 16;
+                next = reverse_bits(scramble(y, hash32(ps ^ 0x5bd1e995u)));
+                u = reverse_bits(scramble(z, hash32(ps)));
+            }
+        } else {
+            ulong old = state;
+            state = old * 6364136223846793005ul + inc;
+            uint x = uint(((old >> 18) ^ old) >> 27);
+            uint r = uint(old >> 59);
+            u = (x >> r) | (x << ((32u - r) & 31u));
+        }
+        return min(float(u) * 0x1p-32f, 0x1.fffffep-1f);
+    }
+    float2 pair() {
+        float x = f();
+        return float2(x, f());
+    }
+};

@@ -1,0 +1,259 @@
+"""Render Bob stills and animations on a CUDA device with OptiX."""
+
+import argparse
+import ctypes as C
+import json
+import re
+import sys
+from functools import partial
+from pathlib import Path
+
+from gpu_runtime import load_gpu
+from modeling import export_model, scene_for_render
+
+TIMINGS = ("init_ms", "build_ms", "trace_ms", "denoise_ms", "copy_ms")
+
+
+class Stats(C.Structure):
+    """Keep in sync with scene.h."""
+
+    _fields_ = [
+        ("device", C.c_char * 128),
+        ("error", C.c_char * 2048),
+        *((key, C.c_float) for key in TIMINGS),
+        *((key, C.c_int) for key in ("major", "minor", "ordinal")),
+    ]
+
+
+def load_renderer():
+    lib, ptx = load_gpu("pathtrace.ptx")
+    func = lib.bob_optix_render_frame_v1
+    ptr, u = C.c_void_p, C.c_uint
+    func.argtypes = [
+        C.POINTER(ptr),
+        C.c_char_p,
+        u,  # PTX and size
+        ptr,
+        ptr,
+        ptr,
+        u,  # positions, normals, IDs, triangle count
+        ptr,
+        u,
+        ptr,
+        u,
+        ptr,  # materials, lights, scene
+        u,
+        u,
+        u,
+        u,
+        u,
+        u,
+        u,  # dimensions, samples, depth, seed, denoise, device
+        ptr,
+        C.POINTER(Stats),
+    ]
+    func.restype = C.c_int
+    close = lib.bob_optix_close_v1
+    close.argtypes = [C.POINTER(ptr)]
+    close.restype = C.c_int
+    return func, ptx, close
+
+
+def trace(data, w, h, spp, depth, denoise, device, renderer, session):
+    import numpy as np
+
+    from setup_scene import prepare
+
+    normals, mats, lights, scene, warnings = prepare(data, w, h)
+    verts = np.ascontiguousarray(data["vertices"], dtype=np.float32)
+    ids = np.ascontiguousarray(data["ids"], dtype=np.uint32)
+    n = len(ids)
+    if ids.shape != (n,) or verts.shape != (3 * n, 3) or normals.shape != (6 * n, 3):
+        raise ValueError("Invalid geometry dimensions")
+    if scene.shape != (12, 4) or mats.shape[1:] != (4, 4) or lights.shape[1:] != (4, 4):
+        raise ValueError("Invalid scene buffer shapes")
+    for array in (verts, normals, scene, mats, lights):
+        if array.dtype != np.float32 or not array.flags.c_contiguous:
+            raise ValueError("Expected contiguous float32 buffers")
+    cfg = data["render"]
+    seed = int(cfg.get("seed", 1)) & 0xFFFFFFFF
+    curve = str(cfg.get("tonemap", "aces")).lower()
+    mode = {"agx": 1, "filmic": 2, "linear": 3, "none": 3, "standard": 3}.get(curve, 0)
+    exposure = float(cfg.get("exposure", 0))
+    if not -100 <= exposure <= 100:
+        raise ValueError("Exposure must be finite and between -100 and 100")
+    scene[10] = [2**exposure, mode, 0, 1]
+    if scene[9, 0]:
+        warnings.append("Transmission and alpha shadows use a simplified model.")
+
+    render, ptx, _ = renderer
+    result = np.empty((h, w, 4), np.float32)
+    stats = Stats()
+    status = render(
+        C.byref(session),
+        ptx,
+        len(ptx),
+        verts.ctypes.data,
+        normals.ctypes.data,
+        ids.ctypes.data,
+        n,
+        mats.ctypes.data,
+        len(mats),
+        lights.ctypes.data,
+        len(lights),
+        scene.ctypes.data,
+        w,
+        h,
+        spp,
+        depth,
+        seed,
+        int(denoise),
+        device,
+        result.ctypes.data,
+        C.byref(stats),
+    )
+    if status:
+        detail = stats.error.decode(errors="replace")
+        if "OPTIX_ERROR_ENTRY_SYMBOL_NOT_FOUND" in detail:
+            detail += (
+                " Check the NVIDIA OptiX driver. On Windows, build and run the GPU tool "
+                "with native Windows Python and keep only Bob in WSL."
+            )
+        raise RuntimeError(detail)
+    if not np.isfinite(result).all():
+        raise RuntimeError("Non-finite GPU output")
+    report = {
+        "backend": "NVIDIA OptiX",
+        "device": stats.device.decode(),
+        "compute": f"{stats.major}.{stats.minor}",
+        "ordinal": stats.ordinal,
+        "triangles": n,
+        "lights": len(lights),
+        "width": w,
+        "height": h,
+        "spp": spp,
+        "bounces": depth,
+        "seed": seed,
+        "denoise": denoise,
+        "warnings": list(dict.fromkeys(data["warnings"] + warnings)),
+    }
+    report.update({key: round(getattr(stats, key), 3) for key in TIMINGS})
+    report["render_ms"] = round(sum(getattr(stats, key) for key in TIMINGS[1:]), 3)
+    report["tonemap_copy_ms"] = report.pop("copy_ms")
+    report["modeling"] = data.get("modeling", {"device": "CPU", "operation": "Bob eval"})
+    return result, report
+
+
+def frame_options(cfg, args):
+    size = args.size.lower().split("x") if args.size else cfg.get("size", (640, 480))
+    w, h = map(int, size)
+    spp = args.spp if args.spp is not None else int(cfg.get("spp", 32))
+    depth = int(cfg.get("bounces", 6))
+    if not (0 < w <= 16384 and 0 < h <= 16384 and w * h <= 67108864):
+        raise ValueError("Expected positive dimensions up to 16384 and at most 64 Mi pixels")
+    if not (1 <= spp <= 65536 and 0 <= depth <= 64):
+        raise ValueError("Expected 1-65536 samples and 0-64 bounces")
+    denoise = bool(cfg.get("denoise", True)) and spp < 4096 and not args.no_denoise
+    return w, h, spp, depth, denoise
+
+
+def run(args):
+    if not 0 <= args.device <= 0x7FFFFFFF:
+        raise ValueError("Expected a nonnegative CUDA device index up to 2147483647")
+    output = args.out.absolute()
+    if args.command == "eval":
+        return export_model(args.script, output, args.device)
+    if args.size and not re.fullmatch(r"\d+[xX]\d+", args.size):
+        raise ValueError("Use --size WIDTHxHEIGHT")
+
+    from animation import render_animation
+
+    session = C.c_void_p()
+    renderer = None
+
+    def frame(data):
+        nonlocal renderer
+        options = frame_options(data["render"], args)
+        if renderer is None:
+            renderer = load_renderer()
+        return trace(data, *options, args.device, renderer, session)
+
+    try:
+        reader = partial(scene_for_render, device=args.device, require_model=args.gpu_model)
+        return render_animation(
+            args.script, output, frame, frames=args.frames, fps=args.fps, scene_reader=reader
+        )
+    finally:
+        if renderer and renderer[2](C.byref(session)) and sys.exc_info()[0] is None:
+            raise RuntimeError("Cannot close the OptiX session")
+
+
+def main(argv=None, command=None):
+    # The standalone build retains the original no-subcommand still syntax.
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if command is None:
+        command = argv.pop(0) if argv and argv[0] in {"render", "eval"} else "render"
+    desc = __doc__ if command == "render" else "Build terrain, patterns or Booleans on CUDA."
+    native = hasattr(sys, "_bob_gpu_handle")
+    prog = f"bob {command} --gpu" if native else f"bob_gpu.py {command}"
+    parser = argparse.ArgumentParser(description=desc, prog=prog, allow_abbrev=False)
+    parser.add_argument(
+        "--device", type=int, default=0, help="visible CUDA device index (default 0)"
+    )
+    if command == "render":
+        parser.add_argument("--size", metavar="WxH", help="override the image size")
+        parser.add_argument("--spp", type=int, help="override samples per pixel")
+        parser.add_argument("--frames", type=int, help="override frame count")
+        parser.add_argument("--fps", type=int, help="override frames per second")
+        parser.add_argument("--no-denoise", action="store_true", help="disable OptiX denoising")
+        parser.add_argument(
+            "--gpu-model",
+            action="store_true",
+            help="require CUDA terrain, pattern or Boolean generation",
+        )
+    parser.add_argument(
+        "--json", action="store_true", help="report timings, device and warnings as JSON"
+    )
+    parser.add_argument("--out", "-o", required=True, type=Path, help="destination file")
+    parser.add_argument("script", type=Path, help="input Bob script")
+    args = parser.parse_args(argv)
+    args.command = command
+    try:
+        report = run(args)
+    except (
+        ImportError,
+        ValueError,
+        TypeError,
+        RuntimeError,
+        OSError,
+        ArithmeticError,
+        MemoryError,
+        LookupError,
+        AttributeError,
+    ) as err:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(err)}))
+        else:
+            print("GPU job failed:", err, file=sys.stderr)
+        return 1
+    report["native"] = native
+    if args.json:
+        print(json.dumps(report))
+    else:
+        for msg in report["warnings"]:
+            print("Warning:", msg, file=sys.stderr)
+        print(f"{report['device']} | {report['backend']} | {report['triangles']} triangles")
+        if command == "render":
+            print(
+                f"{report['width']}x{report['height']} | {report['spp']} spp | {report['frames']} frame(s) | Render {report['render_ms']:.1f} ms"
+            )
+        else:
+            print(
+                f"CUDA {report['modeling']['operation']} | Compute {report['modeling']['compute_ms']:.2f} ms"
+            )
+        print(f"Total {report['elapsed_ms']:.1f} ms | {report['output']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

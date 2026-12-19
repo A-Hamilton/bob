@@ -28,6 +28,35 @@ blender --python tools/blender/bob_import.py -- scene.pipe --bob ~/.local/bin/bo
 Add `-b` to run headless, and `--no-materials`, `--no-camera`, `--no-lights`, `--no-world` or
 `--no-ground` to turn an option off.
 
+## Save an editable file
+
+Run a fresh background process with `--save` and a new path to import, pack
+resources and save without including the default scene.
+
+```sh
+blender -b --factory-startup --python-exit-code 1 --python tools/blender/bob_import.py -- \
+  scene.pipe --bob ~/.local/bin/bob --pivot base --save scene.blend
+```
+
+A Python interpreter with Blender's `bpy` module can also run
+`python tools/blender/bob_import.py -- scene.glb --save scene.blend`.
+Use an existing directory on a filesystem that supports hard links. The importer
+saves to a temporary file there, then links the finished file to the requested
+name. An existing file is never replaced, even if two conversions race.
+
+## Part origins
+
+Select **Part origins** in the import dialog or pass `--pivot` on the command line.
+
+- **As exported** (`origin`, the default) keeps the original pivots.
+- **Center** (`center`) lets each part rotate around the centre of its local bounding box.
+- **Base** (`base`) places the origin at the centre of the box's lowest local Z face.
+  For an upright part, setting its Z location to zero then rests it on the floor.
+
+Moving an origin preserves world-space geometry and the mapping of rebuilt Bob materials.
+Instances stay linked. Meshes with animation, shape keys, modifiers, constraints,
+child objects or users outside the import keep their original origins.
+
 ## Options
 
 - **Rebuild Bob materials** (on): rebuilds every material that has Bob's `extras` as a Principled
@@ -57,6 +86,18 @@ Everything else is read from the `.pipe` source when the add-on knows it: `bump`
 `bump_tex`, `tscale`), area light sizes, sun angle, `world()`, `ground()` and `render()` (size,
 tonemap, exposure). From a bare GLB these fall back to Bob's defaults: no bump, no wear or dirt,
 1 m area lights, no world and no ground.
+
+## Run the importer tests
+
+With the `bpy` Python package installed (tested with 4.5.18), run from the repository root
+with `bob` on PATH or set `BOB` to the executable path.
+
+```sh
+python tools/blender/test_import.py -v
+```
+
+The tests run in disposable scenes, save and reopen real Blender files, and check
+packed textures, part origins, the import operator and failure handling.
 
 ## Known limits
 

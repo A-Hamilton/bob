@@ -1,0 +1,66 @@
+Floating-point jitter for robustness tests (issue 34). Not part of any build.
+
+Applied, it moves the result of every +, -, * and / on Real by 1 to 4 units in the last
+place, chosen by BOB_JITTER. An odd seed picks a new offset for every operation (the same
+expression can give different bits twice); an even seed makes the offset a function of the
+value (wrong, but the same every time). Unset or 0, results are unchanged.
+
+    git apply bench/fp_jitter.patch
+    bazel build //:bob
+    BOB_JITTER=7 BOB=$PWD/bazel-bin/bob SKIP_BUILD=1 FUZZ_SEEDS=0:60 bench/tests.sh
+    git apply -R bench/fp_jitter.patch
+
+diff --git a/src/main.rt b/src/main.rt
+index dd9d3e0..b8abd8b 100644
+--- a/src/main.rt
++++ b/src/main.rt
+@@ -41,5 +41,10 @@ mod text;
+ 
+ #[unconfined]
+ fn main() {
++    if let Ok(v) = std::env::var("BOB_JITTER") {
++        let mut n = 0u64;
++        for c in v.bytes() { n = n.wrapping_mul(10).wrapping_add((c as u64).wrapping_sub(48)); }
++        real::JIT.store(n, core::sync::atomic::Ordering::Relaxed);
++    }
+     cli::run();
+ }
+diff --git a/src/real.rt b/src/real.rt
+index 9ecf99a..73c5947 100644
+--- a/src/real.rt
++++ b/src/real.rt
+@@ -19,9 +19,33 @@ fn wide(x: f64) -> MaybeNan<f64> {
+     MaybeNan::new(x)
+ }
+ 
++pub static JIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++
++#[inline(never)]
++fn jit(x: f64) -> f64 {
++    let s = JIT.load(core::sync::atomic::Ordering::Relaxed);
++    if s == 0 || !x.is_finite() || x == 0.0 {
++        return x;
++    }
++    let b = x.to_bits();
++    // Odd seeds: a fresh offset every operation. Even seeds: the offset is a function of the
++    // value, so the same computation always gives the same (wrong) bits.
++    let t = if s & 1 == 1 {
++        let t = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
++        JIT.store(t, core::sync::atomic::Ordering::Relaxed);
++        t
++    } else {
++        let h = (b ^ s).wrapping_mul(0x9E3779B97F4A7C15);
++        h ^ (h >> 29).wrapping_mul(0xBF58476D1CE4E5B9)
++    };
++    let k = (t >> 61) as u64;
++    let r = if k < 4 { b.wrapping_add(k + 1) } else { b.wrapping_sub(k - 3) };
++    f64::from_bits(r)
++}
++
+ #[inline(always)]
+ fn narrow(x: MaybeNan<f64>) -> f64 {
+-    f64::from_bits(x.to_bits())
++    jit(f64::from_bits(x.to_bits()))
+ }
+ 
+ impl fmt::Display for Real {

@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import zlib
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -156,6 +157,10 @@ def test_protocol(c):
 def test_tools(c, d):
     r = c.call("spec", {})
     check("Bob-Pipe" in body(r) and not r["result"]["isError"], "spec returns the language reference")
+    r = c.call("spec", {"topic": "materials"})
+    check("subsurface" in body(r) and "Bob-Pipe" not in body(r), "spec: one topic")
+    r = c.call("spec", {"topic": "nope"})
+    check(r["result"]["isError"], "spec: unknown topic is a tool error")
 
     r = c.call("eval", {"script": "box(10,10", "cwd": d})
     check(r["result"]["isError"] and "line" in body(r), "eval: syntax error comes back as a tool error: " + body(r))
@@ -193,6 +198,15 @@ def test_tools(c, d):
         raw = base64.b64decode(img[0]["data"])
         idat = raw[33 + 8 : -12]
         check(len(zlib.decompress(idat)) == (w * 3 + 1) * h, "render: shrunk PNG is valid")
+
+    r = c.call("render", {"script": SCENE + "render(size=(1280,720))\n", "out": "pv.png", "preview": True, "cwd": d})
+    img = images(r)
+    check(img and png_size(base64.b64decode(img[0]["data"])) == (400, 225), "render: preview is 400 px wide")
+    r = c.call("render", {"script": SCENE, "out": "big.png", "size": "1024x576", "spp": 1, "cwd": d})
+    img = images(r)
+    check(img and png_size(base64.b64decode(img[0]["data"]))[0] == 512, "render: shown 512 px wide by default")
+    r = c.call("render", {"script": SCENE, "out": "none.png", "size": "64x36", "spp": 1, "show": 0, "cwd": d})
+    check(not images(r) and not r["result"]["isError"], "render: show=0 sends no picture")
 
     r = c.call("render", {"script": SCENE + "b = box(1,1,1) | rot(0,0,90*t) | move(0,0,1)\n",
                           "out": "spin.png", "size": "32x32", "spp": 1, "frames": 3, "cwd": d})
@@ -237,6 +251,31 @@ def test_timeout_and_cancel(d):
     c.close()
 
 
+def test_cancel_before_worker_starts():
+    server = load_server()
+    dispatched, evaluations, replies = [], [], []
+
+    class DelayedThread:
+        def __init__(self, *, target, args, daemon):
+            self.run = lambda: target(*args)
+
+        def start(self):
+            dispatched.append(self.run)
+
+    def evaluate(args, job):
+        evaluations.append(args)
+        return [], False
+
+    server.HANDLERS["eval"] = evaluate
+    with patch.object(server.threading, "Thread", DelayedThread), patch.object(server, "send", replies.append):
+        server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "eval", "arguments": {"script": "box(1,1,1)"}}})
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})
+        dispatched.pop()()
+    check(not evaluations and not replies, "cancel before dispatch neither calls Bob nor sends a result")
+    check(not server._jobs, "cancel before dispatch leaves no active job")
+
+
 def test_windows_paths(d):
     m = load_server()
     cwd = r"C:\Users\ann\proj"
@@ -278,6 +317,7 @@ def main():
         test_tools(c, d)
         c.close()
         test_timeout_and_cancel(d)
+        test_cancel_before_worker_starts()
         test_windows_paths(d)
     finally:
         shutil.rmtree(d, ignore_errors=True)

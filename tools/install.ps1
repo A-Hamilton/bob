@@ -45,8 +45,8 @@ $skillDir = Join-Path $env:USERPROFILE '.claude\skills\bob'
 New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
 Invoke-WebRequest -UseBasicParsing -Uri $skillUrl -OutFile (Join-Path $skillDir 'SKILL.md')
 
-& (Join-Path $bin 'bob.cmd') version
-Write-Host 'Bob is installed. Use relative paths (or paths inside your current folder) when you call it.'
+$v = & (Join-Path $bin 'bob.cmd') version
+Write-Host "$v installed in $bin, skill in $skillDir. Next: bob spec (use paths inside the current folder)"
 
 # The MCP server is optional: a failed download does not stop the install.
 $mcp = Join-Path $bin 'bob-mcp.py'
@@ -60,13 +60,6 @@ if ($mcp) {
         try { $ok = (& python.exe -c 'print(1)' 2>$null) -eq '1' } catch { }
         if (-not $ok) { Write-Host 'The MCP server needs Python 3: winget install Python.Python.3.12' }
     }
-    $mcpArgs = @($py | Select-Object -Skip 1) + $mcp
-    $json = ConvertTo-Json -Compress -Depth 5 @{ mcpServers = @{ bob = @{ command = $py[0]; args = $mcpArgs } } }
-    Write-Host ''
-    Write-Host 'To use Bob from an MCP client (Claude Desktop, Cursor, Claude Code), add its MCP server:'
-    Write-Host '  Claude Code:'
-    Write-Host "    claude mcp add -s user bob -- $($py -join ' ') `"$mcp`""
-    Write-Host '  Claude Desktop (Settings > Developer > Edit Config) or Cursor (%USERPROFILE%\.cursor\mcp.json):'
-    Write-Host "    $json"
-    Write-Host 'More: https://github.com/bndrwe/bob/blob/main/tools/mcp/README.md'
+    Write-Host "MCP (optional): claude mcp add -s user bob -- $($py -join ' ') `"$mcp`""
+    Write-Host '  other clients: https://github.com/bndrwe/bob/blob/main/tools/mcp/README.md'
 }
