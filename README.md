@@ -8,7 +8,7 @@ An agent writes a short script. Bob builds solid parts from it, checks that each
 solid, exports GLB, STL or OBJ for other tools, and renders a physically based picture or animation
 of the scene.
 
-- **Small:** a single static binary of 1,019,456 bytes.
+- **Small:** a single static binary of 1,015,312 bytes.
 - **Fast:** up to 497x faster than Blender (220x on average) and up to 2.9x faster than Sculta (2.0x on average) on 31 benchmark parts ([numbers](#benchmarks)).
 - **Photoreal:** a path tracer with HDRI and physical skies, real metals, glass, photo textures, depth of field and lens effects.
 - **Made for agents:** the whole language fits on one screen (`bob spec`), and every part comes back with checks an agent can read.
