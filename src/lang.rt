@@ -179,6 +179,8 @@ pub enum Expr {
     Name(String),
     List(Vec<Expr>),
     Comp(Box<Expr>, Vec<String>, Box<Expr>, Option<Box<Expr>>),
+    /// A comprehension whose items are lists, joined into one list (nested `for`).
+    Flat(Box<Expr>),
     Bin(String, Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
     Not(Box<Expr>),
@@ -514,38 +516,52 @@ impl Parser {
                     }
                     let first = self.expr()?;
                     if self.is_id("for") {
-                        self.next();
-                        let mut vars = Vec::new();
-                        let paren = self.is_sym("(");
-                        if paren {
+                        // One or more `for vars in iter [if cond]` clauses; later clauses nest
+                        // inside earlier ones, as in Python.
+                        let mut clauses: Vec<(Vec<String>, Expr, Option<Box<Expr>>)> = Vec::new();
+                        while self.is_id("for") {
                             self.next();
-                        }
-                        loop {
-                            match self.next() {
-                                Tok::Id(v) => vars.push(v),
-                                t => return Err(format!("line {}: bad loop variable {:?}", line, t)),
-                            }
-                            if self.is_sym(",") {
+                            let mut vars = Vec::new();
+                            let paren = self.is_sym("(");
+                            if paren {
                                 self.next();
-                            } else {
-                                break;
                             }
-                        }
-                        if paren {
-                            self.expect(")")?;
-                        }
-                        if !self.is_id("in") {
-                            return Err(cat!("line ", line, ": expected 'in'"));
-                        }
-                        self.next();
-                        let iter = self.or_expr()?;
-                        let mut filt = None;
-                        if self.is_id("if") {
+                            loop {
+                                match self.next() {
+                                    Tok::Id(v) => vars.push(v),
+                                    t => return Err(format!("line {}: bad loop variable {:?}", line, t)),
+                                }
+                                if self.is_sym(",") {
+                                    self.next();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if paren {
+                                self.expect(")")?;
+                            }
+                            if !self.is_id("in") {
+                                return Err(cat!("line ", line, ": expected 'in'"));
+                            }
                             self.next();
-                            filt = Some(Box::new(self.or_expr()?));
+                            let iter = self.or_expr()?;
+                            let mut filt = None;
+                            if self.is_id("if") {
+                                self.next();
+                                filt = Some(Box::new(self.or_expr()?));
+                            }
+                            clauses.push((vars, iter, filt));
                         }
                         self.expect("]")?;
-                        return Ok(Expr::Comp(Box::new(first), vars, Box::new(iter), filt));
+                        let mut body = first;
+                        let mut k = clauses.len();
+                        while k > 0 {
+                            k -= 1;
+                            let (vars, iter, filt) = clauses[k].clone();
+                            let comp = Expr::Comp(Box::new(body), vars, Box::new(iter), filt);
+                            body = if k + 1 < clauses.len() { Expr::Flat(Box::new(comp)) } else { comp };
+                        }
+                        return Ok(body);
                     }
                     let mut items = vec![first];
                     while self.is_sym(",") {
@@ -1093,6 +1109,23 @@ impl Interp {
                 }
                 Ok(Value::List(out))
             }
+            Expr::Flat(inner) => match self.eval(inner)? {
+                Value::List(groups) => {
+                    let mut out = Vec::new();
+                    for g in groups {
+                        match g {
+                            Value::List(xs) => {
+                                for x in xs {
+                                    out.push(x);
+                                }
+                            }
+                            v => out.push(v),
+                        }
+                    }
+                    Ok(Value::List(out))
+                }
+                v => Ok(v),
+            },
             Expr::Neg(a) => match self.eval(a)? {
                 Value::Num(v) => Ok(Value::Num(-v)),
                 Value::List(xs) => {
