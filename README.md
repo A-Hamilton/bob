@@ -159,11 +159,7 @@ More scenes are in [examples/](examples).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
-<<<<<<< HEAD
-operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)). Bob does not have Sculta's `deform("curve")`, `gear` or `thread` yet,
-=======
-operations Bob has run unchanged. Bob does not have Sculta's `gear` or `thread` yet,
->>>>>>> cd98105 (Add deform curve mode (#31))
+operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)). Bob does not have Sculta's `gear` or `thread` yet,
 so some larger Sculta scenes don't run (see [Limits](#limits)).
 
 ## Animation
