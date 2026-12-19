@@ -30,7 +30,8 @@ also shows you the PNG) and `inspect`.
 - `at=` takes one point or a list of points, so one `cut` can drill a whole bolt pattern.
 - A cutter must pass right through: make it longer than the part is thick, or the cut leaves a skin.
 - Names that start with `_` are helpers and are not exported.
-- `def f(a=1) = expr` and list comprehensions keep repeated features short.
+- `def f(r, h=r * 2) = expr` and list comprehensions keep repeated features short; a default
+  can use the parameters before it.
 - `bevel(vertical, w)` rounds the vertical edges. Use `segs=1` for a chamfer, and more for a round.
   On an extruded outline it rounds the inside corners too, as Sculta does.
 - `shell(t)` hollows a solid; `open_top=true` leaves the top open, as for a cup or box.
