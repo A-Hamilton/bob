@@ -63,6 +63,8 @@ also shows you the PNG) and `inspect`.
   `warning: parts "a" and "b" almost touch (gap ...)` on stderr.
 - Coplanar faces in a `cut` are handled, but cutters that end exactly on a face are slower. Push
   them a little past it.
+- An `extrude2d` outline or `revolve` profile that crosses itself is an error, since the surface
+  would pass through itself. A `revolve` profile that ends where it starts makes a ring.
 - `scale` with one number scales all three axes; give three to scale one.
 
 ## Scenes and rendering
