@@ -54,6 +54,9 @@ also shows you the PNG) and `inspect`.
   also works: sections may differ in point count, and `t=` makes an open wall (a skirt, a lampshade).
 - `sheet(rows, t=0.02)` thickens a grid of 3D points into a thin solid: cloth, a leaf, a cushion top.
   `wrap_u=true` joins each row's ends (a poncho, a drum).
+- `deform("bend", axis=z, angle=55)` bends a part into an arc; `"twist"` turns it by `angle`
+  along the axis, `"taper"` scales it by `1 + factor` at the far end, and
+  `deform("lattice", corners=[...])` maps its box onto 8 corners in (x, y, z) bit order.
 - Involute gears are a few `def`s: see `examples/gear_train.pipe`. `examples/` also has an office
   chair, guitar, teapot, bicycle, table lamp, sneaker and V8 engine built this way.
 

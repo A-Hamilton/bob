@@ -1228,6 +1228,108 @@ fn catmull_clark(m: &Mesh) -> Mesh {
     out
 }
 
+/// `v` with coordinate `a` (0, 1, 2) set to `x`.
+#[inline(never)]
+fn put(v: V3, a: usize, x: Real) -> V3 {
+    v3(if a == 0 { x } else { v.x }, if a == 1 { x } else { v.y }, if a == 2 { x } else { v.z })
+}
+
+/// Point (i, j) of triangle a b c cut into n x n: a + (b - a) i / n + (c - a) j / n.
+#[inline(never)]
+fn grid(a: V3, b: V3, c: V3, n: usize, i: usize, j: usize) -> V3 {
+    a.add(b.sub(a).mul(rl(i.f64()) / rl(n.f64()))).add(c.sub(a).mul(rl(j.f64()) / rl(n.f64())))
+}
+
+/// Adds triangle a b c to `o` as new vertices.
+#[inline(never)]
+fn add_tri(o: &mut Mesh, a: V3, b: V3, c: V3) {
+    let v = o.verts.len().u32();
+    o.verts.extend([a, b, c]);
+    o.tri(v, v.plus(1), v.plus(2));
+}
+
+/// Sculta's deform: mode `md` 0 bend, 1 twist or 2 taper along axis `ax` by `ang` degrees or
+/// factor `k`, or 4 lattice the part's box into the 8 corners in `c8`, in (x, y, z) bit order. The
+/// part is first triangulated and each triangle cut into n x n (n up to 16: up to four halvings,
+/// as Sculta splits) until no edge is longer than 1.15 times the part's length along the axis over
+/// `steps` (0: 8 for a taper, 6 for a lattice, else one for each 12 degrees, 8 to 24).
+#[inline(never)]
+pub fn deform(m: &Mesh, md: usize, ax: usize, ang: Real, k: Real, steps: usize, c8: &Vec<V3>) -> Mesh {
+    let (tv, ts) = m.tri_mesh();
+    let (lo, hi) = m.bbox();
+    let sz = hi.sub(lo);
+    let ax = if md == 4 { 2 } else { ax % 3 };
+    let (l0, len) = (lo.axis(ax), sz.axis(ax));
+    let st = if md == 4 {
+        6
+    } else if steps > 0 {
+        steps.max(2)
+    } else if md == 2 {
+        8
+    } else {
+        clamp((ang.abs() / rl(12.0)).ceil(), rl(8.0), rl(24.0)).to_usize()
+    };
+    let mut longest = rl(0.0);
+    for t in &ts {
+        let (a, b, c) = (*tv.at(t[0] as usize), *tv.at(t[1] as usize), *tv.at(t[2] as usize));
+        longest = fmax(longest, fmax(a.sub(b).len(), fmax(b.sub(c).len(), c.sub(a).len())));
+    }
+    let mut n = 1;
+    while n < 16 && longest > fmax(len / st.f64(), rl(1e-4)) * rl(1.15) && ts.len().times(n).times(n).times(4) <= 40000 {
+        n = n.times(2);
+        longest = longest * rl(0.5);
+    }
+    let mut o = m.clone();
+    o.verts = Vec::new();
+    o.faces = Vec::new();
+    for t in &ts {
+        let (a, b, c) = (*tv.at(t[0] as usize), *tv.at(t[1] as usize), *tv.at(t[2] as usize));
+        let mut i = 0;
+        while i < n {
+            let mut j = 0;
+            while j.plus(i) < n {
+                let (p, q, r) = (grid(a, b, c, n, i, j), grid(a, b, c, n, i.plus(1), j), grid(a, b, c, n, i, j.plus(1)));
+                add_tri(&mut o, p, q, r);
+                if j.plus(i).plus(1) < n {
+                    add_tri(&mut o, q, grid(a, b, c, n, i.plus(1), j.plus(1)), r);
+                }
+                j = j.plus(1);
+            }
+            i += 1;
+        }
+    }
+    weld(&mut o, rl(1e-9) * (lo.len() + hi.len() + rl(1.0)));
+    let c = lo.lerp(hi, rl(0.5));
+    let span = fmax(len, rl(1e-6));
+    let g = deg(ang);
+    let (ia, ja, bx) = ((ax + 1) % 3, (ax + 2) % 3, if ax == 2 { 0 } else { 2 });
+    for v in o.verts.iter_mut() {
+        let p = *v;
+        let r = p.sub(c);
+        let u = (p.axis(ax) - l0) / span;
+        *v = if md == 0 {
+            if g.abs() <= rl(1e-5) {
+                p
+            } else {
+                // Arc radius length / angle keeps the length along the centre line.
+                let rad = span / g;
+                let (th, q) = (r.axis(ax) / rad, rad - r.axis(bx));
+                put(put(p, ax, c.axis(ax) + q * th.sin()), bx, c.axis(bx) + rad - q * th.cos())
+            }
+        } else if md < 3 {
+            let (s, cs, sc) = if md == 1 { ((g * (u - rl(0.5))).sin(), (g * (u - rl(0.5))).cos(), rl(1.0)) } else { (rl(0.0), rl(1.0), fmax(rl(1.0) + clamp(k, rl(-0.95), rl(4.0)) * u, rl(0.05))) };
+            let (x, y) = (r.axis(ia), r.axis(ja));
+            put(put(p, ia, c.axis(ia) + (x * cs - y * s) * sc), ja, c.axis(ja) + (x * s + y * cs) * sc)
+        } else {
+            let h = |a: usize| clamp(r.axis(a) / fmax(sz.axis(a), rl(1e-6)) + rl(0.5), rl(0.0), rl(1.0));
+            let e = |a: usize| c8.at(a).lerp(*c8.at(a.plus(1)), h(0)).lerp(c8.at(a.plus(2)).lerp(*c8.at(a.plus(3)), h(0)), h(1));
+            e(0).lerp(e(4), h(2))
+        };
+    }
+    o.orient();
+    o
+}
+
 pub fn mirror(m: &Mesh, axis: usize) -> Mesh {
     let s = if axis == 0 {
         vf(-1.0, 1.0, 1.0)
