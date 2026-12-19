@@ -304,17 +304,33 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         return out;
     }
     // A straight z prism without holes is rebuilt from its outline, as Sculta does it:
-    // rounded corners for the vertical edges, inset rings for the rims.
+    // rounded corners for the vertical edges, inset rings for the rims, both for all.
     if let Some((pts, z0, z1)) = if es.is_empty() { None } else { z_prism(m) } {
         let segs = if segs < 1 { 1 } else { segs };
         let (top, bot) = match sel {
             "top_rim" | "top" => (true, false),
             "bottom_rim" | "bottom" => (false, true),
-            "outer_rim" | "rims" | "rim" => (true, true),
+            "outer_rim" | "rims" | "rim" | "all" => (true, true),
             _ => (false, false),
         };
-        let r = if sel == "vertical" { round_outline(&pts, w, segs).map(|o| extrude2d(&o, z0, z1)) } else if top || bot { rim_rings(&pts, z0, z1, w, segs, top, bot) } else { None };
+        // all: the vertical edges rounded first, then both rims of the rounded outline.
+        // all (as chamfers): the walls follow the outline with its corners cut, and the caps
+        // the outline set in, each cap point repeated for its corner's points on the wall.
+        let (cut, own) = if sel == "all" && segs == 1 { round_outline(&pts, w, 1).unwrap_or((Vec::new(), Vec::new())) } else { (Vec::new(), Vec::new()) };
+        let cap: Vec<(Real, Real)> = if cut.is_empty() { Vec::new() } else { let c = inset(&pts, fmin(w, (z1 - z0) * 0.45)); own.iter().map(|i| *c.at(*i)).collect() };
+        let r = if sel == "vertical" {
+            round_outline(&pts, w, segs).map(|o| extrude2d(&o.0, z0, z1))
+        } else if top && bot && sel == "all" {
+            if cut.is_empty() { None } else { rim_rings(&cut, z0, z1, w, 1, true, true, &cap) }
+        } else if top || bot {
+            rim_rings(&pts, z0, z1, w, segs, top, bot, &Vec::new())
+        } else {
+            None
+        };
         if let Some(mut o) = r {
+            if sel == "all" {
+                weld(&mut o, w * 1e-9);
+            }
             o.mat = m.mat.clone();
             o.smooth = m.smooth;
             return o;
@@ -453,14 +469,16 @@ pub fn crosses(p: &Vec<(Real, Real)>) -> bool {
 /// The outline with each corner turning 20 degrees or more cut back by up to w along
 /// both sides (no more than half of either), chamfered or rounded with segs segments.
 #[inline(never)]
-fn round_outline(p: &Vec<(Real, Real)>, w: Real, segs: usize) -> Option<Vec<(Real, Real)>> {
+fn round_outline(p: &Vec<(Real, Real)>, w: Real, segs: usize) -> Option<(Vec<(Real, Real)>, Vec<usize>)> {
     let mut out: Vec<(Real, Real)> = Vec::new();
+    let mut own: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < p.len() {
         let (b, u1, u2, l1, l2) = corner(p, i);
         let dot = u1.0 * u2.0 + u1.1 * u2.1;
         if dot < rl(-0.9396926) {
             out.push(b);
+            own.push(i);
         } else {
             // A circular arc tangent to both sides where they are cut back by d.
             let d = fmin(w, fmin(l1, l2) * 0.5);
@@ -483,6 +501,7 @@ fn round_outline(p: &Vec<(Real, Real)>, w: Real, segs: usize) -> Option<Vec<(Rea
                 // Two cuts that meet halfway along a side leave one point there.
                 if out.last().map_or(true, |l| (l.0 - q.0).abs() + (l.1 - q.1).abs() > w * 1e-9) {
                     out.push(q);
+                    own.push(i);
                 }
                 s = s.plus(1);
             }
@@ -492,9 +511,10 @@ fn round_outline(p: &Vec<(Real, Real)>, w: Real, segs: usize) -> Option<Vec<(Rea
     if let (Some(a), Some(b)) = (out.first(), out.last()) {
         if (a.0 - b.0).abs() + (a.1 - b.1).abs() <= w * 1e-9 {
             out.pop();
+            own.pop();
         }
     }
-    if crosses(&out) { None } else { Some(out) }
+    if crosses(&out) { None } else { Some((out, own)) }
 }
 
 /// The ring with every side moved in by d, each corner along its miter.
@@ -514,10 +534,10 @@ fn inset(p: &Vec<(Real, Real)>, d: Real) -> Vec<(Real, Real)> {
 /// The prism rebuilt from rings of the outline inset along a chamfer (segs 1) or a
 /// quarter round at the top and/or bottom, or None if the inset outline folds.
 #[inline(never)]
-fn rim_rings(p: &Vec<(Real, Real)>, z0: Real, z1: Real, w: Real, segs: usize, top: bool, bot: bool) -> Option<Mesh> {
+fn rim_rings(p: &Vec<(Real, Real)>, z0: Real, z1: Real, w: Real, segs: usize, top: bool, bot: bool, cap: &Vec<(Real, Real)>) -> Option<Mesh> {
     let n = p.len();
     let w = fmin(w, (z1 - z0) * if top && bot { 0.45 } else { 0.9 });
-    if crosses(&inset(p, w)) {
+    if crosses(&if cap.is_empty() { inset(p, w) } else { cap.clone() }) {
         return None;
     }
     // Rings from the bottom up: the profile from the bottom cap to the side, then from
@@ -538,7 +558,7 @@ fn rim_rings(p: &Vec<(Real, Real)>, z0: Real, z1: Real, w: Real, segs: usize, to
             (w * (1.0 - a.sin()), w * (1.0 - a.cos()))
         };
         if (if up { top } else { bot }) || s == 0 || s == last {
-            for q in inset(p, d) {
+            for q in if d == w && !cap.is_empty() { cap.clone() } else { inset(p, d) } {
                 o.add_vert(v3(q.0, q.1, if up { z1 - h } else { z0 + h }));
             }
             k = k.plus(1);
