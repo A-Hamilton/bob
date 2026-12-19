@@ -8,13 +8,16 @@
 set -eu
 BIN="${BOB_DIR:-$HOME/.local/bin}"
 URL="${BOB_URL:-https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64}"
+# Until there is a release, the binary in the repo (dist/, built from main) is used instead.
+DIST="${BOB_DIST_URL:-https://raw.githubusercontent.com/bndrwe/bob/main/dist/bob-linux-x86_64}"
+get() { curl -fsSL -o "$1" "$URL" 2>/dev/null || curl -fsSL -o "$1" "$DIST"; }
 SKILL_URL="${BOB_SKILL_URL:-https://raw.githubusercontent.com/bndrwe/bob/main/skills/bob/SKILL.md}"
 SKILL_DIR="${BOB_SKILL_DIR:-$HOME/.claude/skills/bob}"
 mkdir -p "$BIN" "$SKILL_DIR"
 curl -fsSL -o "$SKILL_DIR/SKILL.md" "$SKILL_URL"
 case "$(uname -s)-$(uname -m)" in
 Linux-x86_64 | Linux-amd64)
-    curl -fsSL -o "$BIN/bob" "$URL"
+    get "$BIN/bob"
     chmod +x "$BIN/bob"
     ;;
 *)
@@ -22,7 +25,7 @@ Linux-x86_64 | Linux-amd64)
         echo "On this system Bob runs inside Docker. Install Docker Desktop, OrbStack or Colima, start it, then run this again." >&2
         exit 1
     fi
-    curl -fsSL -o "$BIN/bob-linux-x86_64" "$URL"
+    get "$BIN/bob-linux-x86_64"
     chmod +x "$BIN/bob-linux-x86_64"
     cat >"$BIN/bob" <<'SHIM'
 #!/bin/sh

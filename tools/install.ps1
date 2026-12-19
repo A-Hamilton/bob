@@ -17,7 +17,11 @@ if ($LASTEXITCODE -ne 0) {
 
 # Download on the Windows side, then copy into the WSL home folder.
 $tmp = Join-Path $env:TEMP 'bob-linux-x86_64'
-Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp
+try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp }
+catch {
+    # Until there is a release, the binary in the repo (dist/, built from main) is used instead.
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/bndrwe/bob/main/dist/bob-linux-x86_64' -OutFile $tmp
+}
 $wslTmp = (wsl.exe -e wslpath -a ($tmp -replace '\\', '/')).Trim()
 wsl.exe -e sh -c "mkdir -p ~/.local/bin && cp '$wslTmp' ~/.local/bin/bob && chmod +x ~/.local/bin/bob"
 Remove-Item $tmp
