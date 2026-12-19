@@ -56,8 +56,8 @@ _MAT_PROBES = _LOSSY | {"name", "round"}
 def _instrument(source):
     """Wrap setting expressions without re-evaluating them or parsing Bob math.
 
-    The probe returns its argument unchanged. A final ignored keyword prints an
-    end marker for each call, including repeated calls inside Bob functions.
+    The probe returns its argument unchanged. Mark each call's last observed
+    value without adding keywords to the original Bob operation.
     Use offset insertions to preserve original comments and error line numbers.
     """
     probe = "_gpu" + secrets.token_hex(8)
@@ -67,8 +67,9 @@ def _instrument(source):
     target = None
     prev = prev2 = ""
 
-    def insert(offset, text):
-        insertions.setdefault(offset, []).append(text)
+    def insert(offset, text, *, outer=False):
+        pieces = insertions.setdefault(offset, [])
+        pieces.insert(0 if outer else len(pieces), text)
 
     for i, match in enumerate(tokens):
         value = match[0]
@@ -90,11 +91,13 @@ def _instrument(source):
                 call_id = len(calls)
                 calls.append((name, target))
                 pos = 0 if name != "mat" or piped else -1
+                last_pos = last_kw = None
                 for left, right in zip(separators, separators[1:] + [i]):
                     params = [t for t in tokens[left + 1 : right] if t[0] != "\n"]
                     if not params:
                         continue
-                    if len(params) >= 3 and params[1][0] == "=":
+                    keyword = len(params) >= 3 and params[1][0] == "="
+                    if keyword:
                         key = params[0][0]
                         params = params[2:]
                     else:
@@ -105,10 +108,22 @@ def _instrument(source):
                         continue
                     if name == "mat" and key not in _MAT_PROBES:
                         continue
-                    insert(params[0].start(), f'{probe}("{probe}:{call_id}:{key}",')
-                    insert(params[-1].end(), ")")
-                comma = "" if prev in ("(", ",") else ","
-                insert(match.start(), f'{comma}{probe}_end=print("{probe}:{call_id}:")')
+                    start, end = params[0].start(), params[-1].end()
+                    insert(start, f"{probe}(", outer=True)
+                    insert(end, f',"{probe}:{call_id}:{key}")')
+                    if keyword:
+                        last_kw = (start, end)
+                    else:
+                        last_pos = (start, end)
+                # Bob evaluates positional arguments before keywords. Finish
+                # inside the last probe to avoid copying the output mesh.
+                if last_kw or last_pos:
+                    start, end = last_kw or last_pos
+                    insert(start, "[", outer=True)
+                    insert(end, f',print("{probe}:{call_id}:")][0]')
+                elif name != "mat":
+                    # Zero-argument calls such as sun() still apply defaults.
+                    insert(match.end(), f'|{probe}("{probe}:{call_id}:")')
         prev2, prev = prev, value
 
     if not insertions:
@@ -117,7 +132,7 @@ def _instrument(source):
         raise ValueError(
             "Bob scene probes require the built-in print function. Rename def print()."
         )
-    out = [f"def {probe}(tag,v)=[print(tag,v),v][1];"]
+    out = [f"def {probe}(v,tag)=[print(tag,v),v][1];"]
     last = 0
     for offset in sorted(insertions):
         out.append(source[last:offset])
@@ -125,6 +140,26 @@ def _instrument(source):
         last = offset
     out.append(source[last:])
     return "".join(out), probe, calls
+
+
+def _value(raw):
+    raw = raw.strip()
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def probe_values(log, prefix):
+    """Collect unique print("prefix:name", value) lines from a scene log."""
+    result = {}
+    for line in log:
+        if line.startswith(prefix + ":"):
+            name, _, raw = line[len(prefix) + 1 :].partition(" ")
+            if name in result:
+                raise ValueError(f"Duplicate Bob probe value for {name}")
+            result[name] = _value(raw)
+    return result
 
 
 def _settings(log, probe, calls, warnings):
@@ -138,12 +173,7 @@ def _settings(log, probe, calls, warnings):
         _, index, key = tag.split(":")
         i = int(index)
         if key:
-            raw = raw.strip()
-            try:
-                value = json.loads(raw)
-            except ValueError:
-                value = raw
-            pending[i][key] = value
+            pending[i][key] = _value(raw)
             continue
         name, target = calls[i]
         opts, pending[i] = pending[i], {}
@@ -382,10 +412,11 @@ def _geometry(raw, scene, rounds, warnings):
     return doc
 
 
-def read_scene(path: Path, *, frame=0, frames=None, fps=None, source=None) -> dict:
+def read_scene(path: Path, *, frame=0, frames=None, fps=None, source=None, log=None) -> dict:
     """Evaluate one Bob frame, returning triangle buffers and scene metadata.
 
-    Supply source to reuse the same script snapshot across all frames.
+    Supply source to reuse the same script snapshot across all frames. If log
+    is a list, append the script's print output without private scene probes.
     """
     if source is None:
         source = Path(path).read_text(encoding="utf-8-sig")
@@ -409,4 +440,6 @@ def read_scene(path: Path, *, frame=0, frames=None, fps=None, source=None) -> di
     except (IndexError, KeyError, TypeError) as exc:
         raise ValueError(f"Unexpected Bob GLB scene layout: {exc}") from exc
     scene.update(parts=result["parts"], warnings=list(dict.fromkeys(warnings)))
+    if log is not None:
+        log.extend(line for line in result["log"] if not line.startswith(probe + ":"))
     return scene

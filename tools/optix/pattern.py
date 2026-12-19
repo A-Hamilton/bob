@@ -29,7 +29,7 @@ def _candidate(source):
             or words[1] != "="
             or name.startswith("_")
             or name in tail
-            or declared.intersection(tail | {"render"})
+            or declared.intersection(tail | {"print"})
         ):
             return None
         # Walk back over the last call's arguments, never into a nested pipe.
@@ -52,21 +52,23 @@ def _candidate(source):
 def _source_mesh(path, source, op, token, kwargs):
     # Replace only the last operation with a function returning its input.
     # Bob evaluates the original arguments including names, defaults and time.
-    # The reader already captures ignored render keywords. Remove our keys
-    # before exposing the original render settings to the caller.
     probe = "_pattern" + secrets.token_hex(8)
     params = _PARAMS[op]
     keys = [p.split("=")[0] for p in params]
     # Bob prints strings without quotes. Require numeric arithmetic in Bob so
     # a string like "3" cannot become a valid count in the JSON probe.
-    args = ",".join(f"{probe}_{key}={key}" + ("" if key == "axis" else "*1") for key in keys)
-    identity = f"def {probe}(part,{','.join(params)})=[render({args}),part][1];"
+    prints = ",".join(
+        f'print("{probe}:{key}",{key})' if key == "axis" else f'print("{probe}:{key}",{key}*1)'
+        for key in keys
+    )
+    identity = f"def {probe}(part,{','.join(params)})=[{prints},part][{len(keys)}];"
     script = identity + source[: token.start()] + probe + source[token.end() :]
-    data = bob_scene.read_scene(path, source=script, **kwargs)
-    try:
-        return data, {key: data["render"].pop(f"{probe}_{key}") for key in keys}
-    except KeyError as exc:
-        raise ValueError("Bob could not supply the pattern parameters") from exc
+    log = []
+    data = bob_scene.read_scene(path, source=script, log=log, **kwargs)
+    values = bob_scene.probe_values(log, probe)
+    if values.keys() != set(keys):
+        raise ValueError("Bob could not supply the pattern parameters")
+    return data, values
 
 
 def _transforms(op, params):

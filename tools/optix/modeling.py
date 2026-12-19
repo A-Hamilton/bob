@@ -21,7 +21,12 @@ def _model(source, path, device, *, export=False, **time_args):
             return result
     import pattern
 
-    return pattern.model(source, path, device, export=export, **time_args)
+    result = pattern.model(source, path, device, export=export, **time_args)
+    if result is not None:
+        return result
+    import boolean_model
+
+    return boolean_model.model(source, path, device, export=export, **time_args)
 
 
 def scene_for_render(path, *, source, device, require_model=False, **time_args):
@@ -29,7 +34,7 @@ def scene_for_render(path, *, source, device, require_model=False, **time_args):
     if require_model:
         result = _model(source, path, device, **time_args)
         if result is None:
-            raise ValueError("Expected a supported terrain or disjoint array/radial operation")
+            raise ValueError("Expected a supported terrain, pattern or Boolean operation")
         data, _, _, info = result
         data["modeling"] = info
         return data
@@ -118,7 +123,7 @@ def export_model(path, output, device):
     result = _model(source, path, device, export=ext != ".glb")
     if result is None:
         raise ValueError(
-            "No supported CUDA terrain or disjoint array/radial operation. Use bob eval without --gpu."
+            "No supported CUDA terrain, pattern or Boolean. Use bob eval without --gpu."
         )
     data, vertices, faces, info = result
     if len(data["mesh_names"]) != 1:

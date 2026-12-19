@@ -109,6 +109,33 @@ light("area",at=(2,3,4),look=(2,3,1),power=50,size=.2)
         with self.assertRaisesRegex(ValueError, "built-in print"):
             self.sample("def print(a)=a\nc=box(1,2,3)\nrender(frames=3)")
 
+    def test_probes_use_only_original_options(self):
+        script = """
+def rig(x)=light(power=2*x, at=(x,0,3), "area")
+shape=box(1,1,1) | mat("brass", round=.03)
+rig(2); rig(3)
+sun(); ground()
+camera((2,-3,4),(0,0,0),fov=32)
+render(size=123, spp=5, # trailing comma
+)
+print("external:count",3*2); print("external:dir",(1,-2,3))
+print("external:axis",x)
+"""
+        instrumented, _, _ = bob_scene._instrument(script)
+        self.assertNotRegex(instrumented, r"\b_gpu\w*\s*=")
+        log = []
+        data = bob_scene.read_scene(None, source=script, log=log)
+        self.assertEqual(data["render"], {"size": [123, 123], "spp": 5, "ground": True})
+        self.assertEqual(data["materials"][0]["round"], 0.03)
+        self.assertEqual([light["kind"] for light in data["lights"]], ["area", "area", "sun"])
+        self.assertEqual([light["power"] for light in data["lights"]], [4, 6, 3])
+        self.assertEqual(len(log), 3)
+        self.assertEqual(
+            bob_scene.probe_values(log, "external"), {"count": 6, "dir": [1, -2, 3], "axis": "x"}
+        )
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            bob_scene.probe_values(log + log, "external")
+
     def test_explicit_executable_is_one_argument(self):
         binary = "/opt/Bob tools/a; b"
         with patch.dict(os.environ, BOB=binary), patch.object(bob_command, "_WINDOWS", True):

@@ -191,7 +191,7 @@ def main(argv=None, command=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if command is None:
         command = argv.pop(0) if argv and argv[0] in {"render", "eval"} else "render"
-    desc = __doc__ if command == "render" else "Build a terrain or disjoint pattern on CUDA."
+    desc = __doc__ if command == "render" else "Build terrain, patterns or Booleans on CUDA."
     native = hasattr(sys, "_bob_gpu_handle")
     prog = f"bob {command} --gpu" if native else f"bob_gpu.py {command}"
     parser = argparse.ArgumentParser(description=desc, prog=prog, allow_abbrev=False)
@@ -207,7 +207,7 @@ def main(argv=None, command=None):
         parser.add_argument(
             "--gpu-model",
             action="store_true",
-            help="require CUDA terrain, array or radial generation",
+            help="require CUDA terrain, pattern or Boolean generation",
         )
     parser.add_argument(
         "--json", action="store_true", help="report timings, device and warnings as JSON"

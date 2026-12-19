@@ -45,7 +45,7 @@ $bob = (Resolve-Path tools/optix/build/install/bob.exe).Path
 & $bob version
 ```
 
-Keep `bob.exe`, its three PTX files and `runtime/` together. Run the Windows
+Keep `bob.exe`, all five PTX files and `runtime/` together. Run the Windows
 build from a folder accessible to WSL. `version` reports the core evaluator's
 version. The `native` field of a GPU job's JSON report identifies the executable.
 
@@ -102,10 +102,54 @@ version. The `native` field of a GPU job's JSON report identifies the executable
   source part and arguments. CUDA transforms vertices and normals for
   1–256 copies with up to 8,388,608 output triangles. Conservative bounds
   must be strictly separated. Touching or overlapping copies need Bob's
-  CPU Boolean union. Other Booleans and bevels also remain CPU operations.
+  CPU Boolean union. For overlapping boxes, use the explicit Boolean path below.
 - **Export.** Use a single visible solid. The CPU writes binary STL,
   geometry-only OBJ or a single GLB mesh with normals and a base material.
   GLB export omits scene lights and cameras. Terrain smoothing is approximate.
+
+## CUDA Booleans
+
+Use one terminal `| cut(...)`, `| add(...)` or `| intersect(...)` on a named
+solid. The reader evaluates the two source solids and placement expressions
+in Bob, then sends the Boolean operation to CUDA. For example, save the
+following as `plate.pipe` to test 576 through-holes.
+
+```text
+n = 24
+_holes = [(x*12,y*12,0) for x in range(n) for y in range(n)]
+plate = box(12*n,12*n,5,at=(6*(n-1),6*(n-1),0))
+  | cut(cyl(3,7,segs=48),at=_holes)
+```
+
+```powershell
+& $bob eval --json --out cpu.stl plate.pipe
+& $bob eval --gpu --json --out gpu.stl plate.pipe
+& $bob render --gpu --gpu-model --out plate.png plate.pipe
+```
+
+- **Boxes.** Try `cut(box(5,6,7),at=_holes)`, `add(box(5,6,7),at=_holes)`
+  or `intersect(box(5,6,7),at=_holes)`. The base and tool must be axis-aligned
+  boxes. The grid planes are the actual face coordinates. CUDA classifies
+  the intervals between them, checks topology and emits the exposed faces.
+  Empty, ambiguous and non-manifold results are rejected. The grid limit is
+  16,777,216 cells. Many distinct coordinates can exhaust it.
+- **Through-cuts.** A vertical convex tool, such as a cylinder, must extend
+  past both Z faces of a rectangular plate. Rounded vertical corners are
+  allowed if each stays inside its corner cell. Hole centers must form a
+  complete regular XY grid. Each hole must clear its cell edges and plate
+  boundary. CPU code plans shared seams. CUDA triangulates the caps and
+  emits the inner and outer walls. Outline precision follows Bob's float32 GLB.
+- **Script limits.** Use one visible result, one material per operand and
+  at most 65,536 tool placements and 8,388,608 output triangles. An isolated
+  `array(...)` tool can be combined with `at=`. Optional `align_z0(z)`,
+  positive uniform `scale(s)` and a final `mat(...)` may follow. Avoid custom
+  functions, deletion and references to the result. The output uses flat
+  face normals and may have different tessellation from stock Bob.
+
+The speedup depends on operation and batch size. For small jobs CUDA startup
+and transfers often cost more than the CPU Boolean. Use regular `eval` or
+`render --gpu` for arbitrary mesh intersections, bevels, chained operations
+or scripts outside this subset. The latter keeps OptiX rendering enabled.
 
 ## Scene Support
 
@@ -168,6 +212,7 @@ $env:BOB_NATIVE_EXE = $bob
 python -B -W error -m unittest discover -s tools/optix -v
 ```
 
-The device tests exercise mesh data, device selection, denoising and OptiX
-session reuse. The executable tests cover CPU passthrough, file paths, output
+The device tests exercise mesh data, Boolean topology and volume against Bob,
+device selection, denoising and OptiX session reuse. The executable tests
+cover moving cuts, CPU passthrough, file paths, output
 preservation on errors and all supported mesh and animation formats.

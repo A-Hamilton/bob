@@ -145,7 +145,8 @@ More scenes are in [examples/](examples).
 - **Light and rendering:** point, spot, area and sun lights, HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
   mapping. An optional [CUDA/OptiX build](tools/optix/README.md) adds NVIDIA GPU rendering
-  for stills and animations, plus CUDA generation of terrain and disjoint patterns.
+  for stills and animations, plus CUDA modeling for terrain, disjoint patterns, box
+  Booleans and regular grids of through-holes.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.

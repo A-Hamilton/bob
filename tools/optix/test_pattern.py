@@ -68,6 +68,23 @@ render(size=128)
         edges = np.sort(np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]))
         self.assertTrue((np.unique(edges, axis=0, return_counts=True)[1] == 2).all())
 
+    @patch("pattern._expand", side_effect=reference)
+    def test_pattern_probe_preserves_original_options(self, _expand):
+        source = """
+print("unrelated:n", 93)
+piece = box(.02,.03,.04) | radial(n=3+frame, r=.2, axis="x")
+render(size=64, fps=18)
+"""
+        with patch.object(bob_scene, "_evaluate", wraps=bob_scene._evaluate) as run:
+            data, _, _, info = pattern.model(source, None, 0, frame=1, frames=3)
+        run.assert_called_once()
+        script = run.call_args.args[0]
+        self.assertNotRegex(script, r"\b_(?:pattern|gpu)\w*\s*=")
+        self.assertEqual(script.count("render("), 1)
+        self.assertEqual(info["copies"], 4)
+        self.assertEqual(data["render"], {"size": [64, 64], "fps": 18})
+        self.assertIsNone(pattern.model("def print(a)=a; g=box(.1,.1,.1) | array(2)", None, 0))
+
     def compare(self):
         for op in (
             "array(5,(.1,-.2,0))",
