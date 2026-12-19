@@ -636,12 +636,40 @@ def repro_text(case, fail):
     return head + src
 
 
+def check_cli(src, how, ok=False):
+    """'# check: error eval|render|inspect': bad input must end in a clean error (exit 1 with a
+    message), never a crash, hang or success. For inspect the file body is an OBJ.
+    '# check: renders *': the script must evaluate and render (exit 0)."""
+    with tempfile.NamedTemporaryFile("w", suffix=".obj" if how == "inspect" else ".pipe", delete=False) as f:
+        f.write(src)
+        path = f.name
+    cmd = [BOB, "inspect", path] if how == "inspect" else [BOB, "eval", "--json", path]
+    if how == "render":
+        cmd[2:2] = ["--render", path + ".png"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, preexec_fn=_limit)
+        out = (p.returncode, (p.stderr + p.stdout).strip()[-200:])
+    except subprocess.TimeoutExpired:
+        out = ("timeout", "")
+    finally:
+        for f in (path, path + ".png"):
+            if os.path.exists(f):
+                os.unlink(f)
+    if out[0] == (0 if ok else 1) and (ok or out[1]):
+        return []
+    return [("renders" if ok else "error", how, f"exit {out[0]}: {out[1]}")]
+
+
 def check_file(path):
     src = open(path).read()
     m = re.search(r"^# check: (\S+) (\S+)", src, re.M)
     if not m:
         return None
     kind, part = m.group(1), m.group(2)
+    if kind == "error":
+        return check_cli(src, part)
+    if kind == "renders":
+        return check_cli(src, "render", ok=True)
     lm = re.search(r"^# loose: (.*)$", src, re.M)
     loose = set(lm.group(1).split()) if lm else set()
     b, s = run_script(src)
