@@ -58,6 +58,12 @@ Bob reads a script (`.pipe`), builds each named part, checks it, and writes file
   mesh in world space, tiles `tscale` metres wide. Convert photos with `tools/totex.py in.jpg
   out.hdr` (`--linear` for roughness and bump maps); `examples/textures/fetch.sh` gets CC0 wood
   and brick.
+- Animation: `render(frames=48, fps=24)` reruns the script for every frame with `t` (seconds),
+  `frame`, `frames` and `fps` set, so write motion as plain expressions: `| rot(0, 0, 90 * t)`,
+  `camera((4 * cos(t), 4 * sin(t), 2), (0, 0, 0))`, `power=lerp(20, 80, ease(t))`. The extension
+  picks the output: `--render clip.gif` (plays anywhere), `clip.y4m` (raw video; `ffmpeg -i
+  clip.y4m clip.mp4`) or `f.png` (frames `f_0000.png`...). Preview with `--size 320x180 --spp 8`
+  and a few `--frames` before the full clip; every frame costs a full render.
 - `--out x.glb` writes the last part built; add `--scene` to write every part. A GLB also carries
   the script's lights and camera, which three.js and Blender read.
 

@@ -37,8 +37,37 @@ bob spec        # the whole language on one screen, for an agent's context
   photos), point, spot, area and sun lights, and sky.
 - **Rendering:** a path tracer with a BVH, denoiser and ACES tone mapping, using every core.
 - **Export:** GLB with PBR materials, lights (KHR_lights_punctual) and camera, plus STL and OBJ.
+- **Animation:** the script runs once a frame with the time `t` set, so anything can move; Bob
+  writes numbered PNG frames, a looping GIF or a Y4M video.
 
 The language is compatible with Sculta-Pipe, so scripts for Sculta (formerly Forma) run unchanged.
+
+## Animation
+
+`render(frames=48, fps=24)` (or `--frames 48 --fps 24` on the command line, which wins) makes Bob
+run the script once for each frame with `t` (seconds), `frame` (from 0), `frames` and `fps` set.
+Without them `t` is 0 and every script renders one still, as before. Any number can move:
+
+```
+swing = 35 * cos(radians(180 * t))
+pendulum = sphere(0.2, at=(0, 0, 0.6)) | rot(swing, 0, 0, origin=(0, 0, 2.2))
+a = radians(360 * frame / frames)
+camera((5 * sin(a), -5 * cos(a), 2), (0, 0, 1))
+light("point", at=(2, 2, 3), power=lerp(20, 80, ease(t / 2)))
+```
+
+`lerp(a, b, x)`, `ease(x)` (smoothstep on 0..1) and `clamp(x, lo, hi)` help with the timing. The
+output picks the format by extension: `out.png` writes `out_0000.png`, `out_0001.png` and so on,
+`out.gif` a looping GIF (6x7x6 colour cube with ordered dither), and `out.y4m` an uncompressed
+YUV4MPEG2 video that VLC and mpv play. Frames stream to the file as they render. For an MP4:
+
+```sh
+bob render --out clip.y4m examples/animation.pipe
+ffmpeg -i clip.y4m -pix_fmt yuv420p clip.mp4           # or, from PNG frames:
+ffmpeg -framerate 30 -i out_%04d.png -pix_fmt yuv420p out.mp4
+```
+
+`--out` with GLB, STL or OBJ exports frame 0.
 
 ## Benchmarks
 

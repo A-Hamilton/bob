@@ -660,6 +660,21 @@ def check_cli(src, how, ok=False):
     return [("renders" if ok else "error", how, f"exit {out[0]}: {out[1]}")]
 
 
+def check_y4m(src, size):
+    """'# check: y4m BYTES': the script renders (frames from the script) to a .y4m of exactly BYTES."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "a.pipe")
+        open(path, "w").write(src)
+        try:
+            p = subprocess.run([BOB, "render", "-q", "--out", path + ".y4m", path], capture_output=True, text=True, timeout=TIMEOUT, preexec_fn=_limit)
+        except subprocess.TimeoutExpired:
+            return [("y4m", str(size), "timeout")]
+        got = os.path.getsize(path + ".y4m") if os.path.exists(path + ".y4m") else -1
+    if p.returncode == 0 and got == size:
+        return []
+    return [("y4m", str(size), f"exit {p.returncode}, {got} bytes: {(p.stderr + p.stdout).strip()[-200:]}")]
+
+
 def check_file(path):
     src = open(path).read()
     m = re.search(r"^# check: (\S+) (\S+)", src, re.M)
@@ -670,6 +685,8 @@ def check_file(path):
         return check_cli(src, part)
     if kind == "renders":
         return check_cli(src, "render", ok=True)
+    if kind == "y4m":
+        return check_y4m(src, int(part))
     lm = re.search(r"^# loose: (.*)$", src, re.M)
     loose = set(lm.group(1).split()) if lm else set()
     b, s = run_script(src)

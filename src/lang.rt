@@ -34,6 +34,7 @@ fn is_digit(c: u8) -> bool {
     c >= b'0' && c <= b'9'
 }
 
+#[inline(never)]
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
     let b = src.as_bytes();
     let mut out: Vec<Token> = Vec::new();
@@ -723,6 +724,9 @@ pub struct RenderSettings {
     pub round: Real,
     /// Lens and film imperfections (vignetting, chromatic aberration, grain), 0..1.
     pub lens: Real,
+    /// Animation length in frames, and frames a second.
+    pub frames: Real,
+    pub fps: Real,
 }
 
 #[derive(Drop)]
@@ -804,6 +808,8 @@ impl Scene {
                 bloom: rl(-1.0),
                 round: rl(0.0),
                 lens: rl(0.0),
+                frames: rl(1.0),
+                fps: rl(30.0),
             },
             units: st("m"),
             log: Vec::new(),
@@ -865,6 +871,8 @@ pub struct Interp {
     vars: Vec<(String, Value)>,
     funcs: Vec<Func>,
     depth: usize,
+    /// The frame being evaluated, the number of frames and frames a second.
+    pub time: [Real; 3],
 }
 
 #[derive(Drop)]
@@ -1065,8 +1073,9 @@ pub fn axis_index(s: &str) -> usize {
 }
 
 impl Interp {
+    #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0 }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, time: [rl(0.0), rl(1.0), rl(30.0)] }
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -1143,6 +1152,15 @@ impl Interp {
                 }
                 if n == "pi" {
                     return Ok(Value::Num(PI));
+                }
+                // The time names: seconds, the frame, the number of frames and frames a second.
+                let [f, nf, fps] = self.time;
+                match n.as_str() {
+                    "t" => return Ok(Value::Num(f / fps)),
+                    "frame" => return Ok(Value::Num(f)),
+                    "frames" => return Ok(Value::Num(nf)),
+                    "fps" => return Ok(Value::Num(fps)),
+                    _ => {}
                 }
                 if n == "true" || n == "True" {
                     return Ok(Value::Num(rl(1.0)));
@@ -1552,6 +1570,8 @@ impl Interp {
                 r.bloom = a.num(99, "bloom", r.bloom)?;
                 r.round = a.num(99, "round", r.round)?;
                 r.lens = a.num(99, "lens", r.lens)?;
+                r.frames = a.num(99, "frames", r.frames)?;
+                r.fps = a.num(99, "fps", r.fps)?;
                 Ok(Value::None)
             }
             "ground" | "floor" => {
@@ -2104,6 +2124,15 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
         "pow" => a.req(0, "x")?.powf(a.req(1, "y")?),
         "int" => f1(a)?.trunc(),
         "float" => f1(a)?,
+        "lerp" => {
+            let x = a.req(0, "a")?;
+            x + (a.req(1, "b")? - x) * a.req(2, "x")?
+        }
+        "ease" => {
+            let x = clamp(f1(a)?, rl(0.0), rl(1.0));
+            x * x * (rl(3.0) - x * 2.0)
+        }
+        "clamp" => clamp(f1(a)?, a.req(1, "lo")?, a.req(2, "hi")?),
         "min" | "max" => {
             let mut xs: Vec<Real> = Vec::new();
             let items: Vec<Value> = if a.pos.len() == 1 {
@@ -2421,7 +2450,7 @@ fn place(mut m: Mesh, a: &Args) -> Result<Mesh, String> {
 
 pub const SPEC: &str = r#"Bob-Pipe (Z-up metres; Sculta-Pipe compatible; # comments; scalars persist)
 name = expr | op(...) | ...   (lines may start with |; _tmp names stay local; def f(a=1)=expr; [e for i in range(n) if c]; a if c else b)
-math: + - * / // % ** sqrt sin cos tan asin acos atan atan2 abs floor ceil round min max len sum range linspace zip pi radians degrees
+math: + - * / // % ** sqrt sin cos tan asin acos atan atan2 abs floor ceil round min max len sum range linspace zip pi radians degrees lerp(a,b,x) ease(x) clamp(x,lo,hi)
 Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz) degrees):
  box(sx,sy,sz) cyl(r,h,segs=32,axis=z) cone(r0,r1,h) sphere(r,segs=32,rings=16) icosphere(r,subdiv) torus(R,r) pipe(ro,ri,h)
  revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube([(x,y,z),...],r) arc_tube(center=,rx=,rz=,start=,end=,r=) plane(sx,sy)
@@ -2449,4 +2478,8 @@ Lighting: light("point"|"spot"|"area"|"sun", at=, dir=|look=, color=, power=W, r
  render(size=(w,h), spp=32, bounces=6, denoise=true, exposure=0, ground=true, view=iso|front|top|right, tonemap=aces|filmic|agx|none, studio=false, clamp=10, bloom=auto|0..1, round=m, lens=0..1)
  lens=0..1: what a real camera adds: cos^4 vignetting, lateral chromatic aberration at the edges, fine film grain
  ground(color=, roughness=, shader=...)
-CLI: bob eval [--json] [--out f.glb|.stl|.obj]... [--render f.png] [--scene] [--spp N] [--size WxH] [script|-]   bob render --out f.png [--spp N] [--size WxH] script   bob inspect f.stl|f.obj   bob spec   bob version"#;
+Animation: render(frames=1, fps=30) runs the script once a frame with t (seconds), frame (0..frames-1), frames and fps set
+ (t=0 frame=0 frames=1 fps=30 otherwise); animate anything with them: rot(0,0,90*t), camera((4*cos(t),4*sin(t),2),(0,0,0))
+ f.png writes f_0000.png f_0001.png ...; f.gif a looping GIF; f.y4m raw video (ffmpeg -i f.y4m f.mp4); --out glb|stl|obj is frame 0
+CLI: bob eval [--json] [--out f.glb|.stl|.obj]... [--render f.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [script|-]
+ bob render --out f.png|.gif|.y4m [--spp N] [--size WxH] [--frames N] [--fps F] script   bob inspect f.stl|f.obj   bob spec   bob version"#;

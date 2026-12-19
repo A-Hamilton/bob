@@ -444,6 +444,7 @@ struct BitWriter {
 }
 
 impl BitWriter {
+    #[inline(never)]
     fn put(&mut self, bits: u32, count: u32) {
         self.acc |= (bits as u64).lsh(self.n);
         self.n = self.n.plus(count);
@@ -613,5 +614,125 @@ pub fn png(w: usize, h: usize, channels: usize, px: &Vec<u8>) -> Vec<u8> {
         out.extend_from_slice(&chunk);
         push_be(&mut out, c);
     }
+    out
+}
+
+/// Appends bytes (one copy of the code for the video writers).
+#[inline(never)]
+fn add(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(b);
+}
+
+/// Per plane of BT.601 YUV: an offset, then weights (in 256ths) added and taken away for R, G, B.
+const YUV: [[usize; 7]; 3] = [[0, 77, 150, 29, 0, 0, 0], [128, 0, 0, 128, 43, 85, 0], [128, 128, 0, 0, 0, 107, 21]];
+
+/// One frame of a YUV4MPEG2 stream, after the stream header when `head`: BT.601 full range,
+/// 4:2:0 with each chroma sample the mean of a 2x2 block.
+#[inline(never)]
+pub fn y4m(w: usize, h: usize, fps: usize, px: &Vec<u8>, head: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if head {
+        add(&mut out, cat!("YUV4MPEG2 W", w, " H", h, " F", fps, ":1 Ip A1:1 C420jpeg XCOLORRANGE=FULL\n").as_bytes());
+    }
+    add(&mut out, b"FRAME\n");
+    for c in YUV {
+        let s = c[0].min(1).plus(1);
+        let mut y = 0;
+        while y < h {
+            let mut x = 0;
+            while x < w {
+                // The block's red, green and blue, summed.
+                let mut t = [0usize; 3];
+                let mut d = 0;
+                while d < s.times(s) {
+                    let i = (y.plus(d >> 1).min(h.minus(1)).times(w).plus(x.plus(d & 1).min(w.minus(1)))).times(3);
+                    let mut j = 0;
+                    while j < 3 {
+                        t[j] = t[j].plus((*px.at(i.plus(j))) as usize);
+                        j += 1;
+                    }
+                    d += 1;
+                }
+                let [r, g, b] = t;
+                let v = (c[0].times(256).plus(128)).times(s.times(s)).plus(c[1].times(r)).plus(c[2].times(g)).plus(c[3].times(b));
+                add(&mut out, &[v.minus(c[4].times(r).plus(c[5].times(g)).plus(c[6].times(b))).over(s.times(s).times(256)).min(255) as u8]);
+                x = x.plus(s);
+            }
+            y = y.plus(s);
+        }
+    }
+    out
+}
+
+const BAYER: [usize; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+/// The colour-cube index of pixel `i` of a picture `w` wide, ordered-dithered.
+#[inline(never)]
+fn cube(px: &Vec<u8>, w: usize, i: usize) -> usize {
+    let b = (*BAYER.at((i.over(w) & 3) * 4 + (i.modulo(w) & 3))).min(15) * 510 + 255;
+    let q = |j: usize, l: usize| ((*px.at(i.times(3).plus(j))) as usize).times(l.times(32)).plus(b) / 8160;
+    q(0, 5).times(42).plus(q(1, 6).times(6)).plus(q(2, 5)).min(255)
+}
+
+/// One frame of a looping GIF89a, after the screen and its palette (a 6x7x6 colour cube) when
+/// `head`: ordered dither to the cube, then LZW.
+#[inline(never)]
+pub fn gif(w: usize, h: usize, fps: usize, px: &Vec<u8>, head: bool) -> Vec<u8> {
+    let (w0, w1, h0, h1) = ((w & 255) as u8, (w >> 8 & 255) as u8, (h & 255) as u8, (h >> 8 & 255) as u8);
+    let mut out = Vec::new();
+    if head {
+        add(&mut out, b"GIF89a");
+        add(&mut out, &[w0, w1, h0, h1, 0xf7, 0, 0]);
+        let mut i = 0usize;
+        while i < 256 {
+            add(&mut out, &[((i / 42).min(5) * 51) as u8, (i / 6 % 7 * 85 / 2) as u8, (i % 6 * 51) as u8]);
+            i += 1;
+        }
+        add(&mut out, b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00");
+    }
+    let d = (100 / fps.max(1)).max(2);
+    add(&mut out, &[0x21, 0xf9, 4, 4, (d & 255) as u8, 0, 0, 0, 0x2c, 0, 0, 0, 0, w0, w1, h0, h1, 0, 8]);
+    let mut bw = BitWriter { out: Vec::new(), acc: 0, n: 0 };
+    // Codes by prefix code and next byte; an entry counts while it carries the current era.
+    let mut dict = vec![0u32; 1 << 20];
+    let mut era = 1u32;
+    let (mut next, mut width) = (258usize, 9u32);
+    bw.put(256, 9);
+    let mut cur = cube(px, w, 0);
+    let mut i = 1;
+    while i < w.times(h) {
+        let c = cube(px, w, i);
+        i += 1;
+        let key = cur.times(256).plus(c);
+        let e = *dict.at(key);
+        if e >> 12 == era {
+            cur = (e & 4095) as usize;
+            continue;
+        }
+        bw.put(cur.u32(), width);
+        *dict.at_mut(key) = era.lsh(12) | (next & 4095) as u32;
+        if next == 1usize.lsh(width) {
+            width = width.plus(1);
+        }
+        next = next.plus(1);
+        if next == 4096 {
+            bw.put(256, width);
+            era = era.plus(1);
+            next = 258;
+            width = 9;
+        }
+        cur = c;
+    }
+    bw.put(cur.u32(), width);
+    if next == 1usize.lsh(width) {
+        width = width.plus(1);
+    }
+    bw.put(257, width);
+    bw.flush();
+    for ch in bw.out.chunks(255) {
+        add(&mut out, &[(ch.len() & 255) as u8]);
+        add(&mut out, ch);
+    }
+    add(&mut out, &[0]);
     out
 }
