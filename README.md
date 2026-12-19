@@ -1,6 +1,6 @@
 # Bob
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 0.99 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.02 MB file, no dependencies.
 
 > **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
 > reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
@@ -10,7 +10,7 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-- **Small:** one static binary of 1,019,184 bytes, no dependencies.
+- **Small:** one static binary of 1,023,280 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 497x faster than Blender (220x on average) and
   up to 2.9x faster than Sculta (2.0x on average) ([numbers and limits](#benchmarks)).
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
@@ -133,9 +133,9 @@ More scenes are in [examples/](examples).
 ## What it does
 
 - **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes and terrain, with
-  sweeps along 3D paths, lofts through cross-sections, thickened sheets and spline curves for
-  organic parts. Union, cut and intersect with exact local booleans and a BSP fallback. Bevel,
-  shell, solidify, subdivision surface, mirror, array and radial copies.
+  sweeps along 3D paths, lofts through cross-sections, thickened sheets and spline and Bezier
+  curves for organic parts. Union, cut and intersect with exact local booleans and a BSP
+  fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
   its own mistakes and fix them.
@@ -209,7 +209,7 @@ it is not the same job. Every engine starts, builds the part and saves a GLB.
 | Modeling step only | 1.07 ms | 2.51 ms (2.3x slower) | 29.0 ms (27x slower) |
 | Peak memory | 1.98 MB | 5.86 MB (3.0x more) | 220 MB (111x more) |
 | Cold start | 0.97 ms | 1.52 ms | 425 ms |
-| Program size | 0.99 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
+| Program size | 1.02 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
 | Script size (o200k tokens) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
