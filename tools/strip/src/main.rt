@@ -1,0 +1,124 @@
+// strip IN OUT: copies the 64-bit little-endian ELF executable IN to OUT, keeping only the bytes
+// that its loadable segments map. The section headers and the sections that no segment maps (the
+// symbol table and its names) go. So does the padding after the last section that the last
+// segment holds, when that segment is writable and reserves more memory than it reads from the
+// file: the loader fills the rest of its memory with zeros.
+
+#![targets("x86_64-linux")]
+
+const PT_LOAD: u32 = 1;
+const PF_W: u32 = 2;
+const SHF_ALLOC: u64 = 2;
+const SHT_NOBITS: u32 = 8;
+
+fn word(b: &[u8], at: usize, n: usize) -> Option<u64> {
+    let mut v = 0u64;
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        v = (v << 8) | (*b.get(at.checked_add(i)?)? as u64);
+    }
+    Some(v)
+}
+
+fn set(b: &mut Vec<u8>, at: usize, n: usize, v: u64) {
+    let mut i = 0;
+    while i < n {
+        if let Some(x) = b.get_mut(at + i) {
+            *x = (v >> (8 * i)) as u8;
+        }
+        i += 1;
+    }
+}
+
+/// The stripped copy, or why there is none.
+fn strip(mut b: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+    if b.len() < 64 || b.get(0..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1][..]) {
+        return Err("not a 64-bit little-endian ELF file");
+    }
+    let bad = "malformed program headers";
+    let phoff = word(&b, 32, 8).ok_or(bad)? as usize;
+    let phentsize = word(&b, 54, 2).ok_or(bad)? as usize;
+    let phnum = word(&b, 56, 2).ok_or(bad)? as usize;
+    let mut end = phoff.checked_add(phentsize.checked_mul(phnum).ok_or(bad)?).ok_or(bad)?;
+    // The loadable segment that reaches furthest into the file.
+    let mut last: Option<usize> = None;
+    let mut i = 0;
+    while i < phnum {
+        let h = phoff + i * phentsize;
+        if word(&b, h, 4).ok_or(bad)? as u32 == PT_LOAD {
+            let reach = (word(&b, h + 8, 8).ok_or(bad)? as usize)
+                .checked_add(word(&b, h + 32, 8).ok_or(bad)? as usize)
+                .ok_or(bad)?;
+            if reach >= end {
+                end = reach;
+                last = Some(h);
+            }
+        }
+        i += 1;
+    }
+    if end > b.len() {
+        return Err(bad);
+    }
+    if let Some(h) = last {
+        let flags = word(&b, h + 4, 4).ok_or(bad)? as u32;
+        let offset = word(&b, h + 8, 8).ok_or(bad)? as usize;
+        let filesz = word(&b, h + 32, 8).ok_or(bad)?;
+        let memsz = word(&b, h + 40, 8).ok_or(bad)?;
+        if flags & PF_W != 0 && memsz > filesz {
+            // Where the contents of the sections in this segment end.
+            let shoff = word(&b, 40, 8).ok_or(bad)? as usize;
+            let shentsize = word(&b, 58, 2).ok_or(bad)? as usize;
+            let shnum = word(&b, 60, 2).ok_or(bad)? as usize;
+            let mut used = offset;
+            let mut i = 0;
+            while i < shnum {
+                let s = shoff.checked_add(i.checked_mul(shentsize).ok_or(bad)?).ok_or(bad)?;
+                let kind = word(&b, s + 4, 4).ok_or(bad)? as u32;
+                let sflags = word(&b, s + 8, 8).ok_or(bad)?;
+                let start = word(&b, s + 24, 8).ok_or(bad)? as usize;
+                let stop = start.checked_add(word(&b, s + 32, 8).ok_or(bad)? as usize).ok_or(bad)?;
+                if sflags & SHF_ALLOC != 0 && kind != SHT_NOBITS && start >= offset && stop <= end && stop > used {
+                    used = stop;
+                }
+                i += 1;
+            }
+            end = used;
+            set(&mut b, h + 32, 8, (end - offset) as u64);
+        }
+    }
+    b.truncate(end);
+    // No section headers: e_shoff, e_shnum and e_shstrndx are 0.
+    set(&mut b, 40, 8, 0);
+    set(&mut b, 60, 2, 0);
+    set(&mut b, 62, 2, 0);
+    Ok(b)
+}
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 3 {
+        eprintln!("usage: strip IN OUT");
+        std::process::exit(2);
+    }
+    let data = match std::fs::read(&args[1]) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("strip: reading {}: {}", args[1], e);
+            std::process::exit(1);
+        }
+    };
+    match strip(data) {
+        Ok(out) => {
+            if let Err(e) = std::fs::write(&args[2], &out) {
+                eprintln!("strip: writing {}: {}", args[2], e);
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("strip: {}: {}", args[1], e);
+            std::process::exit(1);
+        }
+    }
+}
