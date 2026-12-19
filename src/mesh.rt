@@ -586,8 +586,19 @@ pub fn extrude2d(pts: &Vec<(Real, Real)>, z0: Real, z1: Real) -> Mesh {
 }
 
 /// Circular tube along a polyline path.
-pub fn tube(path: &Vec<V3>, r: Real, segs: usize, closed: bool) -> Mesh {
+pub fn tube(path_in: &Vec<V3>, r: Real, segs: usize, closed: bool) -> Mesh {
     let mut m = Mesh::new();
+    // Repeated points have no direction; drop them (and a closing point equal to the first).
+    let tol = rl(1e-12) * fmax(rl(1.0), r);
+    let mut path: Vec<V3> = Vec::with_capacity(path_in.len());
+    for p in path_in {
+        if path.is_empty() || p.sub(path[path.len() - 1]).len() > tol {
+            path.push(*p);
+        }
+    }
+    if closed && path.len() > 2 && path[0].sub(path[path.len() - 1]).len() <= tol {
+        path.pop();
+    }
     let n = path.len();
     if n < 2 {
         return m;
@@ -595,15 +606,20 @@ pub fn tube(path: &Vec<V3>, r: Real, segs: usize, closed: bool) -> Mesh {
     let mut prev_u = perp(path[1].sub(path[0]).norm());
     let mut i = 0;
     while i < n {
-        let t = if closed {
-            path[(i + 1) % n].sub(path[(i + n - 1) % n]).norm()
-        } else if i == 0 {
-            path[1].sub(path[0]).norm()
-        } else if i == n - 1 {
-            path[n - 1].sub(path[n - 2]).norm()
-        } else {
-            path[i + 1].sub(path[i - 1]).norm()
-        };
+        // Incoming and outgoing directions; an open path's ends have only one.
+        let has_in = closed || i > 0;
+        let has_out = closed || i + 1 < n;
+        let d_in = if has_in { path[i].sub(path[(i + n - 1) % n]).norm() } else { path[1].sub(path[0]).norm() };
+        let d_out = if has_out { path[(i + 1) % n].sub(path[i]).norm() } else { d_in };
+        let d_in = if has_in { d_in } else { d_out };
+        let bis = d_in.add(d_out);
+        let t = if bis.len() > rl(1e-9) { bis.norm() } else { d_in };
+        // Mitre a bend: the ring lies in the bisecting plane, stretched along the bend
+        // direction by 1/cos(half angle) so the tube keeps radius r on both sides
+        // instead of pinching at the corner. Very sharp bends are capped at 4x.
+        let c = fmax(t.dot(d_in), rl(0.25));
+        let bend = d_out.sub(d_in);
+        let k = if bend.len() > rl(1e-9) { bend.norm() } else { V3::zero() };
         // Parallel transport of the frame.
         let u = prev_u.sub(t.mul(prev_u.dot(t))).norm();
         let w = t.cross(u);
@@ -611,7 +627,9 @@ pub fn tube(path: &Vec<V3>, r: Real, segs: usize, closed: bool) -> Mesh {
         let mut j = 0;
         while j < segs {
             let a = 2.0 * PI * (j.f64()) / (segs.f64());
-            m.add_vert(path[i].add(u.mul(r * a.cos())).add(w.mul(r * a.sin())));
+            let q = u.mul(r * a.cos()).add(w.mul(r * a.sin()));
+            let q = q.add(k.mul(q.dot(k) * (rl(1.0) / c - rl(1.0))));
+            m.add_vert(path[i].add(q));
             j += 1;
         }
         i += 1;
