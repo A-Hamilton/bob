@@ -16,6 +16,8 @@ also shows you the PNG) and `inspect`.
 2. Run `bob eval --json SCRIPT`. Each part prints one JSON line.
 3. Read `watertight`, `boundary_edges`, `non_manifold_edges`, `components` and `volume`. A part to
    print or to cut further must be `watertight: true` with `components: 1`, unless you meant more.
+   A leaky part also has `open_at`, a point on its first open edge. The `log` names the line and
+   the place of an `add` that touched nothing.
 4. Fix and rerun. A run takes milliseconds, so check after each change.
 5. Export with `--out part.glb` (or `.stl`, `.obj`) and, for a picture, `--render shot.png`.
 

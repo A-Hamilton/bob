@@ -963,6 +963,9 @@ pub struct Interp {
     funcs: Vec<std::rc::Rc<Func>>,
     depth: usize,
     eval_depth: usize,
+    /// The line of the statement being run, and the last thing it added that touched nothing.
+    line: usize,
+    loose: Option<V3>,
     /// The frame being evaluated, the number of frames and frames a second.
     pub time: [Real; 3],
 }
@@ -1292,7 +1295,7 @@ pub fn axis_index(s: &str) -> usize {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, time: [rl(0.0), rl(1.0), rl(30.0)] }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, time: [rl(0.0), rl(1.0), rl(30.0)] }
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -1329,6 +1332,7 @@ impl Interp {
                     self.funcs.push(std::rc::Rc::new(Func { name, params, body }));
                 }
                 Stmt::Assign(name, e, line) => {
+                    self.line = line;
                     let v = self.eval(&e).map_err(|m| cat!(Line(line), ": ", m))?;
                     let v = match v {
                         Value::List(ref xs) if !xs.is_empty() && xs.iter().all(|x| matches!(x, Value::Mesh(_))) => {
@@ -1342,14 +1346,23 @@ impl Interp {
                             mm.smooth = self.scene.default_smooth;
                         }
                         if !name.starts_with('_') {
+                            // A part left in pieces by an add that missed: say where.
+                            if let Some(c) = self.loose {
+                                let n = shells(&mm);
+                                if n > 1 {
+                                    self.scene.log.push(cat!(Line(line), ": ", &name, " is ", n, " separate pieces: what was added near (", Fixed(c.x, 3), ", ", Fixed(c.y, 3), ", ", Fixed(c.z, 3), ") does not touch the rest"));
+                                }
+                            }
                             self.scene.set_part(&name, mm.clone());
                         }
+                        self.loose = None;
                         self.set_var(&name, mesh_val(mm));
                     } else {
                         self.set_var(&name, v);
                     }
                 }
                 Stmt::Expr(e, line) => {
+                    self.line = line;
                     self.eval(&e).map_err(|m| cat!(Line(line), ": ", m))?;
                 }
             }
@@ -1602,7 +1615,18 @@ impl Interp {
                 }
                 let base = a.mesh(0, "base")?;
                 let tool = self.tool(&a)?;
-                Ok(mesh_val(boolean(&base, &tool, Op::Union)))
+                let r = boolean(&base, &tool, Op::Union);
+                // A one-piece tool that missed the part is a common slip: say which and where. A
+                // tool in several pieces (at= a list) is a scatter, left alone. A later add that
+                // joins pieces clears it.
+                let (n, nb) = (shells(&r), shells(&base));
+                if n > nb && shells(&tool) == 1 {
+                    let (lo, hi) = tool.bbox();
+                    self.loose = Some(lo.lerp(hi, rl(0.5)));
+                } else if n < nb {
+                    self.loose = None;
+                }
+                Ok(mesh_val(r))
             }
             "cut" | "subtract" | "difference" => {
                 let base = a.mesh(0, "base")?;
