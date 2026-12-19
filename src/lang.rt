@@ -998,7 +998,7 @@ impl Args {
         if self.kw.is_empty() {
             return None;
         }
-        let mut asked = self.asked.replace(String::new());
+        let mut asked = self.asked.take();
         if !has_pair(&asked, name, "") {
             put!(asked, ' ', name);
         }
@@ -1021,16 +1021,9 @@ impl Args {
         let mut j = 0;
         while j < self.kw.len() {
             if self.used.get() >> (j as u32 & 63) & 1 == 0 {
-                let k = &self.kw[j].0;
-                let asked = self.asked.replace(String::new());
-                let mut best = ("", usize::MAX);
-                for n in asked.split(' ') {
-                    let d = edits(k, n);
-                    if d < best.1 {
-                        best = (n, d);
-                    }
-                }
-                let hint = if best.1.times(2) <= k.len().plus(2) { cat!("; did you mean '", best.0, "'?") } else { String::new() };
+                let k = &self.kw.at(j).0;
+                let asked = self.asked.take();
+                let hint = closest(k, &asked, "; did you mean '", "'?");
                 return Err(cat!(self.fname, ": unknown keyword argument '", k, '\'', hint, " (valid:", asked, ')'));
             }
             j += 1;
@@ -1068,6 +1061,15 @@ impl Args {
             Some(Value::Str(s)) => st(s),
             Some(Value::Sym(s)) => st(s),
             _ => st(dflt),
+        }
+    }
+    /// An axis: x, y or z as 0, 1 or 2.
+    #[inline(never)]
+    fn axis(&self, i: usize, dflt: usize) -> Result<usize, String> {
+        match self.get(i, "axis") {
+            None => Ok(dflt),
+            Some(Value::Str(s) | Value::Sym(s)) if s.len() == 1 && has("xyzXYZ", s) => Ok(axis_index(s)),
+            Some(v) => Err(cat!(self.fname, ": axis must be x, y or z, not a ", v.kind(), " (quote it if a variable has that name)")),
         }
     }
     /// A word that must be one of the space-separated words of `ok`: its place in that list.
@@ -1123,6 +1125,27 @@ fn bad_arg(fname: &str, name: &str, what: &str, tail: &str) -> String {
 #[inline(never)]
 fn has_pair(list: &str, a: &str, b: &str) -> bool {
     has(&cat!(list, ' '), &if b.is_empty() { cat!(' ', a, ' ') } else { cat!(' ', a, ':', b, ' ') })
+}
+
+/// `pre` + the word of the space-separated `words` closest to `w` + `post`, or nothing when
+/// none is close.
+#[inline(never)]
+fn closest(w: &str, words: &str, pre: &str, post: &str) -> String {
+    let ws = words.as_bytes();
+    let mut best = (0, 0, usize::MAX);
+    let mut i = 0;
+    while i < ws.len() {
+        let mut j = i;
+        while j < ws.len() && (*ws.at(j)) != b' ' {
+            j += 1;
+        }
+        let d = edits(w, words.span(i, j));
+        if d < best.2 && j > i {
+            best = (i, j, d);
+        }
+        i = j.plus(1);
+    }
+    if best.2.times(2) <= w.len().plus(2) { cat!(pre, words.span(best.0, best.1), post) } else { String::new() }
 }
 
 /// Edit distance between two words.
@@ -1185,6 +1208,16 @@ fn to_v3(v: &Value) -> Option<V3> {
         }
         Value::Num(n) => Some(V3::splat(*n)),
         _ => None,
+    }
+}
+
+/// A mesh, or a list of nothing but meshes.
+#[inline(never)]
+fn is_meshes(v: &Value) -> bool {
+    match v {
+        Value::Mesh(_) => true,
+        Value::List(xs) => !xs.is_empty() && xs.iter().all(|x| matches!(x, Value::Mesh(_))),
+        _ => false,
     }
 }
 
@@ -1463,6 +1496,35 @@ impl Interp {
         self.vars.push((st(name), v));
     }
 
+    /// "unknown name 'w'", with the closest defined name when one is near.
+    #[inline(never)]
+    fn unknown_name(&self, w: &str) -> String {
+        let mut names = String::new();
+        let mut i = 0;
+        while i < self.vars.len() {
+            put!(names, ' ', self.vars.at(i).0);
+            i += 1;
+        }
+        cat!("unknown name '", w, '\'', closest(w, &names, " (did you mean '", "'?)"))
+    }
+
+    /// The value of a statement's expression. As in Sculta, a name that is not defined (a
+    /// typo, or a bare selector such as all) is an error rather than a value, and so is a part
+    /// made on a line of its own, which would be thrown away.
+    #[inline(never)]
+    fn stmt_value(&mut self, e: &Expr, line: usize, assign: bool) -> Result<Value, String> {
+        let msg = match self.eval(e) {
+            Err(m) => m,
+            Ok(v) => match (e, &v) {
+                (Expr::Name(_), Value::Sym(w)) if assign => self.unknown_name(w),
+                (Expr::Name(_), _) => return Ok(v),
+                (_, x) if !assign && is_meshes(x) => st("a part made on a line of its own is thrown away; give it a name (part = ...)"),
+                _ => return Ok(v),
+            },
+        };
+        Err(cat!(Line(line), ": ", msg))
+    }
+
     pub fn run(&mut self, src: &str) -> Result<(), String> {
         // Taken from the end of a reversed list, which keeps the code for a partly used
         // iterator of statements out.
@@ -1475,11 +1537,9 @@ impl Interp {
                 }
                 Stmt::Assign(name, e, line) => {
                     self.line = line;
-                    let v = self.eval(&e).map_err(|m| cat!(Line(line), ": ", m))?;
+                    let v = self.stmt_value(&e, line, true)?;
                     let v = match v {
-                        Value::List(ref xs) if !xs.is_empty() && xs.iter().all(|x| matches!(x, Value::Mesh(_))) => {
-                            mesh_val(to_mesh(&v).unwrap())
-                        }
+                        Value::List(_) if is_meshes(&v) => mesh_val(to_mesh(&v).unwrap()),
                         other => other,
                     };
                     if let Value::Mesh(m) = &v {
@@ -1505,7 +1565,7 @@ impl Interp {
                 }
                 Stmt::Expr(e, line) => {
                     self.line = line;
-                    self.eval(&e).map_err(|m| cat!(Line(line), ": ", m))?;
+                    self.stmt_value(&e, line, false)?;
                 }
             }
         }
@@ -2036,7 +2096,7 @@ impl Interp {
                 m.transformed(&Mat::scale(s))
             }
             3 => {
-                let ax = axis_index(&a.word(1, "axis", "x"));
+                let ax = a.axis(1, 0)?;
                 let s = if ax == 0 {
                     vf(-1.0, 1.0, 1.0)
                 } else if ax == 1 {
@@ -2055,7 +2115,7 @@ impl Interp {
             5 => {
                 let n = copies_of(a, rl(6.0))?;
                 let r = a.num(2, "r", rl(0.0))?;
-                let ax = axis_index(&a.word(3, "axis", "z"));
+                let ax = a.axis(3, 2)?;
                 ops::radial(&m, n, r, ax)
             }
             6 | 7 => {
@@ -2088,7 +2148,7 @@ impl Interp {
                 ops::subsurf(&m, l)
             }
             12 => {
-                let ax = axis_index(&a.word(1, "axis", "z"));
+                let ax = a.axis(1, 2)?;
                 let mode = a.word(2, "mode", "center");
                 let val = a.num(3, "val", rl(0.0))?;
                 ops::align(&m, ax, &mode, val)
@@ -2787,7 +2847,7 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
                 return Err(st("cyl: r and h must be positive"));
             }
             let mut m = make_cyl(r, h, segs);
-            orient_axis(&mut m, &a.word(99, "axis", "z"));
+            orient_axis(&mut m, a.axis(99, 2)?);
             m
         }
         "cone" => {
@@ -2796,7 +2856,7 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             let h = a.num(2, "h", rl(1.0))?;
             let segs = segs_of(a, 3, rl(32.0))?;
             let mut m = make_cone(r0, r1, h, segs);
-            orient_axis(&mut m, &a.word(99, "axis", "z"));
+            orient_axis(&mut m, a.axis(99, 2)?);
             m
         }
         "sphere" | "uvsphere" => {
@@ -2818,7 +2878,7 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             let segs = segs_of(a, 2, rl(32.0))?;
             let rings = count_of(a, 99, "rings", default_rings(segs), 3.0, 2048.0)?;
             let mut m = make_torus(big, r, segs, rings);
-            orient_axis(&mut m, &a.word(99, "axis", "z"));
+            orient_axis(&mut m, a.axis(99, 2)?);
             m
         }
         "pipe" | "tube_cyl" => {
@@ -2830,19 +2890,13 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             }
             let segs = segs_of(a, 3, rl(32.0))?;
             let mut m = make_pipe(ro, ri, h, segs);
-            orient_axis(&mut m, &a.word(99, "axis", "z"));
+            orient_axis(&mut m, a.axis(99, 2)?);
             m
         }
         "revolve" | "lathe" => {
             let prof = match a.get(0, "profile").and_then(to_pts2) { Some(x) => x, None => return Err(st("revolve: profile must be [(r, z), ...]")) };
             let segs = segs_of(a, 1, rl(32.0))?;
-            // The outline turned is the profile closed along the axis.
-            let mut l = prof.clone();
-            if let (Some(p), Some(q)) = (prof.first(), prof.last()) {
-                l.insert(0, (rl(0.0), p.1));
-                l.push((rl(0.0), q.1));
-            }
-            no_crossing("revolve", "profile", &l)?;
+            profile_crossing(&prof)?;
             revolve(&prof, segs, rl(0.0))
         }
         "extrude2d" | "prism" => {
@@ -2950,8 +3004,18 @@ fn no_crossing(f: &str, what: &str, l: &Vec<(Real, Real)>) -> Result<(), String>
     if ops::crosses(l) { Err(cat!(f, ": the ", what, " crosses itself, so the surface would pass through itself")) } else { Ok(()) }
 }
 
-fn orient_axis(m: &mut Mesh, axis: &str) {
-    let ax = axis_index(axis);
+/// The same for a revolve profile: the outline turned is the profile closed along the axis.
+#[inline(never)]
+fn profile_crossing(prof: &Vec<(Real, Real)>) -> Result<(), String> {
+    let n = prof.len();
+    if n < 2 {
+        return Ok(());
+    }
+    let l: Vec<(Real, Real)> = (0..n.plus(2)).map(|i| if i == 0 || i > n { (rl(0.0), (*prof.at(if i == 0 { 0 } else { n - 1 })).1) } else { (*prof.at(i - 1)) }).collect();
+    no_crossing("revolve", "profile", &l)
+}
+
+fn orient_axis(m: &mut Mesh, ax: usize) {
     if ax == 0 {
         m.transform(&Mat::rot_y(PI * 0.5));
     } else if ax == 1 {

@@ -65,6 +65,8 @@ also shows you the PNG) and `inspect`.
   them a little past it.
 - An `extrude2d` outline or `revolve` profile that crosses itself is an error, since the surface
   would pass through itself. A `revolve` profile that ends where it starts makes a ring.
+- Every part needs a name: a part built on a line of its own would be thrown away, so it is an
+  error, as is setting a part to an undefined name or giving an axis other than x, y or z.
 - `scale` with one number scales all three axes; give three to scale one.
 
 ## Scenes and rendering
