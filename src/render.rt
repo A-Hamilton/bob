@@ -46,6 +46,9 @@ struct Bvh {
     attrs: Vec<TriAttr>,
 }
 
+/// Deferred BVH nodes and their entry distances.
+type Stack = [(u32, Real); 64];
+
 #[derive(Drop)]
 struct Hit {
     t: Real,
@@ -231,14 +234,13 @@ impl Bvh {
     /// Closest hit; with `opaque`, an any-hit query that returns a hit on an
     /// opaque triangle as soon as one is found and otherwise multiplies the
     /// transmittance of every see-through triangle into `tr` (order-free).
-    fn traverse(&self, o: V3, d: V3, tmax: Real, shadow: Option<(&Vec<bool>, &Vec<Material>)>, tr: &mut V3) -> Option<Hit> {
+    fn traverse(&self, o: V3, d: V3, tmax: Real, shadow: Option<(&Vec<bool>, &Vec<Material>)>, tr: &mut V3, stack: &mut Stack) -> Option<Hit> {
         if self.tris.is_empty() {
             return None;
         }
         let inv = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
         let mut best: Option<Hit> = None;
         let mut tbest = tmax;
-        let mut stack: [(u32, Real); 64] = [(0, rl(0.0)); 64];
         let mut sp = 0usize;
         let root = &(*self.nodes.at(0));
         if slab(root.lo, root.hi, o, inv, tbest) >= rl(1e300) {
@@ -1071,11 +1073,11 @@ struct Ctx<'a> {
     pix: Real, // angle of one pixel, for ray footprints
 }
 
-fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real) -> Option<(Real, Surf)> {
+fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<(Real, Surf)> {
     let mut best_t = tmax;
     let mut surf: Option<Surf> = None;
     let mut dummy = V3::zero();
-    if let Some(h) = c.bvh.traverse(o, d, tmax, None, &mut dummy) {
+    if let Some(h) = c.bvh.traverse(o, d, tmax, None, &mut dummy, st) {
         let t = &(*c.bvh.tris.at(h.tri));
         let at = &(*c.bvh.attrs.at(h.tri));
         let p = o.add(d.mul(h.t));
@@ -1110,7 +1112,7 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real) -> Option<(Real, Surf)> {
 
 /// Shadow ray that lets light through transmissive and cut-out surfaces
 /// (a cheap caustic approximation for glass): returns the transmittance.
-fn shadow(c: &Ctx, o: V3, d: V3, tmax: Real) -> V3 {
+fn shadow(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> V3 {
     if let Some((gz, gm)) = c.ground {
         if d.z.abs() > rl(1e-12) {
             let t = (gz - o.z) / d.z;
@@ -1120,7 +1122,7 @@ fn shadow(c: &Ctx, o: V3, d: V3, tmax: Real) -> V3 {
         }
     }
     let mut tr = V3::splat(rl(1.0));
-    if c.bvh.traverse(o, d, tmax, Some((c.opaque, c.mats)), &mut tr).is_some() {
+    if c.bvh.traverse(o, d, tmax, Some((c.opaque, c.mats)), &mut tr, st).is_some() {
         return V3::zero();
     }
     tr
@@ -1187,7 +1189,7 @@ fn acc(l: V3, v: V3, indirect: bool, clampv: Real) -> V3 {
 
 /// Returns (radiance, denoiser albedo, denoiser normal). The guide buffers
 /// follow mirror-like bounces so reflections and refractions stay sharp.
-fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
+fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V3, V3) {
     let mut l = V3::zero();
     let mut beta = V3::splat(rl(1.0));
     let mut albedo = V3::zero();
@@ -1207,7 +1209,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
     let mut splits = 0usize;
     loop {
     loop {
-        let hit = intersect_scene(c, o, d, rl(1e30));
+        let hit = intersect_scene(c, o, d, rl(1e30), st);
         let tmax = match &hit {
             Some((t, _)) => *t,
             None => rl(1e30),
@@ -1389,7 +1391,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
                 if f.max_comp() <= rl(0.0) {
                     continue;
                 }
-                let tr = shadow(c, po, ls.wi, ls.dist);
+                let tr = shadow(c, po, ls.wi, ls.dist, st);
                 if tr.max_comp() > rl(0.0) {
                     let w = if ls.pdf > rl(0.0) { power_heuristic(ls.pdf, pdf_opaque(&m, n, wo, ls.wi, lp)) } else { rl(1.0) };
                     l = acc(l, beta.hadamard(f).hadamard(ls.radiance).hadamard(tr).mul(w), bounce >= 1, c.clamp);
@@ -1402,7 +1404,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
                 if wi.dot(s.ng) > rl(0.0) {
                     let f = eval_opaque(&m, n, wo, wi);
                     if f.max_comp() > rl(0.0) {
-                        let tr = shadow(c, po, wi, dist);
+                        let tr = shadow(c, po, wi, dist, st);
                         if tr.max_comp() > rl(0.0) {
                             let w = power_heuristic(lpdf, pdf_opaque(&m, n, wo, wi, lp));
                             l = acc(l, beta.hadamard(f).hadamard(le).hadamard(tr).mul(w / lpdf), bounce >= 1, c.clamp);
@@ -1865,6 +1867,8 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
     let mut ra = Vec::with_capacity(w);
     let mut rn = Vec::with_capacity(w);
     let mut rv = Vec::with_capacity(w);
+    // BVH traversal stack, set up once per row.
+    let mut st: Stack = [(0, rl(0.0)); 64];
     let mut x = 0;
     while x < w {
         let mut rng = Rng::new(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ ((y.times(w).plus(x)) as u64), ((y.times(w).plus(x)) as u64).plus(1));
@@ -1898,7 +1902,7 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
                     (cam_ref.pos, dir)
                 }
             };
-            let (c, a, n) = trace(ctx_ref, o, d, &mut rng);
+            let (c, a, n) = trace(ctx_ref, o, d, &mut rng, &mut st);
             let cc = if c.x.is_finite() && c.y.is_finite() && c.z.is_finite() { c } else { V3::zero() };
             acc = acc.add(cc);
             l2 += cc.lum() * cc.lum();
