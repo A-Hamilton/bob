@@ -1242,6 +1242,112 @@ fn pt_in_loop(p: (Real, Real), l: &Vec<(Real, Real)>) -> bool {
 }
 
 /// Triangulates coplanar outer loops (CCW about n) with holes (CW).
+/// Whether the ring, as one face, is convex.
+#[inline(never)]
+fn ring_is_convex(ring3: &Vec<V3>) -> bool {
+    let mut lm = Mesh::new();
+    for v in ring3 {
+        lm.add_vert(*v);
+    }
+    lm.faces.push(iota32(ring3.len().u32()));
+    face_is_convex(&lm, &lm.faces[0])
+}
+
+/// Ear clipping of a simple ring; triangles as ring indices.
+#[inline(never)]
+fn ear_clip(ring2: &Vec<(Real, Real)>) -> Option<Vec<Vec<usize>>> {
+    let mut tris: Vec<Vec<usize>> = Vec::new();
+    let mut idx: Vec<usize> = iota(ring2.len());
+    let mut guard = 0;
+    while idx.len() > 3 {
+        guard = guard.plus(1);
+        if guard > 100000 {
+            return None;
+        }
+        let k = idx.len();
+        let mut found = false;
+        let mut i = 0;
+        while i < k {
+            let ia = idx[(i + k - 1) % k];
+            let ib = idx[i];
+            let ic = idx[(i + 1) % k];
+            let a = (*ring2.at(ia));
+            let b = (*ring2.at(ib));
+            let c = (*ring2.at(ic));
+            if cross2(a, b, c) > rl(0.0) {
+                let mut inside = false;
+                let mut j = 0;
+                while j < k {
+                    let q = (*ring2.at((*idx.at(j))));
+                    let same = |p: (Real, Real)| p.0 == q.0 && p.1 == q.1;
+                    if !(same(a) || same(b) || same(c)) && cross2(a, b, q) >= rl(0.0) && cross2(b, c, q) >= rl(0.0) && cross2(c, a, q) >= rl(0.0) {
+                        inside = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if !inside {
+                    tris.push(vec![ia, ib, ic]);
+                    idx.remove(i);
+                    found = true;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if !found {
+            return None;
+        }
+    }
+    if idx.len() == 3 {
+        tris.push(vec![idx[0], idx[1], idx[2]]);
+    }
+    Some(tris)
+}
+
+/// First ring vertex, nearest first, that a bridge from hole point hp can
+/// reach inside the ring's cone without crossing the ring or a remaining
+/// hole; usize::MAX if none.
+#[inline(never)]
+fn bridge_pick(order: &Vec<(Real, usize)>, ring2: &Vec<(Real, Real)>, hp: (Real, Real), loops2: &Vec<Vec<(Real, Real)>>, rest: &[usize]) -> usize {
+    let mut pick = usize::MAX;
+    for (_, j) in order {
+        let q = (*ring2.at(*j));
+        // Bridge must point into the ring's interior at q.
+        let k = ring2.len();
+        let pv = (*ring2.at(((*j).plus(k).minus(1)).modulo(k)));
+        let nx = (*ring2.at(((*j).plus(1)).modulo(k)));
+        let convex_q = cross2(pv, q, nx) > rl(0.0);
+        let inside_cone = if convex_q {
+            cross2(pv, q, hp) > rl(0.0) && cross2(q, nx, hp) > rl(0.0)
+        } else {
+            !(cross2(pv, q, hp) <= rl(0.0) && cross2(q, nx, hp) <= rl(0.0))
+        };
+        if !inside_cone {
+            continue;
+        }
+        let mut blocked = false;
+        let mut e = 0;
+        while e < k && !blocked {
+            blocked = seg_cross(hp, q, ring2[e], ring2[(e + 1) % k]);
+            e += 1;
+        }
+        for h2 in rest {
+            let l = &(*loops2.at(*h2));
+            let mut e = 0;
+            while e < l.len() && !blocked {
+                blocked = seg_cross(hp, q, l[e], l[(e + 1) % l.len()]);
+                e += 1;
+            }
+        }
+        if !blocked {
+            pick = *j;
+            break;
+        }
+    }
+    pick
+}
+
 fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<Vec<V3>>> {
     // Drop collinear vertices.
     let mut loops3: Vec<Vec<V3>> = Vec::new();
@@ -1295,16 +1401,9 @@ fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<Vec<V
         let mut ring3: Vec<V3> = (*loops3.at(*o)).clone();
         let mut ring2: Vec<(Real, Real)> = (*loops2.at(*o)).clone();
         let mut hs: Vec<usize> = holes.iter().cloned().filter(|h| (*assigned.at(*h)) == *o).collect();
-        if hs.is_empty() {
-            let mut lm = Mesh::new();
-            for v in &ring3 {
-                lm.add_vert(*v);
-            }
-            lm.faces.push(iota32(ring3.len().u32()));
-            if face_is_convex(&lm, &lm.faces[0]) {
-                result.push(ring3);
-                continue;
-            }
+        if hs.is_empty() && ring_is_convex(&ring3) {
+            result.push(ring3);
+            continue;
         }
         // Bridge holes in order of decreasing max x.
         let maxx = |l: &Vec<(Real, Real)>| -> (usize, Real) {
@@ -1356,41 +1455,7 @@ fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<Vec<V
                 }
                 order = s;
             }
-            let mut pick = usize::MAX;
-            for (_, j) in &order {
-                let q = (*ring2.at(*j));
-                // Bridge must point into the ring's interior at q.
-                let k = ring2.len();
-                let pv = (*ring2.at(((*j).plus(k).minus(1)).modulo(k)));
-                let nx = (*ring2.at(((*j).plus(1)).modulo(k)));
-                let convex_q = cross2(pv, q, nx) > rl(0.0);
-                let inside_cone = if convex_q {
-                    cross2(pv, q, hp) > rl(0.0) && cross2(q, nx, hp) > rl(0.0)
-                } else {
-                    !(cross2(pv, q, hp) <= rl(0.0) && cross2(q, nx, hp) <= rl(0.0))
-                };
-                if !inside_cone {
-                    continue;
-                }
-                let mut blocked = false;
-                let mut e = 0;
-                while e < k && !blocked {
-                    blocked = seg_cross(hp, q, ring2[e], ring2[(e + 1) % k]);
-                    e += 1;
-                }
-                for h2 in &hs[hi..] {
-                    let l = &(*loops2.at(*h2));
-                    let mut e = 0;
-                    while e < l.len() && !blocked {
-                        blocked = seg_cross(hp, q, l[e], l[(e + 1) % l.len()]);
-                        e += 1;
-                    }
-                }
-                if !blocked {
-                    pick = *j;
-                    break;
-                }
-            }
+            let pick = bridge_pick(&order, &ring2, hp, &loops2, &hs[hi..]);
             if pick == usize::MAX {
                 return None;
             }
@@ -1423,52 +1488,10 @@ fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<Vec<V
             hi += 1;
         }
         // Ear clipping on the (possibly bridged) ring.
-        let mut tris: Vec<Vec<usize>> = Vec::new();
-        let mut idx: Vec<usize> = iota(ring2.len());
-        let mut guard = 0;
-        while idx.len() > 3 {
-            guard = guard.plus(1);
-            if guard > 100000 {
-                return None;
-            }
-            let k = idx.len();
-            let mut found = false;
-            let mut i = 0;
-            while i < k {
-                let ia = idx[(i + k - 1) % k];
-                let ib = idx[i];
-                let ic = idx[(i + 1) % k];
-                let a = (*ring2.at(ia));
-                let b = (*ring2.at(ib));
-                let c = (*ring2.at(ic));
-                if cross2(a, b, c) > rl(0.0) {
-                    let mut inside = false;
-                    let mut j = 0;
-                    while j < k {
-                        let q = (*ring2.at((*idx.at(j))));
-                        let same = |p: (Real, Real)| p.0 == q.0 && p.1 == q.1;
-                        if !(same(a) || same(b) || same(c)) && cross2(a, b, q) >= rl(0.0) && cross2(b, c, q) >= rl(0.0) && cross2(c, a, q) >= rl(0.0) {
-                            inside = true;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if !inside {
-                        tris.push(vec![ia, ib, ic]);
-                        idx.remove(i);
-                        found = true;
-                        break;
-                    }
-                }
-                i += 1;
-            }
-            if !found {
-                return None;
-            }
-        }
-        if idx.len() == 3 {
-            tris.push(vec![idx[0], idx[1], idx[2]]);
-        }
+        let tris = match ear_clip(&ring2) {
+            Some(t) => t,
+            None => return None,
+        };
         for p in convex_merge(tris, &ring2) {
             result.push(p.iter().map(|i| (*ring3.at(*i))).collect());
         }
