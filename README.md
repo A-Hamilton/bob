@@ -9,6 +9,8 @@
 
 If you want to support future work on Bob, you can [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
+**Download:** [latest release](https://github.com/bndrwe/bob/releases/latest) ([all releases](https://github.com/bndrwe/bob/releases)), or install with one line below.
+
 From the agent's script, Bob builds solid parts, checks that each one is a closed
 solid, exports GLB, STL or OBJ for other tools, and renders a physically based picture or animation
 of the scene.
@@ -95,6 +97,17 @@ through Docker (Docker Desktop, OrbStack or Colima), and on Windows through WSL,
 command works the same everywhere. Both installers also save
 `skills/bob/SKILL.md` as a Claude Code skill; for other agents, put it wherever the agent reads its
 instructions.
+
+To download the binary by hand, take `bob-linux-x86_64` and `SHA256SUMS` from the
+[latest release](https://github.com/bndrwe/bob/releases/latest). A new release is published
+automatically every time a new build lands on `main`; the same build is also kept in
+[`dist/`](dist).
+
+```sh
+curl -LO https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64
+curl -LO https://github.com/bndrwe/bob/releases/latest/download/SHA256SUMS
+sha256sum -c SHA256SUMS && chmod +x bob-linux-x86_64
+```
 
 </details>
 
