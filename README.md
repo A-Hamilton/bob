@@ -231,8 +231,9 @@ Prerequisites are in [bench/README.md](bench/README.md).
 
 ## Limits
 
-- **CPU only:** the renderer runs on the CPU, with no GPU support. A 1280x720 still takes from a
-  few seconds to a couple of minutes depending on the scene and machine.
+- **The release binary renders on the CPU.** A 1280x720 still takes from a few seconds
+  to a couple of minutes depending on the scene and machine. On Apple Silicon, you can build an
+  [experimental Metal renderer](tools/metal/README.md) separately.
 - **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL.
   On Apple Silicon, Rosetta emulation gives wrong bevels and hangs on cuts
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up

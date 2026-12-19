@@ -1,0 +1,81 @@
+// Bob Metal. All scene buffers use arrays of 16-byte vectors shared with Rust.
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+
+constant float PI = M_PI_F;
+
+struct RawMat {
+    float4 color;       // xyz linear base, w alpha
+    float4 secondary;   // xyz color2, w shader_scale
+    float4 emission;    // xyz emissive * emission_strength, w lit
+    float4 pbr;         // metallic, roughness, transmission, ior
+    float4 finish;      // clearcoat, sheen, aniso, depth
+    float4 pattern;     // sk as float, bump, snow, tscale
+    float4 fx;          // round, wear, dirt, sss
+    float4 edge;        // xyz edge tint
+    float4 tex;         // xyz bbox centre, w half-height
+    float4 sssRadius;
+    float4 sssColor;
+    uint4 images;       // 1-based colour, roughness, bump; zero = none
+};
+
+struct Mat {
+    float3 base;
+    float metallic, rough, transmission, ior, clearcoat, sheen;
+    float3 emit;
+    float alpha, cc_a;
+    float3 edge;
+    float asp;
+    bool lam;
+};
+
+struct Light {
+    float4 pos;       // w type 0 point, 1 spot, 2 area, 3 sun
+    float4 dir;       // w size
+    float4 tangent;   // w radius
+    float4 bitangent; // w cos_max
+    float4 color;     // w power
+    float4 le;        // w camera
+    float4 cone;      // cos_out, cos_in, unused, unused
+};
+
+struct World {
+    float4 top;       // w strength
+    float4 horizon;   // w physical
+    float4 bottom;    // w fog density
+    float4 sun;       // xyz sun_dir, w sun_strength
+    float4 glow;      // w glow_height
+    float4 fog;       // xyz fog_color, w fog_height
+    float4 hdri;      // x rotation radians, y unused, z unused, w unused
+    uint4 image;      // width (0 = no HDRI), height, pixel offset, unused
+};
+
+struct Config {
+    float4 pos;     // w tan_half
+    float4 forward; // w ortho_h (zero for perspective)
+    float4 right;   // w aperture
+    float4 up;      // w focus
+    float4 params;  // ground z, clamp, pixel angle, emitter total
+    uint4 frame;    // width, height, samples, bounces
+    uint4 counts;   // ground material (0xffffffff = none), lights, emitters, triangles
+    uint4 options;  // seed low, seed high, all opaque, unused
+    World world;
+};
+
+struct ImageInfo { uint width, height, offset, reserved; };
+struct Emitter { uint tri; float cdf; float lum; float pad; };
+struct Output { float4 color; float4 albedo; float4 normal; }; // color.w = luminance second moment
+struct Attr { float4 n0, n1, n2; }; // n0.w = bitcast material index, n1.w = bitcast edge index
+struct LightSample { float3 wi; float dist; float3 radiance; float pdf; }; // dist <= 0 if invalid, radiance pre-divided by pdf
+
+inline float max3(float3 v) { return max(max(v.x, v.y), v.z); }
+inline float lum(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
+inline float3 unit(float3 v) { return v * rsqrt(max(dot(v,v), 1e-30f)); }
+inline void onb(float3 n, thread float3 &t, thread float3 &b) {
+    float s = n.z >= 0.0f ? 1.0f : -1.0f;
+    float a = -1.0f / (s + n.z), h = n.x * n.y * a;
+    t = float3(1.0f + s * n.x * n.x * a, s*h, -s*n.x);
+    b = float3(h, s + n.y*n.y*a, -n.y);
+}
