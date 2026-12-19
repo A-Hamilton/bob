@@ -32,11 +32,11 @@ for i, (v, lab) in enumerate(heroes):
 fig.add_artist(plt.Line2D([0.07, 0.93], [0.735, 0.735], color="black", linewidth=1))
 
 # Small multiples: one panel per measure, log scale, three tools.
-panels = [("Whole run (ms)", g("blender_wall_ms"), g("sculta_wall_ms"), g("bob_wall_ms"), 0, 3),
-          ("Modeling only (ms)", g("blender_model_ms"), g("sculta_model_ms"), g("bob_model_ms"), 0, 2),
+panels = [("Whole run (ms)", g("blender_wall_ms"), g("sculta_wall_ms"), g("bob_wall_ms"), -1, 3),
+          ("Modeling only (ms)", g("blender_model_ms"), g("sculta_model_ms"), g("bob_model_ms"), -1, 2),
           ("Start-up (ms)", cs["blender"]["wall_ms"], cs["sculta"]["wall_ms"], cs["bob"]["wall_ms"], -1, 3),
-          ("Peak memory (MB)", g("blender_rss_mb"), g("sculta_rss_mb"), g("bob_rss_mb"), 0, 3),
-          ("Program size (MB)", (s["blender_binary"] + s["blender_share_dir"]) / 1e6, s["sculta_binary"] / 1e6, s["bob_binary"] / 1e6, 0, 3),
+          ("Peak memory (MB)", g("blender_rss_mb"), g("sculta_rss_mb"), g("bob_rss_mb"), -1, 3),
+          ("Program size (MB)", (s["blender_binary"] + s["blender_share_dir"]) / 1e6, s["sculta_binary"] / 1e6, s["bob_binary"] / 1e6, -1, 3),
           ("Script size (tokens)", g("bpy_tokens_with_header"), g("bob_tokens"), g("bob_tokens"), 1, 3)]
 def fmt(v):
     return f"{v:,.0f}" if v >= 100 else (f"{v:.1f}" if v >= 10 else f"{v:.2f}")
@@ -57,6 +57,6 @@ for k, (title, bl, sc, bo, lo, hi) in enumerate(panels):
         ax.text(v * 1.25, y, fmt(v), va="center", fontsize=10, fontweight="bold" if y == 0 else "normal")
     ax.set_title(title, loc="left", fontsize=12, pad=6)
 
-fig.text(0.07, 0.20, "Sculta 0.4.8 (formerly Forma) · Blender 4.0.2 · Bob 1.35 MB, written in Rattle", fontsize=10, color="#555")
+fig.text(0.07, 0.20, f"Sculta 0.4.8 (formerly Forma) · Blender 4.0.2 · Bob {s['bob_binary'] / 1e6:.2f} MB, written in Rattle", fontsize=10, color="#555")
 out = ROOT / "results" / "figures" / "summary.png"
 fig.savefig(out, dpi=200, bbox_inches="tight", pad_inches=0.45); print(out)
