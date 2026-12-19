@@ -20,24 +20,14 @@ struct Hit {
 static_assert(sizeof(Node) == 64 && sizeof(View) == 40 && sizeof(Hit) == 16);
 
 #define D static __device__ __forceinline__
-D V operator-(V a, V b) {
-    return make_double3(a.x - b.x, a.y - b.y, a.z - b.z);
-}
-D V operator+(V a, V b) {
-    return make_double3(a.x + b.x, a.y + b.y, a.z + b.z);
-}
-D V operator*(V a, double s) {
-    return make_double3(a.x * s, a.y * s, a.z * s);
-}
+D V operator-(V a, V b) { return make_double3(a.x - b.x, a.y - b.y, a.z - b.z); }
+D V operator+(V a, V b) { return make_double3(a.x + b.x, a.y + b.y, a.z + b.z); }
+D V operator*(V a, double s) { return make_double3(a.x * s, a.y * s, a.z * s); }
 D V cross(V a, V b) {
     return make_double3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
 }
-D double dot(V a, V b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-D double sizeOf(V v) {
-    return fmax(fabs(v.x), fmax(fabs(v.y), fabs(v.z)));
-}
+D double dot(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+D double sizeOf(V v) { return fmax(fabs(v.x), fmax(fabs(v.y), fabs(v.z))); }
 
 struct Segment {
     V origin, delta, inv;
@@ -144,9 +134,13 @@ extern "C" __global__ void mesh_edges(View source, View target, U n, U *offsets,
 // on a triangulation diagonal, shared edge, or vertex. Each end lies outside
 // the root bounds because at least one direction component has magnitude 1.
 __device__ __constant__ V directions[] = {
-    {1, 0, 0}, {1, .381966011250105, -.292893218813452}, {-.618033988749895, 1, .414213562373095},
-    {.267949192431123, -.732050807568877, 1}, {-1, .577350269189626, .23606797749979},
-    {.754877666246693, -1, -.324717957244746}, {-.447213595499958, -.271828182845904, -1},
+    {1, 0, 0},
+    {1, .381966011250105, -.292893218813452},
+    {-.618033988749895, 1, .414213562373095},
+    {.267949192431123, -.732050807568877, 1},
+    {-1, .577350269189626, .23606797749979},
+    {.754877666246693, -1, -.324717957244746},
+    {-.447213595499958, -.271828182845904, -1},
 };
 extern "C" __global__ void mesh_inside(View source, View target, U n, U *inside) {
     U i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -164,3 +158,57 @@ extern "C" __global__ void mesh_inside(View source, View target, U n, U *inside)
     }
     inside[i] = contact;
 }
+
+// The first pass produces counts. Check parity before turning those counts
+// into offsets. Endpoints must agree even when there are no crossings.
+extern "C" __global__ void mesh_check_counts(View src, U ne, const U *counts, const U *inside,
+                                             U *status) {
+    U i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ne) return;
+    uint4 e = src.edges[i];
+    U a = inside[e.x], b = inside[e.y], n = counts[i];
+    if (n == coplanar)
+        atomicMin(status, 1u);
+    else if (n == contact)
+        atomicMin(status, 2u);
+    else if (a > 1 || b > 1)
+        atomicMin(status, 3u);
+    else if ((a ^ b) != (n & 1))
+        atomicMin(status, 4u);
+}
+
+// One thread owns each independent edge run. Use insertion sort for short
+// runs and gapped passes for edges that cross many separate shells.
+extern "C" __global__ void mesh_order_hits(U ne, U nf, const U *offsets, Hit *hits, U *status) {
+    U i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ne) return;
+    U n = offsets[i + 1] - offsets[i];
+    if (!n) return;
+    Hit *p = hits + offsets[i];
+    for (U k = 0; k < n; ++k)
+        if (p[k].edge != i || p[k].face >= nf || !(p[k].t > 0 && p[k].t < 1)) {
+            atomicMin(status, 5u);
+            return;
+        }
+    if (n == 1) return;
+    U gap = 1;
+    while (gap < n / 3)
+        gap = 3 * gap + 1;
+    for (; gap; gap /= 3) {
+        for (U k = gap; k < n; ++k) {
+            Hit h = p[k];
+            U j = k;
+            while (j >= gap && h.t < p[j - gap].t) {
+                p[j] = p[j - gap];
+                j -= gap;
+            }
+            p[j] = h;
+        }
+    }
+    for (U k = 1; k < n; ++k)
+        if (p[k].t - p[k - 1].t <= 0x1p-44) atomicMin(status, 6u);
+}
+
+#include "mesh_tree.cuh"
+#include "mesh_build.cuh"
+#include "mesh_validate.cuh"

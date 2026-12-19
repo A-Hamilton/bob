@@ -9,7 +9,7 @@ endif()
 
 # The native executable and Python library share exactly the same implementation.
 add_library(bob_device OBJECT host.cpp terrain.cpp pattern.cpp box_csg.cpp drill.cpp gear.cpp tee.cpp
-                              mesh_csg.cpp mesh_query.cpp mesh_assemble.cpp)
+                              mesh_csg.cpp mesh_query.cpp mesh_assemble.cpp mesh_build.cpp mesh_validate.cpp)
 set_target_properties(bob_device PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(bob_device PUBLIC cxx_std_17)
 target_include_directories(bob_device PRIVATE "${OPTIX_INCLUDE_DIR}")
@@ -26,11 +26,15 @@ foreach(program IN ITEMS pathtrace terrain pattern box_csg drill gear tee mesh_q
     else()
         set(math_flags --fmad=false)
     endif()
+    set(extra_deps "")
+    if(program STREQUAL "mesh_query")
+        set(extra_deps mesh_tree.cuh mesh_build.cuh mesh_fill.cuh mesh_large.cuh mesh_validate.cuh)
+    endif()
     add_custom_command(OUTPUT ${program}.ptx
         COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" --ptx --std=c++17 ${math_flags}
             --gpu-architecture=compute_75 "-I${OPTIX_INCLUDE_DIR}"
             "${CMAKE_CURRENT_SOURCE_DIR}/${program}.cu" -o ${program}.ptx
-        DEPENDS ${program}.cu scene.h terrain.h
+        DEPENDS ${program}.cu scene.h terrain.h ${extra_deps}
         VERBATIM)
     list(APPEND device_files "${CMAKE_CURRENT_BINARY_DIR}/${program}.ptx")
 endforeach()

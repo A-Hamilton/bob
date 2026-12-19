@@ -41,6 +41,10 @@ struct Stats {
     char device[128], error[2048];
     float init_ms, compute_ms, copy_ms;
     U ordinal, nverts, ntris, crossings, retried;
+    float assembly_ms, validation_ms;
+    U device_assembly;
+    float preparation_ms;
+    U large_loops;
 };
 constexpr U maxFaces = 1u << 23;
 constexpr U maxHits = 1u << 21;
@@ -51,7 +55,5 @@ struct Contact : Ambiguous {
     using Ambiguous::Ambiguous;
 };
 
-void query(const Mesh &a, const Mesh &b, const char *ptx, U ptSize, U ordinal, Query &out,
-           Stats &stats);
 void assemble(const Mesh &a, const Mesh &b, const Query &query, U op, Mesh &result);
 } // namespace bob_mesh
