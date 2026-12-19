@@ -2,13 +2,19 @@
 """Build the original Bob sources with an external Apple Silicon Rattle toolchain."""
 import argparse
 import json
+import os
 import platform
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "target/bob-macos"
+
+
+class BuildError(Exception):
+    pass
 
 
 def check(binary):
@@ -20,10 +26,23 @@ def check(binary):
     for operation, genus in [("bevel(vertical, 0.3, segs=6)", 0),
                              ("cut(cyl(0.5, 0.6, segs=64))", 1)]:
         script.write_text(f"p = box(4,2,0.4) | {operation}\n")
-        data = subprocess.check_output([binary, "eval", "--json", script], timeout=15)
-        part = json.loads(data)["parts"]["p"]
-        if not part["watertight"] or part["components"] != 1 or part["genus"] != genus:
-            raise SystemExit(f"Unexpected geometry for {operation}: {part}")
+        try:
+            data = subprocess.check_output([binary, "eval", "--json", script], timeout=15)
+        except subprocess.TimeoutExpired:
+            raise BuildError(f"Smoke test hung: {operation}")
+        except subprocess.CalledProcessError as error:
+            raise BuildError(f"Smoke test failed: {operation} (exit {error.returncode})")
+        try:
+            part = json.loads(data)["parts"]["p"]
+            watertight = part["watertight"]
+            components = part["components"]
+            holes = part["genus"]
+            if type(watertight) is not bool or type(components) is not int or type(holes) is not int:
+                raise TypeError("Invalid topology field type")
+        except (ValueError, KeyError, TypeError):
+            raise BuildError(f"Unreadable eval --json output for {operation}: {data[:200]!r}")
+        if not watertight or components != 1 or holes != genus:
+            raise BuildError(f"Unexpected geometry for {operation}: {part}")
 
 
 def main():
@@ -43,7 +62,8 @@ def main():
         binary = Path(tmp) / "bob"
         subprocess.run([
             compiler, "build", "--unproved", "--target", "arm64-macos",
-            "-O3", "--whole-program", "--no-fallback", "--threads", "2",
+            "-O3", "--whole-program", "--no-fallback",
+            "--threads", str(os.cpu_count() or 2),
             "--crate-name", "bob", "--output", binary,
             "--library-crates", "core,os,access,heap,global,alloc,std",
             f"core={library}/core/src/lib.rt",
@@ -62,4 +82,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, BuildError, subprocess.SubprocessError) as error:
+        sys.exit(f"macOS build failed: {error}")
