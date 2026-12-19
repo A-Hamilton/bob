@@ -2,6 +2,8 @@
 
 A 3D modeling, lighting and rendering engine for AI agents, written in Rattle.
 
+If you want to support future work on Bob, you can [buy me a coffee](https://buymeacoffee.com/bndrw88).
+
 An agent writes a short script. Bob builds solid parts from it, checks that each one is a closed
 solid, writes GLB, STL or OBJ for other tools (Blender, three.js, slicers), and can render a
 physically based picture of the scene. It is one program of 1.03 MB (1,033,968 bytes) with no runtime dependencies.
