@@ -2547,6 +2547,7 @@ Ops: add(b,at=) cut(b,at=) intersect(b)  (also a+b, a-b, a*b)  mirror(x|y|z) arr
  bevel(vertical|top_rim|bottom_rim|outer_rim|rim|convex|all, w, segs=1) shell(t,open_top=true) solidify(t) subsurf(levels)
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
  smooth(angle=35) flat() units("mm") del("name") section(part,z) clearance(a,b) volume(p) bbox(p) print(...)
+eval warns ("warning:" lines, "warnings" in --json) when a part or piece floats just short of another: attach handles and fittings with add(), sunk in a little
 Materials (Principled BSDF): mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=, clearcoat=, sheen=,
  emissive=(r,g,b), emission=strength, shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple (water streaks; bump=8), color2=, scale=, bump=, lit=, round=m, wear=, dirt=)
  texture="wood.hdr", tscale=m, rough_tex=, bump_tex=: photo maps (Radiance .hdr; tools/totex.py converts photos) boxed onto any mesh in world space, tiles tscale metres wide; color= tints, bump= is the height map's strength (it may be the texture= file)
@@ -2571,3 +2572,230 @@ Animation: render(frames=1, fps=30) runs the script once a frame with t (seconds
  f.png writes f_0000.png f_0001.png ...; f.gif a looping GIF; f.y4m raw video (ffmpeg -i f.y4m f.mp4); --out glb|stl|obj is frame 0
 CLI: bob eval [--json] [--out f.glb|.stl|.obj]... [--render f.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [script|-]
  bob render --out f.png|.gif|.y4m [--spp N] [--size WxH] [--frames N] [--fps F] script   bob inspect f.stl|f.obj   bob spec   bob version"#;
+
+// ------------------------------------------------------------------ near misses
+
+/// One connected piece of a part.
+#[derive(Drop)]
+struct Bit {
+    part: usize,
+    tris: Vec<(V3, V3, V3)>,
+    lo: V3,
+    hi: V3,
+}
+
+#[inline(never)]
+fn boxes_near(lo: V3, hi: V3, lo2: V3, hi2: V3, d: Real) -> bool {
+    lo.x <= hi2.x + d && lo2.x <= hi.x + d && lo.y <= hi2.y + d && lo2.y <= hi.y + d && lo.z <= hi2.z + d && lo2.z <= hi.z + d
+}
+
+/// A triangle's bounding box.
+#[inline(never)]
+fn tri_box(t: &(V3, V3, V3)) -> (V3, V3) {
+    (t.0.min(t.1).min(t.2), t.0.max(t.1).max(t.2))
+}
+
+/// Whether segment p-q crosses triangle t (Moller-Trumbore).
+#[inline(never)]
+fn seg_hits(p: V3, q: V3, t: &(V3, V3, V3)) -> bool {
+    let d = q.sub(p);
+    let (e1, e2) = (t.1.sub(t.0), t.2.sub(t.0));
+    let pv = d.cross(e2);
+    let det = e1.dot(pv);
+    let tv = p.sub(t.0);
+    let qv = tv.cross(e1);
+    let (a, b, c) = (tv.dot(pv) / det, d.dot(qv) / det, e2.dot(qv) / det);
+    a >= rl(0.0) && b >= rl(0.0) && a + b <= rl(1.0) && c >= rl(0.0) && c <= rl(1.0)
+}
+
+/// The triangles of y whose boxes come within d of the box (lo, hi).
+#[inline(never)]
+fn tris_near(y: &Bit, lo: V3, hi: V3, d: Real) -> Vec<(V3, V3, V3)> {
+    let mut out = Vec::new();
+    for t in &y.tris {
+        let (a, b) = tri_box(t);
+        if boxes_near(a, b, lo, hi, d) {
+            out.push(*t);
+        }
+    }
+    out
+}
+
+/// Smallest distance below `best` from x's corners to y's surface; 0 if an edge of x
+/// crosses y's surface (or the pair is too big to check, so it is taken as touching).
+#[inline(never)]
+fn bit_gap(x: &Bit, y: &Bit, mut best: Real) -> Real {
+    let eps = best * 4e-4;
+    let xs = tris_near(x, y.lo, y.hi, best);
+    let ys = tris_near(y, x.lo, x.hi, best);
+    if xs.len().saturating_mul(ys.len()) > 1 << 20 {
+        return rl(0.0);
+    }
+    let mut yb: Vec<(V3, V3)> = Vec::with_capacity(ys.len());
+    for u in &ys {
+        yb.push(tri_box(u));
+    }
+    for t in &xs {
+        let (tlo, thi) = tri_box(t);
+        let mut k = 0;
+        while k < ys.len() {
+            let (lo, hi) = (*yb.at(k));
+            if boxes_near(tlo, thi, lo, hi, best) {
+                let u = &(*ys.at(k));
+                for (p, q) in [(t.0, t.1), (t.1, t.2), (t.2, t.0)] {
+                    best = fmin(best, point_tri_dist(p, u.0, u.1, u.2));
+                    if seg_hits(p, q, u) || best <= eps {
+                        return rl(0.0);
+                    }
+                }
+            }
+            k = k.plus(1);
+        }
+    }
+    best
+}
+
+#[inline(never)]
+fn root(p: &mut Vec<usize>, mut x: usize) -> usize {
+    while (*p.at(x)) != x {
+        let g = (*p.at((*p.at(x))));
+        (*p.at_mut(x)) = g;
+        x = g;
+    }
+    x
+}
+
+/// Appends the connected pieces of m to bits.
+#[inline(never)]
+fn split_bits(m: &Mesh, pi: usize, bits: &mut Vec<Bit>) {
+    let (vs, ts) = m.tri_mesh();
+    let mut par: Vec<usize> = Vec::with_capacity(vs.len());
+    while par.len() < vs.len() {
+        par.push(par.len());
+    }
+    for t in &ts {
+        let a = root(&mut par, t[0] as usize);
+        let b = root(&mut par, t[1] as usize);
+        let c = root(&mut par, t[2] as usize);
+        (*par.at_mut(a)) = c;
+        (*par.at_mut(b)) = c;
+    }
+    let mut slot = vec![usize::MAX; vs.len()];
+    for t in &ts {
+        let r = root(&mut par, t[0] as usize);
+        if (*slot.at(r)) == usize::MAX {
+            (*slot.at_mut(r)) = bits.len();
+            bits.push(Bit { part: pi, tris: Vec::new(), lo: V3::splat(rl(1e300)), hi: V3::splat(rl(-1e300)) });
+        }
+        let bt = &mut (*bits.at_mut((*slot.at(r))));
+        let tri = ((*vs.at(t[0] as usize)), (*vs.at(t[1] as usize)), (*vs.at(t[2] as usize)));
+        let (lo, hi) = tri_box(&tri);
+        bt.tris.push(tri);
+        bt.lo = bt.lo.min(lo);
+        bt.hi = bt.hi.max(hi);
+    }
+}
+
+/// The gap between two pieces: 0 if they touch, cross or nest, 1e300 if not within a
+/// quarter of the smaller one's size.
+#[inline(never)]
+fn pair_gap(x: &Bit, y: &Bit) -> Real {
+    let size = fmin(x.hi.sub(x.lo).len(), y.hi.sub(y.lo).len());
+    if !boxes_near(x.lo, x.hi, y.lo, y.hi, size * 0.25) {
+        return rl(1e300);
+    }
+    let d = bit_gap(y, x, bit_gap(x, y, size * 0.25));
+    let inner = boxes_near(x.lo, x.hi, y.lo, y.hi, rl(0.0)) && (inside((*x.tris.at(0)).0, &y.tris) || inside((*y.tris.at(0)).0, &x.tris));
+    if d <= size * 1e-4 || inner {
+        rl(0.0)
+    } else if d < size * 0.25 {
+        d
+    } else {
+        rl(1e300)
+    }
+}
+
+#[inline(never)]
+fn warn_text(sc: &Scene, pa: usize, pb: usize, pieces: usize, d: Real) -> String {
+    let parts = &sc.parts;
+    let mm = sc.units == "m";
+    let gap = cat!(Fixed(if mm { d * 1000.0 } else { d }, 1), if mm { " mm" } else { " " }, if mm { "" } else { sc.units.as_str() });
+    if pa == pb {
+        cat!("part \"", (*parts.at(pa)).0, "\" has ", pieces, " pieces ", gap, " apart")
+    } else {
+        cat!("parts \"", (*parts.at(pa)).0, "\" and \"", (*parts.at(pb)).0, "\" almost touch (gap ", gap, "); join them with add() or move one")
+    }
+}
+
+/// Warnings for pieces that float a hair away from another piece: a separate part (or a
+/// loose piece of one) that touches nothing, within a quarter of its size of something else.
+#[inline(never)]
+pub fn near_misses(sc: &Scene) -> Vec<String> {
+    let parts = &sc.parts;
+    let mut bits: Vec<Bit> = Vec::new();
+    let mut count: Vec<usize> = Vec::new();
+    let mut pi = 0;
+    while pi < parts.len() {
+        let (name, m) = &(*parts.at(pi));
+        let first = bits.len();
+        if !sc.used.iter().any(|u| u == name) {
+            split_bits(m, pi, &mut bits);
+        }
+        count.push(bits.len().minus(first));
+        pi = pi.plus(1);
+    }
+    let mut out = Vec::new();
+    let n = bits.len();
+    if n > 64 {
+        return out;
+    }
+    // Gaps between pieces whose boxes come near; 0 = touching, crossing or inside.
+    // A piece resting on the floor (the lowest point of the scene) is held up by it.
+    let mut zmin = rl(1e300);
+    for b in &bits {
+        zmin = fmin(zmin, b.lo.z);
+    }
+    let mut touch: Vec<bool> = Vec::with_capacity(n);
+    for b in &bits {
+        touch.push(b.lo.z - zmin <= b.hi.sub(b.lo).len() * 1e-4);
+    }
+    let mut near: Vec<(usize, usize, Real)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let mut j = i.plus(1);
+        while j < n {
+            if !((*touch.at(i)) && (*touch.at(j))) {
+                let d = pair_gap(&(*bits.at(i)), &(*bits.at(j)));
+                if d == rl(0.0) {
+                    (*touch.at_mut(i)) = true;
+                    (*touch.at_mut(j)) = true;
+                } else if d < rl(1e300) {
+                    near.push((i, j, d));
+                }
+            }
+            j = j.plus(1);
+        }
+        i = i.plus(1);
+    }
+    // Each floating piece is reported once, against its nearest neighbour.
+    let mut said: Vec<usize> = Vec::new();
+    let mut f = 0;
+    while f < n {
+        let mut best = (0, 0, rl(1e300));
+        if !(*touch.at(f)) {
+            for e in &near {
+                if (e.0 == f || e.1 == f) && e.2 < best.2 {
+                    best = *e;
+                }
+            }
+        }
+        let (i, j, d) = best;
+        let k = i.times(n).plus(j);
+        if d < rl(1e300) && !said.contains(&k) && out.len() < 8 {
+            said.push(k);
+            out.push(warn_text(sc, (*bits.at(i)).part, (*bits.at(j)).part, (*count.at((*bits.at(i)).part)), d));
+        }
+        f = f.plus(1);
+    }
+    out
+}
