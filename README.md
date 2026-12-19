@@ -139,7 +139,7 @@ More scenes are in [examples/](examples).
 
 - **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes and terrain, with
   sweeps along 3D paths, lofts through cross-sections, thickened sheets and spline and Bezier
-  curves for organic parts, bend, twist, taper and lattice deforms, instanced copies and 3D
+  curves for organic parts, bend, twist, taper, curve and lattice deforms, instanced copies and 3D
   text. Union, cut and intersect with exact local booleans and a BSP
   fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
@@ -159,7 +159,11 @@ More scenes are in [examples/](examples).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
+<<<<<<< HEAD
 operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)). Bob does not have Sculta's `deform("curve")`, `gear` or `thread` yet,
+=======
+operations Bob has run unchanged. Bob does not have Sculta's `gear` or `thread` yet,
+>>>>>>> cd98105 (Add deform curve mode (#31))
 so some larger Sculta scenes don't run (see [Limits](#limits)).
 
 ## Animation
@@ -236,7 +240,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop. The Windows installer has not yet been
   tried on a real PC.
-- **Not all of Sculta:** no `gear`, `thread`, `nurbs` or `deform("curve")` yet. On
+- **Not all of Sculta:** no `gear`, `thread` or `nurbs` yet. On
   Sculta's own scripts, docs and tests, 612 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
   Bob reads colours as linear values (as glTF does), while Sculta reads them as sRGB, so a Sculta
