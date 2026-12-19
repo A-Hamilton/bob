@@ -859,36 +859,94 @@ pub fn extrude2d(pts: &Vec<(Real, Real)>, z0: Real, z1: Real) -> Mesh {
 }
 
 /// Circular tube along a polyline path.
+#[inline(never)]
 pub fn tube(path_in: &Vec<V3>, r: Real, segs: usize, closed: bool) -> Mesh {
-    let mut m = Mesh::new();
+    sweep(path_in, &circle(r, segs), &vec![rl(1.0)], rl(0.0), closed, false)
+}
+
+/// `n` points on a circle of radius `r` around the origin, counter-clockwise from +x.
+#[inline(never)]
+pub fn circle(r: Real, n: usize) -> Vec<(Real, Real)> {
+    let mut v = Vec::with_capacity(n);
+    let mut j = 0;
+    while j < n {
+        let a = 2.0 * PI * (j.f64()) / (n.f64());
+        v.push((r * a.cos(), r * a.sin()));
+        j += 1;
+    }
+    v
+}
+
+/// The value at `f` (0..1) of values spread evenly from start to end, linearly between them.
+#[inline(never)]
+fn spread(v: &Vec<Real>, f: Real) -> Real {
+    let n = v.len();
+    if n < 2 {
+        return if n == 1 { *v.at(0) } else { rl(1.0) };
+    }
+    let x = clamp(f, rl(0.0), rl(1.0)) * ((n - 1).f64());
+    let i = if x.to_usize() > n - 2 { n - 2 } else { x.to_usize() };
+    let a = *v.at(i);
+    a + (*v.at(i.plus(1)) - a) * (x - (i.f64()))
+}
+
+/// Sweeps a closed 2D profile along a polyline: the profile's x and y lie across the path and are
+/// carried along it by parallel transport. Each ring is scaled by `scale` (values spread evenly
+/// along the path's length) and turned by `twist` degrees over the whole path. `up` starts the
+/// profile's y towards +Z (x towards +X on a vertical start) instead of any perpendicular.
+#[inline(never)]
+pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twist: Real, closed: bool, up: bool) -> Mesh {
     // Repeated points have no direction; drop them (and a closing point equal to the first).
-    let tol = rl(1e-12) * fmax(rl(1.0), r);
+    let mut size = rl(1.0);
+    for p in prof {
+        size = fmax(size, fmax(p.0.abs(), p.1.abs()));
+    }
+    let tol = rl(1e-12) * size;
     let mut path: Vec<V3> = Vec::with_capacity(path_in.len());
     for p in path_in {
-        if path.is_empty() || p.sub(path[path.len() - 1]).len() > tol {
+        if path.is_empty() || p.sub(*path.at(path.len() - 1)).len() > tol {
             path.push(*p);
         }
     }
-    if closed && path.len() > 2 && path[0].sub(path[path.len() - 1]).len() <= tol {
+    if closed && path.len() > 2 && path.at(0).sub(*path.at(path.len() - 1)).len() <= tol {
         path.pop();
     }
     let n = path.len();
-    if n < 2 {
-        return m;
+    if n < 2 || prof.len() < 3 {
+        return Mesh::new();
     }
-    let mut prev_u = perp(path[1].sub(path[0]).norm());
+    let mut total = rl(0.0);
+    let mut i = 0;
+    while i < n {
+        total += path.at((i + 1) % n).sub(*path.at(i)).len();
+        i += 1;
+    }
+    if !closed {
+        total -= path.at(0).sub(*path.at(n - 1)).len();
+    }
+    let d0 = path.at(1).sub(*path.at(0)).norm();
+    let mut prev_u = if !up {
+        perp(d0)
+    } else if d0.z.abs() > rl(0.9) {
+        vf(1.0, 0.0, 0.0)
+    } else {
+        vf(0.0, 0.0, 1.0).cross(d0)
+    };
+    let mut rings: Vec<Vec<V3>> = Vec::with_capacity(n);
+    let mut along = rl(0.0);
     let mut i = 0;
     while i < n {
         // Incoming and outgoing directions; an open path's ends have only one.
         let has_in = closed || i > 0;
         let has_out = closed || i + 1 < n;
-        let d_in = if has_in { path[i].sub(path[(i + n - 1) % n]).norm() } else { path[1].sub(path[0]).norm() };
-        let d_out = if has_out { path[(i + 1) % n].sub(path[i]).norm() } else { d_in };
+        let p = *path.at(i);
+        let d_in = if has_in { p.sub(*path.at((i + n - 1) % n)).norm() } else { d0 };
+        let d_out = if has_out { path.at((i + 1) % n).sub(p).norm() } else { d_in };
         let d_in = if has_in { d_in } else { d_out };
         let bis = d_in.add(d_out);
         let t = if bis.len() > rl(1e-9) { bis.norm() } else { d_in };
         // Mitre a bend: the ring lies in the bisecting plane, stretched along the bend
-        // direction by 1/cos(half angle) so the tube keeps radius r on both sides
+        // direction by 1/cos(half angle) so the tube keeps its size on both sides
         // instead of pinching at the corner. Very sharp bends are capped at 4x.
         let c = fmax(t.dot(d_in), rl(0.25));
         let bend = d_out.sub(d_in);
@@ -897,25 +955,49 @@ pub fn tube(path_in: &Vec<V3>, r: Real, segs: usize, closed: bool) -> Mesh {
         let u = prev_u.sub(t.mul(prev_u.dot(t))).norm();
         let w = t.cross(u);
         prev_u = u;
-        let mut j = 0;
-        while j < segs {
-            let a = 2.0 * PI * (j.f64()) / (segs.f64());
-            let q = u.mul(r * a.cos()).add(w.mul(r * a.sin()));
-            let q = q.add(k.mul(q.dot(k) * (rl(1.0) / c - rl(1.0))));
-            m.add_vert(path[i].add(q));
-            j += 1;
+        if i > 0 {
+            along += p.sub(*path.at(i - 1)).len();
         }
+        let f = if total > rl(0.0) { along / total } else { rl(0.0) };
+        let s = spread(scale, f);
+        let ang = deg(twist) * f;
+        let mut ring = Vec::with_capacity(prof.len());
+        for pp in prof {
+            let (x, y) = if ang == rl(0.0) { *pp } else { (pp.0 * ang.cos() - pp.1 * ang.sin(), pp.0 * ang.sin() + pp.1 * ang.cos()) };
+            let q = u.mul(x).add(w.mul(y)).mul(s);
+            let q = q.add(k.mul(q.dot(k) * (rl(1.0) / c - rl(1.0))));
+            ring.push(p.add(q));
+        }
+        rings.push(ring);
         i += 1;
     }
-    let rings = if closed { n } else { n - 1 };
+    skin(&rings, closed)
+}
+
+/// Joins loops of points, all the same length, into a solid: quads between neighbours and flat caps
+/// at the ends, or the last loop joined back to the first when `closed`.
+#[inline(never)]
+pub fn skin(rings: &Vec<Vec<V3>>, closed: bool) -> Mesh {
+    let mut m = Mesh::new();
+    let n = rings.len();
+    let k = if n > 0 { rings.at(0).len() } else { 0 };
+    if n < 2 || k < 3 || rings.iter().any(|r| r.len() != k) {
+        return m;
+    }
+    for r in rings {
+        for p in r {
+            m.add_vert(*p);
+        }
+    }
+    let spans = if closed { n } else { n - 1 };
     let mut i = 0;
-    while i < rings {
-        let a = i.times(segs);
-        let b = ((i + 1) % n).times(segs);
+    while i < spans {
+        let a = i.times(k);
+        let b = (i.plus(1) % n).times(k);
         let mut j = 0;
-        while j < segs {
-            let jn = (j + 1) % segs;
-            m.faces.push(vec![(a.plus(j)).u32(), (a.plus(jn)).u32(), (b.plus(jn)).u32(), (b.plus(j)).u32()]);
+        while j < k {
+            let jn = j.plus(1) % k;
+            m.quad(a.plus(j).u32(), a.plus(jn).u32(), b.plus(jn).u32(), b.plus(j).u32());
             j += 1;
         }
         i += 1;
@@ -924,20 +1006,55 @@ pub fn tube(path_in: &Vec<V3>, r: Real, segs: usize, closed: bool) -> Mesh {
         let mut f0 = Vec::new();
         let mut f1 = Vec::new();
         let mut j = 0;
-        while j < segs {
-            f0.push((segs - 1 - j).u32());
-            f1.push(((n - 1).times(segs).plus(j)).u32());
+        while j < k {
+            f0.push((k - 1 - j).u32());
+            f1.push((n - 1).times(k).plus(j).u32());
             j += 1;
         }
         m.faces.push(f0);
         m.faces.push(f1);
     }
-    if m.volume() < rl(0.0) {
-        for f in m.faces.iter_mut() {
-            f.reverse();
-        }
-    }
+    m.orient();
     m
+}
+
+/// A smooth curve through the points (centripetal Catmull-Rom, which neither loops nor overshoots
+/// at uneven spacing), `n` points per span; `closed` runs back to the first point.
+#[inline(never)]
+pub fn spline(p: &Vec<V3>, n: usize, closed: bool) -> Vec<V3> {
+    let m = p.len();
+    if m < 3 || n < 2 {
+        return p.clone();
+    }
+    let spans = if closed { m } else { m - 1 };
+    let mut out = Vec::with_capacity(spans.times(n).plus(1));
+    let mut i = 0;
+    while i < spans {
+        let p1 = *p.at(i);
+        let p2 = *p.at(i.plus(1) % m);
+        // Past an open end, mirror the neighbour so the curve runs straight out.
+        let p0 = if closed || i > 0 { *p.at((i + m - 1) % m) } else { p1.mul(rl(2.0)).sub(p2) };
+        let p3 = if closed || i.plus(2) < m { *p.at(i.plus(2) % m) } else { p2.mul(rl(2.0)).sub(p1) };
+        let t1 = fmax(p1.sub(p0).len().sqrt(), rl(1e-9));
+        let t2 = t1 + fmax(p2.sub(p1).len().sqrt(), rl(1e-9));
+        let t3 = t2 + fmax(p3.sub(p2).len().sqrt(), rl(1e-9));
+        let mut j = 0;
+        while j < n {
+            let t = t1 + (t2 - t1) * (j.f64()) / (n.f64());
+            let a1 = p0.lerp(p1, t / t1);
+            let a2 = p1.lerp(p2, (t - t1) / (t2 - t1));
+            let a3 = p2.lerp(p3, (t - t2) / (t3 - t2));
+            let b1 = a1.lerp(a2, t / t2);
+            let b2 = a2.lerp(a3, (t - t1) / (t3 - t1));
+            out.push(b1.lerp(b2, (t - t1) / (t2 - t1)));
+            j += 1;
+        }
+        i += 1;
+    }
+    if !closed {
+        out.push(*p.at(m - 1));
+    }
+    out
 }
 
 // ------------------------------------------------------------- diagnostics

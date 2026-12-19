@@ -1164,6 +1164,25 @@ fn to_pts3(v: &Value) -> Option<Vec<V3>> {
     }
 }
 
+/// One number, or a list of numbers; `dflt` when absent.
+fn nums(v: Option<&Value>, dflt: Real) -> Option<Vec<Real>> {
+    match v {
+        None => Some(vec![dflt]),
+        Some(Value::Num(x)) => Some(vec![*x]),
+        Some(Value::List(xs)) if !xs.is_empty() => {
+            let mut out = Vec::new();
+            for x in xs {
+                match x {
+                    Value::Num(n) => out.push(*n),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 /// A list of placements: either one (x, y, z) or a list of them.
 #[inline(never)]
 fn placements(v: &Value) -> Option<Vec<V3>> {
@@ -2493,6 +2512,16 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
             }
             return Ok(Some(Value::List(out)));
         }
+        "spline" => {
+            let v = a.get(0, "pts");
+            let p = match v.and_then(to_pts3) { Some(x) => x, None => return Err(st("spline: points must be [(x,y), ...] or [(x,y,z), ...]")) };
+            let n = count_of(a, 1, "n", rl(8.0), 1.0, 256.0)?;
+            let mut out = Vec::new();
+            for q in spline(&p, n, a.boolean(99, "closed", false)) {
+                out.push(v3val(q));
+            }
+            return Ok(Some(Value::List(out)));
+        }
         "str" => return Ok(Some(Value::Str(show(a.pos.get(0).unwrap_or(&Value::None))))),
         "zip" => {
             match (a.pos.get(0), a.pos.get(1)) {
@@ -2650,12 +2679,49 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
         }
         "tube" => {
             let path = match a.get(0, "path").and_then(to_pts3) { Some(x) => x, None => return Err(st("tube: path must be [(x,y,z), ...]")) };
-            let r = a.num(1, "r", rl(0.05))?;
+            let rs = match nums(a.get(1, "r"), rl(0.05)) { Some(x) => x, None => return Err(st("tube: r must be a radius or a list of radii")) };
             let segs = count_of(a, 99, "segs", rl(12.0), 6.0, 4096.0)?;
-            let m = tube(&path, r, segs, a.boolean(99, "closed", false));
+            let closed = a.boolean(99, "closed", false);
+            let m = if rs.len() == 1 { tube(&path, *rs.at(0), segs, closed) } else { sweep(&path, &circle(rl(1.0), segs), &rs, rl(0.0), closed, false) };
             if m.faces.is_empty() {
                 return Err(st("tube: path needs at least 2 distinct points"));
             }
+            m
+        }
+        "sweep" => {
+            let prof = match a.get(0, "profile").and_then(to_pts2) { Some(x) => x, None => return Err(st("sweep: profile must be [(x, y), ...]")) };
+            let path = match a.get(1, "path").and_then(to_pts3) { Some(x) => x, None => return Err(st("sweep: path must be [(x,y,z), ...]")) };
+            let sc = match nums(a.kw("scale"), rl(1.0)) { Some(x) => x, None => return Err(st("sweep: scale must be a number or a list")) };
+            let m = sweep(&path, &prof, &sc, a.num(99, "twist", rl(0.0))?, a.boolean(99, "closed", false), true);
+            if m.faces.is_empty() {
+                return Err(st("sweep: needs a profile of 3 or more points and a path of 2 or more distinct points"));
+            }
+            m
+        }
+        "loft" => {
+            // Sections of one point are tips: repeated to the others' length, then welded shut.
+            let mut secs = Vec::new();
+            let mut k = 1;
+            if let Some(Value::List(xs)) = a.get(0, "sections") {
+                for x in xs {
+                    let p = to_pts3(x).unwrap_or(Vec::new());
+                    k = if p.len() > 1 { p.len() } else { k };
+                    secs.push(p);
+                }
+            }
+            for s in secs.iter_mut() {
+                if s.len() == 1 {
+                    let p = *s.at(0);
+                    while s.len() < k {
+                        s.push(p);
+                    }
+                }
+            }
+            let mut m = skin(&secs, a.boolean(99, "closed", false));
+            if m.faces.is_empty() {
+                return Err(st("loft: needs 2 or more sections of [(x,y,z), ...], each the same number (3 or more) of points or one point for a tip"));
+            }
+            weld(&mut m, rl(1e-12));
             m
         }
         "arc_tube" => {
@@ -2734,9 +2800,12 @@ fn place(mut m: Mesh, a: &Args) -> Result<Mesh, String> {
 pub const SPEC: &str = r#"Bob-Pipe (Z-up metres; Sculta-Pipe compatible; # comments; scalars persist)
 name = expr | op(...) | ...   (lines may start with |; _tmp names stay local; def f(a=1)=expr; [e for i in range(n) if c]; a if c else b)
 math: + - * / // % ** sqrt sin cos tan asin acos atan atan2 exp log pow int float abs floor ceil round min max len sum range linspace zip str(x) pi radians degrees lerp(a,b,x) ease(x) clamp(x,lo,hi)
+ spline(pts,n=8,closed=false): smooth curve through 2D or 3D points, n points a span; use it for revolve, extrude2d, tube and sweep paths
 Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz) degrees):
  box(sx,sy,sz) cyl(r,h,segs=32,axis=z) cone(r0,r1,h) sphere(r,segs=32,rings=16) icosphere(r,subdiv) torus(R,r) pipe(ro,ri,h)
- revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube([(x,y,z),...],r) arc_tube(center=,rx=,rz=,start=,end=,r=) plane(sx,sy)
+ revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube([(x,y,z),...],r|[r,...]) arc_tube(center=,rx=,rz=,start=,end=,r=) plane(sx,sy)
+ sweep([(x,y),...],path,scale=1|[s,...],twist=deg,closed=false): profile carried along a 3D path (x across, y up); a list of r or scale runs start to end
+ loft([[(x,y,z),...],...],closed=false): skins sections of the same point count in order (a one-point section is a tip)
  terrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=feature size,flat=(x,y,r) lake basin): solid heightfield, flat ground at z=0
 Ops: add(b,at=) cut(b,at=) intersect(b)  (also a+b, a-b, a*b)  mirror(x|y|z) array(n,step) radial(n,r=,axis=)
  bevel(vertical|top_rim|bottom_rim|outer_rim|rim|convex|all, w, segs=1) fillet(same args, segs=4) shell(t,open_top=true) solidify(t) offset(t) subsurf(levels)

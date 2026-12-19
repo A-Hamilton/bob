@@ -30,6 +30,19 @@ also shows you the PNG) and `inspect`.
 - `shell(t)` hollows a solid; `open_top=true` leaves the top open, as for a cup or box.
 - `subsurf(n)` smooths a coarse cage. Keep cages simple; each level quadruples the faces.
 
+## Curved and organic shapes
+
+- `spline(pts, n)` turns a few control points into a smooth curve. Pass it to `revolve` for a vase or
+  teapot body, to `extrude2d` for a guitar outline, and to `tube` or `sweep` for a bent path.
+- `tube(path, [r0, r1])` tapers from start to end (a spout, a fork leg); more radii shape it on the way.
+- `sweep(profile, path)` carries any closed 2D profile along a path: a rounded rectangle for a chair
+  leg, a fluted star with `twist=180` for a column. Twist and scale act at path points, so give a
+  dense path (a spline, or many points) for a smooth twist.
+- `loft(sections)` skins cross-sections in order: a shoe upper, a saddle, a lampshade. Every section
+  needs the same number of points, starting on the same side; write them with one comprehension
+  (`def sec(z, w) = [(w * cos(radians(a)), w * sin(radians(a)), z) for a in range(0, 360, 10)]`).
+  A section of one point closes the end in a tip.
+
 ## Common mistakes
 
 - Two solids that touch only along an edge give a non-manifold edge, so `watertight: false`. Overlap
