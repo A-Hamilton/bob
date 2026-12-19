@@ -890,10 +890,24 @@ fn spread(v: &Vec<Real>, f: Real) -> Real {
     a + (*v.at(i.plus(1)) - a) * (x - (i.f64()))
 }
 
+/// `v` turned by the rotation that takes direction `a` to `b` (unchanged when they are parallel).
+#[inline(never)]
+pub fn turn(v: V3, a: V3, b: V3) -> V3 {
+    let ax = a.cross(b);
+    let s = ax.len();
+    if s <= rl(1e-9) {
+        return v;
+    }
+    let k = ax.mul(rl(1.0) / s);
+    let g = s.atan2(clamp(a.dot(b), rl(-1.0), rl(1.0)));
+    v.mul(g.cos()).add(k.cross(v).mul(g.sin())).add(k.mul(k.dot(v) * (rl(1.0) - g.cos()))).norm()
+}
+
 /// Sweeps a closed 2D profile along a polyline: the profile's x and y lie across the path and are
-/// carried along it by parallel transport. Each ring is scaled by `scale` (values spread evenly
-/// along the path's length) and turned by `twist` degrees over the whole path. `up` starts the
-/// profile's y towards +Z (x towards +X on a vertical start) instead of any perpendicular.
+/// carried along it by parallel transport. Ring i of n is scaled by `scale` (values spread evenly
+/// over the points) and turned by `twist` degrees times i / (n - 1). `up` starts the frame as
+/// Sculta does: x along d x Z (d x X when the start is within about 26 degrees of vertical) and y
+/// along d x x, where d is the start direction (p1 - p[n-1] on a closed path).
 #[inline(never)]
 pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twist: Real, closed: bool, up: bool) -> Mesh {
     // Repeated points have no direction; drop them (and a closing point equal to the first).
@@ -915,25 +929,15 @@ pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twi
     if n < 2 || prof.len() < 3 {
         return Mesh::new();
     }
-    let mut total = rl(0.0);
-    let mut i = 0;
-    while i < n {
-        total += path.at((i + 1) % n).sub(*path.at(i)).len();
-        i += 1;
-    }
-    if !closed {
-        total -= path.at(0).sub(*path.at(n - 1)).len();
-    }
     let d0 = path.at(1).sub(*path.at(0)).norm();
+    let sd = if closed { path.at(1).sub(*path.at(n - 1)).norm() } else { d0 };
     let mut prev_u = if !up {
         perp(d0)
-    } else if d0.z.abs() > rl(0.9) {
-        vf(1.0, 0.0, 0.0)
     } else {
-        vf(0.0, 0.0, 1.0).cross(d0)
+        sd.cross(if sd.z.abs() < rl(0.9) { vf(0.0, 0.0, 1.0) } else { vf(1.0, 0.0, 0.0) }).norm()
     };
     let mut rings: Vec<Vec<V3>> = Vec::with_capacity(n);
-    let mut along = rl(0.0);
+    let mut prev_t = d0;
     let mut i = 0;
     while i < n {
         // Incoming and outgoing directions; an open path's ends have only one.
@@ -951,14 +955,13 @@ pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twi
         let c = fmax(t.dot(d_in), rl(0.25));
         let bend = d_out.sub(d_in);
         let k = if bend.len() > rl(1e-9) { bend.norm() } else { V3::zero() };
-        // Parallel transport of the frame.
-        let u = prev_u.sub(t.mul(prev_u.dot(t))).norm();
+        // Parallel transport of the frame: projected for tubes, turned with the path for sweeps
+        // (which keeps it through a square corner, as Sculta's frames do).
+        let u = if up && i > 0 { turn(prev_u, prev_t, t) } else { prev_u.sub(t.mul(prev_u.dot(t))).norm() };
+        prev_t = t;
         let w = t.cross(u);
         prev_u = u;
-        if i > 0 {
-            along += p.sub(*path.at(i - 1)).len();
-        }
-        let f = if total > rl(0.0) { along / total } else { rl(0.0) };
+        let f = rl(i.f64()) / (n - 1).f64();
         let s = spread(scale, f);
         let ang = deg(twist) * f;
         let mut ring = Vec::with_capacity(prof.len());
