@@ -24,6 +24,9 @@ also shows you the PNG) and `inspect`.
 ## Building parts
 
 - Chain operations with `|`. A line that starts with `|` continues the one above.
+- Arguments go by position or by name, and Sculta's names work too (`radius=`, `segments=`,
+  `width=`): `sphere(1, 16)` is `sphere(r=1, segs=16)`. A misspelt keyword is an error that names
+  the closest valid one, so read the message rather than guessing.
 - `at=` takes one point or a list of points, so one `cut` can drill a whole bolt pattern.
 - A cutter must pass right through: make it longer than the part is thick, or the cut leaves a skin.
 - Names that start with `_` are helpers and are not exported.

@@ -2,6 +2,7 @@
 // commands for lights, cameras, world shading and rendering.
 
 use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
+use core::cell::Cell;
 use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
 use crate::csg::*;
 use crate::math::*;
@@ -975,30 +976,66 @@ struct Args {
     pos: Vec<Value>,
     kw: Vec<(String, Value)>,
     fname: String,
+    /// The keywords looked up so far (each followed by a space), and which of `kw` they
+    /// matched, so that a keyword nothing asked for can be reported.
+    asked: Cell<String>,
+    used: Cell<u64>,
 }
+
+/// Sculta's other names for keywords, as " alias:name " pairs.
+const ALIASES: &str = " radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha ";
 
 impl Args {
     #[inline(never)]
     fn get(&self, i: usize, name: &str) -> Option<&Value> {
-        for (k, v) in &self.kw {
-            if is(k, name) {
-                return Some(v);
-            }
-        }
-        if i < self.pos.len() {
-            Some(&self.pos[i])
-        } else {
-            None
+        match self.kw(name) {
+            Some(v) => Some(v),
+            None => self.pos.get(i),
         }
     }
     #[inline(never)]
     fn kw(&self, name: &str) -> Option<&Value> {
-        for (k, v) in &self.kw {
-            if is(k, name) {
+        if self.kw.is_empty() {
+            return None;
+        }
+        let mut asked = self.asked.replace(String::new());
+        if !has_pair(&asked, name, "") {
+            put!(asked, ' ', name);
+        }
+        self.asked.set(asked);
+        let mut j = 0;
+        while j < self.kw.len() {
+            let (k, v) = &self.kw[j];
+            if is(k, name) || has_pair(ALIASES, k, name) {
+                self.used.set(self.used.get() | 1u64 << (j as u32 & 63));
                 return Some(v);
             }
+            j += 1;
         }
         None
+    }
+    /// An error for the first keyword that nothing looked up, naming the closest one
+    /// that was.
+    #[inline(never)]
+    fn unknown(&self) -> Result<(), String> {
+        let mut j = 0;
+        while j < self.kw.len() {
+            if self.used.get() >> (j as u32 & 63) & 1 == 0 {
+                let k = &self.kw[j].0;
+                let asked = self.asked.replace(String::new());
+                let mut best = ("", usize::MAX);
+                for n in asked.split(' ') {
+                    let d = edits(k, n);
+                    if d < best.1 {
+                        best = (n, d);
+                    }
+                }
+                let hint = if best.1.times(2) <= k.len().plus(2) { cat!("; did you mean '", best.0, "'?") } else { String::new() };
+                return Err(cat!(self.fname, ": unknown keyword argument '", k, '\'', hint, " (valid:", asked, ')'));
+            }
+            j += 1;
+        }
+        Ok(())
     }
     #[inline(never)]
     fn num(&self, i: usize, name: &str, dflt: Real) -> Result<Real, String> {
@@ -1080,6 +1117,32 @@ fn not_number(fname: &str, name: &str, v: &Value) -> String {
 #[inline(never)]
 fn bad_arg(fname: &str, name: &str, what: &str, tail: &str) -> String {
     cat!(fname, ": argument '", name, "' must be ", what, tail)
+}
+
+/// Whether `list` holds " a:b " (or " a " when b is empty), its words split by spaces.
+#[inline(never)]
+fn has_pair(list: &str, a: &str, b: &str) -> bool {
+    has(&cat!(list, ' '), &if b.is_empty() { cat!(' ', a, ' ') } else { cat!(' ', a, ':', b, ' ') })
+}
+
+/// Edit distance between two words.
+#[inline(never)]
+fn edits(a: &str, b: &str) -> usize {
+    let b = b.as_bytes();
+    let mut row: Vec<usize> = iota(b.len().plus(1));
+    for (i, x) in a.bytes().enumerate() {
+        let mut diag = (*row.at(0));
+        (*row.at_mut(0)) = i.plus(1);
+        let mut j = 0;
+        while j < b.len() {
+            let up = (*row.at(j.plus(1)));
+            let d = if x == (*b.at(j)) { diag } else { diag.plus(1) };
+            (*row.at_mut(j.plus(1))) = d.min(up.plus(1)).min((*row.at(j)).plus(1));
+            diag = up;
+            j += 1;
+        }
+    }
+    (*row.at(b.len()))
 }
 
 #[inline(never)]
@@ -1627,12 +1690,15 @@ impl Interp {
                 for (k, v) in kwargs {
                     kw.push((st(k), self.eval(v)?));
                 }
-                self.call(name, Args { pos, kw, fname: st(name) })
+                let a = Args { pos, kw, fname: st(name), asked: Cell::new(String::new()), used: Cell::new(0) };
+                let v = self.call(name, &a)?;
+                a.unknown()?;
+                Ok(v)
             }
         }
     }
 
-    fn call_user(&mut self, idx: usize, a: Args) -> Result<Value, String> {
+    fn call_user(&mut self, idx: usize, a: &Args) -> Result<Value, String> {
         if self.depth > 200 {
             return Err(st("recursion too deep"));
         }
@@ -1663,7 +1729,7 @@ impl Interp {
         r
     }
 
-    fn call(&mut self, name: &str, a: Args) -> Result<Value, String> {
+    fn call(&mut self, name: &str, a: &Args) -> Result<Value, String> {
         let mut i = 0;
         while i < self.funcs.len() {
             if is(&self.funcs[i].name, name) {
@@ -1683,7 +1749,7 @@ impl Interp {
         self.op(name, a)
     }
 
-    fn op(&mut self, name: &str, a: Args) -> Result<Value, String> {
+    fn op(&mut self, name: &str, a: &Args) -> Result<Value, String> {
         if let Some(m) = self.part_op(name, &a)? {
             return Ok(mesh_val(m));
         }
@@ -2152,6 +2218,8 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
     m.clearcoat = a.num(99, "clearcoat", m.clearcoat)?;
     m.sheen = a.num(99, "sheen", m.sheen)?;
     m.emission_strength = a.num(99, "emission_strength", m.emission_strength)?;
+    // Sculta's double_sided is accepted and has no effect: Bob's parts are closed solids.
+    let _ = a.kw("double_sided");
     m.emissive = a.vec3(99, "emissive", m.emissive)?;
     if let Some(Value::Num(s)) = a.kw("emission") {
         m.emission_strength = *s;
@@ -2696,16 +2764,16 @@ fn default_rings(segs: usize) -> Real {
 }
 
 #[inline(never)]
-fn segs_of(a: &Args, dflt: Real) -> Result<usize, String> {
-    count_of(a, 99, "segs", dflt, 3.0, 4096.0)
+fn segs_of(a: &Args, i: usize, dflt: Real) -> Result<usize, String> {
+    count_of(a, i, "segs", dflt, 3.0, 4096.0)
 }
 
 fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
     let m = match name {
         "box" | "cube" => {
             let sx = a.num(0, "sx", rl(1.0))?;
-            let sy = if a.pos.len() >= 2 || a.kw("sy").is_some() { a.num(1, "sy", sx)? } else { sx };
-            let sz = if a.pos.len() >= 3 || a.kw("sz").is_some() { a.num(2, "sz", sx)? } else { sx };
+            let sy = a.num(1, "sy", sx)?;
+            let sz = a.num(2, "sz", sy)?;
             if sx <= rl(0.0) || sy <= rl(0.0) || sz <= rl(0.0) {
                 return Err(st("box: sizes must be positive"));
             }
@@ -2726,7 +2794,7 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             let r0 = a.num(0, "r0", rl(0.5))?;
             let r1 = a.num(1, "r1", rl(0.0))?;
             let h = a.num(2, "h", rl(1.0))?;
-            let segs = segs_of(a, rl(32.0))?;
+            let segs = segs_of(a, 3, rl(32.0))?;
             let mut m = make_cone(r0, r1, h, segs);
             orient_axis(&mut m, &a.word(99, "axis", "z"));
             m
@@ -2735,7 +2803,7 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             let r = a.num(0, "r", rl(0.5))?;
             // Sculta's ranges: at least 4 segments (3 makes a lopsided prism), and rings
             // default to half the segments but never fewer than 12.
-            let segs = count_of(a, 99, "segs", rl(32.0), 4.0, 4096.0)?;
+            let segs = count_of(a, 1, "segs", rl(32.0), 4.0, 4096.0)?;
             let rings = count_of(a, 99, "rings", default_rings(segs), 3.0, 2048.0)?;
             make_sphere(r, segs, rings)
         }
@@ -2747,7 +2815,7 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
         "torus" => {
             let big = a.num(0, "R", rl(1.0))?;
             let r = a.num(1, "r", rl(0.25))?;
-            let segs = segs_of(a, rl(32.0))?;
+            let segs = segs_of(a, 2, rl(32.0))?;
             let rings = count_of(a, 99, "rings", default_rings(segs), 3.0, 2048.0)?;
             let mut m = make_torus(big, r, segs, rings);
             orient_axis(&mut m, &a.word(99, "axis", "z"));
@@ -2760,14 +2828,14 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             if ri >= ro {
                 return Err(st("pipe: ri must be less than ro"));
             }
-            let segs = segs_of(a, rl(32.0))?;
+            let segs = segs_of(a, 3, rl(32.0))?;
             let mut m = make_pipe(ro, ri, h, segs);
             orient_axis(&mut m, &a.word(99, "axis", "z"));
             m
         }
         "revolve" | "lathe" => {
             let prof = match a.get(0, "profile").and_then(to_pts2) { Some(x) => x, None => return Err(st("revolve: profile must be [(r, z), ...]")) };
-            let segs = segs_of(a, rl(32.0))?;
+            let segs = segs_of(a, 1, rl(32.0))?;
             revolve(&prof, segs, rl(0.0))
         }
         "extrude2d" | "prism" => {
@@ -2803,8 +2871,8 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
         }
         "tube" => {
             let path = match a.get(0, "path").and_then(to_pts3) { Some(x) => x, None => return Err(st("tube: path must be [(x,y,z), ...]")) };
-            let rs = match nums(a.get(1, "r"), rl(0.05)) { Some(x) => x, None => return Err(st("tube: r must be a radius or a list of radii")) };
-            let segs = count_of(a, 99, "segs", rl(12.0), 6.0, 4096.0)?;
+            let rs = match nums(a.get(1, "r"), rl(0.08)) { Some(x) => x, None => return Err(st("tube: r must be a radius or a list of radii")) };
+            let segs = count_of(a, 2, "segs", rl(12.0), 6.0, 4096.0)?;
             let closed = a.boolean(99, "closed", false);
             let m = if rs.len() == 1 { tube(&path, *rs.at(0), segs, closed) } else { sweep(&path, &circle(rl(1.0), segs), &rs, rl(0.0), closed, false) };
             if m.faces.is_empty() {
@@ -2829,16 +2897,16 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
         "sheet" => sheet_prim(a)?,
         "arc_tube" => {
             let c = a.vec3(0, "center", V3::zero())?;
-            let rx = a.num(99, "rx", rl(0.5))?;
-            let rz = a.num(99, "rz", rl(0.5))?;
-            let s = a.num(99, "start", rl(-90.0))?;
-            let e = a.num(99, "end", rl(90.0))?;
-            let r = a.num(99, "r", rl(0.05))?;
-            let n = 24;
+            let rx = a.num(1, "rx", rl(0.5))?;
+            let rz = a.num(2, "rz", rx)?;
+            let s = a.num(3, "start", rl(-90.0))?;
+            let e = a.num(4, "end", rl(90.0))?;
+            let r = a.num(5, "r", rl(0.08))?;
+            let n = count_of(a, 6, "segs", rl(24.0), 4.0, 4096.0)?;
             let mut path = Vec::new();
             let mut i = 0;
             while i <= n {
-                let t = deg(s + (e - s) * (i as f64) / (n as f64));
+                let t = deg(s + (e - s) * i.f64() / n.f64());
                 path.push(v3(c.x + rx * t.cos(), c.y, c.z + rz * t.sin()));
                 i += 1;
             }
@@ -2885,7 +2953,8 @@ fn place(mut m: Mesh, a: &Args) -> Result<Mesh, String> {
         let (lo, _) = m.bbox();
         m.transform(&Mat::translate(v3(rl(0.0), rl(0.0), *z0 - lo.z)));
     }
-    if let Some(at) = a.kw("at") {
+    // An arc_tube's at= is its center.
+    if let Some(at) = if is(&a.fname, "arc_tube") { None } else { a.kw("at") } {
         let ps = match placements(at) { Some(x) => x, None => return Err(bad_at(&a.fname)) };
         if ps.len() == 1 {
             m.transform(&Mat::translate(ps[0]));
@@ -2905,9 +2974,10 @@ name = expr | op(...) | ...   (lines may start with |; _tmp names stay local; de
 math: + - * / // % ** sqrt sin cos tan asin acos atan atan2 exp log pow int float abs floor ceil round min max len sum range linspace zip str(x) pi radians|rad degrees|deg lerp(a,b,x) ease(x) clamp(x,lo,hi)
  spline(pts,n=8,closed=false): smooth curve through 2D or 3D points, n points a span; use it for revolve, extrude2d, tube and sweep paths
  bezier(pts,segs=24): Bezier curve through control points, segs+1 points
+Args go by position or name; Sculta's other names work (radius=, segments=, width=...); an unknown name is an error
 Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz) degrees):
- box(sx,sy,sz) cyl(r,h,segs=32,axis=z) cone(r0,r1,h) sphere(r,segs=32,rings=16) icosphere(r,subdiv) torus(R,r) pipe(ro,ri,h)
- revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube([(x,y,z),...],r|[r,...]) arc_tube(center=,rx=,rz=,start=,end=,r=) plane(sx,sy)
+ box(sx,sy=sx,sz=sy) cyl(r,h,segs=32,axis=z) cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) icosphere(r,subdiv) torus(R,r,segs=32,rings=) pipe(ro,ri,h,segs=32)
+ revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube([(x,y,z),...],r=0.08|[r,...],segs=12) arc_tube(center,rx,rz=rx,start=-90,end=90,r=0.08,segs=24) plane(sx,sy)
  sweep([(x,y),...],path,scale_end=1|scale=[s,...],twist=deg,closed=false): profile carried along a 3D path, framed as in Sculta (x along d x Z, y along d x x); scale and twist run over the points
  loft([(z,[(x,y),...]),...],segs=24,t=0,align=true): Sculta's loft, sections sorted by z; fewer points gain some on their longest edges; t>0 is an open wall
  loft([[(x,y,z),...],...],closed=false): skins 3D sections of the same point count in order (a one-point section is a tip)
