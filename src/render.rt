@@ -507,13 +507,13 @@ fn mortar(q: V3) -> bool {
     bx - bx.floor() < m || q.z - row < m * 2.0 || (by - by.floor() < m && (q.y.abs() > rl(1e-9)))
 }
 
-/// Scalar pattern in [0, 1] for the named shader.
-fn pattern(kind: &str, p: V3, scale: Real) -> Real {
+/// Scalar pattern in [0, 1] for shader kind `kind` (an SH_ constant).
+fn pattern(kind: u8, p: V3, scale: Real) -> Real {
     // The tiny offset keeps faces lying exactly on a cell boundary (the
     // ground plane at z = 0) from flickering between two cells.
     let q = p.mul(scale).add(V3::splat(rl(1.234e-4)));
     match kind {
-        "checker" => {
+        SH_CHECKER => {
             let s = ((q.x.floor() + q.y.floor() + q.z.floor()).to_i64()) as i64;
             if s.rem_euclid(2) == 0 {
                 rl(0.0)
@@ -521,13 +521,13 @@ fn pattern(kind: &str, p: V3, scale: Real) -> Real {
                 rl(1.0)
             }
         }
-        "noise" => fbm(q, 5),
-        "marble" => {
+        SH_NOISE => fbm(q, 5),
+        SH_MARBLE => {
             // Thin dark veins where the turbulent phase crosses zero.
             let t = q.x * 0.6 + q.z * 0.4 + 6.0 * fbm(q.mul(rl(0.8)), 6);
             (1.0 - t.sin().abs()).powi(6) * 0.85 + 0.15 * fbm(q.mul(rl(3.0)), 3)
         }
-        "wood" => {
+        SH_WOOD => {
             // Rings around an axis along x, offset from the part: boards
             // show long flat-sawn grain instead of a target pattern.
             let r = ((q.y + 3.7) * (q.y + 3.7) + (q.z * 1.6 + 2.3) * (q.z * 1.6 + 2.3)).sqrt() + 0.5 * fbm(q.hadamard(vf(0.15, 0.8, 0.8)), 4) + 0.1 * fbm(q.mul(rl(0.6)), 2);
@@ -539,16 +539,16 @@ fn pattern(kind: &str, p: V3, scale: Real) -> Real {
             let streak = fbm(q.hadamard(vf(0.4, 12.0, 12.0)), 3);
             late * late * 0.75 + 0.25 * streak
         }
-        "brick" => {
+        SH_BRICK => {
             if mortar(q) {
                 rl(1.0)
             } else {
                 0.15 * fbm(q.mul(rl(3.0)), 3)
             }
         }
-        "voronoi" => voronoi(q),
-        "wave" => 0.5 + 0.5 * (q.x * 2.0 + 2.0 * fbm(q.mul(rl(0.5)), 3)).sin(),
-        "stripes" => {
+        SH_VORONOI => voronoi(q),
+        SH_WAVE => 0.5 + 0.5 * (q.x * 2.0 + 2.0 * fbm(q.mul(rl(0.5)), 3)).sin(),
+        SH_STRIPES => {
             let s = (q.z.floor()).to_i64() as i64;
             if s.rem_euclid(2) == 0 {
                 rl(0.0)
@@ -599,28 +599,28 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
     let mut metallic = m.metallic;
     let mut emit = m.emissive.mul(m.emission_strength);
     let mut nn = n;
-    if !m.shader.is_empty() {
-        let k = m.shader.as_str();
+    if m.sk != 0 {
+        let k = m.sk;
         let mut p = pw.sub(tex.0);
         let (mut pt, mut gap) = (rl(1.0), rl(0.0));
-        if m.snow > rl(0.0) && k == "wood" {
+        if m.snow > rl(0.0) && k == SH_WOOD {
             (p, pt, gap) = planks(p, m.snow, fp);
         }
         // Noise, and the stone inside bricks, come with exact gradients for the bump below.
         let q = p.mul(m.shader_scale).add(V3::splat(rl(1.234e-4)));
         let mut iv = rl(0.0);
-        let (s, gn) = if k == "gradient" {
+        let (s, gn) = if k == SH_GRADIENT {
             (clamp(0.5 + 0.5 * p.z / fmax(tex.1, rl(1e-9)), rl(0.0), rl(1.0)), V3::zero())
-        } else if k == "noise" || k == "alpine" {
+        } else if k == SH_NOISE || k == SH_ALPINE {
             fbm_d(q, 5)
-        } else if k == "ripple" {
+        } else if k == SH_RIPPLE {
             // Water: wave crests run across the view, so slopes tilt toward the eye and
             // reflections stretch into long vertical streaks.
             let f = v3(d.x, d.y + 1e-9, rl(0.0)).norm();
             let sd = v3(-f.y, f.x, rl(0.0));
             let (_, g) = fbm_d(v3(q.dot(f), q.dot(sd) * 0.25, q.z), 4);
             (rl(0.0), f.mul(g.x).add(sd.mul(g.y * 0.25)))
-        } else if k == "brick" {
+        } else if k == SH_BRICK {
             let (v, g) = fbm_d(q.mul(rl(3.0)), 3);
             iv = 0.15 * v;
             (if mortar(q) { rl(1.0) } else { iv }, g.mul(rl(0.45)))
@@ -629,7 +629,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
         };
         base = m.color.lerp(m.color2, s).mul(pt * (1.0 - 0.8 * gap));
         rough += (0.9 - rough) * gap;
-        if k == "alpine" {
+        if k == SH_ALPINE {
             // Grass on gentle low ground, rock on steep faces, snow above the snow line
             // except where it is too steep to stay; the noise breaks up every border.
             let line = if m.snow != rl(0.0) { m.snow } else { tex.0.z + tex.1 * 0.35 };
@@ -642,7 +642,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
         if m.lit > rl(0.0) {
             emit = emit.mul(s);
         }
-        if k == "windows" && n.z.abs() < rl(0.5) {
+        if k == SH_WINDOWS && n.z.abs() < rl(0.5) {
             // Bays of `scale` per metre on the walls: a floor slab, then a strip of curtain glass
             // with a mullion between bays. Offices are runs of 2 to 8 bays on one floor that are
             // lit or dark together, a few floors lit end to end. Seen from far away (`fp`, the
@@ -676,14 +676,14 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             metallic = metallic + (0.6 - metallic) * gl;
             rough = rough + (0.05 - rough) * gl;
         }
-        if k == "marble" || k == "wood" {
+        if k == SH_MARBLE || k == SH_WOOD {
             rough = clamp(rough + (s - 0.5) * 0.1, rl(0.02), rl(1.0));
         }
         if m.bump > rl(0.0) {
             let e = 0.5 / fmax(m.shader_scale, rl(1e-3)) * 0.05;
-            let g = if k == "noise" || k == "alpine" || k == "ripple" {
+            let g = if k == SH_NOISE || k == SH_ALPINE || k == SH_RIPPLE {
                 gn.mul(m.shader_scale)
-            } else if k == "brick" {
+            } else if k == SH_BRICK {
                 // Differences across the mortar edges, the stone linearised.
                 let d = e * m.shader_scale;
                 let at = |ax: V3| -> Real {
@@ -1454,7 +1454,7 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let pdf = le.lum() * dist2 / (c.emit_total * cos_l);
     let mi = (*c.bvh.attrs.at(k)).mat as usize;
     let mt = &(*c.mats.at(mi));
-    let le = if mt.shader.is_empty() { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs).0.emit };
+    let le = if mt.sk == 0 { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
