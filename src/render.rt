@@ -1135,7 +1135,7 @@ fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
 
 /// Ray against an area light or sun disk: (distance, radiance, solid-angle pdf).
 #[inline(never)]
-fn hit_light(l: &RLight, o: V3, d: V3, tmax: Real) -> Option<(Real, V3, Real)> {
+fn hit_light(l: &RLight, o: V3, d: V3, tmax: Real, seg_t: Real) -> Option<(Real, V3, Real)> {
     if l.kind == L_AREA {
         let dn = d.dot(l.dir);
         if dn >= rl(-1e-9) {
@@ -1150,7 +1150,8 @@ fn hit_light(l: &RLight, o: V3, d: V3, tmax: Real) -> Option<(Real, V3, Real)> {
         if q.dot(l.t).abs() > h || q.dot(l.b).abs() > h {
             return None;
         }
-        let pdf = t * t / (-dn * l.size * l.size);
+        let dt = t + seg_t;
+        let pdf = dt * dt / (-dn * l.size * l.size);
         return Some((t, l.le, pdf));
     }
     if l.kind == L_SUN && l.cos_max < rl(1.0) && tmax >= rl(1e29) {
@@ -1528,6 +1529,8 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
     let mut np = 0usize;
     let mut splits = 0usize;
     loop {
+    let mut passes = 0usize;
+    let mut seg_t = rl(0.0);
     loop {
         let hit = intersect_scene(c, o, d, rl(1e30), st);
         let tmax = match &hit {
@@ -1567,7 +1570,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             if prev_pdf == rl(0.0) && after_opaque {
                 continue;
             }
-            if let Some((_, le, lpdf)) = hit_light(lt, o, d, tmax) {
+            if let Some((_, le, lpdf)) = hit_light(lt, o, d, tmax, seg_t) {
                 let w = if prev_pdf > rl(0.0) { power_heuristic(prev_pdf, lpdf) } else { rl(1.0) };
                 l = acc(l, beta.hadamard(le).mul(w), bounce >= 2, c.clamp);
             }
@@ -1602,11 +1605,23 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             m.cc_a = fmax(m.cc_a, blur * blur);
         }
         let n = if n.dot(s.ng) < rl(0.0) { s.n } else { n };
+        let eps = 1e-5 * (1.0 + s.p.len());
+        // Alpha cutout / blend: passing straight through is not a bounce and
+        // leaves emission and denoiser guides for the surface behind it.
+        if m.alpha < rl(1.0) && (m.alpha <= rl(0.0) || rng.f() >= m.alpha) {
+            if passes >= 64 {
+                break;
+            }
+            passes += 1;
+            seg_t += th + eps;
+            o = s.p.add(d.mul(eps));
+            continue;
+        }
         if raw.fx.z > rl(0.0) && bounce < 2 {
             // Dirt settles where the surface is hemmed in: one short occlusion ray (half the
             // part's half-height, 5 mm to 20 cm) darkens and dulls crevices and corners.
             let r = clamp((*c.tex.at(s.mat)).1 * 0.5, rl(0.005), rl(0.2));
-            if let Some((t, _)) = intersect_scene(c, s.p.add(s.ng.mul(1e-5 * (1.0 + s.p.len()))), cosine_sample(n, rng.f(), rng.f()), r, st) {
+            if let Some((t, _)) = intersect_scene(c, s.p.add(s.ng.mul(eps)), cosine_sample(n, rng.f(), rng.f()), r, st) {
                 let k = fmin(raw.fx.z * 2.0 * (1.0 - t / r), rl(1.0));
                 m.base = m.base.lerp(m.base.hadamard(vf(0.3, 0.26, 0.2)), k);
                 m.rough += (1.0 - m.rough) * k;
@@ -1623,7 +1638,8 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         if m.emit.max_comp() > rl(0.0) && s.front && !(prev_pdf == rl(0.0) && after_opaque) {
             let mut w = rl(1.0);
             if prev_pdf > rl(0.0) && c.emit_total > rl(0.0) {
-                let lpdf = raw.emissive.mul(raw.emission_strength).lum() * th * th / (c.emit_total * fmax(-s.ng.dot(d), rl(1e-9)));
+                let dt = seg_t + th;
+                let lpdf = raw.emissive.mul(raw.emission_strength).lum() * dt * dt / (c.emit_total * fmax(-s.ng.dot(d), rl(1e-9)));
                 w = power_heuristic(prev_pdf, lpdf);
             }
             l = acc(l, beta.hadamard(m.emit).mul(w), bounce >= 2, c.clamp);
@@ -1631,14 +1647,9 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         if bounce >= c.bounces {
             break;
         }
+        passes = 0;
+        seg_t = rl(0.0);
         let wo = d.neg();
-        // Alpha cutout / blend.
-        if m.alpha < rl(1.0) && rng.f() > m.alpha {
-            o = s.p.add(d.mul(rl(1e-5)));
-            bounce += 1;
-            continue;
-        }
-        let eps = 1e-5 * (1.0 + s.p.len());
         if m.transmission > rl(0.0) && rng.f() < m.transmission * (1.0 - m.metallic) {
             // Rough dielectric.
             let a = m.rough * m.rough;
