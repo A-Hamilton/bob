@@ -4,7 +4,7 @@ A 3D modeling, lighting and rendering engine for AI agents, written in Rattle.
 
 An agent writes a short script. Bob builds solid parts from it, checks that each one is a closed
 solid, writes GLB, STL or OBJ for other tools (Blender, three.js, slicers), and can render a
-physically based picture of the scene. It is one program of about 1.3 MB with no runtime dependencies.
+physically based picture of the scene. It is one program of 1.35 MB with no runtime dependencies.
 
 ```
 plate = box(4.0, 2.0, 0.4)
@@ -35,24 +35,32 @@ bob spec        # the whole language on one screen, for an agent's context
 - **Rendering:** a path tracer with a BVH, denoiser and ACES tone mapping, using every core.
 - **Export:** GLB with PBR materials, lights (KHR_lights_punctual) and camera, plus STL and OBJ.
 
-The language is compatible with Sculta-Pipe, so Sculta scripts run unchanged.
+The language is compatible with Sculta-Pipe, so scripts for Sculta (formerly Forma) run unchanged.
 
 ## Benchmarks
 
-32 test parts in `bench/tasks`, run on a shared 4-core machine. Each figure is a geometric mean
-over the parts. Full method and per-part tables are in [bench/results/BLENDER.md](bench/results/BLENDER.md).
+32 test parts in `bench/tasks`, run on a shared 4-core machine, 5 runs each. Each figure is a
+geometric mean over 31 parts: the chess pawn is left out because Blender's script for it uses no
+boolean, so it is not the same job. Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
+Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 
-| | Bob | Sculta | Blender 4.0.2 |
+| | Bob | Sculta 0.4.8 (formerly Forma) | Blender 4.0.2 |
 |---|---|---|---|
-| Whole run (start, build, save), vs Bob | 1x | 1.4x slower | 130x slower |
-| Modeling step only, vs Bob | 1x | 2.0x slower | 25x slower |
-| Peak memory, vs Bob | 1x | 1.6x more | 59x more |
-| Program size | 0.94 MB | 4.06 MB | 79 MB, plus 466 MB of libraries |
+| Whole run (start, build, save GLB) | 3.32 ms | 6.02 ms (1.8x slower) | 629 ms (189x slower) |
+| Modeling step only | 1.28 ms | 2.49 ms (1.9x slower) | 28.4 ms (22x slower) |
+| Peak memory | 2.24 MB | 5.87 MB (2.6x more) | 220 MB (98x more) |
+| Cold start | 1.02 ms | 1.61 ms | 421 ms |
+| Program size | 1.35 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
+| Script size (o200k tokens) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
-The figures above were measured before the move to Rattle, on a build of the same sources made with
-rustc; they will be re-measured on the Rattle build. `python3 bench/compare.py` checks every part against Sculta (volume, watertightness, components,
-genus) and times both. `python3 bench/blender_bench.py` adds Blender.
+Bob is faster than Sculta on all 31 parts (1.29x to 2.34x) and faster than Blender on every part's
+whole run. Page 3 of the PDF times three parts step by step on all three tools; the scripts and
+harness are in [bench/steps](bench/steps).
+
+`python3 bench/compare.py` checks every part against Sculta (volume, watertightness, components,
+genus) and times both. `python3 bench/blender_bench.py` adds Blender, and `python3 bench/figures.py`
+redraws the PDF. `bench/tests.sh` runs the regression suite (tasks, handmade cases, fuzz seeds).
 
 ## For agents
 
