@@ -90,7 +90,9 @@ irm https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.ps1 | iex
 Bob is a 64-bit Linux program (its compiler, Rattle, only targets x86-64 Linux), which is where
 most agents run anyway: cloud agents, CI and dev containers run it natively. On a Mac the installer
 runs it through Docker (Docker Desktop, OrbStack or Colima), on Windows through WSL, so `bob`
-works the same everywhere. The installers also save `skills/bob/SKILL.md` as a Claude Code skill;
+works the same everywhere. On Apple Silicon the installer runs it under QEMU inside Docker,
+because Docker's default Rosetta emulation gives wrong results for Bob
+([#34](https://github.com/bndrwe/bob/issues/34)). The installers also save `skills/bob/SKILL.md` as a Claude Code skill;
 for other agents, put it wherever the agent reads its instructions.
 
 To download the binary by hand, take it from the
@@ -228,8 +230,11 @@ Prerequisites are in [bench/README.md](bench/README.md).
 
 - **CPU only:** the renderer runs on the CPU, with no GPU support. A 1280x720 still takes from a
   few seconds to a couple of minutes depending on the scene and machine.
-- **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL;
-  those installers have not yet been tried on a real Mac or Windows PC.
+- **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL.
+  On Apple Silicon, Rosetta emulation gives wrong bevels and hangs on cuts
+  ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
+  Docker yourself, turn off "Use Rosetta" in Docker Desktop. The Windows installer has not yet been
+  tried on a real PC.
 - **Not all of Sculta:** no `deform`, `inst` or `text3d` yet, unknown
   options are not yet rejected, and bevels on outlines with many points are slow.
 - **Denoising:** Bob's denoiser is simple; for final frames Blender's OIDN denoiser is likely
