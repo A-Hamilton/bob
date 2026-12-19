@@ -717,22 +717,6 @@ def check_normals(src):
     return [] if worst < 3e-3 else [("normals", "*", f"normal off by {worst:.4f}")]
 
 
-def check_warnings(src, want):
-    """'# check: warns PART': eval must warn that PART almost touches something.
-    '# check: nowarns *': eval must give no warnings."""
-    with tempfile.NamedTemporaryFile("w", suffix=".pipe", delete=False) as f:
-        f.write(src)
-        path = f.name
-    try:
-        b = run_engine(BOB, path)
-    finally:
-        os.unlink(path)
-    ws = b.get("warnings", [])
-    if not b.get("ok") or (want is None) != (not ws) or (want and not any(f'"{want}"' in w for w in ws)):
-        return [("warns" if want else "nowarns", want or "*", f"ok={b.get('ok')} warnings={ws}")]
-    return []
-
-
 def check_file(path):
     src = open(path).read()
     m = re.search(r"^# check: (\S+) (\S+)", src, re.M)
@@ -747,8 +731,6 @@ def check_file(path):
         return check_y4m(src, int(part))
     if kind == "normals":
         return check_normals(src)
-    if kind in ("warns", "nowarns"):
-        return check_warnings(src, part if kind == "warns" else None)
     lm = re.search(r"^# loose: (.*)$", src, re.M)
     loose = set(lm.group(1).split()) if lm else set()
     b, s = run_script(src)

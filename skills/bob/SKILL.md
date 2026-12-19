@@ -32,9 +32,7 @@ Bob reads a script (`.pipe`), builds each named part, checks it, and writes file
 
 - Two solids that touch only along an edge give a non-manifold edge, so `watertight: false`. Overlap
   them a little, or move them apart.
-- A handle or stem placed beside a body, not into it, stays a separate component. Attach handles
-  and fittings with `add()`, sunk a little into the body, and read the `warning:` lines (`warnings`
-  in `--json`): eval warns when a part or loose piece floats a few millimetres short of another.
+- A handle or stem placed beside a body, not into it, stays a separate component.
 - Coplanar faces in a `cut` are handled, but cutters that end exactly on a face are slower. Push
   them a little past it.
 - `scale` with one number scales all three axes; give three to scale one.
