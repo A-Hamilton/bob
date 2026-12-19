@@ -1917,6 +1917,9 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     if bl > rl(0.0) {
         color = bloom(&color, w, h, fmin(bl, rl(1.0)), rl(1.0 / exp));
     }
+    if rs.lens > rl(0.0) {
+        color = lens(&color, w, h, rs.lens, cam.tan_half, sc.render.seed);
+    }
     let mut rgb = Vec::with_capacity(w.times(h).times(3));
     for c in &color {
         let ag = if rs.tonemap == "agx" { agx(c.mul(rl(exp))) } else { V3::zero() };
@@ -1935,6 +1938,35 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     }
     let stats = cat!("render ", w, "x", h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", lights.len(), " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
     Image { w, h, rgb, stats }
+}
+
+/// Bilinear lookup of channel ch at pixel coordinates (x, y), clamped to the frame.
+#[inline(never)]
+fn bil(c: &Vec<V3>, w: usize, h: usize, x: Real, y: Real, ch: usize) -> Real {
+    let (fx, fy) = (clamp(x - 0.5, rl(0.0), rl(w.f64() - 1.001)), clamp(y - 0.5, rl(0.0), rl(h.f64() - 1.001)));
+    let (x0, y0) = (fx.to_usize(), fy.to_usize());
+    let (tx, ty) = (fx - fx.floor(), fy - fy.floor());
+    let at = |xx: usize, yy: usize| (*c.at(yy.min(h - 1).times(w).plus(xx.min(w - 1)))).axis(ch);
+    (at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx) * (1.0 - ty) + (at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx) * ty
+}
+
+/// Lens and film, strength k: cos^4 vignetting, lateral chromatic aberration (red pushed out,
+/// blue pulled in, about a pixel at the corners) and fine luminance grain.
+#[inline(never)]
+fn lens(c: &Vec<V3>, w: usize, h: usize, k: Real, tan_half: Real, seed: u64) -> Vec<V3> {
+    let (cx, cy) = (rl(w.f64() * 0.5), rl(h.f64() * 0.5));
+    let mut out = Vec::with_capacity(c.len());
+    let mut i = 0;
+    while i < c.len() {
+        let (x, y) = (rl((i % w) as f64 + 0.5), rl((i / w) as f64 + 0.5));
+        let (dx, dy) = (x - cx, y - cy);
+        let t2 = (dx * dx + dy * dy) / (cy * cy) * tan_half * tan_half;
+        let e = k * 0.002;
+        let v = (1.0 + k * (1.0 / ((1.0 + t2) * (1.0 + t2)) - 1.0)) * (1.0 + k * 0.08 * (hash3((i % w) as i64, (i / w) as i64, seed as i64) - 0.5));
+        out.push(v3(bil(c, w, h, cx + dx * (1.0 + e), cy + dy * (1.0 + e), 0), (*c.at(i)).y, bil(c, w, h, cx + dx * (1.0 - e), cy + dy * (1.0 - e), 2)).mul(v));
+        i += 1;
+    }
+    out
 }
 
 /// Glare: light above `thr` spreads over three widening blurs (box passes, so the cost does
