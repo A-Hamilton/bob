@@ -1,6 +1,6 @@
 // Host-side topology and ownership for general CUDA mesh Booleans.
 #include "cuda_device.h"
-#include "mesh_csg.h"
+#include "mesh_device.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -60,12 +60,12 @@ U next(U h) { return h % 3 == 2 ? h - 2 : h + 1; }
 
 // Half-edge pairing checks orientation and detects open or multiply used
 // edges. Also check each vertex has exactly one cyclic fan (no pinches).
-void topology(Mesh &m, bool retain) {
+void topology(Mesh &m) {
     U n = U(m.f.size());
     if (!n) throw Ambiguous("Empty Boolean result");
     std::vector<U> twin(3 * n, none);
     auto at = [&](U i) { return m.f[i / 3][i % 3]; };
-    if (retain) m.edges.reserve(3 * n / 2);
+    m.edges.reserve(3 * n / 2);
     double volume = 0;
     {
         Index table(3 * n / 2);
@@ -87,7 +87,7 @@ void topology(Mesh &m, bool retain) {
                         if (twin[other] != none) throw Ambiguous("Multiply used mesh edge");
                         twin[h] = other;
                         twin[other] = h;
-                        if (retain) m.edges.push_back({p, q, i, other / 3});
+                        m.edges.push_back({p, q, i, other / 3});
                         break;
                     }
                     k = (k + 1) & table.mask;
@@ -128,7 +128,7 @@ Mesh read(const double *xyz, U n) {
                 j = weld.insert(p);
             }
     }
-    topology(mesh, true);
+    topology(mesh);
     return mesh;
 }
 
@@ -164,65 +164,68 @@ Vec restore(const Mesh &src, const Mesh &dst, Hit h, double eps) {
 }
 
 void solve(const Mesh &a, Mesh &b, const char *ptx, U size, U ordinal, U op, Mesh &out, Stats &s) {
+    using namespace bob_cuda;
+    if (!ptx || !size) throw std::invalid_argument("Missing mesh query PTX");
+    auto start = Clock::now();
+    Device d;
+    d.init(ordinal, ptx, size, s);
+    s.init_ms = elapsed(start);
+
     Query q;
+    Operand operands[2];
+    double scale = 0;
+    std::vector<Vec> original;
     try {
-        query(a, b, ptx, size, ordinal, q, s);
+        query(d, a, b, s, operands);
     } catch (const Contact &) {
-        double scale = 0;
         for (Vec p : b.v)
             scale = std::max(scale, magnitude(p - b.v[0]));
         Vec shift = Vec{.374723, -.761957, .928241} * (0x1p-34 * scale);
-        auto original = b.v;
+        original = b.v;
         for (Vec &p : b.v)
             p = p + shift;
-        q = {};
         s.retried = 1;
-        query(a, b, ptx, size, ordinal, q, s);
+        query(d, a, b, s, operands);
         if (!s.crossings) throw Ambiguous("Tangent or coincident meshes");
-        assemble(a, b, q, op, out);
-        b.v.swap(original);
-        auto pos = std::copy(b.v.begin(), b.v.end(), out.v.begin() + a.v.size());
-        for (Hit h : q.side[0].hits)
-            *pos++ = restore(a, b, h, 0x1p-41 * scale);
-        for (Hit h : q.side[1].hits)
-            *pos++ = restore(b, a, h, 0x1p-41 * scale);
-        return;
     }
-    assemble(a, b, q, op, out);
-}
 
-// Re-index only referenced positions at STL / GLB precision. An intersection
-// can round to the vertex next to it. Drop collapsed edges only when the
-// remaining mesh still passes all of the closed manifold checks.
-void compact(Mesh &m) {
-    Mesh out;
-    if (m.f.empty()) throw Ambiguous("Empty Boolean result");
-    {
-        Weld weld(out, U(m.f.size()));
-        std::vector<U> remap(m.v.size(), none);
-        out.f.reserve(m.f.size());
-        for (Tri t : m.f) {
-            Tri input = t;
-            for (U &i : t.i) {
-                if (i >= m.v.size()) throw Ambiguous("Invalid output vertex");
-                if (remap[i] == none) {
-                    Vec p = m.v[i];
-                    remap[i] = weld.insert({float(p.x), float(p.y), float(p.z)});
-                }
-                i = remap[i];
-            }
-            if (t[0] == t[1] || t[1] == t[2] || t[0] == t[2]) continue;
-            auto normal = [](const Mesh &mesh, Tri f) {
-                const auto &v = mesh.v;
-                return (v[f[1]] - v[f[0]]).cross(v[f[2]] - v[f[0]]);
-            };
-            if (normal(m, input).dot(normal(out, t)) <= 0)
-                throw Ambiguous("Triangle flipped or collapsed at mesh precision");
-            out.f.push_back(t);
-        }
+    start = Clock::now();
+    Result mesh{};
+    s.device_assembly = assembleDevice(d, operands, op, mesh);
+    if (!s.device_assembly || s.retried) {
+        auto transfer = Clock::now();
+        downloadQuery(operands, q);
+        s.copy_ms += elapsed(transfer);
     }
-    m = std::move(out);
-    topology(m, false);
+    if (!s.device_assembly) {
+        // Very large rings or faces mixing holes with disconnected outer
+        // loops use the host polygon assembler. Validation stays on device.
+        Mesh host;
+        assemble(a, b, q, op, host);
+        if (host.f.empty()) throw Ambiguous("Empty Boolean result");
+        size_t vb = host.v.size() * sizeof(Vec), fb = host.f.size() * sizeof(Tri);
+        mesh = {d.alloc(vb), d.alloc(fb), U(host.v.size()), U(host.f.size())};
+        CU(cuMemcpyHtoD(mesh.verts, host.v.data(), vb));
+        CU(cuMemcpyHtoD(mesh.faces, host.f.data(), fb));
+    }
+    if (s.retried) {
+        b.v.swap(original);
+        std::vector<Vec> restored(b.v);
+        restored.reserve(b.v.size() + s.crossings);
+        for (Hit h : q.side[0].hits)
+            restored.push_back(restore(a, b, h, 0x1p-41 * scale));
+        for (Hit h : q.side[1].hits)
+            restored.push_back(restore(b, a, h, 0x1p-41 * scale));
+        if (a.v.size() + restored.size() != mesh.nv)
+            throw Ambiguous("Invalid contact vertex count");
+        CU(cuMemcpyHtoD(mesh.verts + a.v.size() * sizeof(Vec), restored.data(),
+                        restored.size() * sizeof(Vec)));
+    }
+    s.assembly_ms = elapsed(start);
+
+    start = Clock::now();
+    validateDevice(d, mesh.verts, mesh.nv, mesh.faces, mesh.nf, out);
+    s.validation_ms = elapsed(start);
 }
 } // namespace
 
@@ -234,7 +237,7 @@ void compact(Mesh &m) {
 
 // The caller owns the returned handle. Both views live until the matching
 // free call, including when a downstream array copy raises an exception.
-BOB_MESH_API void *bob_cuda_mesh_v1(const char *ptx, U size, const double *a, U na, const double *b,
+BOB_MESH_API void *bob_cuda_mesh_v2(const char *ptx, U size, const double *a, U na, const double *b,
                                     U nb, U op, U ordinal, const Vec **vertices, const Tri **faces,
                                     Stats *stats) {
     using bob_cuda::valid;
@@ -249,7 +252,6 @@ BOB_MESH_API void *bob_cuda_mesh_v1(const char *ptx, U size, const double *a, U 
             Mesh left = read(a, na), right = read(b, nb);
             solve(left, right, ptx, size, ordinal, op, *result, *stats);
         }
-        compact(*result);
         stats->nverts = U(result->v.size());
         stats->ntris = U(result->f.size());
         *vertices = result->v.data();

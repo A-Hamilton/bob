@@ -52,6 +52,11 @@ class MeshDevice(unittest.TestCase):
         ref = bob_scene.read_scene(None, source=source)["parts"]["p"]
         scene, v, f, info = boolean_model.model(source, None, 0)
         self.assertEqual(info["method"], "mesh")
+        for step in info.get("steps", [info]):
+            self.assertEqual(step["assembly"], "CUDA")
+            self.assertEqual(step["validation"], "CUDA")
+            self.assertGreater(step["assembly_ms"], 0)
+            self.assertGreater(step["validation_ms"], 0)
         self.assertEqual(info["triangles"], len(f))
         self.assertEqual(scene["mesh_names"], ["p"])
         # Check shared indices, orientation, every edge and every triangle.
@@ -117,6 +122,36 @@ p=cyl(.203,3,rot=(0,90,7.63),at=[(0,-.5,0),(0,.5,0)])
         self.assertGreater(info["compute_ms"], 0)
         self.assertTrue(all(step["crossings"] for step in info["steps"]))
 
+    def test_multiple_interior_holes_and_repeatability(self):
+        # Both negatives sit entirely inside the same source triangle.
+        source = "p=box(10,10,1) | cut(cyl(.3,3,segs=24,rot=(5,6,7)),at=[(2,0,0),(3,0,0)])"
+        v, f, _ = self.compare(source)
+        for _ in range(2):
+            _, other_v, other_f, _ = boolean_model.model(source, None, 0)
+            np.testing.assert_array_equal(v, other_v)
+            np.testing.assert_array_equal(f, other_f)
+
+    def test_host_ring_limit_still_validates_on_cuda(self):
+        # More than 1024 corners in each bridged cap.
+        source = "p=box(10,10,1) | cut(cyl(.3,3,segs=520,rot=(5,6,7),at=(2,0,0)))"
+        scene, _, _, info = boolean_model.model(source, None, 0)
+        self.assertEqual(info["assembly"], "CPU")
+        self.assertEqual(info["validation"], "CUDA")
+        self.assertTrue(any("CPU assembly" in w for w in scene["warnings"]))
+
+    def test_detect_contacts_created_by_output_rounding(self):
+        # Valid, disjoint double-precision cubes. At float32 precision
+        # one pair shares a face and the other pair pinches at one corner.
+        scene = bob_scene.read_scene(None, source="p=box(2)")
+        t = scene["vertices"].reshape(-1, 3, 3).astype(np.float64)
+        distance = 2.00000001
+        with self.assertRaisesRegex(RuntimeError, "misoriented edge"):
+            mesh_csg.generate(t, t + [distance, 0, 0], "add", 0)
+        with self.assertRaisesRegex(RuntimeError, "non-manifold mesh vertex"):
+            mesh_csg.generate(t, t + distance, "add", 0)
+        v, f, info = mesh_csg.generate(t, t + 2.000001, "add", 0)
+        self.assertEqual((len(v), len(f), info["validation"]), (16, 24, "CUDA"))
+
     def test_invalid_and_ambiguous_meshes(self):
         data = bob_scene.read_scene(None, source="p = sphere(1)")
         t = data["vertices"].reshape(-1, 3, 3)
@@ -160,6 +195,7 @@ class MeshNative(unittest.TestCase):
             for frame in frames:
                 info = frame["modeling"]
                 self.assertEqual(info["method"], "mesh")
+                self.assertEqual((info["assembly"], info["validation"]), ("CUDA", "CUDA"))
                 self.assertGreater(info["crossings"], 0)
                 self.assertEqual(info["device"], frame["device"])
             self.assertEqual(len({p.read_bytes() for p in Path(tmp).glob("joint_*.png")}), 3)

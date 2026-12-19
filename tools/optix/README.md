@@ -186,19 +186,29 @@ Bob evaluates the operand expressions and produces triangulated surfaces.
 The host welds identical positions, checks orientation and builds a bounding
 volume hierarchy for each mesh. CUDA classifies vertices by ray parity and
 computes edge/triangle intersections in both directions in double precision.
-The host connects the shared crossing indices into loops, triangulates each
-clipped face including holes, reverses the inner walls for subtraction and
-checks the result at float32 precision. There is no voxel grid. Accuracy is
-limited by Bob's input tessellation and the scene GLB coordinates.
+CUDA sorts the crossings, pairs their endpoints, traces boundary loops and
+triangulates clipped faces. For holes inside a single outer ring it inserts
+shared bridges. Subtraction reverses the inner walls. The result stays on
+the device for welding and compaction at float32 precision. CUDA checks for
+flipped triangles, reversed or unpaired edges, disconnected vertex fans and
+nonpositive signed volume before copying the indexed mesh back. Accuracy
+is limited by Bob's input tessellation and the scene GLB coordinates.
 
 - In JSON, look for `modeling.method` equal to `mesh`. For a chain, read
   `modeling.steps`. `crossings` counts edge/face records, not connected holes.
-  `compute_ms` covers CUDA query launches and synchronization. `mesh_ms`
-  includes host processing and device setup. Time the command through exit
-  to include operand evaluation, startup and writing the file.
+  `assembly` and `validation` identify where the work ran. `compute_ms`
+  covers the intersection query, `assembly_ms` covers reconstruction and
+  `validation_ms` includes compaction, checks and the final device transfer.
+  `mesh_ms` includes host processing and device setup. Time the command
+  through exit to include operand evaluation, startup and writing the file.
+- CUDA handles each polygon with up to 1,024 corners including bridges.
+  Larger polygons, faces combining holes and disconnected outer rings, or
+  unresolved triangulations use CPU assembly and report a warning. CUDA
+  still checks the finished mesh. A failed topology check stops the export.
 - Use closed, consistently oriented, non-self-intersecting inputs. A contact
-  retry can break a tie at a shared edge for connectivity only. It recomputes
-  coordinates on the original surfaces. Empty results, unstable contacts,
+  retry can break a tie at a shared edge for connectivity only. In this case
+  the CPU restores positions on the original surfaces before CUDA validation.
+  Empty results, unstable contacts,
   coplanar overlaps and non-manifold outputs can fail. Use CPU Bob for these
   cases. The topology checks do not detect every self-intersection.
 - Use one visible output and one material per operand. The first operation

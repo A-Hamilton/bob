@@ -1,6 +1,6 @@
 // Build stackless triangle BVHs and dispatch both directions of a Boolean query.
 #include "cuda_device.h"
-#include "mesh_csg.h"
+#include "mesh_device.h"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -86,7 +86,6 @@ template <class T> CUdeviceptr upload(Device &d, const std::vector<T> &input) {
 struct Work {
     View view;
     CUdeviceptr counts, inside, hits = 0;
-    std::vector<U> offsets;
 
     void prepare(Device &d, const Mesh &m) {
         if (m.f.empty() || m.f.size() > maxFaces || m.v.empty() || m.v.size() > 3 * maxFaces ||
@@ -101,70 +100,42 @@ struct Work {
         Tree tree(m);
         view = {upload(d, m.v), upload(d, m.f), upload(d, m.edges), upload(d, tree.order),
                 upload(d, tree.nodes)};
-        offsets.resize(m.edges.size() + 1);
-        counts = d.alloc(offsets.size() * sizeof(U));
+        counts = d.alloc((m.edges.size() + 1) * sizeof(U));
         inside = d.alloc(m.v.size() * sizeof(U));
     }
-
-    // Reserve a deterministic output interval per edge, without a global hit counter.
-    void scan(Device &d, const Mesh &m, Side &side, U &total) {
-        CU(cuMemcpyDtoH(offsets.data(), counts, m.edges.size() * sizeof(U)));
-        side.inside.resize(m.v.size());
-        CU(cuMemcpyDtoH(side.inside.data(), inside, m.v.size() * sizeof(U)));
-        U sum = 0;
-        for (U i = 0; i < m.edges.size(); ++i) {
-            U count = offsets[i];
-            if (count == ~1u) throw Ambiguous("Coplanar edge and face overlap");
-            if (count == ~0u) throw Contact("Vertex, edge or tangent contact between meshes");
-            if (count > maxHits - total - sum)
-                throw std::length_error("Too many mesh intersections");
-            offsets[i] = sum;
-            sum += count;
-        }
-        offsets.back() = sum;
-        for (U state : side.inside)
-            if (state > 1) throw Ambiguous("Unresolved point-in-mesh ray parity");
-        for (U i = 0; i < m.edges.size(); ++i) {
-            const Edge &e = m.edges[i];
-            if ((side.inside[e.a] ^ side.inside[e.b]) != ((offsets[i + 1] - offsets[i]) & 1))
-                throw Ambiguous("Edge crossings disagree with endpoint classification");
-        }
-        total += sum;
-        side.hits.resize(sum);
-        if (!sum) return;
-        CU(cuMemcpyHtoD(counts, offsets.data(), offsets.size() * sizeof(U)));
-        hits = d.alloc(sum * sizeof(Hit));
-        CU(cuMemsetD8(hits, 255, sum * sizeof(Hit)));
-    }
-
-    void finish(Side &side, size_t nfaces) const {
-        if (!hits) return;
-        CU(cuMemcpyDtoH(side.hits.data(), hits, side.hits.size() * sizeof(Hit)));
-        for (U i = 0; i + 1 < offsets.size(); ++i) {
-            auto first = side.hits.begin() + offsets[i], last = side.hits.begin() + offsets[i + 1];
-            for (auto h = first; h != last; ++h)
-                if (h->edge != i || h->face >= nfaces || !(h->t > 0 && h->t < 1))
-                    throw Ambiguous("Invalid CUDA crossing record");
-            if (last - first < 2) continue;
-            std::sort(first, last, [](Hit a, Hit b) { return a.t < b.t; });
-            for (auto h = first + 1; h != last; ++h)
-                if (h->t - (h - 1)->t <= 0x1p-44)
-                    throw Ambiguous("Coincident crossings on a mesh edge");
-        }
-    }
 };
+
+void checkQuery(CUdeviceptr status) {
+    U error;
+    CU(cuMemcpyDtoH(&error, status, sizeof error));
+    switch (error) {
+    case ~0u:
+        return;
+    case 1:
+        throw Ambiguous("Coplanar edge and face overlap");
+    case 2:
+        throw Contact("Vertex, edge or tangent contact between meshes");
+    case 3:
+        throw Ambiguous("Unresolved point-in-mesh ray parity");
+    case 4:
+        throw Ambiguous("Edge crossings disagree with endpoint classification");
+    case 5:
+        throw Ambiguous("Invalid CUDA crossing record");
+    default:
+        throw Ambiguous("Coincident crossings on a mesh edge");
+    }
+}
 } // namespace
 
-void query(const Mesh &a, const Mesh &b, const char *ptx, U ptSize, U ordinal, Query &out,
-           Stats &stats) {
-    if (!ptx || !ptSize) throw std::invalid_argument("Missing mesh query PTX");
+void query(Device &d, const Mesh &a, const Mesh &b, Stats &stats, Operand *operands) {
     auto t = Clock::now();
-    Device d;
-    d.init(ordinal, ptx, ptSize, stats);
     const Mesh *input[] = {&a, &b};
     Work work[2];
-    for (U i = 0; i < 2; ++i) work[i].prepare(d, *input[i]);
-    stats.init_ms = elapsed(t);
+    for (U i = 0; i < 2; ++i)
+        work[i].prepare(d, *input[i]);
+    auto status = d.alloc(sizeof(U));
+    CU(cuMemsetD32(status, ~0u, 1));
+    stats.init_ms += elapsed(t);
 
     t = Clock::now();
     for (U i = 0; i < 2; ++i) {
@@ -173,25 +144,44 @@ void query(const Mesh &a, const Mesh &b, const char *ptx, U ptSize, U ordinal, Q
         U ne = U(input[i]->edges.size()), nv = U(input[i]->v.size());
         d.launch("mesh_edges", ne, w.view, other, ne, w.counts, CUdeviceptr(0));
         d.launch("mesh_inside", nv, w.view, other, nv, w.inside);
+        d.launch("mesh_check_counts", ne, w.view, ne, w.counts, w.inside, status);
     }
-    CU(cuCtxSynchronize());
-    stats.compute_ms = elapsed(t);
-    t = Clock::now();
+    checkQuery(status);
     stats.crossings = 0;
-    for (U i = 0; i < 2; ++i) work[i].scan(d, *input[i], out.side[i], stats.crossings);
-    stats.copy_ms = elapsed(t);
-    if (!stats.crossings) return;
-
-    t = Clock::now();
     for (U i = 0; i < 2; ++i) {
         auto &w = work[i];
-        U n = U(input[i]->edges.size());
-        if (w.hits) d.launch("mesh_edges", n, w.view, work[1 - i].view, n, w.counts, w.hits);
+        const auto &m = *input[i];
+        U ne = U(m.edges.size()), nh = scanDevice(d, w.counts, ne);
+        if (nh > maxHits - stats.crossings) throw std::length_error("Too many mesh intersections");
+        stats.crossings += nh;
+        if (nh) {
+            w.hits = d.alloc(nh * sizeof(Hit));
+            CU(cuMemsetD8(w.hits, 255, nh * sizeof(Hit)));
+        }
+        operands[i] = {w.view.v, w.view.f,      w.view.edges,  w.counts, w.inside,
+                       w.hits,   U(m.v.size()), U(m.f.size()), ne,       nh};
     }
-    CU(cuCtxSynchronize());
+    for (U i = 0; i < 2; ++i) {
+        auto &w = work[i];
+        U n = operands[i].ne;
+        if (!w.hits) continue;
+        d.launch("mesh_edges", n, w.view, work[1 - i].view, n, w.counts, w.hits);
+        d.launch("mesh_order_hits", n, n, operands[1 - i].nf, w.counts, w.hits, status);
+    }
+    checkQuery(status);
     stats.compute_ms += elapsed(t);
-    t = Clock::now();
-    for (U i = 0; i < 2; ++i) work[i].finish(out.side[i], input[1 - i]->f.size());
-    stats.copy_ms += elapsed(t);
+}
+
+// Only the exceptional CPU polygon path and the contact retry need host
+// records. Normally all hits stay on the device through validation.
+void downloadQuery(const Operand *operands, Query &out) {
+    for (U i = 0; i < 2; ++i) {
+        auto &s = out.side[i];
+        const auto &m = operands[i];
+        s.inside.resize(m.nv);
+        CU(cuMemcpyDtoH(s.inside.data(), m.inside, m.nv * sizeof(U)));
+        s.hits.resize(m.nh);
+        if (m.nh) CU(cuMemcpyDtoH(s.hits.data(), m.hits, m.nh * sizeof(Hit)));
+    }
 }
 } // namespace bob_mesh

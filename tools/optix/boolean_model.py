@@ -287,6 +287,10 @@ def model(source, path, device, *, export=False, **kwargs):
             "device": info["device"],
             "ordinal": info["ordinal"],
         }
+    if any(step.get("assembly") == "CPU" for step in info.get("steps", [info])):
+        data["warnings"].append(
+            "Complex face loops required CPU assembly. CUDA validated the output mesh."
+        )
     return _finish(data, name, vertices, faces, info, values, transforms, export)
 
 
