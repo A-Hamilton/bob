@@ -1486,41 +1486,28 @@ pub fn split_nonmanifold(m: &mut Mesh) {
 /// Returns whether there was such an edge.
 fn split_fans(m: &mut Mesh, radial: bool, orig: &mut Option<Mesh>) -> bool {
     use std::collections::HashMap;
-    let mut cnt: HashMap<(u32, u32), i32> = HashMap::new();
+    // Corners in face order. Corner c sits at vertex cv[c]; its directed edge
+    // runs to the vertex of the next corner of its face, cnext[c].
+    let mut cv: Vec<u32> = Vec::new();
+    let mut cnext: Vec<usize> = Vec::new();
     let mut corners: Vec<(usize, usize)> = Vec::new();
+    let mut keys: Vec<u64> = Vec::new();
     for (fi, f) in m.faces.iter().enumerate() {
         let k = f.len();
+        let base = cv.len();
         let mut i = 0;
         while i < k {
             let a = f[i];
             let b = f[(i + 1) % k];
-            *cnt.entry((a, b)).or_insert(0) = (*cnt.entry((a, b)).or_insert(0)).plus(1);
+            cv.push(a);
+            cnext.push(base.plus((i + 1) % k));
             corners.push((fi, i));
+            keys.push(if a < b { pkey(a, b) } else { pkey(b, a) });
             i += 1;
         }
     }
-    let mut nonman = false;
-    for (e, c) in &cnt {
-        let r = *cnt.get(&(e.1, e.0)).unwrap_or(&0);
-        if *c != r {
-            return false; // boundary or inconsistent winding: not ours to fix
-        }
-        if *c != 1 {
-            nonman = true;
-        }
-    }
-    let manifold = |a: u32, b: u32| -> bool { cnt.get(&(a, b)) == Some(&1) && cnt.get(&(b, a)) == Some(&1) };
-    // Corner ids: out_of[(v, next)] and into[(prev, v)] for the corner at v.
-    let mut out_of: HashMap<(u32, u32), usize> = HashMap::new();
-    let mut into: HashMap<(u32, u32), usize> = HashMap::new();
-    for (ci, (fi, i)) in corners.iter().enumerate() {
-        let f = &(*m.faces.at(*fi));
-        let k = f.len();
-        let v = (*f.at(*i));
-        out_of.insert((v, (*f.at(((*i).plus(1)).modulo(k)))), ci);
-        into.insert(((*f.at(((*i).plus(k).minus(1)).modulo(k))), v), ci);
-    }
-    let mut parent: Vec<usize> = (0..corners.len()).collect();
+    let nc = keys.len();
+    let mut parent: Vec<usize> = (0..nc).collect();
     fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
         while (*p.at(x)) != x {
             let g = (*p.at((*p.at(x))));
@@ -1529,31 +1516,90 @@ fn split_fans(m: &mut Mesh, radial: bool, orig: &mut Option<Mesh>) -> bool {
         }
         x
     }
-    if nonman && radial {
-        *orig = Some(m.clone());
-        pair_radial(m, &cnt, &corners, &mut parent);
+    fn unite(p: &mut Vec<usize>, a: usize, b: usize) {
+        let ra = find(p, a);
+        let rb = find(p, b);
+        if ra != rb {
+            (*p.at_mut(ra)) = rb;
+        }
     }
-    for (e, _) in &cnt {
-        if manifold(e.0, e.1) {
-            // The corner at e.0 leaving along e.0->e.1 and the corner at e.0
-            // entered along e.1->e.0 lie in the same fan.
-            if let (Some(a), Some(b)) = (out_of.get(&(e.0, e.1)), into.get(&(e.1, e.0))) {
-                let ra = find(&mut parent, *a);
-                let rb = find(&mut parent, *b);
-                if ra != rb {
-                    (*parent.at_mut(ra)) = rb;
+    // Corners grouped by undirected edge. Every edge must be balanced (as many
+    // a->b as b->a); otherwise the mesh is open or inconsistently wound, and
+    // not ours to fix. dcount[c]: how many corners run c's directed edge.
+    let ord = sort_order(&keys);
+    let mut dcount: Vec<usize> = vec![0; nc];
+    let mut joins: Vec<(usize, usize)> = Vec::new();
+    let mut nonman = false;
+    let mut i = 0;
+    while i < nc {
+        let key = (*keys.at((*ord.at(i))));
+        let mut e = i.plus(1);
+        while e < nc && (*keys.at((*ord.at(e)))) == key {
+            e = e.plus(1);
+        }
+        let c0 = (*ord.at(i));
+        if (key >> 32) == (key & 0xFFFF_FFFF) {
+            // A loop a->a is its own reverse.
+            let run = e.minus(i);
+            let mut j = i;
+            while j < e {
+                (*dcount.at_mut((*ord.at(j)))) = run;
+                j = j.plus(1);
+            }
+            if run == 1 {
+                joins.push((c0, (*cnext.at(c0))));
+            } else {
+                nonman = true;
+            }
+        } else {
+            let mut fw = 0usize;
+            let mut cf = 0usize;
+            let mut cb = 0usize;
+            let mut j = i;
+            while j < e {
+                let c = (*ord.at(j));
+                if (*cv.at(c)) as u64 == (key >> 32) {
+                    fw = fw.plus(1);
+                    cf = c;
+                } else {
+                    cb = c;
                 }
+                j = j.plus(1);
+            }
+            let bw = e.minus(i).minus(fw);
+            if fw != bw {
+                return false;
+            }
+            let mut j = i;
+            while j < e {
+                (*dcount.at_mut((*ord.at(j)))) = fw;
+                j = j.plus(1);
+            }
+            // A manifold edge (one a->b, one b->a): the corner at a leaving
+            // along a->b and the corner at a entered along b->a lie in the same
+            // fan, and likewise at b.
+            if fw == 1 {
+                joins.push((cf, (*cnext.at(cb))));
+                joins.push((cb, (*cnext.at(cf))));
+            } else {
+                nonman = true;
             }
         }
+        i = e;
+    }
+    if nonman && radial {
+        *orig = Some(m.clone());
+        pair_radial(m, &dcount, &corners, &mut parent);
+    }
+    for (a, b) in &joins {
+        unite(&mut parent, *a, *b);
     }
     // One vertex copy per (vertex, fan root).
     let mut first_root: Vec<usize> = vec![usize::MAX; m.verts.len()];
     let mut copies: HashMap<(u32, usize), u32> = HashMap::new();
-    let mut split = false;
     let mut ci = 0;
-    while ci < corners.len() {
-        let (fi, i) = corners[ci];
-        let v = (*(*m.faces.at(fi)).at(i));
+    while ci < nc {
+        let v = (*cv.at(ci));
         let r = find(&mut parent, ci);
         if (*first_root.at(v as usize)) == usize::MAX {
             (*first_root.at_mut(v as usize)) = r;
@@ -1567,12 +1613,11 @@ fn split_fans(m: &mut Mesh, radial: bool, orig: &mut Option<Mesh>) -> bool {
                     x
                 }
             };
+            let (fi, i) = (*corners.at(ci));
             (*(*m.faces.at_mut(fi)).at_mut(i)) = nv;
-            split = true;
         }
         ci += 1;
     }
-    let _ = split;
     nonman
 }
 
@@ -1594,7 +1639,7 @@ fn key_range(sk: &Vec<u64>, k: u64) -> (usize, usize) {
     (lo, hi)
 }
 
-fn pair_radial(m: &Mesh, cnt: &std::collections::HashMap<(u32, u32), i32>, corners: &Vec<(usize, usize)>, parent: &mut Vec<usize>) {
+fn pair_radial(m: &Mesh, dcount: &Vec<usize>, corners: &Vec<(usize, usize)>, parent: &mut Vec<usize>) {
     let mut start: Vec<usize> = Vec::with_capacity(m.faces.len());
     let mut acc = 0usize;
     for f in &m.faces {
@@ -1610,7 +1655,7 @@ fn pair_radial(m: &Mesh, cnt: &std::collections::HashMap<(u32, u32), i32>, corne
         let f = &(*m.faces.at(fi));
         let a = (*f.at(i));
         let b = (*f.at((i.plus(1)).modulo(f.len())));
-        if *cnt.get(&(a, b)).unwrap_or(&0) > 1 {
+        if (*dcount.at(ci)) > 1 {
             keys.push(pkey(a, b));
             cis.push(ci);
         }
