@@ -67,6 +67,8 @@ Bob reads a script (`.pipe`), builds each named part, checks it, and writes file
   and a few `--frames` before the full clip; every frame costs a full render.
 - `--out x.glb` writes the last part built; add `--scene` to write every part. A GLB also carries
   the script's lights and camera, which three.js and Blender read.
+- When the user wants the whole scene in another tool, always export with `--scene`. For Blender,
+  point them to `tools/blender/bob_import.py`, which rebuilds Bob's shaders as node materials.
 
 ## Using the GLB in three.js
 

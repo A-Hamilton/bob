@@ -115,7 +115,11 @@ bob eval --scene --out scene.glb scene.pipe
 ```
 
 Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so other tools get
-their base colour, with the shader's settings stored in the material's `extras`.
+their base colour, with the shader's settings stored in the material's `extras`. For Blender,
+the add-on `tools/blender/bob_import.py` rebuilds those shaders as editable node materials and
+sets up Bob's camera, lights, sky and ground. Install it with Edit > Preferences > Add-ons >
+Install, then use File > Import > Bob scene, on a `--scene` GLB or straight on a `.pipe`
+([details](tools/blender/README.md)).
 
 ## Benchmarks
 
