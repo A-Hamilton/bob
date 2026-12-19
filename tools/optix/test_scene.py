@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+import bob_command
 import bob_scene
 
 
@@ -110,14 +111,14 @@ light("area",at=(2,3,4),look=(2,3,1),power=50,size=.2)
 
     def test_explicit_executable_is_one_argument(self):
         binary = "/opt/Bob tools/a; b"
-        with patch.dict(os.environ, BOB=binary), patch.object(bob_scene, "_WINDOWS", True):
+        with patch.dict(os.environ, BOB=binary), patch.object(bob_command, "_WINDOWS", True):
             self.assertEqual(bob_scene._bob_command(), ["wsl.exe", "--exec", binary])
             os.environ["BOB"] = "relative/path"
             with self.assertRaisesRegex(ValueError, "absolute"):
                 bob_scene._bob_command()
         with (
             patch.dict(os.environ, BOB=binary),
-            patch.object(bob_scene, "_WINDOWS", False),
+            patch.object(bob_command, "_WINDOWS", False),
             patch("shutil.which", return_value=binary) as which,
         ):
             self.assertEqual(bob_scene._bob_command(), [os.path.abspath(binary)])

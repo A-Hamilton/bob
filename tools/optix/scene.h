@@ -73,4 +73,22 @@ BOB_OPTIX_API int bob_optix_render_v1(const char *ptx, unsigned ptSize, const fl
                                       unsigned height, unsigned samples, unsigned bounces,
                                       unsigned seed, unsigned denoise, unsigned ordinal,
                                       float4 *image, Stats *stats);
+
+// To reuse a renderer, initialize a void *handle to nullptr and pass &handle
+// to every frame and to close. At most one session can be open in the library.
+// Keep the same thread, ordinal and PTX bytes until close. Other frame inputs
+// may change freely. A null session argument selects the one-shot API above.
+// The private CUDA context is detached between calls. init_ms is zero on reuse.
+// Input errors preserve the handle. GPU errors invalidate it and set it to null.
+BOB_OPTIX_API int
+bob_optix_render_frame_v1(void **session, const char *ptx, unsigned ptSize, const float3 *vertices,
+                          const float3 *normals, const unsigned *ids, unsigned ntris,
+                          const float4 *materials, unsigned nmats, const float4 *lights,
+                          unsigned nlights, const float4 *scene, unsigned width, unsigned height,
+                          unsigned samples, unsigned bounces, unsigned seed, unsigned denoise,
+                          unsigned ordinal, float4 *image, Stats *stats);
+
+// Release the session before unloading this library, including on error paths.
+// Returns 0 on success (including an already null handle), 1 on failure.
+BOB_OPTIX_API int bob_optix_close_v1(void **session);
 #endif

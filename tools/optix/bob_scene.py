@@ -14,13 +14,14 @@ import math
 import os
 import re
 import secrets
-import shutil
 import struct
 import subprocess
 import tempfile
 from pathlib import Path
 
 import numpy as np
+
+from bob_command import bob_command as _bob_command
 
 _WINDOWS = os.name == "nt"
 _TIMEOUT = 120
@@ -50,23 +51,6 @@ _LOSSY = {
     "depth",
 }
 _MAT_PROBES = _LOSSY | {"name", "round"}
-
-
-def _bob_command():
-    binary = os.environ.get("BOB")
-    if _WINDOWS:
-        cmd = ["wsl.exe", "--exec"]
-        if binary:
-            if not binary.startswith("/"):
-                raise ValueError("On Windows set BOB to an absolute path inside WSL.")
-            return [*cmd, binary]
-        # Let the default distro resolve its home, passing only fixed text to sh.
-        return [*cmd, "sh", "-c", 'exec "$HOME/.local/bin/bob" "$@"', "bob"]
-    # Resolve relative paths before running the child in a private directory.
-    executable = shutil.which(os.path.expanduser(binary or "bob"))
-    if not executable:
-        raise RuntimeError("Bob executable not found. Install bob on PATH or set BOB.")
-    return [os.path.abspath(executable)]
 
 
 def _instrument(source):
@@ -214,7 +198,21 @@ def _settings(log, probe, calls, warnings):
     return scene, rounds
 
 
-def _evaluate(source):
+def _check_time(frame, frames, fps):
+    for key, value, limit in (("frames", frames, 10000), ("fps", fps, 1000)):
+        if value is not None and (type(value) is not int or not 1 <= value <= limit):
+            raise ValueError(f"{key} must be an integer from 1 to {limit}")
+    if type(frame) is not int or not 0 <= frame < (frames or 1):
+        raise ValueError("frame must be a zero-based index below frames")
+
+
+def _evaluate(source, *, frame=0, frames=None, fps=None):
+    _check_time(frame, frames, fps)
+    # Stock Bob exports the GLB at frame zero. Its interpreter resolves variables
+    # before time names, so bind only the two varying values and let Bob divide
+    # as in src/lang.rt. User bindings still take precedence later in the script.
+    if frame:
+        source = f"frame={frame};t={frame}/fps;" + source
     # Bob only opens textures for its own renderer. Keep the GLB separate
     # from the source, even for a script in a read-only directory.
     with tempfile.TemporaryDirectory(prefix="bob-optix-") as work:
@@ -228,8 +226,12 @@ def _evaluate(source):
             "--scene",
             "--out",
             out.relative_to(cwd).as_posix(),
-            "-",
         ]
+        if frames is not None:
+            cmd.extend(["--frames", str(frames)])
+        if fps is not None:
+            cmd.extend(["--fps", str(fps)])
+        cmd.append("-")
         try:
             proc = subprocess.run(
                 cmd,
@@ -347,6 +349,7 @@ def _geometry(raw, scene, rounds, warnings):
 
     verts, normals, ids = [], [], []
     mats = doc["materials"]
+    mesh_names = [None] * len(mats)
     for mesh in doc["meshes"]:
         for prim in mesh["primitives"]:
             idx = array(prim["indices"], indices=True)
@@ -357,6 +360,7 @@ def _geometry(raw, scene, rounds, warnings):
                 xyz[:, 1], xyz[:, 2] = -xyz[:, 2], xyz[:, 1].copy()
                 arrays.append(xyz)
             mid = prim["material"]
+            mesh_names[mid] = mesh["name"]
             ids.append(np.full(idx.size // 3, mid, dtype=np.uint32))
             mat = mats[mid]
             mat["round"] = rounds.get(mesh["name"], 0.0)
@@ -371,22 +375,27 @@ def _geometry(raw, scene, rounds, warnings):
         normals=np.concatenate(normals),
         ids=np.concatenate(ids),
         materials=mats,
+        mesh_names=mesh_names,
     )
     if not (np.isfinite(scene["vertices"]).all() and np.isfinite(scene["normals"]).all()):
         raise ValueError("Bob returned non-finite triangle data")
     return doc
 
 
-def read_scene(path: Path) -> dict:
-    """Evaluate a Bob script and return contiguous triangle buffers plus scene metadata."""
-    source = Path(path).read_text(encoding="utf-8-sig")
+def read_scene(path: Path, *, frame=0, frames=None, fps=None, source=None) -> dict:
+    """Evaluate one Bob frame, returning triangle buffers and scene metadata.
+
+    Supply source to reuse the same script snapshot across all frames.
+    """
+    if source is None:
+        source = Path(path).read_text(encoding="utf-8-sig")
     instrumented, probe, calls = _instrument(source)
     try:
-        result, raw, warnings = _evaluate(instrumented)
+        result, raw, warnings = _evaluate(instrumented, frame=frame, frames=frames, fps=fps)
     except ValueError:
         if source == instrumented:
             raise
-        result, raw, warnings = _evaluate(source)
+        result, raw, warnings = _evaluate(source, frame=frame, frames=frames, fps=fps)
         if any(name == "render" for name, _ in calls):
             # Do not silently replace an animation, size or sample count with defaults.
             raise ValueError("Cannot recover render settings. Use the standard Bob renderer.")

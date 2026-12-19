@@ -13,9 +13,12 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -53,28 +56,41 @@ struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) Record {
 };
 
 struct Renderer {
+    const std::thread::id owner = std::this_thread::get_id();
+    Stats deviceInfo{};
+    std::string program;
     CUcontext cudaContext = nullptr;
     CUstream stream = nullptr;
     void *optixLibrary = nullptr;
     OptixDeviceContext context = nullptr;
     OptixPipeline pipeline = nullptr;
     OptixShaderBindingTable sbt{};
+    OptixDenoiser denoiser = nullptr;
+    std::vector<CUdeviceptr> frameBuffers;
 
     Renderer() = default;
     Renderer(const Renderer &) = delete;
     Renderer &operator=(const Renderer &) = delete;
-    ~Renderer() {
+    ~Renderer() { shutdown(); }
+
+    bool shutdown() noexcept {
         // Context destruction also handles partial initialization and failed launches.
         // OptiX owns its modules, program groups, pipeline and denoiser. Our private
         // CUDA context owns all cuMemAlloc buffers and the stream. Destroying it
         // restores the caller's previous context without resetting the primary.
-        if (stream) cuStreamSynchronize(stream);
-        if (context) optixDeviceContextDestroy(context);
-        if (cudaContext) cuCtxDestroy(cudaContext);
-        if (optixLibrary) optixUninitWithHandle(optixLibrary);
+        bool ok = true;
+        if (stream && cuStreamSynchronize(stream) != CUDA_SUCCESS) ok = false;
+        if (context && optixDeviceContextDestroy(context) != OPTIX_SUCCESS) ok = false;
+        if (cudaContext && cuCtxDestroy(cudaContext) != CUDA_SUCCESS) ok = false;
+        if (optixLibrary && optixUninitWithHandle(optixLibrary) != OPTIX_SUCCESS) ok = false;
+        stream = nullptr;
+        context = nullptr;
+        cudaContext = nullptr;
+        optixLibrary = nullptr;
+        return ok;
     }
 
-    CUdeviceptr alloc(size_t bytes, const void *src = nullptr) {
+    static CUdeviceptr allocate(size_t bytes, const void *src = nullptr) {
         if (!bytes) return 0;
         CUdeviceptr ptr = 0;
         CU(cuMemAlloc(&ptr, bytes));
@@ -82,8 +98,24 @@ struct Renderer {
         return ptr;
     }
 
+    CUdeviceptr frameBuffer(size_t bytes, const void *src = nullptr) {
+        CUdeviceptr ptr = allocate(bytes, src);
+        if (ptr) frameBuffers.push_back(ptr);
+        return ptr;
+    }
+
+    void finishFrame() {
+        // No retained scene or high-water allocation when frame sizes change.
+        CU(cuStreamSynchronize(stream));
+        for (auto ptr : frameBuffers)
+            CU(cuMemFree(ptr));
+        frameBuffers.clear();
+        CUcontext popped{};
+        CU(cuCtxPopCurrent(&popped));
+    }
+
     template <class T> T *upload(const T *src, size_t count) {
-        return reinterpret_cast<T *>(alloc(sizeof(T) * count, src));
+        return reinterpret_cast<T *>(frameBuffer(sizeof(T) * count, src));
     }
 
     void initialize(Stats &stats, unsigned ordinal, const char *ptx, size_t size) {
@@ -170,7 +202,7 @@ struct Renderer {
         unsigned traversal = 0, state = 0, continuation = 0;
         OX(optixUtilComputeStackSizes(&stack, 1, 0, 0, &traversal, &state, &continuation));
         OX(optixPipelineSetStackSize(pipeline, traversal, state, continuation, 1));
-        sbt.raygenRecord = alloc(sizeof(records), records);
+        sbt.raygenRecord = allocate(sizeof(records), records);
         sbt.missRecordBase = sbt.raygenRecord + sizeof(Record);
         sbt.hitgroupRecordBase = sbt.raygenRecord + 2 * sizeof(Record);
         sbt.missRecordStrideInBytes = sbt.hitgroupRecordStrideInBytes = sizeof(Record);
@@ -196,8 +228,8 @@ struct Renderer {
         options.operation = OPTIX_BUILD_OPERATION_BUILD;
         OptixAccelBufferSizes sizes{};
         OX(optixAccelComputeMemoryUsage(context, &options, &input, 1, &sizes));
-        auto gas = alloc(sizes.outputSizeInBytes);
-        auto scratch = alloc(sizes.tempSizeInBytes);
+        auto gas = frameBuffer(sizes.outputSizeInBytes);
+        auto scratch = allocate(sizes.tempSizeInBytes);
         OX(optixAccelBuild(context, stream, &options, &input, 1, scratch, sizes.tempSizeInBytes,
                            gas, sizes.outputSizeInBytes, &p.gas, nullptr, 0));
         CU(cuStreamSynchronize(stream));
@@ -221,14 +253,15 @@ struct Renderer {
     CUdeviceptr filter(CUdeviceptr input, unsigned width, unsigned height) {
         // OptiX 9.1 uses AOV beauty mode for its HDR model. A full-frame invocation
         // computes its own HDR average, so no exposure normalization is needed.
-        OptixDenoiser denoiser{};
-        OptixDenoiserOptions options{};
-        options.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
-        OX(optixDenoiserCreate(context, OPTIX_DENOISER_MODEL_KIND_AOV, &options, &denoiser));
+        if (!denoiser) {
+            OptixDenoiserOptions options{};
+            options.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
+            OX(optixDenoiserCreate(context, OPTIX_DENOISER_MODEL_KIND_AOV, &options, &denoiser));
+        }
         OptixDenoiserSizes sizes{};
         OX(optixDenoiserComputeMemoryResources(denoiser, width, height, &sizes));
-        auto state = alloc(sizes.stateSizeInBytes);
-        auto scratch = alloc(sizes.withoutOverlapScratchSizeInBytes);
+        auto state = frameBuffer(sizes.stateSizeInBytes);
+        auto scratch = frameBuffer(sizes.withoutOverlapScratchSizeInBytes);
         OX(optixDenoiserSetup(denoiser, stream, width, height, state, sizes.stateSizeInBytes,
                               scratch, sizes.withoutOverlapScratchSizeInBytes));
         OptixDenoiserLayer layer{};
@@ -240,7 +273,7 @@ struct Renderer {
                        unsigned(sizeof(float4)),
                        OPTIX_PIXEL_FORMAT_FLOAT4};
         layer.output = layer.input;
-        layer.output.data = alloc(size_t(width) * height * sizeof(float4));
+        layer.output.data = frameBuffer(size_t(width) * height * sizeof(float4));
         OptixDenoiserGuideLayer guide{};
         OptixDenoiserParams optionsHDR{};
         OX(optixDenoiserInvoke(denoiser, stream, &optionsHDR, state, sizes.stateSizeInBytes, &guide,
@@ -249,6 +282,23 @@ struct Renderer {
         return layer.output.data;
     }
 };
+
+// Only a successfully detached renderer can outlive the call. Keep the
+// process-wide OptiX dispatch table loaded exclusively until it is closed.
+Renderer *active = nullptr; // guarded by driverMutex
+
+bool ownsSession(void **session) {
+    return active && session && *session == active && active->owner == std::this_thread::get_id();
+}
+
+std::unique_ptr<Renderer> resume(void **session) {
+    // Transfer ownership before touching CUDA. Any driver or rendering error
+    // now tears down the whole session, including partially built frames.
+    std::unique_ptr<Renderer> renderer(active);
+    *session = active = nullptr;
+    CU(cuCtxPushCurrent(renderer->cudaContext));
+    return renderer;
+}
 
 template <class T> bool aligned(const T *ptr) {
     return reinterpret_cast<std::uintptr_t>(ptr) % alignof(T) == 0;
@@ -285,10 +335,36 @@ BOB_OPTIX_API int bob_optix_render_v1(const char *ptx, unsigned ptSize, const fl
                                       unsigned height, unsigned samples, unsigned bounces,
                                       unsigned seed, unsigned denoise, unsigned ordinal,
                                       float4 *image, Stats *stats) {
+    return bob_optix_render_frame_v1(nullptr, ptx, ptSize, vertices, normals, ids, ntris, materials,
+                                     nmats, lights, nlights, scene, width, height, samples, bounces,
+                                     seed, denoise, ordinal, image, stats);
+}
+
+BOB_OPTIX_API int bob_optix_close_v1(void **session) {
+    if (!session || !aligned(session)) return 1;
+    try {
+        std::lock_guard<std::mutex> lock(driverMutex);
+        if (!*session) return 0;
+        if (!ownsSession(session)) return 1;
+        return resume(session)->shutdown() ? 0 : 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+BOB_OPTIX_API int
+bob_optix_render_frame_v1(void **session, const char *ptx, unsigned ptSize, const float3 *vertices,
+                          const float3 *normals, const unsigned *ids, unsigned ntris,
+                          const float4 *materials, unsigned nmats, const float4 *lights,
+                          unsigned nlights, const float4 *scene, unsigned width, unsigned height,
+                          unsigned samples, unsigned bounces, unsigned seed, unsigned denoise,
+                          unsigned ordinal, float4 *image, Stats *stats) {
     if (!stats || !aligned(stats)) return 1;
     *stats = {};
     stats->ordinal = -1;
     try {
+        if (session && !aligned(session))
+            throw std::invalid_argument("Misaligned OptiX session handle");
         if (!ptx || !ptSize || !ids || !image || !aligned(ids) || !aligned(image))
             throw std::invalid_argument("Missing PTX or invalid material ID or output buffer");
         if (!width || !height || width > 16384 || height > 16384 ||
@@ -321,11 +397,31 @@ BOB_OPTIX_API int bob_optix_render_v1(const char *ptx, unsigned ptSize, const fl
         checkRows(normals, size_t(ntris) * 6, "normals");
 
         std::lock_guard<std::mutex> lock(driverMutex);
-        Renderer r;
+        std::unique_ptr<Renderer> renderer;
+        if (active) {
+            if (!ownsSession(session))
+                throw std::invalid_argument(
+                    "An OptiX session is already open. Use its handle and owning thread");
+            if (active->deviceInfo.ordinal != static_cast<int>(ordinal) ||
+                active->program.compare(0, std::string::npos, ptx, ptSize) != 0)
+                throw std::invalid_argument(
+                    "Close the OptiX session before changing device or PTX");
+            *stats = active->deviceInfo;
+            renderer = resume(session);
+        } else {
+            if (session && *session) throw std::invalid_argument("Invalid OptiX session handle");
+            auto start = Clock::now();
+            renderer = std::make_unique<Renderer>();
+            renderer->initialize(*stats, ordinal, ptx, ptSize);
+            if (session) {
+                renderer->deviceInfo = *stats;
+                renderer->program.assign(ptx, ptSize);
+            }
+            stats->init_ms = elapsed(start);
+        }
+
+        Renderer &r = *renderer;
         auto t = Clock::now();
-        r.initialize(*stats, ordinal, ptx, ptSize);
-        stats->init_ms = elapsed(t);
-        t = Clock::now();
         Params p{};
         p.ntris = ntris;
         p.vertices = r.upload(vertices, size_t(ntris) * 3);
@@ -341,10 +437,10 @@ BOB_OPTIX_API int bob_optix_render_v1(const char *ptx, unsigned ptSize, const fl
         p.nlights = nlights;
         p.seed = seed;
         const size_t imageBytes = size_t(width) * height * sizeof(float4);
-        CUdeviceptr output = r.alloc(imageBytes);
+        CUdeviceptr output = r.frameBuffer(imageBytes);
         p.image = reinterpret_cast<float4 *>(output);
         CU(cuMemsetD8Async(output, 0, imageBytes, r.stream));
-        CUdeviceptr buffer = r.alloc(sizeof(p));
+        CUdeviceptr buffer = r.frameBuffer(sizeof(p));
         r.build(p);
         stats->build_ms = elapsed(t);
         t = Clock::now();
@@ -366,6 +462,10 @@ BOB_OPTIX_API int bob_optix_render_v1(const char *ptx, unsigned ptSize, const fl
         }
         CU(cuMemcpyDtoH(image, output, imageBytes));
         stats->copy_ms = elapsed(t);
+        if (session) {
+            r.finishFrame();
+            *session = active = renderer.release();
+        }
         return 0;
     } catch (const std::exception &err) {
         std::snprintf(stats->error, sizeof(stats->error), "%s", err.what());

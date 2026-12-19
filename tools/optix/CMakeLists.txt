@@ -4,29 +4,58 @@ project(bob_optix LANGUAGES CXX)
 find_package(CUDAToolkit REQUIRED)
 find_path(OPTIX_INCLUDE_DIR optix.h HINTS ENV OPTIX_ROOT PATH_SUFFIXES include REQUIRED)
 if(NOT CUDAToolkit_NVCC_EXECUTABLE)
-    message(FATAL_ERROR "Install a CUDA toolkit with nvcc to build pathtrace.ptx")
+    message(FATAL_ERROR "Install a CUDA toolkit with nvcc to build the GPU programs")
 endif()
 
-add_library(bob_optix SHARED host.cpp)
-target_compile_features(bob_optix PRIVATE cxx_std_17)
-target_include_directories(bob_optix PRIVATE "${OPTIX_INCLUDE_DIR}")
-target_link_libraries(bob_optix PRIVATE CUDA::cuda_driver ${CMAKE_DL_LIBS})
+# The native executable and Python library share exactly the same implementation.
+add_library(bob_device OBJECT host.cpp terrain.cpp pattern.cpp)
+set_target_properties(bob_device PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_features(bob_device PUBLIC cxx_std_17)
+target_include_directories(bob_device PRIVATE "${OPTIX_INCLUDE_DIR}")
+target_link_libraries(bob_device PUBLIC CUDA::cuda_driver ${CMAKE_DL_LIBS})
 if(WIN32)
-    target_link_libraries(bob_optix PRIVATE advapi32)
+    target_link_libraries(bob_device PUBLIC advapi32)
 endif()
 
-# Keep both files together, including for multi-configuration generators.
-set_target_properties(bob_optix PROPERTIES
-    PREFIX ""
-    LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}>"
-    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}>")
+# Emit portable PTX. Keep double precision and separate multiplies and adds for
+# geometric predicates. Fast math is only used in the path tracer.
+foreach(program IN ITEMS pathtrace terrain pattern)
+    if(program STREQUAL "pathtrace")
+        set(math_flags --use_fast_math)
+    else()
+        set(math_flags --fmad=false)
+    endif()
+    add_custom_command(OUTPUT ${program}.ptx
+        COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" --ptx --std=c++17 ${math_flags}
+            --gpu-architecture=compute_75 "-I${OPTIX_INCLUDE_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/${program}.cu" -o ${program}.ptx
+        DEPENDS ${program}.cu scene.h terrain.h
+        VERBATIM)
+    list(APPEND device_files "${CMAKE_CURRENT_BINARY_DIR}/${program}.ptx")
+endforeach()
+add_custom_target(bob_ptx DEPENDS ${device_files})
+add_dependencies(bob_device bob_ptx)
 
-# OptiX compiles PTX for the selected GPU at runtime.
-add_custom_command(OUTPUT pathtrace.ptx
-    COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" --ptx --std=c++17 --use_fast_math
-        --gpu-architecture=compute_75 "-I${OPTIX_INCLUDE_DIR}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/pathtrace.cu" -o pathtrace.ptx
-    DEPENDS pathtrace.cu scene.h
-    VERBATIM)
-add_custom_target(bob_ptx DEPENDS pathtrace.ptx)
-add_dependencies(bob_optix bob_ptx)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}>")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}>")
+add_library(bob_optix SHARED)
+target_link_libraries(bob_optix PRIVATE bob_device)
+set_target_properties(bob_optix PROPERTIES PREFIX "")
+
+option(BOB_NATIVE "Build the Windows GPU edition of the Bob command" OFF)
+if(BOB_NATIVE)
+    if(NOT WIN32)
+        message(FATAL_ERROR "BOB_NATIVE uses the Windows and WSL split. Use the shared library on Linux.")
+    endif()
+    find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter Development.Embed)
+    add_executable(bob native.cpp)
+    target_link_libraries(bob PRIVATE bob_device Python3::Python)
+    foreach(module IN ITEMS animation bob_cli bob_command bob_gpu bob_scene gpu_runtime model_source modeling
+                            pattern setup_scene terrain)
+        configure_file(${module}.py runtime/${module}.py COPYONLY)
+        list(APPEND modules "${CMAKE_CURRENT_SOURCE_DIR}/${module}.py")
+    endforeach()
+    install(TARGETS bob RUNTIME DESTINATION .)
+    install(FILES ${device_files} DESTINATION .)
+    install(FILES ${modules} DESTINATION runtime)
+endif()

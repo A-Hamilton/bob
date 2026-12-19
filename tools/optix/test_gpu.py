@@ -12,7 +12,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-import bob_gpu
+from animation import save_png
 from bob_scene import _bob_command, read_scene
 from setup_scene import prepare
 
@@ -67,7 +67,7 @@ class PackingTests(unittest.TestCase):
                 patch.object(Image.Image, "save", side_effect=OSError("write failed")),
                 self.assertRaises(OSError),
             ):
-                bob_gpu.save_png(output, np.zeros((8, 8, 4), np.float32))
+                save_png(output, np.zeros((8, 8, 4), np.float32))
             self.assertEqual(output.read_bytes(), b"old")
             self.assertEqual(list(output.parent.iterdir()), [output])
 
@@ -108,8 +108,8 @@ class CommandTests(unittest.TestCase):
         ]:
             with self.subTest(args=args):
                 self.assertIn(message, self.invoke(*args)["error"])
-        error = self.invoke(script=EXAMPLES / "animation.pipe")["error"]
-        self.assertIn("multiple frames", error)
+        error = self.invoke("--frames", "0", script=EXAMPLES / "animation.pipe")["error"]
+        self.assertIn("frames", error)
 
     def test_no_cpu_fallback(self):
         with patch.dict(os.environ, BOB_OPTIX_BUILD_DIR=str(self.out.parent)):

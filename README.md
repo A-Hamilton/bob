@@ -144,8 +144,8 @@ More scenes are in [examples/](examples).
   and photo textures mapped onto any mesh with no UVs (`tools/totex.py` converts photos).
 - **Light and rendering:** point, spot, area and sun lights, HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
-  mapping. An experimental [CUDA/OptiX tool](tools/optix/README.md) renders PNG stills on
-  NVIDIA GPUs with a subset of these features.
+  mapping. An optional [CUDA/OptiX build](tools/optix/README.md) adds NVIDIA GPU rendering
+  for stills and animations, plus CUDA generation of terrain and disjoint patterns.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
@@ -225,9 +225,10 @@ Prerequisites are in [bench/README.md](bench/README.md).
 
 ## Limits
 
-- **CPU only:** the renderer runs on the CPU, with no GPU support. A 1280x720 still takes from a
-  few seconds to a couple of minutes depending on the scene and machine.
-- **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL;
+- **CPU by default:** the bundled renderer runs on the CPU. A 1280x720 still takes from a
+  few seconds to a couple of minutes depending on the scene and machine. The experimental
+  GPU build supports a [subset of scenes and operations](tools/optix/README.md).
+- **Linux binary:** the core is a 64-bit Linux program. macOS and Windows run it through Docker or WSL;
   those installers have not yet been tried on a real Mac or Windows PC.
 - **Not all of Sculta:** no `loft`, `sweep`, `sheet`, `deform`, `inst` or `text3d` yet, unknown
   options are not yet rejected, and bevels on outlines with many points are slow.

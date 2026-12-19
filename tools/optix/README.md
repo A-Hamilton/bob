@@ -1,74 +1,120 @@
-# CUDA/OptiX PNG Renderer
+# CUDA Modeling And OptiX Rendering
 
-An experimental, optional path tracer for Bob stills. Bob evaluates the script
-and tessellates its geometry on the CPU. NVIDIA OptiX builds the acceleration
-structure and traces, denoises and tone maps the image on one CUDA device.
-The normal Bob build, installer and `bob render` command are unchanged.
+This experimental build adds an opt-in GPU path alongside stock Bob.
+The Windows `bob.exe` links the CUDA driver and OptiX host code into the
+executable and embeds CPython for scene reading, mesh export and image encoding.
+It calls the Linux Bob evaluator under WSL for the language, source solids and
+CPU operations. It still needs that evaluator. The regular Bob build, installer
+and default dependencies are unchanged.
 
-## Build
+| Windows Command | Geometry | Output |
+| --- | --- | --- |
+| `bob.exe render --gpu` | Bob on CPU | OptiX still or animation |
+| `bob.exe render --gpu --gpu-model` | Bob plus a supported CUDA operation | OptiX still or animation |
+| `bob.exe eval --gpu` | Bob plus a supported CUDA operation | STL, OBJ or GLB |
+| Commands without `--gpu` | Stock Bob in WSL | Stock Bob formats and options |
 
-Use a 64-bit installation with the following dependencies.
+GPU commands accept one script file and one `--out` path. They fail on
+unavailable devices or unsupported modeling requests. Use stock Bob for
+stdin, multiple exports or full CPU renderer fidelity.
 
-- [Bob](../../README.md) on `PATH` (or set `BOB` to the executable path).
+## Build On Windows
+
+Use a native x64 Visual Studio developer PowerShell with CMake 3.20+, Ninja
+and a CUDA-compatible C++17 compiler. Install the following prerequisites.
+
+- [Bob](../../README.md) in the default WSL distribution at
+  `~/.local/bin/bob` or set `BOB` to its absolute Linux path.
 - A Turing or newer NVIDIA GPU, an [OptiX 9.1 compatible driver](https://forums.developer.nvidia.com/t/optix-9-1-release/354119)
-  (R590 or newer) and a CUDA Toolkit with `nvcc` supported by that driver.
-- CMake 3.20+, Ninja, a CUDA-compatible C++17 compiler, Python 3.10+ and pip.
-- [OptiX 9.1 headers](https://github.com/NVIDIA/optix-dev/tree/v9.1.0).
-  The commands below clone them next to the Bob checkout. If you already have
-  the SDK, point `OPTIX_INCLUDE_DIR` at the directory containing `optix.h`.
+  (R590 or newer) and a Windows CUDA Toolkit with `nvcc` supported by that driver.
+- Windows x64 CPython 3.11+ with development files. Keep the matching Python
+  DLL on `PATH` when running the executable and install NumPy and Pillow into
+  that Python installation. The executable does not bundle Python.
 
-**Windows.** Install Bob using `tools/install.ps1` in the default WSL distribution.
-Build and run this tool in a native x64 Visual Studio developer shell with
-Windows Python and the Windows CUDA Toolkit. The tool calls `~/.local/bin/bob`
-inside WSL. To override it, set `BOB` to an absolute path inside that distribution.
-A WSL driver can expose CUDA while lacking the OptiX entry point (error 7805).
+From the repository root, build into a separate directory. If you already
+have the [OptiX 9.1 headers](https://github.com/NVIDIA/optix-dev/tree/v9.1.0),
+skip the clone and point `OPTIX_INCLUDE_DIR` at the directory containing `optix.h`.
 
-**Linux.** Use the native NVIDIA driver with a working `libnvoptix.so.1` and
-`libcuda.so.1`. Use a Python virtual environment if required by your distribution.
-
-From the Bob repository root, with your Python environment active, run
-the following commands. Substitute `python3` for `python` if needed.
-
-```sh
+```powershell
 git clone --branch v9.1.0 --depth 1 https://github.com/NVIDIA/optix-dev.git ../optix-dev
 python -m pip install -r tools/optix/requirements.txt
-cmake -S tools/optix -B tools/optix/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPTIX_INCLUDE_DIR=../optix-dev/include
+cmake -S tools/optix -B tools/optix/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBOB_NATIVE=ON "-DPython3_EXECUTABLE=$(python -c 'import sys; print(sys.executable)')" "-DOPTIX_INCLUDE_DIR=$((Resolve-Path ../optix-dev/include).Path)"
 cmake --build tools/optix/build
+cmake --install tools/optix/build --prefix tools/optix/build/install
+$bob = (Resolve-Path tools/optix/build/install/bob.exe).Path
+& $bob version
 ```
 
-The build produces `bob_optix.dll` or `bob_optix.so` and `pathtrace.ptx`.
-Keep these together and rebuild after updating the code. For an alternate
-build directory, set `BOB_OPTIX_BUILD_DIR` to that trusted directory.
+Keep `bob.exe`, its three PTX files and `runtime/` together. Run the Windows
+build from a folder accessible to WSL. `version` reports the core evaluator's
+version. The `native` field of a GPU job's JSON report identifies the executable.
 
-## Render
+## Render Stills And Animations
 
-```sh
-python tools/optix/bob_gpu.py --out gpu.png examples/rounded_edges.pipe
-python tools/optix/bob_gpu.py --device 0 --size 1920x1080 --spp 128 --json --out gpu.png examples/rounded_edges.pipe
-bob render --size 1920x1080 --spp 128 --out cpu.png examples/rounded_edges.pipe
+```powershell
+& $bob render --gpu --size 1920x1080 --spp 128 --json --out still.png examples/rounded_edges.pipe
+& $bob render --gpu --frames 20 --fps 20 --out spin.gif examples/animation.pipe
+& $bob render --gpu --out movie.y4m examples/animation.pipe
+& $bob render --gpu --frames 8 --out shot.png examples/animation.pipe
 ```
 
-- `--device` is the zero-based index after CUDA device visibility filtering.
-  It defaults to 0. Device and build errors stop the command. There is no automatic CPU fallback.
-- `--size` and `--spp` override the script. `--no-denoise` disables the OptiX HDR denoiser.
-  Denoising is also disabled at 4096 samples per pixel and above.
-- `--json` reports the actual GPU, settings, warnings and timings in milliseconds.
-  `render_ms` covers acceleration structure build, tracing, optional denoising,
-  tone mapping and image transfer. `elapsed_ms` also includes scene evaluation,
-  packing, driver initialization and PNG encoding. Measure the full command
-  externally to include Python startup and imports. Tiny previews can be faster
-  on the CPU. The first GPU render may also incur PTX compilation.
-- The output is an RGB PNG. A successful render replaces the destination.
-  Use `bob render` for animations, GIFs and Y4M.
+- `--device` selects the zero-based index after CUDA visibility filtering.
+  The default is 0. `--size`, `--spp`, `--frames` and `--fps` override the
+  script. `--no-denoise` disables OptiX HDR denoising. It is also disabled
+  at 4096 samples per pixel and above.
+- The evaluator runs for each frame with Bob's time variables. The renderer
+  rebuilds geometry and reuses one OptiX session per animation. Frames are
+  encoded incrementally. Allow disk space for the complete staged output.
+  After encoding, each destination is replaced individually.
+- A one-frame PNG keeps its name. A longer sequence writes `shot_0000.png`,
+  `shot_0001.png` and so on. Looping GIF uses a shared dithered palette and
+  centisecond delays rounded down with a 20 ms minimum. Y4M is full-range
+  4:2:0 video. GIF and Y4M require constant dimensions.
+- `--json` reports device, geometry, settings, warnings and timings in
+  milliseconds. Check `modeling` for the actual operation and `frame_reports`
+  for individual frames. `render_ms` sums acceleration structure construction,
+  tracing, optional denoising, tone mapping and transfer. `elapsed_ms` includes
+  scene evaluation, initialization and encoding. Time the whole process to
+  include startup and imports. Small jobs can finish faster on CPU.
+
+## Generate Meshes On CUDA
+
+```powershell
+'land = terrain(40,30,8,res=512,octaves=12,seed=3,ridged=true,falloff=.15,flat=(-6,-6,3))' | Set-Content -Encoding ascii hill.pipe
+'part = box(.01,.02,.03) | array(5,(.1,0,0))' | Set-Content -Encoding ascii row.pipe
+'part = box(.01,.02,.03) | radial(6,r=.2+.01*sin(radians(360*frame/frames)))' | Set-Content -Encoding ascii ring.pipe
+& $bob eval --gpu --json --out hill.stl hill.pipe
+& $bob eval --gpu --out row.obj row.pipe
+& $bob eval --gpu --out ring.glb ring.pipe
+& $bob render --gpu --gpu-model --frames 12 --fps 12 --out ring.gif ring.pipe
+& $bob render --gpu --gpu-model --out mountain.png examples/terrain_mountains.pipe
+```
+
+- **Terrain.** Use one named, independent `terrain(...)` with literal
+  arguments, resolution 2–2048 and an optional `| mat(...)`. The reader
+  evaluates a low-resolution stand-in for settings and material. CUDA
+  samples noise, normalizes and shapes elevations and generates mesh
+  triangles. CPU code handles boundary cases and final packing. Avoid
+  references to the terrain elsewhere, functions, deletions and subsequent
+  modeling steps. Unrelated visible solids are allowed for rendering.
+- **Patterns.** End one visible, watertight, single-material part with
+  `| array(n, step)` or `| radial(n, r=..., axis=z)`. Bob evaluates the
+  source part and arguments. CUDA transforms vertices and normals for
+  1–256 copies with up to 8,388,608 output triangles. Conservative bounds
+  must be strictly separated. Touching or overlapping copies need Bob's
+  CPU Boolean union. Other Booleans and bevels also remain CPU operations.
+- **Export.** Use a single visible solid. The CPU writes binary STL,
+  geometry-only OBJ or a single GLB mesh with normals and a base material.
+  GLB export omits scene lights and cameras. Terrain smoothing is approximate.
 
 ## Scene Support
 
-The tool invokes `bob eval --json --scene` in a temporary directory, with a
-120-second timeout. As with `--scene`, prefix helpers and cutters with `_` to
-hide them. All other named solids are visible. The reader expects Bob's own GLB
-layout. It wraps setting expressions with temporary `print` calls to recover
-values missing from GLB. The original script stays untouched. Redefining
-`print` can prevent this step.
+The reader invokes `bob eval --json --scene` in a temporary directory, with a
+120-second timeout per invocation. As with `--scene`, prefix helpers and cutters
+with `_` to hide them. All other named solids are visible. The reader expects
+Bob's own GLB layout. It inserts temporary `print` calls to recover settings
+missing from GLB. The original script stays untouched. Redefining `print` can
+prevent this step.
 
 Supported features include perspective and orthographic cameras, depth of
 field, metallic and rough materials, emission, rounded edges, a ground plane,
@@ -82,15 +128,46 @@ gradient. Effects such as subsurface scattering, wear, fog, bloom and lens
 imperfections are omitted. Check warnings and compare with the CPU renderer
 when appearance matters. Warnings do not cover every possible difference.
 
-## Tests
+## Shared Library On Linux Or Windows
 
-Run the reader, buffer and error checks with Bob and the Python dependencies.
+The default CMake build supports a Python CLI. On Linux, use Bob on
+`PATH` or set `BOB` to its executable. Use a native NVIDIA driver exposing
+`libcuda.so.1` and, for rendering, `libnvoptix.so.1`. WSL can expose CUDA
+without a working OptiX entry point (error 7805). In that case run the Windows
+build for rendering. Use the same toolkit, headers and Python packages as above
+for your platform. From the repository root with the headers in the adjacent directory, run
 
 ```sh
-python -m unittest discover -s tools/optix -v
+python -m pip install -r tools/optix/requirements.txt
+cmake -S tools/optix -B tools/optix/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPTIX_INCLUDE_DIR="$PWD/../optix-dev/include"
+cmake --build tools/optix/build
+python tools/optix/bob_gpu.py render --out still.png examples/rounded_edges.pipe
+python tools/optix/bob_gpu.py eval --out hill.stl hill.pipe
 ```
 
-To include device selection, real PNG output and denoising checks, set
-`BOB_TEST_OPTIX=1` in the environment before running the same command
-(`export BOB_TEST_OPTIX=1` in Bash or `$env:BOB_TEST_OPTIX='1'` in PowerShell).
-These tests require a built renderer and a compatible GPU.
+The Python CLI takes the same GPU options without the `--gpu` flag. The
+`render` subcommand is optional. Keep `bob_optix.dll` or `bob_optix.so`
+together with the PTX files. Set `BOB_OPTIX_BUILD_DIR` if using a different
+trusted build directory.
+
+## Tests
+
+With the evaluator and Python packages installed, run the CPU checks from the
+repository root.
+
+```sh
+python -B -W error -m unittest discover -s tools/optix -v
+```
+
+Set `BOB_TEST_OPTIX=1` to include GPU tests against the built library. To test
+both the library and the installed Windows command, use the build above and run
+
+```powershell
+$env:BOB_TEST_OPTIX = '1'
+$env:BOB_NATIVE_EXE = $bob
+python -B -W error -m unittest discover -s tools/optix -v
+```
+
+The device tests exercise mesh data, device selection, denoising and OptiX
+session reuse. The executable tests cover CPU passthrough, file paths, output
+preservation on errors and all supported mesh and animation formats.
