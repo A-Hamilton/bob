@@ -8,7 +8,7 @@
 #   bench/tests.sh                 # tasks + seeds 0:300
 #   FUZZ_SEEDS=1000:1600 bench/tests.sh
 #   SKIP_BUILD=1 bench/tests.sh
-set -u
+set -u -o pipefail
 cd "$(dirname "$0")/.."
 export SCULTA="${SCULTA:-/home/user/ext/sculta/target/release/sculta}"
 export BOB="${BOB:-$PWD/bazel-bin/bob}"
@@ -24,10 +24,15 @@ fi
 echo "== tasks (bench/tasks vs Sculta)"
 out=$(REPS=1 python3 bench/compare.py)
 echo "$out" | grep -E '^(FAIL|.*BOB FAILED)' || true
-summary=$(echo "$out" | grep -E '^[0-9]+/[0-9]+ match')
+summary=$(echo "$out" | grep -E '^[0-9]+/[0-9]+ match' || true)
 echo "$summary"
-read -r got total <<<"$(echo "$summary" | sed -E 's#^([0-9]+)/([0-9]+).*#\1 \2#')"
-if [ "$got" != "$total" ]; then status=1; fi
+if [ -z "$summary" ]; then
+    echo "no summary line from bench/compare.py"
+    status=1
+else
+    read -r got total <<<"$(echo "$summary" | sed -E 's#^([0-9]+)/([0-9]+).*#\1 \2#')"
+    if [ "${got:-}" != "${total:-x}" ]; then status=1; fi
+fi
 
 echo "== handmade degenerate cases (bench/cases)"
 if ! python3 bench/fuzz.py check --expect pass bench/cases/*.pipe; then status=1; fi
