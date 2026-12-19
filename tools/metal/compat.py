@@ -1,0 +1,56 @@
+"""Translate Bob's Rattle modules to Rust 2021 in a disposable build directory.
+
+This is specific to Bob. The Rust build keeps the runtime checks and does
+not run Rattle's prover. The original .rt files remain the source of truth.
+"""
+import re
+
+
+def convert(name: str, source: str) -> str:
+    """Adapt one module by stem, using 'kernel' for kernel/src/lib.rt."""
+    def edit(old: str, new: str, expected: int = 1) -> None:
+        nonlocal source
+        count = source.count(old)
+        if count != expected:
+            raise ValueError(f"{name}: expected {expected} occurrence(s) of {old!r}, found {count}")
+        source = source.replace(old, new)
+
+    # These attributes and the Drop derive are specific to Rattle. Restrict
+    # substitutions to whole attribute lines, leaving strings/comments alone.
+    source = re.sub(r"^#\[(?:total|unconfined|derive\(Drop\))\]$", "", source, flags=re.M)
+    source = re.sub(r"^#\[derive\(Drop, (\w+(?:, \w+)*)\)\]$", r"#[derive(\1)]", source, flags=re.M)
+    if name in ("main", "kernel"):
+        edit('#![targets("x86_64-linux")]', "")
+    if name == "kernel":
+        edit("ghost { from std.List use Mem, Nodup };", "")
+        # Bob's contracts are single-line annotations immediately before a body.
+        source = re.sub(r"^    ensures \{ [^{}\n]+ \}$(?=\n\{)", "", source, flags=re.M)
+    elif name == "main":
+        edit("mod at;", "mod kernel;\nmod at;")
+    elif name in ("mesh", "export"):
+        edit("kernel::", "crate::kernel::")
+    elif name == "cli":
+        # Rattle's write-failure handler takes a message and a source location.
+        edit("core::panicking::abort_at(", "write_failed(", 2)
+        source += '\nfn write_failed(msg: &str, _: &[u8]) -> ! { panic!("{msg}") }\n'
+    elif name == "lang":
+        edit("asked.span(", "asked.as_str().span(")
+    elif name == "render":
+        edit("Fn() -> Real + Unconditional + Drop", "Fn() -> Real")
+        edit("Vec<V3> + Sync + Unconditional", "Vec<V3> + Sync")
+        edit("hd.join()", 'hd.join().expect("render worker panicked")')
+    elif name == "real":
+        # Rust f64 already admits NaNs and float-to-integer casts saturate.
+        edit("use std::num::MaybeNan;", "")
+        edit("fn wide(x: f64) -> MaybeNan<f64>", "fn wide(x: f64) -> f64")
+        edit("MaybeNan::new(x)", "x")
+        edit("fn narrow(x: MaybeNan<f64>)", "fn narrow(x: f64)")
+        edit("std::num::casts::FloatCast::cast(x)", "x as i64")
+        for ty in ("usize", "f32"):
+            prefix = f"fn to_{ty}(self) -> {ty} {{\n        "
+            edit(prefix + "std::num::casts::FloatCast::cast(self.0)", prefix + f"self.0 as {ty}")
+
+    # Keep rustc style allowances local to translated modules.
+    if name != "main":
+        source = "#![allow(unused_parens, unused_imports, unused_assignments, unused_comparisons, dead_code)]\n" + source
+    return source

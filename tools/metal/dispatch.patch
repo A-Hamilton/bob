@@ -1,0 +1,129 @@
+--- cli.rs
++++ cli.rs
+@@ -16,4 +16,5 @@
+
+ struct Opts {
++    metal: bool,
+     json: bool,
+     outs: Vec<String>,
+@@ -112,9 +113,9 @@
+          usage:\n  bob eval [--json] [--out FILE.glb|.stl|.obj]... [--render FILE.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [SCRIPT|-]\n  \
+          bob render --out FILE.png|.gif|.y4m [--spp N] [--size WxH] [--frames N] [--fps F] SCRIPT\n  bob inspect FILE.stl|FILE.obj\n  bob spec\n  bob version",
+-    )
++    ).replace("bob ", "bob-metal ") + "\n  bob-metal devices\n  render and eval accept --gpu (default) or --cpu"
+ }
+
+ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
+-    let mut o = Opts { json: false, outs: Vec::new(), renders: Vec::new(), scene: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0 };
++    let mut o = Opts { metal: true, json: false, outs: Vec::new(), renders: Vec::new(), scene: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0 };
+     let mut i = start;
+     while i < args.len() {
+@@ -128,4 +129,14 @@
+         };
+         match a {
++            "--cpu" => o.metal = false,
++            "--gpu" => o.metal = true,
++            "--device" => {
++                o.metal = match next(i)?.as_str() {
++                    "metal" | "gpu" => true,
++                    "cpu" => false,
++                    _ => return Err(st("--device expects metal or cpu")),
++                };
++                i += 1;
++            }
+             "--json" => o.json = true,
+             "--quiet" | "-q" => o.quiet = true,
+@@ -367,5 +378,5 @@
+     }
+     sc.render.threads = sc.render.threads.min(256);
+-    if sc.render.width.saturating_mul(sc.render.height) > 1 << 25 {
++    if sc.render.width.max(8).saturating_mul(sc.render.height.max(8)) > 1 << 25 {
+         return Err(st("render: size is at most 8192x4096 pixels in all"));
+     }
+@@ -386,5 +397,5 @@
+     }
+     let start = std::time::Instant::now();
+-    let img = render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0);
++    let img = render::render(sc, &all, o.metal, || rl(start.elapsed().as_secs_f64()) * 1000.0)?;
+     for path in &o.renders {
+         let (w, h, px) = (img.w, img.h, &img.rgb);
+@@ -648,10 +659,15 @@
+             cmd_eval(&o)
+         }
++        "devices" => {
++            say(&format!("cpu    {} threads\n", std::thread::available_parallelism().map_or(1, |x| x.get())));
++            say(&format!("metal  {} (ray tracing)\n", render::device()?));
++            Ok(())
++        }
+         "spec" => {
+-            say(&cat!(SPEC, '\n'));
++            say(&cat!(SPEC.replace("bob ", "bob-metal "), '\n'));
+             Ok(())
+         }
+         "version" | "--version" | "-V" => {
+-            say(&cat!("bob ", VERSION, '\n'));
++            say(&cat!("bob-metal ", VERSION, '\n'));
+             Ok(())
+         }
+--- render.rs
++++ render.rs
+@@ -8,4 +8,7 @@
+ use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
+ use crate::export::shade;
++
++mod gpu;
++pub use gpu::device;
+ use crate::lang::*;
+ use crate::math::*;
+@@ -2043,5 +2046,5 @@
+ /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
+ /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
+-pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
++pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, metal: bool, clock: C) -> Result<Image, String> {
+     let rs = &sc.render;
+     let w = if rs.width < 8 { 8 } else { rs.width };
+@@ -2108,4 +2111,7 @@
+         mats.push(mt);
+         let (plo, phi) = m.bbox();
++        if metal {
++            gpu::check_bounds(plo, phi)?;
++        }
+         tex.push((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
+         let mut k = 0;
+@@ -2127,5 +2133,10 @@
+     }
+     let ntris = tris.len();
+-    let bvh = Bvh::build(tris, attrs);
++    // Metal builds a native acceleration structure from the original triangle order.
++    let bvh = if metal {
++        Bvh { nodes: Vec::new(), tris, attrs }
++    } else {
++        Bvh::build(tris, attrs)
++    };
+     let t_bvh = clock() - t_start;
+     let ground = if rs.ground {
+@@ -2188,4 +2199,10 @@
+     }
+     let spp = if rs.spp < 1 { 1 } else { rs.spp };
++    let exp = (2.0f64).powf(rs.exposure.get());
++    // Bloom: auto turns on at night (a dark world with no sun).
++    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
++    if metal {
++        return gpu::render(&ctx, &cam, rs, [w, h, spp], exp, bl, nlights);
++    }
+     let threads = if rs.threads > 0 { rs.threads } else { 1 };
+     let aspect = rl(w.f64()) / h.f64();
+@@ -2222,7 +2239,4 @@
+     }
+     let t_dn = clock() - t_start;
+-    let exp = (2.0f64).powf(rs.exposure.get());
+-    // Bloom: auto turns on at night (a dark world with no sun).
+-    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
+     if bl > rl(0.0) {
+         color = bloom(&color, w, h, fmin(bl, rl(1.0)), rl(1.0) / exp);
+@@ -2243,4 +2257,4 @@
+     }
+     let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
+-    Image { w, h, rgb, stats }
++    Ok(Image { w, h, rgb, stats: cat!(stats, " backend=cpu") })
+ }
