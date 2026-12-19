@@ -10,7 +10,7 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-- **Small:** one static binary of 1,002,800 bytes, no dependencies.
+- **Small:** one static binary of 1,010,992 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 497x faster than Blender (220x on average) and
   up to 2.9x faster than Sculta (2.0x on average) ([numbers and limits](#benchmarks)).
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
@@ -133,9 +133,9 @@ More scenes are in [examples/](examples).
 ## What it does
 
 - **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes and terrain, with
-  sweeps along 3D paths, lofts through cross-sections and spline curves for organic parts. Union,
-  cut and intersect with exact local booleans and a BSP fallback. Bevel, shell, solidify,
-  subdivision surface, mirror, array and radial copies.
+  sweeps along 3D paths, lofts through cross-sections, thickened sheets and spline curves for
+  organic parts. Union, cut and intersect with exact local booleans and a BSP fallback. Bevel,
+  shell, solidify, subdivision surface, mirror, array and radial copies.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
   its own mistakes and fix them.
@@ -152,7 +152,7 @@ More scenes are in [examples/](examples).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
-operations Bob has run unchanged. Bob does not have Sculta's `loft`, `sheet`, `deform`, `inst` or `text3d` yet,
+operations Bob has run unchanged. Bob does not have Sculta's `loft`, `deform`, `inst` or `text3d` yet,
 so many larger Sculta scenes don't run (see [Limits](#limits)).
 
 ## Animation
@@ -230,7 +230,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
   few seconds to a couple of minutes depending on the scene and machine.
 - **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL;
   those installers have not yet been tried on a real Mac or Windows PC.
-- **Not all of Sculta:** no `loft`, `sheet`, `deform`, `inst` or `text3d` yet, unknown
+- **Not all of Sculta:** no `loft`, `deform`, `inst` or `text3d` yet, unknown
   options are not yet rejected, and bevels on outlines with many points are slow.
 - **Denoising:** Bob's denoiser is simple; for final frames Blender's OIDN denoiser is likely
   better.
