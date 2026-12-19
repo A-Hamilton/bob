@@ -16,19 +16,44 @@ also shows you the PNG) and `inspect`.
 2. Run `bob eval --json SCRIPT`. Each part prints one JSON line.
 3. Read `watertight`, `boundary_edges`, `non_manifold_edges`, `components` and `volume`. A part to
    print or to cut further must be `watertight: true` with `components: 1`, unless you meant more.
+   A leaky part also has `open_at`, a point on its first open edge. The `log` names the line and
+   the place of an `add` that touched nothing.
 4. Fix and rerun. A run takes milliseconds, so check after each change.
 5. Export with `--out part.glb` (or `.stl`, `.obj`) and, for a picture, `--render shot.png`.
 
 ## Building parts
 
 - Chain operations with `|`. A line that starts with `|` continues the one above.
+- Arguments go by position or by name, and Sculta's names work too (`radius=`, `segments=`,
+  `width=`): `sphere(1, 16)` is `sphere(r=1, segs=16)`. A misspelt keyword is an error that names
+  the closest valid one, so read the message rather than guessing.
 - `at=` takes one point or a list of points, so one `cut` can drill a whole bolt pattern.
 - A cutter must pass right through: make it longer than the part is thick, or the cut leaves a skin.
 - Names that start with `_` are helpers and are not exported.
-- `def f(a=1) = expr` and list comprehensions keep repeated features short.
+- `def f(r, h=r * 2) = expr` and list comprehensions keep repeated features short; a default
+  can use the parameters before it.
 - `bevel(vertical, w)` rounds the vertical edges. Use `segs=1` for a chamfer, and more for a round.
+  On an extruded outline it rounds the inside corners too, as Sculta does.
 - `shell(t)` hollows a solid; `open_top=true` leaves the top open, as for a cup or box.
 - `subsurf(n)` smooths a coarse cage. Keep cages simple; each level quadruples the faces.
+
+## Curved and organic shapes
+
+- `spline(pts, n)` turns a few control points into a smooth curve. Pass it to `revolve` for a vase or
+  teapot body, to `extrude2d` for a guitar outline, and to `tube` or `sweep` for a bent path.
+- `tube(path, [r0, r1])` tapers from start to end (a spout, a fork leg); more radii shape it on the way.
+- `sweep(profile, path)` carries any closed 2D profile along a path: a rounded rectangle for a chair
+  leg, a fluted star with `twist=180` for a column. Twist and scale act at path points, so give a
+  dense path (a spline, or many points) for a smooth twist.
+- `loft(sections)` skins cross-sections in order: a shoe upper, a saddle, a lampshade. Every section
+  needs the same number of points, starting on the same side; write them with one comprehension
+  (`def sec(z, w) = [(w * cos(radians(a)), w * sin(radians(a)), z) for a in range(0, 360, 10)]`).
+  A section of one point closes the end in a tip. Sculta's form `loft([(z, [(x, y), ...]), ...])`
+  also works: sections may differ in point count, and `t=` makes an open wall (a skirt, a lampshade).
+- `sheet(rows, t=0.02)` thickens a grid of 3D points into a thin solid: cloth, a leaf, a cushion top.
+  `wrap_u=true` joins each row's ends (a poncho, a drum).
+- Involute gears are a few `def`s: see `examples/gear_train.pipe`. `examples/` also has an office
+  chair, guitar, teapot, bicycle, table lamp, sneaker and V8 engine built this way.
 
 ## Common mistakes
 
@@ -39,6 +64,10 @@ also shows you the PNG) and `inspect`.
   `warning: parts "a" and "b" almost touch (gap ...)` on stderr.
 - Coplanar faces in a `cut` are handled, but cutters that end exactly on a face are slower. Push
   them a little past it.
+- An `extrude2d` outline or `revolve` profile that crosses itself is an error, since the surface
+  would pass through itself. A `revolve` profile that ends where it starts makes a ring.
+- Every part needs a name: a part built on a line of its own would be thrown away, so it is an
+  error, as is setting a part to an undefined name or giving an axis other than x, y or z.
 - `scale` with one number scales all three axes; give three to scale one.
 
 ## Scenes and rendering

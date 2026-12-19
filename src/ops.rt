@@ -303,6 +303,23 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         crate::csg::cleanup(&mut out);
         return out;
     }
+    // A straight z prism without holes is rebuilt from its outline, as Sculta does it:
+    // rounded corners for the vertical edges, inset rings for the rims.
+    if let Some((pts, z0, z1)) = if es.is_empty() { None } else { z_prism(m) } {
+        let segs = if segs < 1 { 1 } else { segs };
+        let (top, bot) = match sel {
+            "top_rim" | "top" => (true, false),
+            "bottom_rim" | "bottom" => (false, true),
+            "outer_rim" | "rims" | "rim" => (true, true),
+            _ => (false, false),
+        };
+        let r = if sel == "vertical" { round_outline(&pts, w, segs).map(|o| extrude2d(&o, z0, z1)) } else if top || bot { rim_rings(&pts, z0, z1, w, segs, top, bot) } else { None };
+        if let Some(mut o) = r {
+            o.mat = m.mat.clone();
+            o.smooth = m.smooth;
+            return o;
+        }
+    }
     let mut cutters: Vec<(Mesh, bool)> = Vec::new();
     let tris = tri_list(m);
     let mut k = 0;
@@ -320,22 +337,231 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     if cutters.is_empty() {
         return m.clone();
     }
+    // Cutters whose boxes are apart go into one mesh and one boolean: fills first, then
+    // cuts. A batch that would open a closed solid, split off a loose sliver, or open or
+    // close a tunnel is split in two and retried, down to single cutters, which are left
+    // out. Every later cut of an open mesh only opens it further, so an open mesh takes
+    // every cut unchecked.
     let mut out = m.clone();
     let r0 = report(&out);
-    for (c, fill) in cutters {
-        let next = boolean(&out, &c, if fill { Op::Union } else { Op::Subtract });
-        // A cutter that would open a closed solid, split off a loose sliver, or open or
-        // close a tunnel where it meets its neighbours is left out. Every later cut of an
-        // open mesh only opens it further, so an open mesh takes every cut unchecked.
-        let ok = !r0.watertight || {
+    let boxes: Vec<(V3, V3)> = cutters.iter().map(|c| c.0.bbox()).collect();
+    let mut work: Vec<Vec<usize>> = Vec::new();
+    for pass in [false, true] {
+        let first = work.len();
+        let mut i = cutters.len();
+        while i > 0 {
+            i -= 1;
+            if (*cutters.at(i)).1 == pass {
+                let (lo, hi) = (*boxes.at(i));
+                match work.iter_mut().skip(first).find(|b| !b.iter().any(|j| boxes_overlap(lo, hi, (*boxes.at(*j)).0, (*boxes.at(*j)).1, tol))) {
+                    Some(b) => b.push(i),
+                    None => work.push(vec![i]),
+                }
+            }
+        }
+    }
+    while let Some(b) = work.pop() {
+        let mut c = Mesh::new();
+        for j in &b {
+            c.append(&(*cutters.at(*j)).0);
+        }
+        let next = boolean(&out, &c, if (*cutters.at((*b.at(0)))).1 { Op::Union } else { Op::Subtract });
+        if !r0.watertight || {
             let r1 = report(&next);
             r1.watertight && r1.shells == r0.shells && r1.genus == r0.genus
-        };
-        if ok {
+        } {
             out = next;
+        } else if b.len() > 1 {
+            let h = b.len() / 2;
+            work.push(b[h..].to_vec());
+            work.push(b[..h].to_vec());
         }
     }
     out
+}
+
+/// The outline (counter-clockwise) and z range of a solid that is a straight z prism
+/// with its top cap one face.
+#[inline(never)]
+fn z_prism(m: &Mesh) -> Option<(Vec<(Real, Real)>, Real, Real)> {
+    let (lo, hi) = m.bbox();
+    let zt = (hi.z - lo.z) * 1e-4;
+    let mut ring: Vec<(Real, Real)> = Vec::new();
+    for f in &m.faces {
+        let n = m.face_normal(f);
+        let (mut up, mut down, mut wall) = (true, true, true);
+        for i in f {
+            let z = (*m.verts.at(*i as usize)).z;
+            up = up && (z - hi.z).abs() < zt;
+            down = down && (z - lo.z).abs() < zt;
+            wall = wall && (up || down || (z - hi.z).abs() < zt || (z - lo.z).abs() < zt);
+        }
+        if up && n.z > rl(0.99) && ring.is_empty() {
+            for i in f {
+                let p = (*m.verts.at(*i as usize));
+                ring.push((p.x, p.y));
+            }
+        } else if !(down && n.z < rl(-0.99)) && !(wall && n.z.abs() < rl(0.02)) {
+            return None;
+        }
+    }
+    let mut i = 0;
+    while i < ring.len() {
+        if !(fmin(corner(&ring, i).3, rl(1e300)) > zt * 1e-6) {
+            return None;
+        }
+        i = i.plus(1);
+    }
+    if ring.len() > 2 && zt > rl(1e-12) && !crosses(&ring) { Some((ring, lo.z, hi.z)) } else { None }
+}
+
+/// Corner i of a ring: the point, unit vectors to the previous and next points, and
+/// the lengths of those two sides.
+#[inline(never)]
+fn corner(p: &Vec<(Real, Real)>, i: usize) -> ((Real, Real), (Real, Real), (Real, Real), Real, Real) {
+    let n = p.len();
+    let a = (*p.at(i.plus(n).minus(1).modulo(n)));
+    let b = (*p.at(i));
+    let c = (*p.at(if i.plus(1) == n { 0 } else { i.plus(1) }));
+    let (x1, y1, x2, y2) = (a.0 - b.0, a.1 - b.1, c.0 - b.0, c.1 - b.1);
+    let (l1, l2) = ((x1 * x1 + y1 * y1).sqrt(), (x2 * x2 + y2 * y2).sqrt());
+    (b, (x1 / l1, y1 / l1), (x2 / l2, y2 / l2), l1, l2)
+}
+
+/// Whether two sides of a ring cross, or one doubles back along the side before it.
+#[inline(never)]
+pub fn crosses(p: &Vec<(Real, Real)>) -> bool {
+    let n = p.len();
+    let mut i = 0;
+    while i < n {
+        let (_, u1, u2, _, _) = corner(p, i);
+        if (u1.0 * u2.1 - u1.1 * u2.0).abs() < rl(1e-12) && u1.0 * u2.0 + u1.1 * u2.1 > rl(0.0) {
+            return true;
+        }
+        let mut j = i.plus(2);
+        while j < n {
+            if (i > 0 || j.plus(1) < n) && seg_cross((*p.at(i)), (*p.at(i.plus(1))), (*p.at(j)), (*p.at(j.plus(1) % n))) {
+                return true;
+            }
+            j = j.plus(1);
+        }
+        i = i.plus(1);
+    }
+    false
+}
+
+/// The outline with each corner turning 20 degrees or more cut back by up to w along
+/// both sides (no more than half of either), chamfered or rounded with segs segments.
+#[inline(never)]
+fn round_outline(p: &Vec<(Real, Real)>, w: Real, segs: usize) -> Option<Vec<(Real, Real)>> {
+    let mut out: Vec<(Real, Real)> = Vec::new();
+    let mut i = 0;
+    while i < p.len() {
+        let (b, u1, u2, l1, l2) = corner(p, i);
+        let dot = u1.0 * u2.0 + u1.1 * u2.1;
+        if dot < rl(-0.9396926) {
+            out.push(b);
+        } else {
+            // A circular arc tangent to both sides where they are cut back by d.
+            let d = fmin(w, fmin(l1, l2) * 0.5);
+            let half = dot.acos() * 0.5;
+            let dc = d / half.cos() / (2.0 + 2.0 * dot).sqrt();
+            let ctr = (b.0 + (u1.0 + u2.0) * dc, b.1 + (u1.1 + u2.1) * dc);
+            let rr = d * half.tan();
+            let a0 = (u1.1 * d + b.1 - ctr.1).atan2(u1.0 * d + b.0 - ctr.0);
+            let mut da = (u2.1 * d + b.1 - ctr.1).atan2(u2.0 * d + b.0 - ctr.0) - a0;
+            if da > PI {
+                da -= 2.0 * PI;
+            }
+            if da < -PI {
+                da += 2.0 * PI;
+            }
+            let mut s = 0;
+            while s <= segs {
+                let t = a0 + da * s.f64() / segs.f64();
+                let q = (ctr.0 + rr * t.cos(), ctr.1 + rr * t.sin());
+                // Two cuts that meet halfway along a side leave one point there.
+                if out.last().map_or(true, |l| (l.0 - q.0).abs() + (l.1 - q.1).abs() > w * 1e-9) {
+                    out.push(q);
+                }
+                s = s.plus(1);
+            }
+        }
+        i = i.plus(1);
+    }
+    if let (Some(a), Some(b)) = (out.first(), out.last()) {
+        if (a.0 - b.0).abs() + (a.1 - b.1).abs() <= w * 1e-9 {
+            out.pop();
+        }
+    }
+    if crosses(&out) { None } else { Some(out) }
+}
+
+/// The ring with every side moved in by d, each corner along its miter.
+#[inline(never)]
+fn inset(p: &Vec<(Real, Real)>, d: Real) -> Vec<(Real, Real)> {
+    let mut out = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        let (b, u1, u2, _, _) = corner(p, i);
+        let k = d / (1.0 - u1.0 * u2.0 - u1.1 * u2.1);
+        out.push((b.0 + (u1.1 - u2.1) * k, b.1 + (u2.0 - u1.0) * k));
+        i = i.plus(1);
+    }
+    out
+}
+
+/// The prism rebuilt from rings of the outline inset along a chamfer (segs 1) or a
+/// quarter round at the top and/or bottom, or None if the inset outline folds.
+#[inline(never)]
+fn rim_rings(p: &Vec<(Real, Real)>, z0: Real, z1: Real, w: Real, segs: usize, top: bool, bot: bool) -> Option<Mesh> {
+    let n = p.len();
+    let w = fmin(w, (z1 - z0) * if top && bot { 0.45 } else { 0.9 });
+    if crosses(&inset(p, w)) {
+        return None;
+    }
+    // Rings from the bottom up: the profile from the bottom cap to the side, then from
+    // the side to the top cap; an end left sharp has one ring at its cap.
+    let mut o = Mesh::new();
+    let last = segs.times(2).plus(1);
+    let mut k = 0;
+    let mut s = 0;
+    while s <= last {
+        let up = s > segs;
+        let t = rl((if up { last - s } else { s }).f64()) / segs.f64();
+        let a = t * PI * 0.5;
+        let (d, h) = if !(if up { top } else { bot }) {
+            (rl(0.0), rl(0.0))
+        } else if segs == 1 {
+            (w * (rl(1.0) - t), w * t)
+        } else {
+            (w * (1.0 - a.sin()), w * (1.0 - a.cos()))
+        };
+        if (if up { top } else { bot }) || s == 0 || s == last {
+            for q in inset(p, d) {
+                o.add_vert(v3(q.0, q.1, if up { z1 - h } else { z0 + h }));
+            }
+            k = k.plus(1);
+        }
+        s = s.plus(1);
+    }
+    let mut cap0: Vec<u32> = Vec::with_capacity(n);
+    let mut cap1: Vec<u32> = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        cap0.push((n - 1 - i).u32());
+        cap1.push((k.minus(1).times(n).plus(i)).u32());
+        let mut r = 0;
+        while r.plus(1) < k {
+            let (a, b) = ((r.times(n).plus(i)).u32(), (r.times(n).plus(i.plus(1) % n)).u32());
+            o.faces.push(vec![a, b, b.plus(n.u32()), a.plus(n.u32())]);
+            r = r.plus(1);
+        }
+        i = i.plus(1);
+    }
+    o.faces.push(cap0);
+    o.faces.push(cap1);
+    Some(o)
 }
 
 /// Profile points of a bevel around the edge corner at the origin.
@@ -453,7 +679,7 @@ fn bevel_cutter(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize,
     let mut i = 0;
     while i < k {
         let j = (i + 1) % k;
-        c.faces.push(vec![i.u32(), j.u32(), (j + k).u32(), (i + k).u32()]);
+        c.quad(i.u32(), j.u32(), (j + k).u32(), (i + k).u32());
         i += 1;
     }
     let mut cap0 = Vec::new();
@@ -466,11 +692,7 @@ fn bevel_cutter(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize,
     }
     c.faces.push(cap0);
     c.faces.push(cap1);
-    if c.volume() < rl(0.0) {
-        for f in c.faces.iter_mut() {
-            f.reverse();
-        }
-    }
+    c.orient();
     Some(c)
 }
 
@@ -638,32 +860,8 @@ fn solve3(a: [[Real; 3]; 3], r: [Real; 3]) -> Option<V3> {
 
 /// True if every edge of the mesh is convex (or flat).
 pub fn is_convex_solid(m: &Mesh) -> bool {
-    for e in edges(m) {
-        let pa = (*m.verts.at(e.a as usize));
-        let pb = (*m.verts.at(e.b as usize));
-        if e.n1.cross(e.n2).len() < rl(1e-9) {
-            continue;
-        }
-        // For a convex edge, each face's far side lies behind the other face's plane.
-        let _ = pb;
-        let _ = pa;
-    }
-    // Robust test: every vertex lies behind every face plane.
-    let mut planes: Vec<(V3, Real)> = Vec::new();
-    for f in &m.faces {
-        let n = m.face_normal(f);
-        let w = n.dot((*m.verts.at((*f.at(0)) as usize)));
-        let mut dup = false;
-        for (pn, pw) in &planes {
-            if pn.dot(n) > rl(1.0) - 1e-9 && (*pw - w).abs() < rl(1e-9) {
-                dup = true;
-                break;
-            }
-        }
-        if !dup {
-            planes.push((n, w));
-        }
-    }
+    // Every vertex lies behind every face plane.
+    let planes = face_planes(m);
     let (lo, hi) = m.bbox();
     let tol = 1e-7 * fmax(rl(1.0), hi.sub(lo).len());
     for (n, w) in &planes {
@@ -1022,7 +1220,7 @@ fn catmull_clark(m: &Mesh) -> Mesh {
             let next = f[(i + 1) % k];
             let e_prev = ebase.plus(find_edge(prev, cur));
             let e_next = ebase.plus(find_edge(cur, next));
-            out.faces.push(vec![cur, e_next, fbase.plus(fi.u32()), e_prev]);
+            out.quad(cur, e_next, fbase.plus(fi.u32()), e_prev);
             i += 1;
         }
         fi += 1;

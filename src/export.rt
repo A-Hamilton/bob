@@ -6,7 +6,7 @@ use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
 use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
-use crate::text::{is, st, Piece, Sep};
+use crate::text::{is, st, Piece, Quoted, Sep};
 
 /// Render-ready triangle soup with crease-aware vertex normals.
 #[derive(Drop)]
@@ -148,10 +148,10 @@ pub fn shade(m: &Mesh) -> Shaded {
 // ------------------------------------------------------------------ STL / OBJ
 
 fn push_u32(b: &mut Vec<u8>, v: u32) {
-    b.extend_from_slice(&v.to_le_bytes());
+    add(b, &v.to_le_bytes());
 }
 fn push_u16(b: &mut Vec<u8>, v: u16) {
-    b.extend_from_slice(&v.to_le_bytes());
+    add(b, &v.to_le_bytes());
 }
 fn push_f32(b: &mut Vec<u8>, v: Real) {
     push_u32(b, (v.to_f32()).to_bits());
@@ -223,24 +223,6 @@ impl Piece for Jf {
         } else {
             put!(*out, '0');
         }
-    }
-}
-
-/// A quoted JSON string.
-#[derive(Clone, Copy)]
-struct Js<'a>(&'a str);
-
-impl<'a> Piece for Js<'a> {
-    #[inline(never)]
-    fn put_to(self, out: &mut String) {
-        put!(*out, '"');
-        for c in self.0.chars() {
-            if c == '"' || c == '\\' {
-                put!(*out, '\\');
-            }
-            out.push(c);
-        }
-        put!(*out, '"');
     }
 }
 
@@ -322,18 +304,18 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
         put!(materials, Sep);
         // A viewer without Bob's procedural shaders gets the pattern's mean color.
         let base = if mt.shader.is_empty() { mt.color } else { mt.color.add(mt.color2).mul(rl(0.5)) };
-        put!(materials, "{\"name\":", Js(&mt.name), ",\"pbrMetallicRoughness\":{\"baseColorFactor\":[", Jf(base.x), ',', Jf(base.y), ',', Jf(base.z), ',', Jf(mt.alpha), "],\"metallicFactor\":", Jf(mt.metallic), ",\"roughnessFactor\":", Jf(mt.roughness), "},\"emissiveFactor\":[", Jf(clamp(mt.emissive.x, rl(0.0), rl(1.0))), ',', Jf(clamp(mt.emissive.y, rl(0.0), rl(1.0))), ',', Jf(clamp(mt.emissive.z, rl(0.0), rl(1.0))), ']', if mt.alpha < rl(1.0) { ",\"alphaMode\":\"BLEND\"" } else { "" });
+        put!(materials, "{\"name\":", Quoted(&mt.name, false), ",\"pbrMetallicRoughness\":{\"baseColorFactor\":[", Jf(base.x), ',', Jf(base.y), ',', Jf(base.z), ',', Jf(mt.alpha), "],\"metallicFactor\":", Jf(mt.metallic), ",\"roughnessFactor\":", Jf(mt.roughness), "},\"emissiveFactor\":[", Jf(clamp(mt.emissive.x, rl(0.0), rl(1.0))), ',', Jf(clamp(mt.emissive.y, rl(0.0), rl(1.0))), ',', Jf(clamp(mt.emissive.z, rl(0.0), rl(1.0))), ']', if mt.alpha < rl(1.0) { ",\"alphaMode\":\"BLEND\"" } else { "" });
         if !ext.is_empty() {
             put!(materials, ",\"extensions\":{", ext, '}');
         }
         if !mt.shader.is_empty() {
-            put!(materials, ",\"extras\":{\"bob_shader\":", Js(&mt.shader), ",\"bob_color\":[", Jf(mt.color.x), ',', Jf(mt.color.y), ',', Jf(mt.color.z), "],\"bob_color2\":[", Jf(mt.color2.x), ',', Jf(mt.color2.y), ',', Jf(mt.color2.z), "],\"bob_scale\":", Jf(mt.shader_scale), '}');
+            put!(materials, ",\"extras\":{\"bob_shader\":", Quoted(&mt.shader, false), ",\"bob_color\":[", Jf(mt.color.x), ',', Jf(mt.color.y), ',', Jf(mt.color.z), "],\"bob_color2\":[", Jf(mt.color2.x), ',', Jf(mt.color2.y), ',', Jf(mt.color2.z), "],\"bob_scale\":", Jf(mt.shader_scale), '}');
         }
         put!(materials, '}');
         put!(meshes, Sep);
-        put!(meshes, "{\"name\":", Js(name), ",\"primitives\":[{\"attributes\":{\"POSITION\":", n_acc, ",\"NORMAL\":", n_acc.plus(1), "},\"indices\":", n_acc.plus(2), ",\"material\":", pi, "}]}");
+        put!(meshes, "{\"name\":", Quoted(name, false), ",\"primitives\":[{\"attributes\":{\"POSITION\":", n_acc, ",\"NORMAL\":", n_acc.plus(1), "},\"indices\":", n_acc.plus(2), ",\"material\":", pi, "}]}");
         put!(nodes, Sep);
-        put!(nodes, "{\"name\":", Js(name), ",\"mesh\":", pi, '}');
+        put!(nodes, "{\"name\":", Quoted(name, false), ",\"mesh\":", pi, '}');
         put!(node_ids, Sep);
         put!(node_ids, pi);
         n_acc = n_acc.plus(3);
@@ -347,12 +329,12 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
     if let Some(sc) = scene {
         let mut li = 0;
         // The world's sun (world(sun=...)) is exported as a directional light.
-        let mut all = sc.lights.clone();
         let w = &sc.world;
-        if w.sun_strength > rl(0.0) {
-            all.push(Light::sun(w.sun_dir.neg(), w.sun_color, w.sun_strength, w.sun_size));
-        }
-        for l in &all {
+        let sun = Light::sun(w.sun_dir.neg(), w.sun_color, w.sun_strength, w.sun_size);
+        let n = sc.lights.len();
+        let all = if w.sun_strength > rl(0.0) { n.plus(1) } else { n };
+        while li < all {
+            let l = if li < n { &sc.lights[li] } else { &sun };
             // Area lights have no glTF equivalent: a 90 degree spot that
             // radiates the same power into its hemisphere.
             let lt = l.ty();
@@ -400,7 +382,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
     let mut ext_list = String::new();
     for e in &ext_used {
         put!(ext_list, Sep);
-        put!(ext_list, Js(e));
+        put!(ext_list, Quoted(e, false));
     }
     let mut json = st("{\"asset\":{\"version\":\"2.0\",\"generator\":\"bob\"},");
     if !ext_list.is_empty() {
@@ -483,7 +465,7 @@ fn crc(t: &Vec<u32>, data: &[u8]) -> u32 {
 }
 
 fn push_be(b: &mut Vec<u8>, v: u32) {
-    b.extend_from_slice(&v.to_be_bytes());
+    add(b, &v.to_be_bytes());
 }
 
 /// Minimal DEFLATE: fixed Huffman codes with greedy LZ77 over a hash chain.
@@ -641,12 +623,12 @@ pub fn png(w: usize, h: usize, channels: usize, px: &Vec<u8>) -> Vec<u8> {
         y += 1;
     }
     let mut z = vec![0x78, 0x01];
-    z.extend_from_slice(&deflate(&raw));
+    add(&mut z, &deflate(&raw));
     push_be(&mut z, adler(&raw));
     let t = crc_table();
     let mut out: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10];
     let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(b"IHDR");
+    add(&mut ihdr, b"IHDR");
     push_be(&mut ihdr, w.u32());
     push_be(&mut ihdr, h.u32());
     ihdr.push(8);
@@ -656,13 +638,13 @@ pub fn png(w: usize, h: usize, channels: usize, px: &Vec<u8>) -> Vec<u8> {
     ihdr.push(0);
     for chunk in [ihdr, {
         let mut d = Vec::new();
-        d.extend_from_slice(b"IDAT");
-        d.extend_from_slice(&z);
+        add(&mut d, b"IDAT");
+        add(&mut d, &z);
         d
     }, b"IEND".to_vec()] {
         push_be(&mut out, (chunk.len().minus(4)).u32());
         let c = crc(&t, &chunk);
-        out.extend_from_slice(&chunk);
+        add(&mut out, &chunk);
         push_be(&mut out, c);
     }
     out

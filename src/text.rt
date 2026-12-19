@@ -1,7 +1,7 @@
 //! Building strings piece by piece. `format!` writes every argument inline at each call; `cat!`
 //! makes one call for each piece, which keeps the binary small.
 
-use crate::at::At;
+use crate::at::{At, StrSpan};
 use crate::conv::Strict;
 use crate::real::Real;
 
@@ -96,7 +96,7 @@ pub fn bool_word(b: bool) -> &'static str {
 impl Piece for bool {
     #[inline(never)]
     fn put_to(self, out: &mut String) {
-        out.push_str(bool_word(self));
+        put!(*out, bool_word(self));
     }
 }
 
@@ -132,10 +132,64 @@ pub fn is(a: &str, b: &str) -> bool {
     a == b
 }
 
+/// Whether `pat` occurs in `hay`. A plain scan, which for the short words Bob looks for is far
+/// smaller than core's two-way search, and finds the same: a match of valid UTF-8 bytes always
+/// starts and ends on character boundaries.
+#[inline(never)]
+pub fn has(hay: &str, pat: &str) -> bool {
+    let (h, p) = (hay.as_bytes(), pat.as_bytes());
+    let mut i = 0;
+    while i <= h.len() {
+        if let Some(t) = h.get(i..) {
+            if t.starts_with(p) {
+                return true;
+            }
+        }
+        i = i.plus(1);
+    }
+    false
+}
+
 /// `String::from(s)`, made in one shared place rather than with an allocation inlined at each call.
 #[inline(never)]
 pub fn st(s: &str) -> String {
     String::from(s)
+}
+
+/// A quoted JSON string: `"`, `\` and control characters escaped, with `.1` newlines and tabs
+/// as \n and \t.
+#[derive(Clone, Copy)]
+pub struct Quoted<'a>(pub &'a str, pub bool);
+
+impl<'a> Piece for Quoted<'a> {
+    #[inline(never)]
+    fn put_to(self, out: &mut String) {
+        // The text between escapes goes in whole; every escaped character is ASCII, so the
+        // cuts fall between characters.
+        let (s, ctl) = (self.0, self.1);
+        put!(*out, '"');
+        let mut from = 0;
+        let mut i = 0;
+        for c in s.bytes() {
+            let esc = match c {
+                b'"' => "\\\"",
+                b'\\' => "\\\\",
+                b'\n' if ctl => "\\n",
+                b'\t' if ctl => "\\t",
+                _ => "",
+            };
+            if !esc.is_empty() || c < b' ' {
+                put!(*out, s.span(from, i), esc);
+                // Any other control character (a \r in a material name) as \u00XX.
+                if esc.is_empty() {
+                    put!(*out, if c < 16 { "\\u000" } else { "\\u001" }, (*b"0123456789abcdef".at(c as usize & 15)) as char);
+                }
+                from = i.plus(1);
+            }
+            i = i.plus(1);
+        }
+        put!(*out, s.span(from, s.len()), '"');
+    }
 }
 
 /// A comma, unless the output is still empty: the separator of a list being built.
