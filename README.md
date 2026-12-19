@@ -240,6 +240,8 @@ Prerequisites are in [bench/README.md](bench/README.md).
 - **Not all of Sculta:** no `gear`, `thread`, `nurbs` or `deform("curve")` yet. On
   Sculta's own scripts, docs and tests, 612 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
+  Bob reads colours as linear values (as glTF does), while Sculta reads them as sRGB, so a Sculta
+  script's colours look paler in Bob; raise each channel to the power 2.2 to match.
 - **Denoising:** Bob's denoiser is simple; for final frames Blender's OIDN denoiser is likely
   better.
 
