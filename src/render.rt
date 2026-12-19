@@ -1945,12 +1945,12 @@ fn frame_camera(sc: &Scene, lo: V3, hi: V3, aspect: Real) -> Cam {
     let (pos, target) = if c.set {
         (c.pos, c.target)
     } else {
-        let dir = match sc.render.view.as_str() {
-            "front" => vf(0.0, -1.0, 0.0),
-            "back" => vf(0.0, 1.0, 0.0),
-            "right" => vf(1.0, 0.0, 0.0),
-            "left" => vf(-1.0, 0.0, 0.0),
-            "top" => vf(0.0, -0.001, 1.0),
+        let dir = match sc.render.view {
+            1 => vf(0.0, -1.0, 0.0),
+            2 => vf(0.0, 1.0, 0.0),
+            4 => vf(1.0, 0.0, 0.0),
+            3 => vf(-1.0, 0.0, 0.0),
+            5 => vf(0.0, -0.001, 1.0),
             _ => vf(1.0, -1.35, 0.95),
         }
         .norm();
@@ -2135,20 +2135,23 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         None
     };
     // Auto studio rig when nothing lights the scene, or on request.
-    let mut lights = sc.lights.clone();
     let mut world = sc.world.clone();
-    if rs.studio || (lights.is_empty() && sc.world.sun_strength <= rl(0.0) && sc.world.sky) {
-        lights.extend(studio_rig(lo, hi));
+    let rig = if rs.studio || (sc.lights.is_empty() && sc.world.sun_strength <= rl(0.0) && sc.world.sky) {
         if world.sky {
             // The default sky becomes a dim studio environment so the rig
             // shapes the part instead of flat sky fill.
             world.strength *= 0.3;
         }
-    }
-    let mut rlights: Vec<RLight> = Vec::with_capacity(lights.len() + 1);
-    for lt in &lights {
+        studio_rig(lo, hi)
+    } else {
+        Vec::new()
+    };
+    let mut rlights: Vec<RLight> = Vec::with_capacity(sc.lights.len() + rig.len() + 1);
+    for lt in sc.lights.iter().chain(rig.iter()) {
         rlights.push(prep_light(lt, false));
     }
+    // The scene's lights and the rig, which the statistics count.
+    let nlights = rlights.len();
     if sc.world.sun_strength > rl(0.0) {
         let ws = Light::sun(
             sc.world.sun_dir.neg(),
@@ -2228,22 +2231,29 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     }
     let mut rgb = Vec::with_capacity(w.times(h).times(3));
     for c in &color {
-        let ag = if is(&rs.tonemap, "agx") { agx(c.mul(rl(exp))) } else { V3::zero() };
+        let ag = if rs.tonemap == 1 { agx(c.mul(rl(exp))) } else { V3::zero() };
         let mut k = 0;
         while k < 3 {
             let v = c.axis(k) * exp;
-            let t = match rs.tonemap.as_str() {
-                "none" | "linear" | "standard" => clamp(v, rl(0.0), rl(1.0)),
-                "filmic" => clamp(1.0 - (-v * 1.2).exp(), rl(0.0), rl(1.0)),
-                "agx" => ag.axis(k),
-                _ => aces(v * 0.8),
-            };
+            let t = tone(rs.tonemap, v, ag.axis(k));
             rgb.push((clamp(srgb(t), rl(0.0), rl(1.0)) * 255.0 + 0.5).to_usize().min(255) as u8);
             k += 1;
         }
     }
-    let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", lights.len(), " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
+    let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
     Image { w, h, rgb, stats }
+}
+
+/// Tone curve `tm` (the place of its name in `render(tonemap=)`'s list) at linear value v; `agx`
+/// is the AgX value, worked out for the whole color.
+#[inline(never)]
+fn tone(tm: usize, v: Real, agx: Real) -> Real {
+    match tm {
+        3 | 4 | 5 => clamp(v, rl(0.0), rl(1.0)),
+        2 => clamp(1.0 - (-v * 1.2).exp(), rl(0.0), rl(1.0)),
+        1 => agx,
+        _ => aces(v * 0.8),
+    }
 }
 
 /// Bilinear lookup of channel ch at pixel coordinates (x, y), clamped to the frame.

@@ -1,6 +1,6 @@
 # Bob
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.02 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.03 MB file, no dependencies.
 
 > **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
 > reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
@@ -10,7 +10,7 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-- **Small:** one static binary of 1,023,504 bytes, no dependencies.
+- **Small:** one static binary of 1,031,504 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 497x faster than Blender (220x on average) and
   up to 2.9x faster than Sculta (2.0x on average) ([numbers and limits](#benchmarks)).
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
@@ -90,7 +90,9 @@ irm https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.ps1 | iex
 Bob is a 64-bit Linux program (its compiler, Rattle, only targets x86-64 Linux), which is where
 most agents run anyway: cloud agents, CI and dev containers run it natively. On a Mac the installer
 runs it through Docker (Docker Desktop, OrbStack or Colima), on Windows through WSL, so `bob`
-works the same everywhere. The installers also save `skills/bob/SKILL.md` as a Claude Code skill;
+works the same everywhere. On Apple Silicon the installer runs it under QEMU inside Docker,
+because Docker's default Rosetta emulation gives wrong results for Bob
+([#34](https://github.com/bndrwe/bob/issues/34)). The installers also save `skills/bob/SKILL.md` as a Claude Code skill;
 for other agents, put it wherever the agent reads its instructions.
 
 To download the binary by hand, take it from the
@@ -132,11 +134,13 @@ More scenes are in [examples/](examples).
 
 ## What it does
 
-- **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes and terrain. Union,
-  cut and intersect with exact local booleans and a BSP fallback. Bevel, shell, solidify,
-  subdivision surface, mirror, array and radial copies.
+- **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes and terrain, with
+  sweeps along 3D paths, lofts through cross-sections, thickened sheets and spline and Bezier
+  curves for organic parts. Union, cut and intersect with exact local booleans and a BSP
+  fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
-  genus, volume, area and bounding box, so an agent can see its own mistakes and fix them.
+  genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
+  its own mistakes and fix them.
 - **Materials:** a Principled-style BSDF (metal, roughness, glass, clearcoat, sheen, emission) with
   energy-conserving rough metals, measured metal edge tints, brushed metal and subsurface
   scattering for porcelain, marble and wax. Procedural shaders
@@ -152,8 +156,8 @@ More scenes are in [examples/](examples).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
-operations Bob has run unchanged. Bob does not have Sculta's `loft`, `sweep`, `sheet`, `deform`,
-`inst` or `text3d` yet, so many larger Sculta scenes don't run (see [Limits](#limits)).
+operations Bob has run unchanged. Bob does not have Sculta's `deform`, `inst` or `text3d` yet,
+so some larger Sculta scenes don't run (see [Limits](#limits)).
 
 ## Animation
 
@@ -209,7 +213,7 @@ it is not the same job. Every engine starts, builds the part and saves a GLB.
 | Modeling step only | 1.07 ms | 2.51 ms (2.3x slower) | 29.0 ms (27x slower) |
 | Peak memory | 1.98 MB | 5.86 MB (3.0x more) | 220 MB (111x more) |
 | Cold start | 0.97 ms | 1.52 ms | 425 ms |
-| Program size | 1.02 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
+| Program size | 1.03 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
 | Script size (o200k tokens) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
@@ -217,7 +221,9 @@ Bob is faster than Sculta on all 31 parts (1.45x to 2.94x) and faster than Blend
 whole run (70x to 497x). These are Bob's own test parts, small and quick to build, so Blender's
 startup time dominates its numbers; on a large scene (Shanghai, 62 meshes) Bob built it about 7x
 faster than Blender. Outside this set, an outside test found Bob about 1.5x faster than Sculta on
-random parts without bevels, and much slower on parts with large bevels (being fixed). Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+random parts without bevels. Large bevels used to be far slower; since 0.1.5 a 400-point outline
+bevels in about 0.02 s (Sculta about 0.04 s), though `bevel(all)` on it is still about 40x slower
+than Sculta. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
 To run them: `python3 bench/compare.py` checks and times every part against Sculta,
@@ -229,10 +235,14 @@ Prerequisites are in [bench/README.md](bench/README.md).
 - **CPU by default:** the bundled renderer runs on the CPU. A 1280x720 still takes from a
   few seconds to a couple of minutes depending on the scene and machine. The experimental
   GPU build supports a [subset of scenes and operations](tools/optix/README.md).
-- **Linux binary:** the core is a 64-bit Linux program. macOS and Windows run it through Docker or WSL;
-  those installers have not yet been tried on a real Mac or Windows PC.
-- **Not all of Sculta:** no `loft`, `sweep`, `sheet`, `deform`, `inst` or `text3d` yet, unknown
-  options are not yet rejected, and bevels on outlines with many points are slow.
+- **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL.
+  On Apple Silicon, Rosetta emulation gives wrong bevels and hangs on cuts
+  ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
+  Docker yourself, turn off "Use Rosetta" in Docker Desktop. The Windows installer has not yet been
+  tried on a real PC.
+- **Not all of Sculta:** no `deform`, `inst`, `text3d`, `gear`, `thread` or `nurbs` yet. On
+  Sculta's own scripts, docs and tests, 596 of 719 give the same result in Bob (`bench/compat.py`).
+  Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
 - **Denoising:** Bob's denoiser is simple; for final frames Blender's OIDN denoiser is likely
   better.
 

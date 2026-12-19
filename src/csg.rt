@@ -15,6 +15,9 @@ struct Poly {
     w: Real,
     /// Index of the source polygon this fragment came from.
     id: u32,
+    /// What split_local found the fragment to lie on: ON_NONE, ON_SAME or ON_OPP. It sits in
+    /// the padding after `id`, so a tagged polygon is no larger than a plain one.
+    tag: u8,
 }
 
 impl Poly {
@@ -41,7 +44,7 @@ impl Poly {
             c = c.add(*p);
         }
         c = c.mul(rl(1.0) / k.f64());
-        Some(Poly { w: n.dot(c), n, v, id: u32::MAX })
+        Some(Poly { w: n.dot(c), n, v, id: u32::MAX, tag: 0 })
     }
     #[inline(never)]
     fn flip(&mut self) {
@@ -70,6 +73,7 @@ fn split(
     cob: &mut Vec<Poly>,
     front: &mut Vec<Poly>,
     back: &mut Vec<Poly>,
+    eps: Real,
 ) {
     let mut ptype = 0u8;
     let k = p.v.len();
@@ -77,9 +81,9 @@ fn split(
     let mut i = 0;
     while i < k {
         let t = pl.n.dot(p.v[i]) - pl.w;
-        let ty = if t < -EPS {
+        let ty = if t < -eps {
             BACK
-        } else if t > EPS {
+        } else if t > eps {
             FRONT
         } else {
             COPLANAR
@@ -123,10 +127,10 @@ fn split(
             i += 1;
         }
         if f.len() >= 3 {
-            front.push(Poly { v: f, n: p.n, w: p.w, id: p.id });
+            front.push(Poly { v: f, n: p.n, w: p.w, id: p.id, tag: p.tag });
         }
         if b.len() >= 3 {
-            back.push(Poly { v: b, n: p.n, w: p.w, id: p.id });
+            back.push(Poly { v: b, n: p.n, w: p.w, id: p.id, tag: p.tag });
         }
     }
 }
@@ -236,7 +240,7 @@ impl Bsp {
                 let pl = (*self.nodes.at(id)).plane.as_ref().unwrap();
                 let pl = Plane { n: pl.n, w: pl.w };
                 for p in ps {
-                    split(&pl, p, &mut cof, &mut cob, &mut fr, &mut bk);
+                    split(&pl, p, &mut cof, &mut cob, &mut fr, &mut bk, EPS);
                 }
             }
             for p in cof {
@@ -315,7 +319,7 @@ impl Bsp {
                     }
                     continue;
                 }
-                split(&pl, p, &mut cof, &mut cob, &mut fr, &mut bk);
+                split(&pl, p, &mut cof, &mut cob, &mut fr, &mut bk, EPS);
             }
             for p in cof {
                 fr.push(p);
@@ -675,21 +679,35 @@ fn flip_all(ps: Vec<Poly>) -> Vec<Poly> {
 }
 
 pub fn boolean(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
-    let mut r = boolean_checked(a, b, op);
+    boolean_try(a, b, op, true)
+}
+
+fn boolean_try(a: &Mesh, b: &Mesh, op: Op, retry: bool) -> Mesh {
+    let (mut r, closed) = boolean_checked(a, b, op);
     split_nonmanifold(&mut r);
+    // Last, rather than leave a hole: the tool nudged by 1e-5 of its size, which breaks exact
+    // coincidences such as a bent tube and its mirror image crossing on the mirror plane.
+    if retry && !closed && !is_watertight(&r) && is_watertight(a) && is_watertight(b) {
+        let (lo, hi) = b.bbox();
+        let n = boolean_try(a, &b.transformed(&Mat::translate(vf(0.31, 0.57, 0.76).mul(1e-5 * hi.sub(lo).len()))), op, false);
+        if is_watertight(&n) {
+            return n;
+        }
+    }
     r
 }
 
 /// Local exact boolean first; falls back to the BSP boolean if the local
 /// result of two closed inputs is not closed.
-fn boolean_checked(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
+fn boolean_checked(a: &Mesh, b: &Mesh, op: Op) -> (Mesh, bool) {
     if a.faces.is_empty() || b.faces.is_empty() || !bbox_overlap(a, b) {
-        return boolean_impl(a, b, op);
+        return (boolean_impl(a, b, op), false);
     }
     let local = boolean_local(a, b, op);
     if let Some(r) = &local {
-        if is_watertight(r) || !(is_watertight(a) && is_watertight(b)) {
-            return local.unwrap();
+        let c = is_watertight(r);
+        if c || !(is_watertight(a) && is_watertight(b)) {
+            return (local.unwrap(), c);
         }
     }
     // Long polygons that cross at grazing angles can leave cracks that their
@@ -697,15 +715,16 @@ fn boolean_checked(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
     if has_polygons(a) || has_polygons(b) {
         if let Some(r) = boolean_local(&tri_copy(a), &tri_copy(b), op) {
             if is_watertight(&r) {
-                return r;
+                return (r, true);
             }
         }
     }
     let bsp = boolean_impl(a, b, op);
+    let c = is_watertight(&bsp);
     match local {
         // Neither is closed: keep the one with fewer open edges.
-        Some(r) if !is_watertight(&bsp) && open_edges(&r) < open_edges(&bsp) => r,
-        _ => bsp,
+        Some(r) if !c && open_edges(&r) < open_edges(&bsp) => (r, false),
+        _ => (bsp, c),
     }
 }
 
@@ -726,7 +745,7 @@ fn tri_copy(m: &Mesh) -> Mesh {
     o.verts = vs;
     o.faces = Vec::with_capacity(ts.len());
     for t in &ts {
-        o.faces.push(vec![t[0], t[1], t[2]]);
+        o.tri(t[0], t[1], t[2]);
     }
     o
 }
@@ -920,7 +939,7 @@ fn merge_fragments(ps: Vec<Poly>, originals: &Vec<(Poly, usize)>, general: bool)
                 let n0 = g[0].n;
                 let w0 = g[0].w;
                 for v in polys {
-                    out.push(Poly { v, n: n0, w: w0, id: g[0].id });
+                    out.push(Poly { v, n: n0, w: w0, id: g[0].id, tag: 0 });
                 }
             }
             None => out.extend(g),
@@ -1214,7 +1233,7 @@ fn cross2(o: (Real, Real), a: (Real, Real), b: (Real, Real)) -> Real {
     (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
 }
 
-fn seg_cross(a: (Real, Real), b: (Real, Real), c: (Real, Real), d: (Real, Real)) -> bool {
+pub fn seg_cross(a: (Real, Real), b: (Real, Real), c: (Real, Real), d: (Real, Real)) -> bool {
     let d1 = cross2(a, b, c);
     let d2 = cross2(a, b, d);
     let d3 = cross2(c, d, a);
@@ -2208,17 +2227,18 @@ const ON_OPP: u8 = 2;
 
 /// Splits polygon p by the planes of every polygon in `others` that crosses
 /// it. Fragments coplanar with an overlapping polygon are cut to its outline
-/// and tagged ON_SAME or ON_OPP.
-fn split_local(p: Poly, others: &Vec<&Poly>, eps: Real) -> Vec<(Poly, u8)> {
-    let mut frags: Vec<(Poly, u8)> = vec![(p, ON_NONE)];
+/// and tagged ON_SAME or ON_OPP; split hands a fragment's tag on to its pieces.
+fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<Poly> {
+    p.tag = ON_NONE;
+    let mut frags: Vec<Poly> = vec![p];
     for q in others {
         let pl = Plane { n: q.n, w: q.w };
         let qb = poly_box(q);
-        let mut next: Vec<(Poly, u8)> = Vec::with_capacity(frags.len() + 2);
-        for (f, tag) in frags {
+        let mut next: Vec<Poly> = Vec::with_capacity(frags.len() + 2);
+        for f in frags {
             // Only fragments that actually cross q are cut by its plane.
             if !may_cross(&f, &poly_box(&f), q, &qb, eps) {
-                next.push((f, tag));
+                next.push(f);
                 continue;
             }
             // Coplanar?
@@ -2230,8 +2250,8 @@ fn split_local(p: Poly, others: &Vec<&Poly>, eps: Real) -> Vec<(Poly, u8)> {
                 }
             }
             if maxd <= eps.get() {
-                if tag != ON_NONE {
-                    next.push((f, tag));
+                if f.tag != ON_NONE {
+                    next.push(f);
                     continue;
                 }
                 // Cut f to q's outline with q's edge planes.
@@ -2251,7 +2271,7 @@ fn split_local(p: Poly, others: &Vec<&Poly>, eps: Real) -> Vec<(Poly, u8)> {
                         let mut cob = Vec::new();
                         let mut fr = Vec::new();
                         let mut bk = Vec::new();
-                        split(&ep, r, &mut cof, &mut cob, &mut fr, &mut bk);
+                        split(&ep, r, &mut cof, &mut cob, &mut fr, &mut bk, seps);
                         outside_parts.extend(fr);
                         keep_in.extend(bk);
                         // Degenerate (coplanar with the edge plane) pieces: treat as outside.
@@ -2263,31 +2283,23 @@ fn split_local(p: Poly, others: &Vec<&Poly>, eps: Real) -> Vec<(Poly, u8)> {
                 }
                 inside_part.extend(rest);
                 let same = if inside_part.is_empty() { ON_NONE } else if inside_part[0].n.dot(q.n) > rl(0.0) { ON_SAME } else { ON_OPP };
-                for ip in inside_part {
-                    next.push((ip, same));
+                for mut ip in inside_part {
+                    ip.tag = same;
+                    next.push(ip);
                 }
-                for op in outside_parts {
-                    next.push((op, ON_NONE));
-                }
+                // Pieces of f, which is ON_NONE, so they are too.
+                next.extend(outside_parts);
                 continue;
             }
             let mut cof = Vec::new();
             let mut cob = Vec::new();
             let mut fr = Vec::new();
             let mut bk = Vec::new();
-            split(&pl, f, &mut cof, &mut cob, &mut fr, &mut bk);
-            for x in fr {
-                next.push((x, tag));
-            }
-            for x in bk {
-                next.push((x, tag));
-            }
-            for x in cof {
-                next.push((x, tag));
-            }
-            for x in cob {
-                next.push((x, tag));
-            }
+            split(&pl, f, &mut cof, &mut cob, &mut fr, &mut bk, seps);
+            next.extend(fr);
+            next.extend(bk);
+            next.extend(cof);
+            next.extend(cob);
         }
         frags = next;
     }
@@ -2372,6 +2384,9 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
     let eps = 1e-9 * scale;
     let pad = 1e-7 * scale;
+    // Splitting snaps points within EPS of a plane onto it; below a metre that is scaled down
+    // with the parts, or small parts (a 3 cm tube) leave cracks where they cross.
+    let seps = EPS * fmin(rl(1.0), scale - 1.0);
     let mut pa = to_polys(a);
     let mut pb = to_polys(b);
     let na = pa.len().u32();
@@ -2418,7 +2433,7 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
             let keep_out = op != Op::Intersect;
             if let Some(polys) = face_region(p, &crossing, keep_out, op != Op::Subtract, op == Op::Subtract, &ray_b, eps) {
                 for v in polys {
-                    out.push(Poly { v, n: p.n, w: p.w, id: u32::MAX });
+                    out.push(Poly { v, n: p.n, w: p.w, id: u32::MAX, tag: 0 });
                 }
                 i += 1;
                 continue;
@@ -2433,11 +2448,11 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
             i += 1;
             continue;
         }
-        let frags = split_local(p.clone(), &crossing, eps);
-        for (f, tag) in frags {
-            let keep = if tag == ON_SAME {
+        let frags = split_local(p.clone(), &crossing, eps, seps);
+        for f in frags {
+            let keep = if f.tag == ON_SAME {
                 op == Op::Union || op == Op::Intersect
-            } else if tag == ON_OPP {
+            } else if f.tag == ON_OPP {
                 op == Op::Subtract
             } else {
                 let ins = ray_b.inside(centroid(&f));
@@ -2470,7 +2485,7 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
             let keep_out = op == Op::Union;
             if let Some(polys) = face_region(p, &crossing, keep_out, false, false, &ray_a, eps) {
                 for v in polys {
-                    let mut g = Poly { v, n: p.n, w: p.w, id: u32::MAX };
+                    let mut g = Poly { v, n: p.n, w: p.w, id: u32::MAX, tag: 0 };
                     if op == Op::Subtract {
                         g.flip();
                     }
@@ -2493,9 +2508,9 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
             i += 1;
             continue;
         }
-        let frags = split_local(p.clone(), &crossing, eps);
-        for (f, tag) in frags {
-            if tag != ON_NONE {
+        let frags = split_local(p.clone(), &crossing, eps, seps);
+        for f in frags {
+            if f.tag != ON_NONE {
                 continue; // coplanar parts are owned by A's side
             }
             let ins = ray_a.inside(centroid(&f));

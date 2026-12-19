@@ -28,18 +28,30 @@ Linux-x86_64 | Linux-amd64)
     fi
     get "$BIN/bob-linux-x86_64"
     chmod +x "$BIN/bob-linux-x86_64"
+    # On ARM hosts (Apple Silicon) Docker Desktop's default Rosetta emulation computes wrong
+    # results for Bob (issue 34), so run the binary through QEMU in a native image instead.
+    case "$(uname -m)" in
+    x86_64 | amd64)
+        IMG="--platform linux/amd64 alpine:3" RUN=""
+        docker pull -q --platform linux/amd64 alpine:3 >/dev/null
+        ;;
+    *)
+        IMG="bob-qemu" RUN="qemu-x86_64 "
+        printf 'FROM alpine:3\nRUN apk add --no-cache qemu-x86_64\n' | docker build -q -t bob-qemu - >/dev/null
+        ;;
+    esac
     cat >"$BIN/bob" <<'SHIM'
 #!/bin/sh
 # Runs Bob's Linux binary in a small container. Files under your home folder and the
 # current folder are visible to it at the same paths. --init lets Ctrl-C stop a run.
 D=$(cd "$(dirname "$0")" && pwd)
-set -- -v "$HOME:$HOME" -w "$PWD" alpine:3 /usr/local/bin/bob "$@"
+set -- -v "$HOME:$HOME" -w "$PWD" @IMG@ @RUN@/usr/local/bin/bob "$@"
 case "$PWD/" in "$HOME"/*) ;; *) set -- -v "$PWD:$PWD" "$@" ;; esac
-exec docker run --rm -i --init --platform linux/amd64 -u "$(id -u):$(id -g)" -e HOME="$HOME" \
+exec docker run --rm -i --init -u "$(id -u):$(id -g)" -e HOME="$HOME" \
     -v "$D/bob-linux-x86_64:/usr/local/bin/bob:ro" "$@"
 SHIM
+    sed -i.bak -e "s|@IMG@|$IMG|" -e "s|@RUN@|$RUN|" "$BIN/bob" && rm -f "$BIN/bob.bak"
     chmod +x "$BIN/bob"
-    docker pull -q --platform linux/amd64 alpine:3 >/dev/null
     ;;
 esac
 "$BIN/bob" version
