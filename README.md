@@ -1,6 +1,6 @@
 # Bob
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.03 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.02 MB file, no dependencies.
 
 If you want to support future work on Bob, you can [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
@@ -8,7 +8,7 @@ An agent writes a short script. Bob builds solid parts from it, checks that each
 solid, exports GLB, STL or OBJ for other tools, and renders a physically based picture or animation
 of the scene.
 
-- **Small:** a single static binary of 1,033,952 bytes.
+- **Small:** a single static binary of 1,019,456 bytes.
 - **Fast:** 220x faster than Blender and 2.0x faster than Sculta on 31 benchmark parts ([numbers](#benchmarks)).
 - **Photoreal:** a path tracer with HDRI and physical skies, real metals, glass, photo textures, depth of field and lens effects.
 - **Made for agents:** the whole language fits on one screen (`bob spec`), and every part comes back with checks an agent can read.
@@ -129,7 +129,7 @@ it is not the same job. Every engine starts, builds the part and saves a GLB.
 | Modeling step only | 1.07 ms | 2.51 ms (2.3x slower) | 29.0 ms (27x slower) |
 | Peak memory | 1.98 MB | 5.86 MB (3.0x more) | 220 MB (111x more) |
 | Cold start | 0.97 ms | 1.52 ms | 425 ms |
-| Program size | 1.03 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
+| Program size | 1.02 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
 | Script size (o200k tokens) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
