@@ -571,7 +571,7 @@ struct Mat {
 
 /// `tex` = (part centre, half height): patterns live in object space so
 /// they stick to the part, and the gradient spans the part's height.
-fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real)) -> (Mat, V3) {
+fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3) -> (Mat, V3) {
     let mut base = m.color;
     let mut rough = m.roughness;
     let mut metallic = m.metallic;
@@ -587,6 +587,13 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real)) -> (Mat, V3) {
             (clamp(0.5 + 0.5 * p.z / fmax(tex.1, rl(1e-9)), rl(0.0), rl(1.0)), V3::zero())
         } else if k == "noise" || k == "alpine" {
             fbm_d(q, 5)
+        } else if k == "ripple" {
+            // Water: wave crests run across the view, so slopes tilt toward the eye and
+            // reflections stretch into long vertical streaks.
+            let f = v3(d.x, d.y + 1e-9, rl(0.0)).norm();
+            let sd = v3(-f.y, f.x, rl(0.0));
+            let (_, g) = fbm_d(v3(q.dot(f), q.dot(sd) * 0.25, q.z), 4);
+            (rl(0.0), f.mul(g.x).add(sd.mul(g.y * 0.25)))
         } else if k == "brick" {
             let (v, g) = fbm_d(q.mul(rl(3.0)), 3);
             iv = 0.15 * v;
@@ -643,7 +650,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real)) -> (Mat, V3) {
         }
         if m.bump > rl(0.0) {
             let e = 0.5 / fmax(m.shader_scale, rl(1e-3)) * 0.05;
-            let g = if k == "noise" || k == "alpine" {
+            let g = if k == "noise" || k == "alpine" || k == "ripple" {
                 gn.mul(m.shader_scale)
             } else if k == "brick" {
                 // Differences across the mortar edges, the stone linearised.
@@ -1148,7 +1155,7 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let pdf = le.lum() * dist2 / (c.emit_total * cos_l);
     let mi = (*c.bvh.attrs.at(k)).mat as usize;
     let mt = &(*c.mats.at(mi));
-    let le = if mt.shader.is_empty() { le } else { eval_material(mt, q, ng, (*c.tex.at(mi))).0.emit };
+    let le = if mt.shader.is_empty() { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
@@ -1249,7 +1256,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
             Some(h) => h,
         };
         let raw = &(*c.mats.at(s.mat));
-        let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)));
+        let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)), d);
         if blur > rl(0.0) && m.transmission <= rl(0.0) {
             // Path regularisation (like Cycles' Filter Glossy): glossy
             // lobes seen after a diffuse bounce are blurred, which removes
@@ -1258,7 +1265,8 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
             m.cc_a = fmax(m.cc_a, blur * blur);
         }
         let n = if n.dot(s.ng) < rl(0.0) { s.n } else { n };
-        let mirror = (m.transmission > rl(0.5) || m.metallic > rl(0.5)) && m.rough < rl(0.15);
+        // Dark glossy dielectrics (night water, black paint) show mostly reflection too.
+        let mirror = (m.transmission > rl(0.5) || m.metallic > rl(0.5) || m.base.max_comp() < rl(0.03)) && m.rough < rl(0.15);
         if guide && (!mirror || bounce >= 3) {
             albedo = tint.hadamard(m.base);
             normal = n;
