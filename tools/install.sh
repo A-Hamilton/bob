@@ -54,21 +54,14 @@ SHIM
     chmod +x "$BIN/bob"
     ;;
 esac
-"$BIN/bob" version
+V=$("$BIN/bob" version)
 # The MCP server is optional: a failed download does not stop the install.
 if curl -fsSL -o "$BIN/bob-mcp.py" "$MCP_URL"; then chmod +x "$BIN/bob-mcp.py"; else rm -f "$BIN/bob-mcp.py"; fi
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "Add $BIN to your PATH, e.g.: echo 'export PATH=\"$BIN:\$PATH\"' >> ~/.profile" ;; esac
-echo "Bob is installed. The agent skill is in $SKILL_DIR/SKILL.md (for agents other than Claude Code, put it where the agent reads its instructions)."
+echo "$V installed in $BIN, skill in $SKILL_DIR/SKILL.md. Next: bob spec"
 if [ -f "$BIN/bob-mcp.py" ]; then
     PY=$(command -v python3 || echo python3)
     command -v python3 >/dev/null 2>&1 || echo "The MCP server needs Python 3; install it first."
-    cat <<EOF
-
-To use Bob from an MCP client (Claude Desktop, Cursor, Claude Code), add its MCP server:
-  Claude Code:
-    claude mcp add -s user bob -e BOB="$BIN/bob" -- "$PY" "$BIN/bob-mcp.py"
-  Claude Desktop (Settings > Developer > Edit Config) or Cursor (~/.cursor/mcp.json):
-    {"mcpServers": {"bob": {"command": "$PY", "args": ["$BIN/bob-mcp.py"], "env": {"BOB": "$BIN/bob"}}}}
-More: https://github.com/bndrwe/bob/blob/main/tools/mcp/README.md
-EOF
+    echo "MCP (optional): claude mcp add -s user bob -e BOB=\"$BIN/bob\" -- \"$PY\" \"$BIN/bob-mcp.py\""
+    echo "  other clients: https://github.com/bndrwe/bob/blob/main/tools/mcp/README.md"
 fi
