@@ -1,6 +1,6 @@
 # Bob
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.02 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.03 MB file, no dependencies.
 
 > **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
 > reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
@@ -10,7 +10,7 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-- **Small:** one static binary of 1,023,280 bytes, no dependencies.
+- **Small:** one static binary of 1,031,504 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 497x faster than Blender (220x on average) and
   up to 2.9x faster than Sculta (2.0x on average) ([numbers and limits](#benchmarks)).
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
@@ -211,7 +211,7 @@ it is not the same job. Every engine starts, builds the part and saves a GLB.
 | Modeling step only | 1.07 ms | 2.51 ms (2.3x slower) | 29.0 ms (27x slower) |
 | Peak memory | 1.98 MB | 5.86 MB (3.0x more) | 220 MB (111x more) |
 | Cold start | 0.97 ms | 1.52 ms | 425 ms |
-| Program size | 1.02 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
+| Program size | 1.03 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
 | Script size (o200k tokens) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
@@ -219,7 +219,9 @@ Bob is faster than Sculta on all 31 parts (1.45x to 2.94x) and faster than Blend
 whole run (70x to 497x). These are Bob's own test parts, small and quick to build, so Blender's
 startup time dominates its numbers; on a large scene (Shanghai, 62 meshes) Bob built it about 7x
 faster than Blender. Outside this set, an outside test found Bob about 1.5x faster than Sculta on
-random parts without bevels, and much slower on parts with large bevels (being fixed). Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+random parts without bevels. Large bevels used to be far slower; since 0.1.5 a 400-point outline
+bevels in about 0.02 s (Sculta about 0.04 s), though `bevel(all)` on it is still about 40x slower
+than Sculta. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
 To run them: `python3 bench/compare.py` checks and times every part against Sculta,
@@ -235,8 +237,9 @@ Prerequisites are in [bench/README.md](bench/README.md).
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop. The Windows installer has not yet been
   tried on a real PC.
-- **Not all of Sculta:** no `deform`, `inst` or `text3d` yet, unknown
-  options are not yet rejected, and bevels on outlines with many points are slow.
+- **Not all of Sculta:** no `deform`, `inst`, `text3d`, `gear`, `thread` or `nurbs` yet. On
+  Sculta's own scripts, docs and tests, 596 of 719 give the same result in Bob (`bench/compat.py`).
+  Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
 - **Denoising:** Bob's denoiser is simple; for final frames Blender's OIDN denoiser is likely
   better.
 
