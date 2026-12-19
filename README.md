@@ -219,9 +219,9 @@ Bob is faster than Sculta on all 31 parts (1.45x to 2.94x) and faster than Blend
 whole run (70x to 497x). These are Bob's own test parts, small and quick to build, so Blender's
 startup time dominates its numbers; on a large scene (Shanghai, 62 meshes) Bob built it about 7x
 faster than Blender. Outside this set, an outside test found Bob about 1.5x faster than Sculta on
-random parts without bevels. Large bevels used to be far slower; since 0.1.5 a 400-point outline
-bevels in about 0.02 s (Sculta about 0.04 s), though `bevel(all)` on it is still about 40x slower
-than Sculta. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+random parts without bevels. Large bevels used to be far slower; a 400-point outline now bevels
+in about 0.02 s (Sculta about 0.04 s), `bevel(all)` on it in about 0.05 s (Sculta 0.02 s) and its
+top rim with a hole cut through it in about 0.06 s (Sculta 0.02 s). Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
 To run them: `python3 bench/compare.py` checks and times every part against Sculta,
@@ -238,7 +238,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
   Docker yourself, turn off "Use Rosetta" in Docker Desktop. The Windows installer has not yet been
   tried on a real PC.
 - **Not all of Sculta:** no `gear`, `thread`, `nurbs` or `deform("curve")` yet. On
-  Sculta's own scripts, docs and tests, 596 of 719 give the same result in Bob (`bench/compat.py`).
+  Sculta's own scripts, docs and tests, 612 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
 - **Denoising:** Bob's denoiser is simple; for final frames Blender's OIDN denoiser is likely
   better.
