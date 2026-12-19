@@ -6,7 +6,7 @@ If you want to support future work on Bob, you can [buy me a coffee](https://buy
 
 An agent writes a short script. Bob builds solid parts from it, checks that each one is a closed
 solid, writes GLB, STL or OBJ for other tools (Blender, three.js, slicers), and can render a
-physically based picture of the scene. It is one program of 1.03 MB (1,033,968 bytes) with no runtime dependencies.
+physically based picture of the scene. It is one program of 1.03 MB (1,029,632 bytes) with no runtime dependencies.
 
 ```
 plate = box(4.0, 2.0, 0.4)
@@ -24,6 +24,18 @@ bob eval --json --out plate.glb --render plate.png plate.pipe
 bob spec        # the whole language on one screen, for an agent's context
 ```
 
+## Download
+
+Get the latest `bob-linux-x86_64` from [Releases](https://github.com/bndrwe/bob/releases). It is a
+single static file for 64-bit Linux with nothing to install:
+
+```sh
+curl -LO https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64
+chmod +x bob-linux-x86_64 && ./bob-linux-x86_64 version
+```
+
+To build it yourself, see [Building with Rattle](#building-with-rattle).
+
 ## What it does
 
 - **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes. Union, cut and
@@ -35,7 +47,9 @@ bob spec        # the whole language on one screen, for an agent's context
   emission), procedural shaders (checker, noise, marble, wood, brick, voronoi and more), photo
   textures (colour, roughness and bump maps boxed onto any mesh, no UVs; `tools/totex.py` converts
   photos), point, spot, area and sun lights, and sky.
-- **Rendering:** a path tracer with a BVH, denoiser and ACES tone mapping, using every core.
+- **Rendering:** a path tracer with a BVH and denoiser, using every core: HDRI and physical sky
+  lighting, depth of field, bloom, lens effects (vignetting, chromatic aberration, grain), and AgX
+  or ACES tone mapping.
 - **Export:** GLB with PBR materials, lights (KHR_lights_punctual) and camera, plus STL and OBJ.
 - **Animation:** the script runs once a frame with the time `t` set, so anything can move; Bob
   writes numbered PNG frames, a looping GIF or a Y4M video.
