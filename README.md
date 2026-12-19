@@ -20,16 +20,57 @@ of the scene.
 
 ![Bob against Sculta and Blender](bench/results/figures/summary.png)
 
-## Quick start
+## How to use it
 
-Paste this to your coding agent (Claude Code, Codex, Cursor, or any agent with a shell):
+You don't need to learn Bob. Your agent does.
+
+**1. Install it.** Paste this to your coding agent (Claude Code, Codex, Cursor, or any agent with a
+shell):
 
 ```
 Install Bob from github.com/bndrwe/bob by running its installer: tools/install.sh on Linux or
 macOS, tools/install.ps1 in PowerShell on Windows. Then run `bob spec` to learn the language.
 ```
 
-Or install it yourself. On Linux or macOS:
+**2. Ask for what you want, in plain words.**
+
+> A white ceramic coffee mug on a walnut table, soft morning light from a window. Render it at
+> 1080p and give me a GLB I can open in Blender.
+
+> A wall bracket for a 25 mm pipe with two screw holes, as an STL I can 3D print.
+
+> A 5 second camera orbit around a brass desk lamp, as a looping GIF.
+
+**3. Your agent builds it with Bob.** It writes a few lines of Bob script and runs it. Bob builds
+every part in milliseconds and reports back on each one: is it a closed solid, how many pieces,
+how many holes, its volume and size, and whether two parts almost touch without being joined.
+That last one catches mistakes a person would only notice in the picture:
+
+```
+warning: parts "mug" and "handle" almost touch (gap 0.0055); join them with add() or move one
+- mug: V=128 F=98 WT=ok NM=0 B=0 g=0 vol=0.167 bbox=[-0.40,-0.40,0.00]..[0.40,0.40,1.00]
+- handle: V=300 F=290 WT=ok NM=0 B=0 g=0 vol=0.005 bbox=[0.41,-0.05,0.20]..[0.64,0.05,0.80]
+```
+
+The agent reads that, attaches the handle, and runs it again:
+
+```
+- mug: V=422 F=400 WT=ok NM=0 B=0 g=1 vol=0.172 bbox=[-0.40,-0.40,0.00]..[0.62,0.40,1.00]
+```
+
+One solid part with one hole through it (`g=1`, the handle loop). Then Bob renders the scene.
+
+**4. Get your files.** Pictures as PNG, animations as GIF or video, and models as GLB, STL or OBJ
+for Blender, a 3D printer, a game engine or a web page.
+
+**5. Change it by asking.** "Make the mug blue and the handle thicker." The agent edits the script
+and Bob rebuilds it in a few milliseconds. To edit by hand, open the GLB in Blender; Bob's add-on
+brings in its materials, camera and lights ([details](#using-bobs-files-in-other-tools)).
+
+<details>
+<summary><b>Install it yourself</b></summary>
+
+On Linux or macOS:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.sh | sh
@@ -47,7 +88,12 @@ on Windows through WSL, so the `bob` command works the same everywhere. Both ins
 `skills/bob/SKILL.md` as a Claude Code skill; for other agents, put it wherever the agent reads its
 instructions.
 
-Then write a script, `plate.pipe`:
+</details>
+
+<details>
+<summary><b>Write a script yourself</b></summary>
+
+`plate.pipe`:
 
 ```
 plate = box(4.0, 2.0, 0.4)
@@ -62,10 +108,12 @@ render(size=(1280,720), spp=64)
 
 ```sh
 bob eval --json --out plate.glb --render plate.png plate.pipe
-bob spec        # the whole language on one screen, for an agent's context
+bob spec        # the whole language on one screen
 ```
 
 More scenes are in [examples/](examples).
+
+</details>
 
 ## What it does
 
