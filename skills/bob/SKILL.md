@@ -43,7 +43,8 @@ also shows you the PNG) and `inspect`.
 - `loft(sections)` skins cross-sections in order: a shoe upper, a saddle, a lampshade. Every section
   needs the same number of points, starting on the same side; write them with one comprehension
   (`def sec(z, w) = [(w * cos(radians(a)), w * sin(radians(a)), z) for a in range(0, 360, 10)]`).
-  A section of one point closes the end in a tip.
+  A section of one point closes the end in a tip. Sculta's form `loft([(z, [(x, y), ...]), ...])`
+  also works: sections may differ in point count, and `t=` makes an open wall (a skirt, a lampshade).
 - `sheet(rows, t=0.02)` thickens a grid of 3D points into a thin solid: cloth, a leaf, a cushion top.
   `wrap_u=true` joins each row's ends (a poncho, a drum).
 - Involute gears are a few `def`s: see `examples/gear_train.pipe`. `examples/` also has an office

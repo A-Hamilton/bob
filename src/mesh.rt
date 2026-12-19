@@ -1103,6 +1103,116 @@ pub fn thicken(g: &Vec<Vec<V3>>, a: Real, b: Real, wrap: bool) -> Mesh {
     m
 }
 
+/// A loft section as Sculta takes it: counter-clockwise (keeping the first point) and with points
+/// added along its longest edges up to `n`, so its corners stay.
+#[inline(never)]
+fn loft_ring(p: &Vec<(Real, Real)>, n: usize) -> Vec<V3> {
+    let m = p.len();
+    let mut a2 = rl(0.0);
+    let mut i = 0;
+    while i < m {
+        let (x0, y0) = *p.at(i);
+        let (x1, y1) = *p.at(i.plus(1) % m);
+        a2 += x0 * y1 - x1 * y0;
+        i += 1;
+    }
+    let mut q: Vec<V3> = Vec::with_capacity(m);
+    let mut i = 0;
+    while i < m {
+        let (x, y) = *p.at(if a2 < rl(0.0) { (m - i) % m } else { i });
+        q.push(v3(x, y, rl(0.0)));
+        i += 1;
+    }
+    let mut cnt = vec![1usize; m];
+    let mut extra = m;
+    while extra < n {
+        let mut best = 0;
+        let mut step = rl(-1.0);
+        let mut i = 0;
+        while i < m {
+            let s = q.at(i.plus(1) % m).sub(*q.at(i)).len() / (cnt.at(i).f64());
+            if s > step {
+                step = s;
+                best = i;
+            }
+            i += 1;
+        }
+        *cnt.at_mut(best) = cnt.at(best).plus(1);
+        extra += 1;
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < m {
+        let c = *cnt.at(i);
+        let mut k = 0;
+        while k < c {
+            out.push(q.at(i).lerp(*q.at(i.plus(1) % m), rl(k.f64()) / c.f64()));
+            k += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `cur` turned round (its start moved) to lie closest to `prev`, both about their centres.
+#[inline(never)]
+fn align_ring(prev: &Vec<V3>, cur: &Vec<V3>) -> Vec<V3> {
+    let n = prev.len();
+    let (mut pc, mut cc) = (V3::zero(), V3::zero());
+    let mut i = 0;
+    while i < n {
+        pc = pc.add(*prev.at(i));
+        cc = cc.add(*cur.at(i));
+        i += 1;
+    }
+    let (pc, cc) = (pc.mul(rl(1.0) / n.f64()), cc.mul(rl(1.0) / n.f64()));
+    let mut best = 0;
+    let mut best_cost = rl(1e300);
+    let mut s = 0;
+    while s < n {
+        let mut cost = rl(0.0);
+        let mut i = 0;
+        while i < n && cost < best_cost {
+            cost += cur.at(i.plus(s) % n).sub(cc).sub(prev.at(i).sub(pc)).len2();
+            i += 1;
+        }
+        if cost < best_cost - rl(1e-12) {
+            best_cost = cost;
+            best = s;
+        }
+        s += 1;
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        out.push(*cur.at(i.plus(best) % n));
+        i += 1;
+    }
+    out
+}
+
+/// Sculta's loft: sections (z, profile) in rising z, each with `n` points or more (shorter ones
+/// gain points along their edges), turned to line up with the one below when `align`, and joined
+/// with flat caps, or as an open wall `t` thick.
+#[inline(never)]
+pub fn loft_z(zs: &Vec<(Real, Vec<(Real, Real)>)>, n: usize, t: Real, align: bool) -> Mesh {
+    let mut rings: Vec<Vec<V3>> = Vec::new();
+    for (z, p) in zs {
+        if p.len() < 3 {
+            return Mesh::new();
+        }
+        let mut r = loft_ring(p, n);
+        if align && !rings.is_empty() {
+            r = align_ring(rings.at(rings.len() - 1), &r);
+        }
+        for q in r.iter_mut() {
+            q.z = *z;
+        }
+        rings.push(r);
+    }
+    if t > rl(1e-9) { thicken(&rings, rl(0.0), t, true) } else { skin(&rings, false) }
+}
+
 /// A smooth curve through the points (centripetal Catmull-Rom, which neither loops nor overshoots
 /// at uneven spacing), `n` points per span; `closed` runs back to the first point.
 #[inline(never)]

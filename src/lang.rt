@@ -1167,6 +1167,43 @@ fn to_pts3(v: &Value) -> Option<Vec<V3>> {
     }
 }
 
+/// loft(): Sculta's [(z, [(x, y), ...]), ...] or Bob's [[(x, y, z), ...], ...] sections.
+#[inline(never)]
+fn loft_prim(a: &Args) -> Result<Mesh, String> {
+    let xs = match a.get(0, "sections") { Some(Value::List(xs)) => xs.clone(), _ => Vec::new() };
+    let zs = z_sections(&xs);
+    let mut m = if !zs.is_empty() && zs.len() == xs.len() {
+        let k = zs.iter().map(|z| z.1.len()).max().unwrap_or(0);
+        let same = zs.iter().all(|z| z.1.len() == k);
+        let n = if same { k } else { count_of(a, 1, "segs", rl(24.0), 8.0, 128.0)?.max(k) };
+        let t = a.num(2, "t", rl(0.0))?;
+        loft_z(&zs, n, t, a.boolean(99, "align", true))
+    } else {
+        // Sections of one point are tips: repeated to the others' length, then welded shut.
+        let mut secs = Vec::new();
+        let mut k = 1;
+        for x in &xs {
+            let p = to_pts3(x).unwrap_or(Vec::new());
+            k = if p.len() > 1 { p.len() } else { k };
+            secs.push(p);
+        }
+        for s in secs.iter_mut() {
+            if s.len() == 1 {
+                let p = *s.at(0);
+                while s.len() < k {
+                    s.push(p);
+                }
+            }
+        }
+        skin(&secs, a.boolean(99, "closed", false))
+    };
+    if m.faces.is_empty() {
+        return Err(st("loft: needs 2 or more sections: [(x,y,z), ...] of one point count (3 or more; one point is a tip), or Sculta's (z, [(x, y), ...]) at different z"));
+    }
+    weld(&mut m, rl(1e-12));
+    Ok(m)
+}
+
 /// sheet(rows, t=0.02, wrap_u=false): Sculta's thickened grid of points.
 #[inline(never)]
 fn sheet_prim(a: &Args) -> Result<Mesh, String> {
@@ -1182,6 +1219,31 @@ fn sheet_prim(a: &Args) -> Result<Mesh, String> {
         return Err(st("sheet: needs 2 or more rows of the same number (2 or more, 3 with wrap_u) of (x,y,z) points and t > 0"));
     }
     Ok(m)
+}
+
+/// Sculta's loft sections [(z, [(x, y), ...]), ...], sorted by z. A repeated z leaves a section
+/// with no points, which the loft refuses.
+#[inline(never)]
+fn z_sections(xs: &Vec<Value>) -> Vec<(Real, Vec<(Real, Real)>)> {
+    let mut zs: Vec<(Real, Vec<(Real, Real)>)> = Vec::new();
+    for x in xs {
+        if let Value::List(p) = x {
+            if let (2, Value::Num(z)) = (p.len(), p.at(0)) {
+                if let Some(q) = to_pts2(p.at(1)) {
+                    zs.push((*z, q));
+                    let mut i = zs.len() - 1;
+                    while i > 0 && (*zs.at(i - 1)).0 >= *z {
+                        if (*zs.at(i - 1)).0 == *z {
+                            (*zs.at_mut(i)).1.clear();
+                        }
+                        zs.swap(i - 1, i);
+                        i -= 1;
+                    }
+                }
+            }
+        }
+    }
+    zs
 }
 
 /// One number, or a list of numbers; `dflt` when absent.
@@ -2742,32 +2804,7 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             }
             m
         }
-        "loft" => {
-            // Sections of one point are tips: repeated to the others' length, then welded shut.
-            let mut secs = Vec::new();
-            let mut k = 1;
-            if let Some(Value::List(xs)) = a.get(0, "sections") {
-                for x in xs {
-                    let p = to_pts3(x).unwrap_or(Vec::new());
-                    k = if p.len() > 1 { p.len() } else { k };
-                    secs.push(p);
-                }
-            }
-            for s in secs.iter_mut() {
-                if s.len() == 1 {
-                    let p = *s.at(0);
-                    while s.len() < k {
-                        s.push(p);
-                    }
-                }
-            }
-            let mut m = skin(&secs, a.boolean(99, "closed", false));
-            if m.faces.is_empty() {
-                return Err(st("loft: needs 2 or more sections of [(x,y,z), ...], each the same number (3 or more) of points or one point for a tip"));
-            }
-            weld(&mut m, rl(1e-12));
-            m
-        }
+        "loft" => loft_prim(a)?,
         "sheet" => sheet_prim(a)?,
         "arc_tube" => {
             let c = a.vec3(0, "center", V3::zero())?;
@@ -2850,7 +2887,8 @@ Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz) degrees):
  box(sx,sy,sz) cyl(r,h,segs=32,axis=z) cone(r0,r1,h) sphere(r,segs=32,rings=16) icosphere(r,subdiv) torus(R,r) pipe(ro,ri,h)
  revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube([(x,y,z),...],r|[r,...]) arc_tube(center=,rx=,rz=,start=,end=,r=) plane(sx,sy)
  sweep([(x,y),...],path,scale_end=1|scale=[s,...],twist=deg,closed=false): profile carried along a 3D path, framed as in Sculta (x along d x Z, y along d x x); scale and twist run over the points
- loft([[(x,y,z),...],...],closed=false): skins sections of the same point count in order (a one-point section is a tip)
+ loft([(z,[(x,y),...]),...],segs=24,t=0,align=true): Sculta's loft, sections sorted by z; fewer points gain some on their longest edges; t>0 is an open wall
+ loft([[(x,y,z),...],...],closed=false): skins 3D sections of the same point count in order (a one-point section is a tip)
  sheet([[(x,y,z),...],...],t=0.02,wrap_u=false): grid of points thickened t across (cloth, leaf, canopy); wrap_u joins each row's ends
  terrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=feature size,flat=(x,y,r) lake basin): solid heightfield, flat ground at z=0
 Ops: add(b,at=) cut(b,at=) intersect(b)  (also a+b, a-b, a*b)  mirror(x|y|z) array(n,step) radial(n,r=,axis=)
