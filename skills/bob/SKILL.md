@@ -53,6 +53,11 @@ Bob reads a script (`.pipe`), builds each named part, checks it, and writes file
   river: `mat(color=(0.004, 0.008, 0.015), roughness=0.03, shader="ripple", scale=0.3, bump=8)`.
   Bloom turns on by itself in a dark world (`render(bloom=0)` turns it off); `tonemap="agx"` keeps
   bright lights from clipping.
+- Photo textures look far more real than procedural ones: `mat(texture="oak.hdr",
+  rough_tex="oak_rough.hdr", bump_tex="oak_bump.hdr", bump=1, tscale=2)` boxes the maps onto any
+  mesh in world space, tiles `tscale` metres wide. Convert photos with `tools/totex.py in.jpg
+  out.hdr` (`--linear` for roughness and bump maps); `examples/textures/fetch.sh` gets CC0 wood
+  and brick.
 - `--out x.glb` writes the last part built; add `--scene` to write every part. A GLB also carries
   the script's lights and camera, which three.js and Blender read.
 

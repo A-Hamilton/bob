@@ -30,8 +30,9 @@ bob spec        # the whole language on one screen, for an agent's context
 - **Checks:** every part is reported with watertightness, non-manifold and boundary edges, shell
   count, genus, volume, area and bounding box.
 - **Materials and light:** a Principled-style BSDF (metal, roughness, glass, clearcoat, sheen,
-  emission), procedural shaders (checker, noise, marble, wood, brick, voronoi and more), point,
-  spot, area and sun lights, and sky.
+  emission), procedural shaders (checker, noise, marble, wood, brick, voronoi and more), photo
+  textures (colour, roughness and bump maps boxed onto any mesh, no UVs; `tools/totex.py` converts
+  photos), point, spot, area and sun lights, and sky.
 - **Rendering:** a path tracer with a BVH, denoiser and ACES tone mapping, using every core.
 - **Export:** GLB with PBR materials, lights (KHR_lights_punctual) and camera, plus STL and OBJ.
 
