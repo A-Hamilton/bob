@@ -1964,7 +1964,9 @@ struct RayGrid {
     cy: Real,
     cz: Real,
     n: usize,
-    cells: Vec<Vec<u32>>,
+    /// Triangles of cell c: idx[start[c]..start[c + 1]].
+    start: Vec<usize>,
+    idx: Vec<u32>,
     off: (Real, Real),
 }
 
@@ -1979,31 +1981,61 @@ impl RayGrid {
         let ext = hi.sub(lo).max(V3::splat(rl(1e-9)));
         let cy = ext.y / n.f64();
         let cz = ext.z / n.f64();
-        let mut cells = vec![Vec::new(); n.times(n)];
-        let mut i = 0;
-        while i < tris.len() {
-            let (a, b, c) = tris[i];
-            let ylo = fmin(a.y, fmin(b.y, c.y));
-            let yhi = fmax(a.y, fmax(b.y, c.y));
-            let zlo = fmin(a.z, fmin(b.z, c.z));
-            let zhi = fmax(a.z, fmax(b.z, c.z));
-            let y0 = cell_of(ylo, lo.y, cy, n);
-            let y1 = cell_of(yhi, lo.y, cy, n);
-            let z0 = cell_of(zlo, lo.z, cz, n);
-            let z1 = cell_of(zhi, lo.z, cz, n);
-            let mut z = z0;
-            while z <= z1 {
-                let mut y = y0;
-                while y <= y1 {
-                    (*cells.at_mut(z.times(n).plus(y))).push(i.u32());
-                    y = y.plus(1);
+        // Two passes: count each cell's triangles, then place them.
+        let nn = n.times(n);
+        let mut start: Vec<usize> = vec![0; nn.plus(1)];
+        let mut idx: Vec<u32> = Vec::new();
+        let mut pass = 0;
+        while pass < 2 {
+            let mut i = 0;
+            while i < tris.len() {
+                let (a, b, c) = tris[i];
+                let ylo = fmin(a.y, fmin(b.y, c.y));
+                let yhi = fmax(a.y, fmax(b.y, c.y));
+                let zlo = fmin(a.z, fmin(b.z, c.z));
+                let zhi = fmax(a.z, fmax(b.z, c.z));
+                let y0 = cell_of(ylo, lo.y, cy, n);
+                let y1 = cell_of(yhi, lo.y, cy, n);
+                let z0 = cell_of(zlo, lo.z, cz, n);
+                let z1 = cell_of(zhi, lo.z, cz, n);
+                let mut z = z0;
+                while z <= z1 {
+                    let mut y = y0;
+                    while y <= y1 {
+                        let c = z.times(n).plus(y);
+                        if pass == 0 {
+                            (*start.at_mut(c.plus(1))) = (*start.at(c.plus(1))).plus(1);
+                        } else {
+                            let at = (*start.at(c));
+                            (*idx.at_mut(at)) = i.u32();
+                            (*start.at_mut(c)) = at.plus(1);
+                        }
+                        y = y.plus(1);
+                    }
+                    z = z.plus(1);
                 }
-                z = z.plus(1);
+                i += 1;
             }
-            i += 1;
+            if pass == 0 {
+                let mut c = 0;
+                while c < nn {
+                    (*start.at_mut(c.plus(1))) = (*start.at(c.plus(1))).plus((*start.at(c)));
+                    c += 1;
+                }
+                idx = vec![0; (*start.at(nn))];
+            } else {
+                // Each start moved to its cell's end; shift back.
+                let mut c = nn;
+                while c > 0 {
+                    (*start.at_mut(c)) = (*start.at(c.minus(1)));
+                    c -= 1;
+                }
+                (*start.at_mut(0)) = 0;
+            }
+            pass += 1;
         }
         let s = ext.len();
-        RayGrid { tris, lo, cy, cz, n, cells, off: (3.1415926e-7 * s, 2.7182818e-7 * s) }
+        RayGrid { tris, lo, cy, cz, n, start, idx, off: (3.1415926e-7 * s, 2.7182818e-7 * s) }
     }
 
     fn inside(&self, p0: V3) -> bool {
@@ -2012,8 +2044,13 @@ impl RayGrid {
         let y = cell_of(p.y, self.lo.y, self.cy, self.n);
         let z = cell_of(p.z, self.lo.z, self.cz, self.n);
         let mut cnt = 0;
-        for ti in &(*self.cells.at(z.times(self.n).plus(y))) {
-            let (a, b, c) = (*self.tris.at(*ti as usize));
+        let cell = z.times(self.n).plus(y);
+        let mut k = (*self.start.at(cell));
+        let end = (*self.start.at(cell.plus(1)));
+        while k < end {
+            let ti = (*self.idx.at(k));
+            k = k.plus(1);
+            let (a, b, c) = (*self.tris.at(ti as usize));
             // 2D point in triangle in (y, z).
             let d1 = (p.y - b.y) * (a.z - b.z) - (a.y - b.y) * (p.z - b.z);
             let d2 = (p.y - c.y) * (b.z - c.z) - (b.y - c.y) * (p.z - c.z);
