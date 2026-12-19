@@ -26,6 +26,7 @@ pub enum Tok {
 pub struct Token {
     pub t: Tok,
     pub line: usize,
+    pub col: usize,
 }
 
 /// `line N`, the start of a script error: one copy of the text for every message.
@@ -40,42 +41,31 @@ impl crate::text::Piece for Line {
     }
 }
 
-/// A token as an error message shows it: the way a derived `Debug` writes it.
+/// `line N col C`, where a script error is.
+#[derive(Clone, Copy, Debug)]
+pub struct Pos(usize, usize);
+
+impl crate::text::Piece for Pos {
+    #[inline(never)]
+    fn put_to(self, out: &mut String) {
+        put!(*out, Line(self.0), " col ", self.1);
+    }
+}
+
+/// A token as an error message shows it.
 #[derive(Clone, Copy)]
 struct TokText<'a>(&'a Tok);
 
 impl<'a> crate::text::Piece for TokText<'a> {
     #[inline(never)]
     fn put_to(self, out: &mut String) {
-        let (head, text) = match self.0 {
-            Tok::Num(v) => {
-                let _ = std::fmt::Write::write_fmt(out, format_args!("Num(Real({:?}))", v.0));
-                return;
-            }
-            Tok::Str(s) => ("Str(\"", s),
-            Tok::Id(s) => ("Id(\"", s),
-            Tok::Sym(s) => ("Sym(\"", s),
-            Tok::Nl => return put!(*out, "Nl"),
-            Tok::Eof => return put!(*out, "Eof"),
-        };
-        put!(*out, head);
-        for c in text.chars() {
-            match c {
-                '\0' => put!(*out, "\\0"),
-                '\t' => put!(*out, "\\t"),
-                '\n' => put!(*out, "\\n"),
-                '\r' => put!(*out, "\\r"),
-                '"' | '\\' => {
-                    out.push('\\');
-                    out.push(c);
-                }
-                _ if crate::text::is_escaped(c) => {
-                    let _ = std::fmt::Write::write_fmt(out, format_args!("\\u{{{:x}}}", c as u32));
-                }
-                _ => out.push(c),
-            }
+        match self.0 {
+            Tok::Num(v) => put!(*out, *v),
+            Tok::Str(x) => put!(*out, '"', x, '"'),
+            Tok::Id(x) | Tok::Sym(x) => put!(*out, '\'', x, '\''),
+            Tok::Nl => put!(*out, "the end of the line"),
+            Tok::Eof => put!(*out, "the end of the script"),
         }
-        put!(*out, "\")");
     }
 }
 
@@ -92,9 +82,12 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
     let mut out: Vec<Token> = Vec::new();
     let mut i = 0;
     let mut line = 1;
+    // Where the line starts, for columns.
+    let mut ls = 0;
     let mut depth: i64 = 0;
     while i < b.len() {
         let c = b[i];
+        let col = i.minus(ls).plus(1);
         if c == b'#' {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
@@ -103,15 +96,16 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         }
         if c == b'\n' {
             if depth <= 0 {
-                out.push(Token { t: Tok::Nl, line });
+                out.push(Token { t: Tok::Nl, line, col });
             }
             line = line.plus(1);
             i += 1;
+            ls = i;
             continue;
         }
         if c == b' ' || c == b'\t' || c == b'\r' || c == b';' {
             if c == b';' && depth <= 0 {
-                out.push(Token { t: Tok::Nl, line });
+                out.push(Token { t: Tok::Nl, line, col });
             }
             i += 1;
             continue;
@@ -136,8 +130,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 }
             }
             let text = src.span(s, i);
-            let v = match parse_num(text) { Some(x) => x, None => return Err(cat!(Line(line), ": bad number '", text, '\'')) };
-            out.push(Token { t: Tok::Num(v), line });
+            let v = match parse_num(text) { Some(x) => x, None => return Err(cat!(Pos(line, col), ": bad number '", text, '\'')) };
+            out.push(Token { t: Tok::Num(v), line, col });
             continue;
         }
         if is_id_start(c) {
@@ -145,7 +139,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             while i < b.len() && (is_id_start(b[i]) || is_digit(b[i])) {
                 i += 1;
             }
-            out.push(Token { t: Tok::Id(st(src.span(s, i))), line });
+            out.push(Token { t: Tok::Id(st(src.span(s, i))), line, col });
             continue;
         }
         if c == b'"' || c == b'\'' {
@@ -155,19 +149,20 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             while i < b.len() && b[i] != q {
                 if b[i] == b'\n' {
                     line = line.plus(1);
+                    ls = i.plus(1);
                 }
                 i += 1;
             }
             if i >= b.len() {
-                return Err(cat!(Line(line), ": unterminated string"));
+                return Err(cat!(Pos(line, col), ": unterminated string"));
             }
-            out.push(Token { t: Tok::Str(st(src.span(s, i))), line });
+            out.push(Token { t: Tok::Str(st(src.span(s, i))), line, col });
             i += 1;
             continue;
         }
         let two = if i + 1 < b.len() { src.span(i, i + 2) } else { "" };
         if two.len() == 2 && sym_op(two, OP_FLOOR_DIV, OP_GE).is_some() {
-            out.push(Token { t: Tok::Sym(st(two)), line });
+            out.push(Token { t: Tok::Sym(st(two)), line, col });
             i += 2;
             continue;
         }
@@ -179,14 +174,15 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         }
         let one = src.span(i, i + 1);
         if has("+-*/%()[]{},=|:<>.", one) {
-            out.push(Token { t: Tok::Sym(st(one)), line });
+            out.push(Token { t: Tok::Sym(st(one)), line, col });
             i += 1;
             continue;
         }
-        return Err(cat!(Line(line), ": unexpected character '", one, '\''));
+        return Err(cat!(Pos(line, col), ": unexpected character '", one, '\''));
     }
-    out.push(Token { t: Tok::Nl, line });
-    out.push(Token { t: Tok::Eof, line });
+    let col = i.minus(ls).plus(1);
+    out.push(Token { t: Tok::Nl, line, col });
+    out.push(Token { t: Tok::Eof, line, col });
     // Join lines: a line starting with '|' continues the previous one, and so
     // does a line after one that ends with '|' or a binary operator.
     let mut joined: Vec<Token> = Vec::with_capacity(out.len());
@@ -239,7 +235,8 @@ pub enum Expr {
     Bin(u8, Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
     Not(Box<Expr>),
-    Call(String, Vec<Expr>, Vec<(String, Expr)>),
+    /// A call, and where its name is.
+    Call(String, Vec<Expr>, Vec<(String, Expr)>, Pos),
     Index(Box<Expr>, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
 }
@@ -271,7 +268,7 @@ impl Parser {
     #[inline(never)]
     fn enter(&mut self) -> Result<(), String> {
         if self.depth > 200 {
-            return Err(cat!(Line(self.line()), ": recursion too deep"));
+            return Err(cat!(self.at(), ": recursion too deep"));
         }
         self.depth = self.depth.plus(1);
         Ok(())
@@ -287,6 +284,12 @@ impl Parser {
     #[inline(never)]
     fn line(&self) -> usize {
         (*self.toks.at(self.pos)).line
+    }
+    /// Where the next token is.
+    #[inline(never)]
+    fn at(&self) -> Pos {
+        let t = self.toks.at(self.pos);
+        Pos(t.line, t.col)
     }
     #[inline(never)]
     fn next(&mut self) -> Tok {
@@ -319,7 +322,7 @@ impl Parser {
             self.next();
             Ok(())
         } else {
-            Err(cat!(Line(self.line()), ": expected '", c as char, "', found ", TokText(self.peek())))
+            Err(cat!(self.at(), ": expected '", c as char, "', found ", TokText(self.peek())))
         }
     }
 
@@ -335,7 +338,7 @@ impl Parser {
             out.push(self.stmt()?);
             match self.peek() {
                 Tok::Nl | Tok::Eof => {}
-                t => return Err(cat!(Line(self.line()), ": unexpected ", TokText(&t))),
+                t => return Err(cat!(self.at(), ": unexpected ", TokText(&t))),
             }
         }
         Ok(out)
@@ -398,16 +401,17 @@ impl Parser {
         let mut lhs = self.cond()?;
         while self.is_sym(b'|') {
             self.next();
+            let at = self.at();
             let name = match self.next() {
                 Tok::Id(s) => s,
-                t => return Err(cat!(Line(self.line()), ": expected an operation after '|', found ", TokText(&t))),
+                t => return Err(cat!(self.at(), ": expected an operation after '|', found ", TokText(&t))),
             };
             let mut args = vec![lhs];
             let mut kwargs = Vec::new();
             if self.is_sym(b'(') {
                 self.call_args(&mut args, &mut kwargs)?;
             }
-            lhs = Expr::Call(name, args, kwargs);
+            lhs = Expr::Call(name, args, kwargs, at);
         }
         Ok(lhs)
     }
@@ -418,7 +422,7 @@ impl Parser {
             self.next();
             let c = self.or_expr()?;
             if !self.is_id("else") {
-                return Err(cat!(Line(self.line()), ": expected else"));
+                return Err(cat!(self.at(), ": expected else"));
             }
             self.next();
             self.enter()?;
@@ -560,7 +564,7 @@ impl Parser {
             if self.is_sym(b',') {
                 self.next();
             } else if !self.is_sym(b')') {
-                return Err(cat!(Line(self.line()), ": expected ',' or ')' in call, found ", TokText(self.peek())));
+                return Err(cat!(self.at(), ": expected ',' or ')' in call, found ", TokText(self.peek())));
             }
         }
         self.expect(b')')?;
@@ -569,6 +573,7 @@ impl Parser {
 
     fn atom(&mut self) -> Result<Expr, String> {
         let line = self.line();
+        let at = self.at();
         match self.next() {
             Tok::Num(v) => Ok(Expr::Num(v)),
             Tok::Str(s) => Ok(Expr::Str(s)),
@@ -577,7 +582,7 @@ impl Parser {
                     let mut args = Vec::new();
                     let mut kwargs = Vec::new();
                     self.call_args(&mut args, &mut kwargs)?;
-                    Ok(Expr::Call(name, args, kwargs))
+                    Ok(Expr::Call(name, args, kwargs, at))
                 } else {
                     Ok(Expr::Name(name))
                 }
@@ -667,10 +672,10 @@ impl Parser {
                     self.expect(b']')?;
                     Ok(Expr::List(items))
                 } else {
-                    Err(cat!(Line(line), ": unexpected '", s, '\''))
+                    Err(cat!(at, ": unexpected '", s, '\''))
                 }
             }
-            t => Err(cat!(Line(line), ": unexpected ", TokText(&t))),
+            t => Err(cat!(at, ": unexpected ", TokText(&t))),
         }
     }
 }
@@ -970,6 +975,8 @@ pub struct Interp {
     /// The line of the statement being run, and the last thing it added that touched nothing.
     line: usize,
     loose: Option<V3>,
+    /// Where the innermost failed call is, for the error.
+    err_at: Option<Pos>,
     /// The frame being evaluated, the number of frames and frames a second.
     pub time: [Real; 3],
 }
@@ -983,6 +990,8 @@ struct Args {
     /// matched, so that a keyword nothing asked for can be reported.
     asked: Cell<String>,
     used: Cell<u64>,
+    /// How many positional arguments were looked up, to report extra ones.
+    npos: Cell<usize>,
 }
 
 /// Bare words that are values when no variable has the name, as in Sculta: selectors, axes,
@@ -995,6 +1004,9 @@ const ALIASES: &str = " radius:r segments:segs sides:segs rotate:rot center:at a
 impl Args {
     #[inline(never)]
     fn get(&self, i: usize, name: &str) -> Option<&Value> {
+        if i < 64 && i >= self.npos.get() {
+            self.npos.set(i.plus(1));
+        }
         match self.kw(name) {
             Some(v) => Some(v),
             None => self.pos.get(i),
@@ -1025,6 +1037,12 @@ impl Args {
     /// that was.
     #[inline(never)]
     fn unknown(&self) -> Result<(), String> {
+        let (n, k) = (self.pos.len(), self.npos.get());
+        if n > k && !has_pair(" print min max sum len str range zip ", &self.fname, "") {
+            // The part before | is the first argument; count only those written in the call.
+            let off = if k > 0 && matches!(self.pos.first(), Some(Value::Mesh(_))) { 1 } else { 0 };
+            return Err(cat!(self.fname, ": takes ", k.minus(off), " positional arguments, got ", n.minus(off), "; name the others"));
+        }
         let mut j = 0;
         while j < self.kw.len() {
             if self.used.get() >> ((j & 63) as u32) & 1 == 0 {
@@ -1152,7 +1170,7 @@ fn closest(w: &str, words: &str, pre: &str, post: &str) -> String {
         }
         i = j.plus(1);
     }
-    if best.2 <= w.len() / 2 + 1 { cat!(pre, words.span(best.0, best.1), post) } else { String::new() }
+    if best.2 <= w.len() / 3 + 1 { cat!(pre, words.span(best.0, best.1), post) } else { String::new() }
 }
 
 /// Edit distance between two words.
@@ -1479,7 +1497,7 @@ pub fn axis_index(s: &str) -> usize {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, time: [rl(0.0), rl(1.0), rl(30.0)] }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, time: [rl(0.0), rl(1.0), rl(30.0)] }
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -1531,7 +1549,10 @@ impl Interp {
                 _ => return Ok(v),
             },
         };
-        Err(cat!(Line(line), ": ", msg))
+        match self.err_at.take() {
+            Some(p) => Err(cat!(p, ": ", msg)),
+            None => Err(cat!(Line(line), ": ", msg)),
+        }
     }
 
     pub fn run(&mut self, src: &str) -> Result<(), String> {
@@ -1750,7 +1771,7 @@ impl Interp {
                 let bv = self.eval(b)?;
                 binop(*op, av, bv)
             }
-            Expr::Call(name, args, kwargs) => {
+            Expr::Call(name, args, kwargs, at) => {
                 let mut pos = Vec::with_capacity(args.len());
                 for a in args {
                     pos.push(self.eval(a)?);
@@ -1762,10 +1783,25 @@ impl Interp {
                 if let (true, Some(Expr::Name(n))) = (is(name, "inst") || is(name, "instance"), args.first()) {
                     kw.push((st("_n"), Value::Str(st(n.trim_start_matches('_')))));
                 }
-                let a = Args { pos, kw, fname: st(name), asked: Cell::new(st(" ")), used: Cell::new(0) };
-                let v = self.call(name, &a)?;
-                a.unknown()?;
-                Ok(v)
+                let a = Args { pos, kw, fname: st(name), asked: Cell::new(st(" ")), used: Cell::new(0), npos: Cell::new(0) };
+                let r = self.call(name, &a).and_then(|v| a.unknown().map(|_| v));
+                if let Err(e) = r {
+                    if self.err_at.is_none() {
+                        self.err_at = Some(*at);
+                    }
+                    // An argument that names nothing is most likely a typo or a name set later.
+                    if has(&e, "got a name") || has(&e, "must be a mesh") {
+                        for x in args {
+                            if let Expr::Name(n) = x {
+                                if self.lookup(n).is_none() && !has_pair(WORDS, n, "") {
+                                    return Err(self.unknown_name(n));
+                                }
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
+                r
             }
         }
     }
@@ -1852,6 +1888,10 @@ impl Interp {
             "cut" | "subtract" | "difference" => {
                 let base = a.mesh(0, "base")?;
                 let tool = self.tool(&a)?;
+                let ((bl, bh), (tl, th)) = (base.bbox(), tool.bbox());
+                if !base.verts.is_empty() && !boxes_overlap(bl, bh, tl, th, rl(0.0)) {
+                    self.scene.warn.push(cat!(Line(self.line), ": cut misses the part"));
+                }
                 Ok(mesh_val(boolean(&base, &tool, Op::Subtract)))
             }
             "intersect" => {
@@ -2074,7 +2114,10 @@ impl Interp {
                 r.ground_mat = gm;
                 Ok(Value::None)
             }
-            _ => Err(cat!("unknown function '", name, "' (see `bob spec`)")),
+            _ => Err(cat!("unknown function '", name, '\'', match closest(name, &spec_names(), "; did you mean '", "'?") {
+                h if h.is_empty() => st(" (see `bob spec`)"),
+                h => h,
+            })),
         }
     }
 
@@ -2211,7 +2254,9 @@ impl Interp {
                 ops::align(&m, 2, "min", hi.z)
             }
             15 => {
-                apply_material(&mut m.mat, &a, 1, &mut self.scene.tex)?;
+                if !apply_material(&mut m.mat, &a, 1, &mut self.scene.tex)? {
+                    self.scene.warn.push(cat!(Line(self.line), ": mat(\"", m.mat.name, "\") is no preset, so it looks plain; give color= etc. (see `bob spec materials`)"));
+                }
                 m
             }
             16 => {
@@ -2220,6 +2265,8 @@ impl Interp {
                     _ => v3(a.num(1, "r", rl(0.8))?, a.num(2, "g", rl(0.8))?, a.num(3, "b", rl(0.8))?),
                 };
                 m.mat.color = c;
+                // As in Sculta, a fourth number is the alpha.
+                m.mat.alpha = a.num(4, "alpha", m.mat.alpha)?;
                 m
             }
             17 => {
@@ -2301,11 +2348,13 @@ pub fn show(v: &Value) -> String {
     }
 }
 
-fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String>) -> Result<(), String> {
+/// Applies mat()'s arguments; false when a name that is no preset is all it gives.
+fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String>) -> Result<bool, String> {
     let mut preset_emit = false;
+    let mut known = true;
     if let Some(Value::Str(n)) = a.get(first, "name") {
         m.name = st(n);
-        preset(m, &n);
+        known = preset(m, &n);
         preset_emit = m.emissive.max_comp() > rl(0.0);
     }
     let sh = a.word(99, "shader", "");
@@ -2385,7 +2434,7 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         m.ti = ti;
     }
     m.tscale = fmax(a.num(99, "tscale", m.tscale)?, rl(1e-3));
-    Ok(())
+    Ok(known || !a.kw.is_empty())
 }
 
 /// 1 + the index in `tex` of the picture argument `name` (added if new); `old` without one.
@@ -2405,7 +2454,8 @@ fn tex_arg(a: &Args, name: &str, tex: &mut Vec<String>, old: u8) -> u8 {
 }
 
 /// Named material presets, applied before explicit parameters.
-fn preset(m: &mut Material, name: &str) {
+/// Sets up the preset that `name` names; false when it names none.
+fn preset(m: &mut Material, name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     if has(&n, "steel") || has(&n, "chrome") || has(&n, "aluminum") || has(&n, "aluminium") || has(&n, "metal") {
         let al = has(&n, "aluminum") || has(&n, "aluminium");
@@ -2493,7 +2543,10 @@ fn preset(m: &mut Material, name: &str) {
     } else if has(&n, "emit") || has(&n, "neon") || has(&n, "lamp") {
         m.emissive = m.color;
         m.emission_strength = rl(5.0);
+    } else {
+        return false;
     }
+    true
 }
 
 /// The warnings of a finished run: `out`, those found while running, then each shown part left
@@ -3148,6 +3201,26 @@ fn place(mut m: Mesh, a: &Args) -> Result<Mesh, String> {
         }
     }
     Ok(m)
+}
+
+/// The functions `bob spec` names (each word written just before a '('), space-separated.
+#[inline(never)]
+fn spec_names() -> String {
+    let all = SPEC;
+    let b = all.as_bytes();
+    let mut out = st(" ");
+    let mut i = 0;
+    while i < b.len() {
+        let mut j = i;
+        while j < b.len() && (is_id_start(*b.at(j)) || is_digit(*b.at(j))) {
+            j += 1;
+        }
+        if j > i && j < b.len() && *b.at(j) == b'(' && (i == 0 || !is_id_start(*b.at(i.minus(1)))) {
+            put!(out, all.span(i, j), ' ');
+        }
+        i = j.plus(1);
+    }
+    out
 }
 
 pub const SPEC: &str = r#"Bob-Pipe (Z-up metres; Sculta-Pipe compatible; # comments; scalars persist)
