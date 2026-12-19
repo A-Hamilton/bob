@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 
 // Shared by the native CUDA modeling operations. One private context per call.
 namespace bob_cuda {
@@ -30,6 +32,44 @@ inline unsigned blocks(unsigned n) {
     return (n + threads - 1) / threads;
 }
 
+inline CUresult newContext(CUcontext *context, CUdevice gpu) {
+#if CUDA_VERSION >= 13000
+    return cuCtxCreate(context, nullptr, 0, gpu);
+#else
+    return cuCtxCreate(context, 0, gpu);
+#endif
+}
+
+// The optional command can initialize the default device while CPython starts
+// and Bob evaluates the script. Transfer ownership only on the calling thread.
+struct Startup {
+    static inline thread_local Startup *pending = nullptr;
+    std::thread worker;
+    CUcontext context = nullptr;
+
+    void start() {
+        worker = std::thread([this] {
+            CUdevice gpu;
+            CUcontext ctx;
+            if (cuInit(0) != CUDA_SUCCESS || cuDeviceGet(&gpu, 0) != CUDA_SUCCESS ||
+                newContext(&ctx, gpu) != CUDA_SUCCESS) return;
+            if (cuCtxPopCurrent(&context) != CUDA_SUCCESS) {
+                cuCtxDestroy(ctx);
+                context = nullptr;
+            }
+        });
+        pending = this;
+    }
+    CUcontext take() {
+        if (worker.joinable()) worker.join();
+        pending = nullptr;
+        return std::exchange(context, nullptr);
+    }
+    ~Startup() {
+        if (auto unused = take()) cuCtxDestroy(unused);
+    }
+};
+
 struct Device {
     CUcontext context = nullptr;
     CUmodule module = nullptr;
@@ -51,11 +91,12 @@ struct Device {
         CU(cuDeviceGetName(out.device, sizeof(out.device), gpu));
         out.device[sizeof(out.device) - 1] = '\0';
         out.ordinal = ordinal;
-#if CUDA_VERSION >= 13000
-        CU(cuCtxCreate(&context, nullptr, 0, gpu));
-#else
-        CU(cuCtxCreate(&context, 0, gpu));
-#endif
+        if (ordinal == 0 && Startup::pending) context = Startup::pending->take();
+        if (context) {
+            CU(cuCtxPushCurrent(context));
+        } else {
+            CU(newContext(&context, gpu));
+        }
         CU(cuModuleLoadData(&module, std::string(ptx, size).c_str()));
     }
     CUdeviceptr alloc(size_t bytes) {

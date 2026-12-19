@@ -6,8 +6,24 @@
 #include <windows.h>
 #include <cstdio>
 #include <string>
+#include <string_view>
+#include "cuda_device.h"
 
 int wmain(int argc, wchar_t **argv) {
+    bob_cuda::Startup startup;
+    bool gpu = false, skip = false;
+    for (int i = 2; i < argc; ++i) {
+        std::wstring_view arg(argv[i]);
+        gpu |= arg == L"--gpu";
+        skip |= arg == L"--help" || arg == L"-h" || arg.substr(0, 8) == L"--device";
+    }
+    if (gpu && !skip && std::wstring_view(argv[1]) == L"eval") {
+        try {
+            startup.start();
+        } catch (const std::system_error &) {
+            // Thread creation is optional. Device::init also works synchronously.
+        }
+    }
     std::wstring path(32768, L'\0');
     DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
     if (!length || length >= path.size()) {

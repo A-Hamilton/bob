@@ -16,10 +16,9 @@ import re
 import secrets
 import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
-
-import numpy as np
 
 from bob_command import bob_command as _bob_command
 
@@ -341,6 +340,8 @@ def _fallback(doc, result, scene, warnings):
 
 
 def _geometry(raw, scene, rounds, warnings):
+    import numpy as np
+
     if len(raw) < 28:
         raise ValueError("Truncated Bob GLB header")
     magic, version, total, length, chunk = struct.unpack_from("<4s3I4s", raw)
@@ -422,7 +423,17 @@ def read_scene(path: Path, *, frame=0, frames=None, fps=None, source=None, log=N
         source = Path(path).read_text(encoding="utf-8-sig")
     instrumented, probe, calls = _instrument(source)
     try:
-        result, raw, warnings = _evaluate(instrumented, frame=frame, frames=frames, fps=fps)
+        if _WINDOWS and "numpy" not in sys.modules:
+            # Let the evaluator run while the command imports the mesh library.
+            from concurrent.futures import ThreadPoolExecutor
+            from importlib import import_module
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                job = pool.submit(_evaluate, instrumented, frame=frame, frames=frames, fps=fps)
+                import_module("numpy")
+                result, raw, warnings = job.result()
+        else:
+            result, raw, warnings = _evaluate(instrumented, frame=frame, frames=frames, fps=fps)
     except ValueError:
         if source == instrumented:
             raise

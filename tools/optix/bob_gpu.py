@@ -8,12 +8,8 @@ import sys
 from functools import partial
 from pathlib import Path
 
-import numpy as np
-
-from animation import render_animation
 from gpu_runtime import load_gpu
 from modeling import export_model, scene_for_render
-from setup_scene import prepare
 
 TIMINGS = ("init_ms", "build_ms", "trace_ms", "denoise_ms", "copy_ms")
 
@@ -64,6 +60,10 @@ def load_renderer():
 
 
 def trace(data, w, h, spp, depth, denoise, device, renderer, session):
+    import numpy as np
+
+    from setup_scene import prepare
+
     normals, mats, lights, scene, warnings = prepare(data, w, h)
     verts = np.ascontiguousarray(data["vertices"], dtype=np.float32)
     ids = np.ascontiguousarray(data["ids"], dtype=np.uint32)
@@ -166,6 +166,8 @@ def run(args):
     if args.size and not re.fullmatch(r"\d+[xX]\d+", args.size):
         raise ValueError("Use --size WIDTHxHEIGHT")
 
+    from animation import render_animation
+
     session = C.c_void_p()
     renderer = None
 
@@ -219,6 +221,7 @@ def main(argv=None, command=None):
     try:
         report = run(args)
     except (
+        ImportError,
         ValueError,
         TypeError,
         RuntimeError,

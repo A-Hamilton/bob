@@ -45,7 +45,7 @@ $bob = (Resolve-Path tools/optix/build/install/bob.exe).Path
 & $bob version
 ```
 
-Keep `bob.exe`, all five PTX files and `runtime/` together. Run the Windows
+Keep `bob.exe`, all seven PTX files and `runtime/` together. Run the Windows
 build from a folder accessible to WSL. `version` reports the core evaluator's
 version. The `native` field of a GPU job's JSON report identifies the executable.
 
@@ -150,6 +150,68 @@ The speedup depends on operation and batch size. For small jobs CUDA startup
 and transfers often cost more than the CPU Boolean. Use regular `eval` or
 `render --gpu` for arbitrary mesh intersections, bevels, chained operations
 or scripts outside this subset. The latter keeps OptiX rendering enabled.
+
+## Curved Booleans For Gears And Pipe Tees
+
+Two additional opt-in paths recognize specific `add`, `cut`, `cut` chains.
+Bob evaluates the parameter expressions, material and scene settings.
+The GPU works on the polygon chords at the specified resolution. It can
+produce a different triangulation and shading from CPU Bob. Use the CPU
+path for small models where GPU startup costs more than the Boolean work.
+
+For a straight-tooth display gear, save this as `gear.pipe`.
+
+```text
+n = 2048
+h = 10
+_tooth = box(7,5,h,at=(26.5,0,0)) | bevel(vertical,.42,segs=3)
+gear = cyl(25,h,segs=n)
+  | add(radial(_tooth,16))
+  | cut(cyl(6,h+2,segs=n))
+  | cut(cone(5.9,7.1,1.2,segs=n,z0=h/2-.7))
+  | align_z0(0) | scale(.001)
+```
+
+CUDA intersects the root polygon with both flanks of each tooth, builds
+the beveled tips and joins the cylindrical bore to the conical countersink.
+Use a centered blank, one isolated full-height tooth helper on +X with
+vertical bevels and a through-bore. The tooth flanks must cross the root
+away from root vertices, with clearance between teeth. The cone must widen
+through the upper face and use the same segment count as the bore.
+
+For a hollow perpendicular fitting, save this as `tee.pipe`.
+
+```text
+n = 2048
+tee = cyl(12,72,axis=x,segs=n)
+  | add(cyl(10,36,segs=n,z0=0))
+  | cut(cyl(9,74,axis=x,segs=n))
+  | cut(cyl(7,37,segs=n,z0=0))
+  | align_z0(0) | scale(.001)
+```
+
+Use a centered X run and a narrower Z branch starting at zero. The branch
+must clear the top of the run. Both bores must extend beyond the open ends.
+The four cylinders need a common segment count divisible by four, up to
+4096. The host sorts the Y coordinates where a profile changes slope.
+CUDA computes the inner and outer intersections between those coordinates
+and triangulates the walls and rims. The host compacts shared endpoints.
+
+Use a single visible solid with the argument forms above. You can change
+dimensions and segment counts, omit the alignment and positive uniform
+scale, or append a material. Arbitrary curved mesh pairs, user-defined
+functions and subsequent modeling steps are outside this subset.
+
+```powershell
+& $bob eval --json --out cpu.stl gear.pipe
+& $bob eval --gpu --json --out gpu.stl gear.pipe
+& $bob render --gpu --gpu-model --out tee.png tee.pipe
+```
+
+For default-device Windows GPU exports, CUDA initialization overlaps
+interpreter startup. The reported modeling initialization time covers the
+remaining wait and setup. Measure process launch through exit to include
+all startup and teardown costs.
 
 ## Scene Support
 

@@ -146,7 +146,7 @@ More scenes are in [examples/](examples).
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
   mapping. An optional [CUDA/OptiX build](tools/optix/README.md) adds NVIDIA GPU rendering
   for stills and animations, plus CUDA modeling for terrain, disjoint patterns, box
-  Booleans and regular grids of through-holes.
+  Booleans, through-hole grids, gears and pipe tees.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.

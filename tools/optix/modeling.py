@@ -7,8 +7,6 @@ import tempfile
 import time
 from pathlib import Path
 
-import numpy as np
-
 from bob_scene import read_scene
 
 
@@ -17,6 +15,12 @@ def _model(source, path, device, *, export=False, **time_args):
         import terrain
 
         result = terrain.model(source, path, device, export=export, **time_args)
+        if result is not None:
+            return result
+    if "add" in source and "cut" in source:
+        import curve_model
+
+        result = curve_model.model(source, path, device, export=export, **time_args)
         if result is not None:
             return result
     import pattern
@@ -42,6 +46,8 @@ def scene_for_render(path, *, source, device, require_model=False, **time_args):
 
 
 def _stl(stream, vertices, faces):
+    import numpy as np
+
     stream.write(struct.pack("<80sI", b"Bob CUDA", len(faces)))
     dtype = np.dtype([("normal", "<f4", 3), ("points", "<f4", (3, 3)), ("attr", "<u2")])
     for i in range(0, len(faces), 65536):
@@ -58,6 +64,8 @@ def _stl(stream, vertices, faces):
 
 def _glb(stream, data, name):
     """A single mesh, including split normals and the evaluated Bob PBR material."""
+
+    import numpy as np
 
     def y_up(array):
         out = np.empty(array.shape, dtype="<f4")
@@ -125,6 +133,8 @@ def export_model(path, output, device):
         raise ValueError(
             "No supported CUDA terrain, pattern or Boolean. Use bob eval without --gpu."
         )
+    import numpy as np
+
     data, vertices, faces, info = result
     if len(data["mesh_names"]) != 1:
         raise ValueError(

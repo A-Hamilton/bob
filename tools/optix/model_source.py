@@ -44,3 +44,25 @@ def statements(source):
     if line:
         result.append(line)
     return result
+
+
+def _split(tokens, separator):
+    first = depth = 0
+    for index, token in enumerate(tokens):
+        word = token[0]
+        if not depth and word == separator:
+            yield tokens[first:index]
+            first = index + 1
+        depth += (word in "([{") - (word in ")]}")
+    yield tokens[first:]
+
+
+def _call(tokens):
+    if len(tokens) < 3 or tokens[1][0] != "(" or tokens[-1][0] != ")":
+        return False
+    depth = 1
+    for token in tokens[2:-1]:
+        depth += (token[0] == "(") - (token[0] == ")")
+        if not depth:
+            return False
+    return depth == 1

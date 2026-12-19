@@ -5,32 +5,10 @@ import secrets
 import numpy as np
 
 import bob_scene
-from model_source import statements
+from model_source import _call, _split, statements
 
 _OPS = {"add", "cut", "intersect"}
 _SETTINGS = {"camera", "light", "lamp", "sun", "ground", "world", "sky", "render", "settings"}
-
-
-def _split(tokens, separator):
-    first = depth = 0
-    for index, token in enumerate(tokens):
-        word = token[0]
-        if not depth and word == separator:
-            yield tokens[first:index]
-            first = index + 1
-        depth += (word in "([{") - (word in ")]}")
-    yield tokens[first:]
-
-
-def _call(tokens):
-    if len(tokens) < 3 or tokens[1][0] != "(" or tokens[-1][0] != ")":
-        return False
-    depth = 1
-    for token in tokens[2:-1]:
-        depth += (token[0] == "(") - (token[0] == ")")
-        if not depth:
-            return False
-    return depth == 1
 
 
 def _plan(source):
@@ -239,6 +217,11 @@ def model(source, path, device, *, export=False, **kwargs):
         raise ValueError("Bob could not supply all Boolean parameters")
     offsets = _offsets(values)
     vertices, faces, info = _compute(data, name, tag, op, offsets, device)
+    info.update(operation=op, tools=len(offsets), triangles=len(faces))
+    return _finish(data, name, vertices, faces, info, values, transforms, export)
+
+
+def _finish(data, name, vertices, faces, info, values, transforms, export):
     for key in transforms:
         amount = values.get(key)
         if type(amount) not in (int, float) or not np.isfinite(amount):
@@ -254,7 +237,6 @@ def model(source, path, device, *, export=False, **kwargs):
     if len(np.unique(vertices.astype(np.float32), axis=0)) != len(vertices):
         raise ValueError("Boolean vertices coincide at mesh precision")
 
-    info.update(operation=op, tools=len(offsets), triangles=len(faces))
     material = data["materials"][data["mesh_names"].index(name)]
     part = {
         "verts": len(vertices),
