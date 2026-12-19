@@ -46,15 +46,15 @@ Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDE
 
 | | Bob | Sculta 0.4.8 (formerly Forma) | Blender 4.0.2 |
 |---|---|---|---|
-| Whole run (start, build, save GLB) | 3.32 ms | 6.02 ms (1.8x slower) | 629 ms (189x slower) |
-| Modeling step only | 1.28 ms | 2.49 ms (1.9x slower) | 28.4 ms (22x slower) |
-| Peak memory | 2.24 MB | 5.87 MB (2.6x more) | 220 MB (98x more) |
-| Cold start | 1.02 ms | 1.61 ms | 421 ms |
+| Whole run (start, build, save GLB) | 2.89 ms | 5.81 ms (2.0x slower) | 637 ms (220x slower) |
+| Modeling step only | 1.07 ms | 2.51 ms (2.3x slower) | 29.0 ms (27x slower) |
+| Peak memory | 1.98 MB | 5.86 MB (3.0x more) | 220 MB (111x more) |
+| Cold start | 0.97 ms | 1.52 ms | 425 ms |
 | Program size | 1.03 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
 | Script size (o200k tokens) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
-Bob is faster than Sculta on all 31 parts (1.29x to 2.34x) and faster than Blender on every part's
+Bob is faster than Sculta on all 31 parts (1.45x to 2.94x) and faster than Blender on every part's
 whole run. Page 3 of the PDF times three parts step by step on all three tools; the scripts and
 harness are in [bench/steps](bench/steps).
 
