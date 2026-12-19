@@ -10,7 +10,7 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-- **Small:** one static binary of 1,019,408 bytes, no dependencies.
+- **Small:** one static binary of 1,023,504 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 497x faster than Blender (220x on average) and
   up to 2.9x faster than Sculta (2.0x on average) ([numbers and limits](#benchmarks)).
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface

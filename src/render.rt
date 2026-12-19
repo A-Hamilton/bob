@@ -75,14 +75,9 @@ fn area_of(lo: V3, hi: V3) -> Real {
 impl Bvh {
     fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>) -> Bvh {
         let n = tris.len();
-        let mut cent: Vec<V3> = Vec::with_capacity(n);
-        let mut blo: Vec<V3> = Vec::with_capacity(n);
-        let mut bhi: Vec<V3> = Vec::with_capacity(n);
+        let mut boxes: Vec<(V3, V3)> = Vec::with_capacity(n);
         for t in &tris {
-            let (lo, hi) = tri_bounds(t);
-            blo.push(lo);
-            bhi.push(hi);
-            cent.push(lo.add(hi).mul(rl(0.5)));
+            boxes.push(tri_bounds(t));
         }
         let mut idx: Vec<usize> = Vec::with_capacity(n);
         let mut i = 0;
@@ -101,10 +96,12 @@ impl Bvh {
             let mut chi = V3::splat(rl(-1e300));
             let mut k = s;
             while k < e {
-                lo = lo.min((*blo.at((*idx.at(k)))));
-                hi = hi.max((*bhi.at((*idx.at(k)))));
-                clo = clo.min((*cent.at((*idx.at(k)))));
-                chi = chi.max((*cent.at((*idx.at(k)))));
+                let bx = (*boxes.at((*idx.at(k))));
+                lo = lo.min(bx.0);
+                hi = hi.max(bx.1);
+                let c = bx.0.add(bx.1).mul(rl(0.5));
+                clo = clo.min(c);
+                chi = chi.max(c);
                 k += 1;
             }
             (*nodes.at_mut(ni)).lo = lo;
@@ -131,48 +128,57 @@ impl Bvh {
                     let scale = (B as f64) / (ch - cl);
                     let mut k = s;
                     while k < e {
-                        let t = (*idx.at(k));
-                        let mut b = ((((*cent.at(t)).axis(axis) - cl) * scale).to_usize());
+                        let bx = (*boxes.at((*idx.at(k))));
+                        let c = bx.0.add(bx.1).mul(rl(0.5));
+                        let mut b = (((c.axis(axis) - cl) * scale).to_usize());
                         if b >= B {
                             b = B - 1;
                         }
                         bc[b] = bc[b].plus(1);
-                        (*bl.at_mut(b)) = (*bl.at(b)).min((*blo.at(t)));
-                        (*bh.at_mut(b)) = (*bh.at(b)).max((*bhi.at(t)));
+                        (*bl.at_mut(b)) = (*bl.at(b)).min(bx.0);
+                        (*bh.at_mut(b)) = (*bh.at(b)).max(bx.1);
                         k += 1;
                     }
-                    let mut split = 1;
-                    while split < B {
-                        let mut l_lo = V3::splat(rl(1e300));
-                        let mut l_hi = V3::splat(rl(-1e300));
-                        let mut r_lo = V3::splat(rl(1e300));
-                        let mut r_hi = V3::splat(rl(-1e300));
-                        let mut lc = 0;
-                        let mut rc = 0;
-                        let mut b = 0;
-                        while b < B {
-                            if bc[b] > 0 {
-                                if b < split {
-                                    l_lo = l_lo.min(bl[b]);
-                                    l_hi = l_hi.max(bh[b]);
-                                    lc = lc.plus(bc[b]);
-                                } else {
-                                    r_lo = r_lo.min(bl[b]);
-                                    r_hi = r_hi.max(bh[b]);
-                                    rc = rc.plus(bc[b]);
-                                }
-                            }
-                            b += 1;
+                    let mut slo = [V3::splat(rl(1e300)); B];
+                    let mut shi = [V3::splat(rl(-1e300)); B];
+                    let mut sc = [0usize; B];
+                    let mut a_lo = V3::splat(rl(1e300));
+                    let mut a_hi = V3::splat(rl(-1e300));
+                    let mut a_c = 0usize;
+                    let mut j = 0;
+                    while j < B {
+                        let b = B - 1 - j;
+                        j += 1;
+                        if bc[b] > 0 {
+                            a_lo = a_lo.min(bl[b]);
+                            a_hi = a_hi.max(bh[b]);
+                            a_c = a_c.plus(bc[b]);
                         }
+                        slo[b] = a_lo;
+                        shi[b] = a_hi;
+                        sc[b] = a_c;
+                    }
+                    let mut l_lo = V3::splat(rl(1e300));
+                    let mut l_hi = V3::splat(rl(-1e300));
+                    let mut lc = 0usize;
+                    let mut b = 0;
+                    while b < B - 1 {
+                        let split = b + 1;
+                        if bc[b] > 0 {
+                            l_lo = l_lo.min(bl[b]);
+                            l_hi = l_hi.max(bh[b]);
+                            lc = lc.plus(bc[b]);
+                        }
+                        let rc = sc[split];
                         if lc > 0 && rc > 0 {
-                            let cost = area_of(l_lo, l_hi) * (lc.f64()) + area_of(r_lo, r_hi) * (rc.f64());
+                            let cost = area_of(l_lo, l_hi) * (lc.f64()) + area_of(slo[split], shi[split]) * (rc.f64());
                             if cost < best_cost {
                                 best_cost = cost;
                                 best_axis = axis;
                                 best_split = split;
                             }
                         }
-                        split += 1;
+                        b += 1;
                     }
                 }
                 axis += 1;
@@ -200,8 +206,9 @@ impl Bvh {
             let mut a = s;
             let mut b = e;
             while a < b {
-                let t = (*idx.at(a));
-                let mut bin = ((((*cent.at(t)).axis(best_axis) - cl) * scale).to_usize());
+                let bx = (*boxes.at((*idx.at(a))));
+                let c = bx.0.add(bx.1).mul(rl(0.5));
+                let mut bin = (((c.axis(best_axis) - cl) * scale).to_usize());
                 if bin >= B {
                     bin = B - 1;
                 }
@@ -221,9 +228,7 @@ impl Bvh {
             stack.push((l + 1, mid, e));
         }
         // Free the build temporaries before reordering the triangles in place.
-        cent = Vec::new();
-        blo = Vec::new();
-        bhi = Vec::new();
+        boxes = Vec::new();
         stack = Vec::new();
         let mut q = vec![0usize; n];
         let mut k = 0;
