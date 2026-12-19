@@ -4,7 +4,7 @@ A 3D modeling, lighting and rendering engine for AI agents, written in Rattle.
 
 An agent writes a short script. Bob builds solid parts from it, checks that each one is a closed
 solid, writes GLB, STL or OBJ for other tools (Blender, three.js, slicers), and can render a
-physically based picture of the scene. It is one program of 1.35 MB with no runtime dependencies.
+physically based picture of the scene. It is one program of 1.16 MB (1,161,944 bytes) with no runtime dependencies.
 
 ```
 plate = box(4.0, 2.0, 0.4)
@@ -50,7 +50,7 @@ Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDE
 | Modeling step only | 1.28 ms | 2.49 ms (1.9x slower) | 28.4 ms (22x slower) |
 | Peak memory | 2.24 MB | 5.87 MB (2.6x more) | 220 MB (98x more) |
 | Cold start | 1.02 ms | 1.61 ms | 421 ms |
-| Program size | 1.35 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
+| Program size | 1.16 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
 | Script size (o200k tokens) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
