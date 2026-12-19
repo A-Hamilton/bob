@@ -13,24 +13,39 @@ usage: run_compare.py [--spp 64] [--reps 2]
 import json, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BOB = os.environ.get('BOB', os.path.join(HERE, '..', '..', 'target', 'release', 'bob'))
+BOB = os.environ.get('BOB', os.path.join(HERE, '..', '..', 'bazel-bin', 'bob'))
 BLENDER = os.environ.get('BLENDER', 'blender')
 
 
 def arg(name, default):
-    return int(sys.argv[sys.argv.index(name) + 1]) if name in sys.argv else default
+    if name not in sys.argv:
+        return default
+    i = sys.argv.index(name)
+    if i + 1 >= len(sys.argv):
+        sys.exit('%s needs a value' % name)
+    try:
+        return int(sys.argv[i + 1])
+    except ValueError:
+        sys.exit('%s needs an integer, got %r' % (name, sys.argv[i + 1]))
 
 
 def run(cmd):
     t = time.perf_counter()
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as e:
+        sys.exit('cannot run %s: %s (build bob with: bazel build //:bob, or set BOB)' % (cmd[0], e))
     return time.perf_counter() - t, p.stdout + p.stderr
+
+
+def loadavg():
+    return os.getloadavg()[0] if hasattr(os, 'getloadavg') else None
 
 
 def main():
     spp, reps = arg('--spp', 64), arg('--reps', 2)
     src = open(os.path.join(HERE, 'scene.pipe')).read()
-    res = {'spp': spp, 'reps': reps, 'size': '640x480', 'threads': 4, 'load_before': os.getloadavg()[0], 'runs': {}}
+    res = {'spp': spp, 'reps': reps, 'size': '640x480', 'threads': 4, 'load_before': loadavg(), 'runs': {}}
     for dn in (0, 1):
         tag = 'denoised' if dn else 'raw'
         pipe = os.path.join(HERE, '_scene_%s.pipe' % tag)
@@ -38,16 +53,24 @@ def main():
         bob_png = os.path.join(HERE, 'bob_%s.png' % tag)
         cy_png = os.path.join(HERE, 'cycles_%s.png' % tag)
         r = {'bob_wall': [], 'bob_render': [], 'blender_wall': [], 'blender_render': []}
-        for _ in range(reps):
-            w, out = run([BOB, 'eval', '--render', bob_png, '--spp', str(spp), pipe])
-            m = re.search(r'trace=([\d.]+)ms denoise=([\d.]+)ms', out)
-            r['bob_wall'].append(round(w, 3))
-            r['bob_render'].append(round((float(m.group(1)) + float(m.group(2))) / 1000, 3))
-            w, out = run([BLENDER, '-b', '--factory-startup', '--python', os.path.join(HERE, 'blender_scene.py'),
-                          '--', cy_png, str(spp), str(dn)])
-            r['blender_wall'].append(round(w, 3))
-            r['blender_render'].append(float(re.search(r'RENDER_SECONDS=([\d.]+)', out).group(1)))
-        os.remove(pipe)
+        try:
+            for _ in range(reps):
+                w, out = run([BOB, 'eval', '--render', bob_png, '--spp', str(spp), pipe])
+                m = re.search(r'trace=([\d.]+)ms denoise=([\d.]+)ms', out)
+                if not m:
+                    sys.exit('bob produced no trace= line; last output:\n' + out[-2000:])
+                r['bob_wall'].append(round(w, 3))
+                r['bob_render'].append(round((float(m.group(1)) + float(m.group(2))) / 1000, 3))
+                w, out = run([BLENDER, '-b', '--factory-startup', '--python', os.path.join(HERE, 'blender_scene.py'),
+                              '--', cy_png, str(spp), str(dn)])
+                r['blender_wall'].append(round(w, 3))
+                bm = re.search(r'RENDER_SECONDS=([\d.]+)', out)
+                if not bm:
+                    sys.exit('blender produced no RENDER_SECONDS line; last output:\n' + out[-2000:])
+                r['blender_render'].append(float(bm.group(1)))
+        finally:
+            if os.path.exists(pipe):
+                os.remove(pipe)
         res['runs'][tag] = r
         try:
             from PIL import Image
@@ -64,7 +87,7 @@ def main():
             r['mean_abs_diff_linear'] = round(float(abs(la - lb).mean()), 4)
         except ImportError:
             pass
-    res['load_after'] = os.getloadavg()[0]
+    res['load_after'] = loadavg()
     json.dump(res, open(os.path.join(HERE, 'results.json'), 'w'), indent=1)
     print(json.dumps(res, indent=1))
 
