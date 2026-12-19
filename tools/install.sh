@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs Bob and its agent skill.
+# Installs Bob, its agent skill and its MCP server (tools/mcp/bob-mcp.py).
 #   Linux x86-64: the native binary.
 #   macOS (Intel or Apple Silicon) and other Linux CPUs: the same binary, run through Docker
 #   (Docker Desktop, OrbStack or Colima), because Bob's compiler only targets x86-64 Linux.
@@ -13,6 +13,7 @@ DIST="${BOB_DIST_URL:-https://raw.githubusercontent.com/bndrwe/bob/main/dist/bob
 get() { curl -fsSL -o "$1" "$URL" 2>/dev/null || curl -fsSL -o "$1" "$DIST"; }
 SKILL_URL="${BOB_SKILL_URL:-https://raw.githubusercontent.com/bndrwe/bob/main/skills/bob/SKILL.md}"
 SKILL_DIR="${BOB_SKILL_DIR:-$HOME/.claude/skills/bob}"
+MCP_URL="${BOB_MCP_URL:-https://raw.githubusercontent.com/bndrwe/bob/main/tools/mcp/bob-mcp.py}"
 mkdir -p "$BIN" "$SKILL_DIR"
 curl -fsSL -o "$SKILL_DIR/SKILL.md" "$SKILL_URL"
 case "$(uname -s)-$(uname -m)" in
@@ -30,11 +31,11 @@ Linux-x86_64 | Linux-amd64)
     cat >"$BIN/bob" <<'SHIM'
 #!/bin/sh
 # Runs Bob's Linux binary in a small container. Files under your home folder and the
-# current folder are visible to it at the same paths.
+# current folder are visible to it at the same paths. --init lets Ctrl-C stop a run.
 D=$(cd "$(dirname "$0")" && pwd)
 set -- -v "$HOME:$HOME" -w "$PWD" alpine:3 /usr/local/bin/bob "$@"
 case "$PWD/" in "$HOME"/*) ;; *) set -- -v "$PWD:$PWD" "$@" ;; esac
-exec docker run --rm -i --platform linux/amd64 -u "$(id -u):$(id -g)" -e HOME="$HOME" \
+exec docker run --rm -i --init --platform linux/amd64 -u "$(id -u):$(id -g)" -e HOME="$HOME" \
     -v "$D/bob-linux-x86_64:/usr/local/bin/bob:ro" "$@"
 SHIM
     chmod +x "$BIN/bob"
@@ -42,5 +43,20 @@ SHIM
     ;;
 esac
 "$BIN/bob" version
+# The MCP server is optional: a failed download does not stop the install.
+if curl -fsSL -o "$BIN/bob-mcp.py" "$MCP_URL"; then chmod +x "$BIN/bob-mcp.py"; else rm -f "$BIN/bob-mcp.py"; fi
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "Add $BIN to your PATH, e.g.: echo 'export PATH=\"$BIN:\$PATH\"' >> ~/.profile" ;; esac
 echo "Bob is installed. The agent skill is in $SKILL_DIR/SKILL.md (for agents other than Claude Code, put it where the agent reads its instructions)."
+if [ -f "$BIN/bob-mcp.py" ]; then
+    PY=$(command -v python3 || echo python3)
+    command -v python3 >/dev/null 2>&1 || echo "The MCP server needs Python 3; install it first."
+    cat <<EOF
+
+To use Bob from an MCP client (Claude Desktop, Cursor, Claude Code), add its MCP server:
+  Claude Code:
+    claude mcp add -s user bob -e BOB="$BIN/bob" -- "$PY" "$BIN/bob-mcp.py"
+  Claude Desktop (Settings > Developer > Edit Config) or Cursor (~/.cursor/mcp.json):
+    {"mcpServers": {"bob": {"command": "$PY", "args": ["$BIN/bob-mcp.py"], "env": {"BOB": "$BIN/bob"}}}}
+More: https://github.com/bndrwe/bob/blob/main/tools/mcp/README.md
+EOF
+fi

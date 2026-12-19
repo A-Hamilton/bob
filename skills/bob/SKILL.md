@@ -7,6 +7,8 @@ description: Model 3D parts and scenes with Bob, a headless modeler and path tra
 
 Bob reads a script (`.pipe`), builds each named part, checks it, and writes files. Run
 `bob spec` once to get the whole language; this page adds what the spec leaves you to find out.
+Through MCP (`tools/mcp/bob-mcp.py`) the same steps are the tools `spec`, `eval`, `render` (which
+also shows you the PNG) and `inspect`.
 
 ## The loop
 

@@ -35,6 +35,9 @@ macOS, tools/install.ps1 in PowerShell on Windows. Then run `bob spec` to learn 
 Cloud agents and Linux run Bob natively. On your own Mac or Windows PC the installer runs it
 through Docker or WSL.
 
+In Claude Desktop, Cursor or any other MCP client, add Bob's MCP server, which the installer also
+sets up; it prints the line to add ([details](tools/mcp/README.md)).
+
 **2. Ask for what you want, in plain words.**
 
 > A white ceramic coffee mug on a walnut table, soft morning light from a window. Render it at
