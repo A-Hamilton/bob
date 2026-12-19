@@ -15,9 +15,12 @@ line](#how-to-use-it). If you want to support future work on Bob,
   up to 2.9x faster than Sculta (2.0x on average) ([numbers and limits](#benchmarks)).
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
   scattering, photo textures, depth of field and lens effects.
-- **Made for agents:** the whole language fits on one screen (`bob spec`), and every part comes
-  back with checks an agent can read (closed solid, holes, volume, parts that almost touch), so it
-  can see and fix its own mistakes. Works from the shell or as an [MCP server](tools/mcp/README.md).
+- **Made for agents:** the core language fits on one screen (`bob spec`, about 1,300 tokens), and
+  every part comes back with compact checks an agent can read (closed solid, holes, volume, size,
+  parts that almost touch), so it can see and fix its own mistakes. Errors give the line, the
+  column and the fix, and `--preview` checks a scene without a full render. Since 0.1.7 an agent
+  reads about 43% fewer tokens learning Bob and checking its work. Works from the shell or as an
+  [MCP server](tools/mcp/README.md).
 
 ![Bob against Sculta and Blender](bench/results/figures/summary.png)
 
