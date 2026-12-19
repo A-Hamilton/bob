@@ -1,6 +1,6 @@
 # Bob
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.03 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.07 MB file, no dependencies.
 
 > **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
 > reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
@@ -10,7 +10,7 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-- **Small:** one static binary of 1,031,504 bytes, no dependencies.
+- **Small:** one static binary of 1,072,624 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 497x faster than Blender (220x on average) and
   up to 2.9x faster than Sculta (2.0x on average) ([numbers and limits](#benchmarks)).
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
@@ -136,7 +136,8 @@ More scenes are in [examples/](examples).
 
 - **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes and terrain, with
   sweeps along 3D paths, lofts through cross-sections, thickened sheets and spline and Bezier
-  curves for organic parts. Union, cut and intersect with exact local booleans and a BSP
+  curves for organic parts, bend, twist, taper and lattice deforms, instanced copies and 3D
+  text. Union, cut and intersect with exact local booleans and a BSP
   fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
@@ -148,9 +149,8 @@ More scenes are in [examples/](examples).
   and photo textures mapped onto any mesh with no UVs (`tools/totex.py` converts photos).
 - **Light and rendering:** point, spot, area and sun lights, HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
-  mapping. An optional [CUDA/OptiX build](tools/optix/README.md) adds NVIDIA GPU rendering
-  for stills and animations, plus CUDA modeling for terrain, disjoint patterns, box
-  Booleans, through-hole grids, gears, pipe tees and curved mesh Booleans.
+  mapping. Experimental GPU builds, [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on
+  Windows and [Metal](tools/metal/README.md) for Apple Silicon, render a subset of scenes.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
@@ -206,7 +206,8 @@ and set each part's origin to its centre or base.
 
 32 test parts in `bench/tasks`, 5 runs each on a shared 4-core machine. Each figure is a geometric
 mean over 31 parts; the chess pawn is left out because Blender's script for it uses no boolean, so
-it is not the same job. Every engine starts, builds the part and saves a GLB.
+it is not the same job. Every engine starts, builds the part and saves a GLB. Bob's timings
+were measured on an earlier version and have not been rerun since.
 
 | | Bob | Sculta 0.4.8 | Blender 4.0.2 |
 |---|---|---|---|
@@ -214,7 +215,7 @@ it is not the same job. Every engine starts, builds the part and saves a GLB.
 | Modeling step only | 1.07 ms | 2.51 ms (2.3x slower) | 29.0 ms (27x slower) |
 | Peak memory | 1.98 MB | 5.86 MB (3.0x more) | 220 MB (111x more) |
 | Cold start | 0.97 ms | 1.52 ms | 425 ms |
-| Program size | 1.03 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
+| Program size | 1.07 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
 | Script size (o200k tokens) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
