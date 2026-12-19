@@ -43,6 +43,8 @@ struct Stats {
     U ordinal, nverts, ntris, crossings, retried;
     float assembly_ms, validation_ms;
     U device_assembly;
+    float preparation_ms;
+    U large_loops;
 };
 constexpr U maxFaces = 1u << 23;
 constexpr U maxHits = 1u << 21;

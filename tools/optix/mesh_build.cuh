@@ -2,7 +2,7 @@
 // and one incoming segment in the first solid's winding. A face pair is
 // their unique key. The same two hit vertices are shared by both meshes.
 #pragma once
-#include "mesh_fill.cuh"
+#include "mesh_large.cuh"
 
 namespace mesh_build {
 constexpr U none = ~0u;
@@ -36,6 +36,75 @@ D bool keep(Operand side, bool second, U v, U op) {
 }
 D void error(Job j) { atomicOr(j.status, 1u); }
 D void complexLoop(Job j) { atomicOr(j.status, 2u); }
+
+// A tie retry uses the same small deterministic displacement for every point
+// of the second solid. Only the connectivity can depend on the displaced mesh.
+extern "C" __global__ void mesh_contact_scale(const V *v, U n, double *scale) {
+    __shared__ double span[256];
+    U lane = threadIdx.x;
+    double x = 0;
+    for (U i = lane; i < n; i += blockDim.x)
+        x = fmax(x, sizeOf(v[i] - v[0]));
+    span[lane] = x;
+    __syncthreads();
+    for (U step = 128; step; step /= 2) {
+        if (lane < step) span[lane] = fmax(span[lane], span[lane + step]);
+        __syncthreads();
+    }
+    if (!lane) *scale = span[0];
+}
+extern "C" __global__ void mesh_shift(const V *src, U n, const double *scale, V *out) {
+    U i = indexOfThread();
+    if (i < n) out[i] = src[i] + make_double3(.374723, -.761957, .928241) * (0x1p-34 * *scale);
+}
+
+// Recompute every contact from the original coordinates. Reject unstable
+// hits outside the edge or triangle instead of using displaced coordinates.
+extern "C" __global__ void mesh_restore(Operand src, Operand dst, const double *scale, V *out,
+                                        U *bad) {
+    U i = indexOfThread();
+    if (i >= src.nh) return;
+    Hit h = src.hits[i];
+    uint4 e = src.edges[h.edge];
+    uint3 f = dst.f[h.face];
+    V a = src.v[e.x], b = src.v[e.y], d = b - a;
+    V x = dst.v[f.x], y = dst.v[f.y], z = dst.v[f.z];
+    V n = cross(y - x, z - x);
+    double eps = 0x1p-41 * *scale;
+    double denom = dot(n, d);
+    if (fabs(denom) <= sizeOf(n) * eps) {
+        atomicExch(bad, 1u);
+        return;
+    }
+    double t = dot(n, x - a) / denom;
+    if (fabs(t - h.t) > 1e-5 || t < -1e-11 || t > 1 + 1e-11) {
+        atomicExch(bad, 1u);
+        return;
+    }
+    V p = a + d * fmax(0., fmin(t, 1.));
+    V corner[] = {x, y, z};
+#pragma unroll
+    for (U k = 0; k < 3; ++k) {
+        V edge = corner[(k + 1) % 3] - corner[k];
+        if (dot(cross(edge, p - corner[k]), n) < -eps * sizeOf(n) * sizeOf(edge)) {
+            atomicExch(bad, 1u);
+            return;
+        }
+    }
+    if (sizeOf(p - a) <= eps)
+        out[i] = a;
+    else if (sizeOf(p - b) <= eps)
+        out[i] = b;
+    else if (sizeOf(p - x) <= eps)
+        out[i] = x;
+    else if (sizeOf(p - y) <= eps)
+        out[i] = y;
+    else if (sizeOf(p - z) <= eps)
+        out[i] = z;
+    else
+        out[i] = make_double3(fabs(p.x) < eps ? 0 : p.x, fabs(p.y) < eps ? 0 : p.y,
+                              fabs(p.z) < eps ? 0 : p.z);
+}
 
 extern "C" __global__ void mesh_endpoints(Job j) {
     U id = indexOfThread();
@@ -197,7 +266,7 @@ extern "C" __global__ void mesh_loop_counts(Job j, const U *next, U *counts, Rin
     U length = 1;
     for (U k = next[first]; k != first; k = next[k]) {
         if (j.arcs[k].w > arc.w) return;
-        if (++length > mesh_fill::maxLoop) {
+        if (++length > mesh_fill::maxLargeLoop) {
             complexLoop(j);
             return;
         }
@@ -207,16 +276,22 @@ extern "C" __global__ void mesh_loop_counts(Job j, const U *next, U *counts, Rin
         return;
     }
     U face = arc.x;
-    uint3 f = sourceFace(j, face);
+    mesh_fill::Plane plane{};
+    plane.v = j.verts;
+    if (!plane.setup(sourceFace(j, face))) {
+        complexLoop(j);
+        return;
+    }
     double area = 0;
+    double2 origin = plane.point(arc.y);
     for (U k = next[first]; next[k] != first; k = next[k])
-        area += mesh_fill::turn(j.verts, f, arc.y, j.arcs[k].y, j.arcs[next[k]].y);
+        area += plane.turn(origin, plane.point(j.arcs[k].y), plane.point(j.arcs[next[k]].y));
     if (!isfinite(area) || area == 0) {
         complexLoop(j);
         return;
     }
     if (area > 0) {
-        atomicAdd(&rings[face].outer, 1u);
+        holes[first] = atomicExch(&rings[face].outer, first + 1);
         counts[i] = length - 2;
     } else {
         holes[first] = atomicExch(&rings[face].inner, first + 1);
@@ -224,14 +299,84 @@ extern "C" __global__ void mesh_loop_counts(Job j, const U *next, U *counts, Rin
     }
 }
 
-extern "C" __global__ void mesh_ring_sizes(Job j, const Rings *rings, U *counts) {
-    U i = indexOfThread(), nf = j.a.nf + j.b.nf;
-    if (i < nf && rings[i].inner && rings[i].outer != 1) complexLoop(j);
-    if (i >= j.arcCount || !counts[nf + i]) return;
-    Rings r = rings[j.arcs[i].x];
-    if (r.inner) {
-        counts[nf + i] += r.length;
-        if (counts[nf + i] + 2 > mesh_fill::maxLoop) complexLoop(j);
+// A face with multiple disconnected shells can also have internal holes.
+// Give each hole to the smallest enclosing shell. After link construction
+// and leader election, arc.z/w are free to hold that shell's private hole
+// list and extra corner count. Only one thread writes each face.
+__device__ bool assignHoles(Job j, uint3 face, const U *next, U *links, Rings r) {
+    mesh_fill::Plane plane{};
+    plane.v = j.verts;
+    if (!plane.setup(face)) return false;
+    U work = 0;
+    constexpr U budget = 1u << 17;
+    for (U shell = r.outer; shell; shell = links[shell - 1]) {
+        if (++work > budget) return false;
+        uint4 &a = j.arcs[shell - 1];
+        a.z = a.w = 0;
+    }
+    for (U hole = r.inner; hole;) {
+        U h = hole - 1, k = h, length = 0;
+        double2 q = plane.point(j.arcs[h].y);
+        do {
+            if (++work > budget) return false;
+            double2 p = plane.point(j.arcs[k].y);
+            if (p.x > q.x) q = p;
+            ++length;
+            k = next[k];
+        } while (k != h);
+        U owner = none;
+        double smallest = 0;
+        for (U shell = r.outer; shell; shell = links[shell - 1]) {
+            U first = shell - 1;
+            k = first;
+            double2 origin = plane.point(j.arcs[k].y), a = origin;
+            double area = 0;
+            bool inside = false;
+            do {
+                if (++work > budget) return false;
+                k = next[k];
+                double2 b = plane.point(j.arcs[k].y);
+                area += plane.turn(origin, a, b);
+                if ((a.y > q.y) != (b.y > q.y) && (plane.turn(a, b, q) > 0) == (b.y > a.y))
+                    inside = !inside;
+                a = b;
+            } while (k != first);
+            if (inside && (owner == none || area < smallest)) {
+                owner = first;
+                smallest = area;
+            }
+        }
+        if (owner == none) return false;
+        uint4 &a = j.arcs[owner];
+        U following = links[h];
+        links[h] = a.z;
+        a.z = hole;
+        a.w += length + 2;
+        hole = following;
+    }
+    return true;
+}
+
+extern "C" __global__ void mesh_ring_sizes(Job j, const U *next, const Rings *rings, U *links,
+                                           U *counts) {
+    U face = indexOfThread(), nf = j.a.nf + j.b.nf;
+    if (face >= nf || !rings[face].inner) return;
+    Rings r = rings[face];
+    if (!r.outer) {
+        complexLoop(j);
+        return;
+    }
+    if (!links[r.outer - 1]) {
+        j.arcs[r.outer - 1].z = r.inner;
+        j.arcs[r.outer - 1].w = r.length;
+    } else if (!assignHoles(j, sourceFace(j, face), next, links, r)) {
+        complexLoop(j);
+        return;
+    }
+    for (U shell = r.outer; shell; shell = links[shell - 1]) {
+        U first = shell - 1;
+        counts[nf + first] += j.arcs[first].w;
+        if (counts[nf + first] + 2 > mesh_fill::maxLargeLoop) complexLoop(j);
     }
 }
 
@@ -243,7 +388,9 @@ __device__ bool bridgeHoles(Job j, uint3 face, const U *next, U *holes, U head, 
     mesh_fill::Plane plane{};
     plane.v = j.verts;
     if (!plane.setup(face)) return false;
+    U bridges = 0;
     while (head) {
+        if (++bridges > 128) return false;
         U *best = &head;
         double xmax = -1.0e300;
         for (U *it = &head; *it; it = holes + (*it - 1)) {
@@ -271,7 +418,7 @@ __device__ bool bridgeHoles(Job j, uint3 face, const U *next, U *holes, U head, 
 }
 
 extern "C" __global__ void mesh_emit_loops(Job j, const U *next, const U *offset, U *scratch,
-                                           uint3 *output, const Rings *rings, U *holes) {
+                                           uint3 *output, const Rings *rings, U *holes, U *large) {
     U i = indexOfThread(), nf = j.a.nf + j.b.nf;
     if (i >= nf + j.arcCount || offset[i] == offset[i + 1]) return;
     U face = i < nf ? i : j.arcs[i - nf].x;
@@ -285,17 +432,33 @@ extern "C" __global__ void mesh_emit_loops(Job j, const U *next, const U *offset
     // n+2 <= 3*n, so a loop's temporary ring fits in this private span.
     U *loop = scratch + 3 * offset[i];
     U length = offset[i + 1] - offset[i] + 2;
-    Rings r = rings[face];
-    U outer = length - r.length;
     U k = i - nf;
+    U head = rings[face].inner ? j.arcs[k].z : 0;
+    U outer = head ? length - j.arcs[k].w : length;
     for (U n = 0; n < outer; ++n) {
         loop[n] = j.arcs[k].y;
         k = next[k];
     }
-    if (r.inner && !bridgeHoles(j, f, next, holes, r.inner, loop, outer, length)) {
+    if (head && !bridgeHoles(j, f, next, holes, head, loop, outer, length)) {
         complexLoop(j);
         return;
     }
+    static_assert(mesh_fill::maxLoop == 1024, "Update the queue capacity in assembleDevice");
+    if (length > mesh_fill::maxLoop) {
+        large[1 + atomicAdd(large, 1u)] = i;
+        return;
+    }
     if (!mesh_fill::triangulate(j.verts, f, loop, length, out, reverse)) complexLoop(j);
+}
+
+extern "C" __global__ void mesh_emit_large(Job j, const U *offset, U *scratch, uint3 *output,
+                                           const U *large) {
+    U i = large[blockIdx.x + 1];
+    U face = j.arcs[i - j.a.nf - j.b.nf].x;
+    U length = offset[i + 1] - offset[i] + 2;
+    bool reverse = face >= j.a.nf && j.op == 1;
+    bool ok = mesh_fill::triangulateLarge(j.verts, sourceFace(j, face), scratch + 3 * offset[i],
+                                          length, output + offset[i], reverse);
+    if (!ok && !threadIdx.x) complexLoop(j);
 }
 } // namespace mesh_build

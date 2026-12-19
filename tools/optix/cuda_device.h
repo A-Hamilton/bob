@@ -105,10 +105,14 @@ struct Device {
         return p;
     }
     template <class... Args> void launch(const char *name, unsigned n, Args... args) {
+        launchBlocks(name, blocks(n), threads, args...);
+    }
+    template <class... Args>
+    void launchBlocks(const char *name, unsigned grid, unsigned block, Args... args) {
         CUfunction fn;
         CU(cuModuleGetFunction(&fn, module, name));
         void *params[] = {&args...};
-        CU(cuLaunchKernel(fn, blocks(n), 1, 1, threads, 1, 1, 0, nullptr, params, nullptr));
+        CU(cuLaunchKernel(fn, grid, 1, 1, block, 1, 1, 0, nullptr, params, nullptr));
     }
 };
 

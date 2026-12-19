@@ -28,7 +28,7 @@ foreach(program IN ITEMS pathtrace terrain pattern box_csg drill gear tee mesh_q
     endif()
     set(extra_deps "")
     if(program STREQUAL "mesh_query")
-        set(extra_deps mesh_build.cuh mesh_fill.cuh mesh_validate.cuh)
+        set(extra_deps mesh_tree.cuh mesh_build.cuh mesh_fill.cuh mesh_large.cuh mesh_validate.cuh)
     endif()
     add_custom_command(OUTPUT ${program}.ptx
         COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" --ptx --std=c++17 ${math_flags}

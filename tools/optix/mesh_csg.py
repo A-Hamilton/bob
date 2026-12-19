@@ -20,6 +20,8 @@ class _Stats(C.Structure):
         ("assembly_ms", C.c_float),
         ("validation_ms", C.c_float),
         ("device_assembly", C.c_uint),
+        ("preparation_ms", C.c_float),
+        ("large_loops", C.c_uint),
     ]
 
 
@@ -33,7 +35,7 @@ def generate(a, b, operation, device):
         raise ValueError("Too many Boolean triangles")
     a, b = (np.require(t, np.float64, ["C", "A"]) for t in (a, b))
     lib, ptx = load_gpu("mesh_query.ptx")
-    run, free = lib.bob_cuda_mesh_v2, lib.bob_cuda_mesh_free_v1
+    run, free = lib.bob_cuda_mesh_v3, lib.bob_cuda_mesh_free_v1
     p, u = C.c_void_p, C.c_uint
     run.argtypes = [C.c_char_p, u, p, u, p, u, u, u, C.POINTER(p), C.POINTER(p), C.POINTER(_Stats)]
     run.restype = p
@@ -72,6 +74,9 @@ def generate(a, b, operation, device):
         "compute_ms": s.compute_ms,
         "copy_ms": s.copy_ms,
         "contact_retry": bool(s.retried),
+        "preparation": "CUDA",
+        "preparation_ms": s.preparation_ms,
+        "large_loops": s.large_loops,
         "assembly": "CUDA" if s.device_assembly else "CPU",
         "validation": "CUDA",
         "assembly_ms": s.assembly_ms,

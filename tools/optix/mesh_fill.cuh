@@ -2,9 +2,10 @@
 
 // Each thread owns one loop and its output span. Keep the ear order and the
 // precision guards in sync with Plane in mesh_assemble.cpp. No extra vertices
-// are introduced along shared edges. A single hole can be bridged in place.
+// are introduced along shared edges. Holes are bridged in place.
 namespace mesh_fill {
 constexpr unsigned maxLoop = 1024;
+constexpr unsigned maxLargeLoop = 9216;
 
 __device__ inline double component(double3 p, unsigned k) {
     return k == 0 ? p.x : k == 1 ? p.y : p.z;
@@ -73,38 +74,31 @@ struct Plane {
 
     // Exchange an internal diagonal only when both replacement triangles
     // preserve orientation and improve on the short projected altitude.
-    __device__ void improve(uint3 *out, unsigned count, unsigned i, double h) const {
-        for (unsigned j = 0; j < count; ++j) {
-            if (i == j) continue;
-            uint3 f = out[i], g = out[j];
+    __device__ bool exchange(uint3 f, uint3 g, double h, uint3 &first, uint3 &second) const {
 #pragma unroll 1
-            for (unsigned k = 0; k < 3; ++k) {
+        for (unsigned k = 0; k < 3; ++k) {
 #pragma unroll 1
-                for (unsigned l = 0; l < 3; ++l) {
-                    if (g.x == f.y && g.y == f.x) {
-                        uint3 left = make_uint3(f.x, g.z, f.z);
-                        uint3 right = make_uint3(f.y, f.z, g.z);
-                        if (height(left) > h && height(right) > h) {
-                            out[i] = left;
-                            out[j] = right;
-                            return;
-                        }
+            for (unsigned l = 0; l < 3; ++l) {
+                if (g.x == f.y && g.y == f.x) {
+                    uint3 left = make_uint3(f.x, g.z, f.z);
+                    uint3 right = make_uint3(f.y, f.z, g.z);
+                    if (height(left) > h && height(right) > h) {
+                        first = left;
+                        second = right;
+                        return true;
                     }
-                    g = make_uint3(g.y, g.z, g.x);
                 }
-                f = make_uint3(f.y, f.z, f.x);
+                g = make_uint3(g.y, g.z, g.x);
             }
+            f = make_uint3(f.y, f.z, f.x);
         }
+        return false;
+    }
+    __device__ void improve(uint3 *out, unsigned count, unsigned i, double h) const {
+        for (unsigned j = 0; j < count; ++j)
+            if (i != j && exchange(out[i], out[j], h, out[i], out[j])) return;
     }
 };
-
-__device__ inline double turn(const double3 *verts, uint3 original, unsigned a, unsigned b,
-                              unsigned c) {
-    Plane plane{};
-    plane.v = verts;
-    if (!plane.setup(original)) return 0;
-    return plane.turn(plane.point(a), plane.point(b), plane.point(c));
-}
 
 __device__ inline bool straddles(double u, double v) {
     return (u <= 0 && v >= 0) || (v <= 0 && u >= 0);
@@ -138,7 +132,8 @@ __device__ inline void rotate(unsigned *p, unsigned split, unsigned n) {
 // Use the nearest visible candidate, breaking ties by its index as on the CPU.
 __device__ inline bool bridge(const double3 *verts, uint3 original, unsigned *loop, unsigned outer,
                               unsigned inner) {
-    if (outer < 3 || inner < 3 || outer > maxLoop || inner > maxLoop || outer + inner + 2 > maxLoop)
+    if (outer < 3 || inner < 3 || outer > maxLargeLoop || inner > maxLargeLoop ||
+        outer + inner + 2 > maxLargeLoop)
         return false;
     Plane plane{};
     plane.v = verts;
@@ -156,31 +151,44 @@ __device__ inline bool bridge(const double3 *verts, uint3 original, unsigned *lo
         prev = p;
     }
     if (!inside) return false;
+    // Find the closest plausible endpoint before testing visibility. Testing
+    // every successive distance record against every edge can take quadratic
+    // time for a second hole in a finely tessellated ring.
     unsigned best = outer;
-    double distance = 0;
-    for (unsigned i = 0; i < outer; ++i) {
-        double2 p = plane.point(loop[i]);
-        if (p.x <= q.x) continue;
-        double3 delta = verts[loop[i]] - verts[hole[h]];
-        double d = ::dot(delta, delta);
-        if (best < outer && d >= distance) continue;
-        double2 a = plane.point(loop[i ? i - 1 : outer - 1]);
-        double2 b = plane.point(loop[i + 1 == outer ? 0 : i + 1]);
-        bool left = plane.turn(a, p, q) > 0, right = plane.turn(p, b, q) > 0;
-        if (plane.turn(a, p, b) >= 0 ? !(left && right) : !(left || right)) continue;
+    double previous = -1;
+    unsigned rejected = 0;
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        double distance = 0;
+        best = outer;
+        for (unsigned i = 0; i < outer; ++i) {
+            double2 p = plane.point(loop[i]);
+            if (p.x <= q.x) continue;
+            double3 delta = verts[loop[i]] - verts[hole[h]];
+            double d = ::dot(delta, delta);
+            if (d < previous || (d == previous && i <= rejected) || (best < outer && d >= distance))
+                continue;
+            double2 a = plane.point(loop[i ? i - 1 : outer - 1]);
+            double2 b = plane.point(loop[i + 1 == outer ? 0 : i + 1]);
+            bool left = plane.turn(a, p, q) > 0, right = plane.turn(p, b, q) > 0;
+            if (plane.turn(a, p, b) >= 0 ? !(left && right) : !(left || right)) continue;
+            best = i;
+            distance = d;
+        }
+        if (best == outer) return false;
+        double2 p = plane.point(loop[best]);
         bool visible = true;
         for (unsigned j = 0; j < outer; ++j) {
             unsigned u = loop[j ? j - 1 : outer - 1], w = loop[j];
-            if (u != loop[i] && w != loop[i] &&
+            if (u != loop[best] && w != loop[best] &&
                 intersects(plane, q, p, plane.point(u), plane.point(w))) {
                 visible = false;
                 break;
             }
         }
-        if (visible) {
-            best = i;
-            distance = d;
-        }
+        if (visible) break;
+        previous = distance;
+        rejected = best;
+        best = outer;
     }
     if (best == outer) return false;
     // Put the hole's first vertex on the bridge and traverse the bridge in

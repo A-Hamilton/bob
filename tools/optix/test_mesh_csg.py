@@ -53,6 +53,8 @@ class MeshDevice(unittest.TestCase):
         scene, v, f, info = boolean_model.model(source, None, 0)
         self.assertEqual(info["method"], "mesh")
         for step in info.get("steps", [info]):
+            self.assertEqual(step["preparation"], "CUDA")
+            self.assertGreater(step["preparation_ms"], 0)
             self.assertEqual(step["assembly"], "CUDA")
             self.assertEqual(step["validation"], "CUDA")
             self.assertGreater(step["assembly_ms"], 0)
@@ -131,13 +133,35 @@ p=cyl(.203,3,rot=(0,90,7.63),at=[(0,-.5,0),(0,.5,0)])
             np.testing.assert_array_equal(v, other_v)
             np.testing.assert_array_equal(f, other_f)
 
+    def test_disconnected_shells_with_an_interior_hole(self):
+        # The first bore cuts the corner off the triangle containing the second bore.
+        self.compare(
+            "p=box(10,10,1) | cut(cyl(.86,3,segs=24,rot=(2,3,4)),at=[(-4.28,-4.28,0),(3,0,0)])"
+        )
+
+    def test_cooperative_triangulation(self):
+        for segments, positions in ((520, "[(.016,0,0)]"), (2048, "[(.016,0,0),(.025,0,0)]")):
+            with self.subTest(segments=segments):
+                source = f"p=box(.08,.08,.008) | cut(cyl(.0024,.024,segs={segments},rot=(5,6,7)),at={positions})"
+                v, f, info = self.compare(source)
+                self.assertEqual(info["large_loops"], 2)
+                _, other_v, other_f, _ = boolean_model.model(source, None, 0)
+                np.testing.assert_array_equal(v, other_v)
+                np.testing.assert_array_equal(f, other_f)
+
     def test_host_ring_limit_still_validates_on_cuda(self):
-        # More than 1024 corners in each bridged cap.
-        source = "p=box(10,10,1) | cut(cyl(.3,3,segs=520,rot=(5,6,7),at=(2,0,0)))"
+        # Two holes produce more than 9216 corners in each bridged cap.
+        source = "p=box(.08,.08,.008) | cut(cyl(.0024,.024,segs=2400,rot=(5,6,7)),at=[(.016,0,0),(.025,0,0)])"
         scene, _, _, info = boolean_model.model(source, None, 0)
+        self.assertEqual(info["preparation"], "CUDA")
         self.assertEqual(info["assembly"], "CPU")
         self.assertEqual(info["validation"], "CUDA")
         self.assertTrue(any("CPU assembly" in w for w in scene["warnings"]))
+
+    def test_large_rings_still_reject_flipped_triangles(self):
+        source = "p=box(10,10,1) | cut(cyl(.3,3,segs=2048,rot=(5,6,7)),at=[(2,0,0),(3,0,0)])"
+        with self.assertRaisesRegex(RuntimeError, "flipped or collapsed"):
+            boolean_model.model(source, None, 0)
 
     def test_detect_contacts_created_by_output_rounding(self):
         # Valid, disjoint double-precision cubes. At float32 precision
@@ -151,6 +175,15 @@ p=cyl(.203,3,rot=(0,90,7.63),at=[(0,-.5,0),(0,.5,0)])
             mesh_csg.generate(t, t + distance, "add", 0)
         v, f, info = mesh_csg.generate(t, t + 2.000001, "add", 0)
         self.assertEqual((len(v), len(f), info["validation"]), (16, 24, "CUDA"))
+
+    def test_input_precision_and_invalid_topology(self):
+        scene = bob_scene.read_scene(None, source="p=box(2)")
+        t = scene["vertices"].reshape(-1, 3, 3).astype(np.float64)
+        cracked = t.copy()
+        cracked[0, 0, 0] += 1e-10  # Lost if the input weld uses float32.
+        for bad in (cracked, np.concatenate([t, t + 2]), np.concatenate([t, t[:1, ::-1]])):
+            with self.assertRaises(RuntimeError):
+                mesh_csg.generate(bad, t + 10, "add", 0)
 
     def test_invalid_and_ambiguous_meshes(self):
         data = bob_scene.read_scene(None, source="p = sphere(1)")

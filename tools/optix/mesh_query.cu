@@ -209,5 +209,6 @@ extern "C" __global__ void mesh_order_hits(U ne, U nf, const U *offsets, Hit *hi
         if (p[k].t - p[k - 1].t <= 0x1p-44) atomicMin(status, 6u);
 }
 
+#include "mesh_tree.cuh"
 #include "mesh_build.cuh"
 #include "mesh_validate.cuh"

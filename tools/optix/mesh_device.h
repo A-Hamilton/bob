@@ -12,11 +12,12 @@ struct Operand {
 };
 struct Result {
     CUdeviceptr verts, faces;
-    U nv, nf;
+    U nv, nf, large_loops;
 };
 U scanDevice(bob_cuda::Device &d, CUdeviceptr counts, U n);
 
-void query(bob_cuda::Device &d, const Mesh &a, const Mesh &b, Stats &stats, Operand *operands);
+Operand prepareDevice(bob_cuda::Device &d, const double *xyz, U n);
+void query(bob_cuda::Device &d, Stats &stats, Operand *operands);
 void downloadQuery(const Operand *operands, Query &out);
 bool assembleDevice(bob_cuda::Device &d, const Operand *inputs, U op, Result &out);
 void validateDevice(bob_cuda::Device &d, CUdeviceptr verts, U nv, CUdeviceptr faces, U nf,

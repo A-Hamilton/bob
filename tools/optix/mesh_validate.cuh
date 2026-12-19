@@ -1,11 +1,18 @@
-// Final mesh compaction and manifold checks, included by mesh_query.cu.
+// Input indexing, final mesh compaction and manifold checks for mesh_query.cu.
+// Null corners denotes the original double-precision triangle soup. For output,
+// corners indexes the assembled mesh, welded at STL / GLB precision.
 // Each launch operates on one private context's scratch buffers.
 namespace validation {
 constexpr U absent = ~0u;
 using Count = unsigned long long;
 
 D V rounded(V p) { return make_double3(float(p.x), float(p.y), float(p.z)); }
-D U bits(double x) { return x == 0 ? 0 : __float_as_uint(float(x)); }
+D U bits(double x) {
+    // Equal signed zeros must hash alike. Preserve the first corner's actual
+    // bits when emitting the vertex and compare all 64 bits of precision.
+    Count u = x == 0 ? 0 : Count(__double_as_longlong(x));
+    return U(u >> 32) ^ U(u);
+}
 D U mix(U x) {
     x ^= x >> 16;
     x *= 0x7feb352du;
@@ -20,13 +27,13 @@ extern "C" __global__ void mesh_weld(const V *v, U nv, const U *corners, U n, U 
                                      U *reps, U *first, U *error) {
     U h = blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= n) return;
-    U i = corners[h];
+    U i = corners ? corners[h] : h;
     if (i >= nv) {
         atomicMin(error, 1u);
         return;
     }
-    V p = rounded(v[i]);
-    if (!(isfinite(p.x) && isfinite(p.y) && isfinite(p.z))) {
+    V p = corners ? rounded(v[i]) : v[i];
+    if (!(isfinite(p.x) && isfinite(p.y) && isfinite(p.z)) || (!corners && sizeOf(p) > 1e30)) {
         atomicMin(error, 1u);
         return;
     }
@@ -34,7 +41,7 @@ extern "C" __global__ void mesh_weld(const V *v, U nv, const U *corners, U n, U 
     for (;;) {
         U id = atomicCAS(table + k, absent, i);
         if (id == absent) id = i;
-        V q = rounded(v[id]);
+        V q = corners ? rounded(v[id]) : v[id];
         if (id == i || (p.x == q.x && p.y == q.y && p.z == q.z)) {
             reps[h] = id;
             atomicMin(first + id, h);
@@ -123,7 +130,7 @@ extern "C" __global__ void mesh_vertices(const V *v, const U *corners, const U *
         U id = reps[h];
         if (first[id] == h) {
             remap[id] = pos;
-            out[pos++] = rounded(v[corners[h]]);
+            out[pos++] = corners ? rounded(v[corners[h]]) : v[h];
         }
     }
 }
@@ -140,9 +147,13 @@ extern "C" __global__ void mesh_triangles(const V *v, const U *corners, const U 
         U a = remap[reps[3 * i]], b = remap[reps[3 * i + 1]], c = remap[reps[3 * i + 2]];
         U pos = U((base[blockIdx.x] + rank[i]) >> 32);
         faces[pos] = make_uint3(a, b, c);
-        V x = v[corners[3 * i]], y = v[corners[3 * i + 1]], z = v[corners[3 * i + 2]];
         V p = vertices[a], n = cross(vertices[b] - p, vertices[c] - p);
-        if (!(dot(cross(y - x, z - x), n) > 0)) atomicMin(error, 2u);
+        V original = n;
+        if (corners) {
+            V x = v[corners[3 * i]], y = v[corners[3 * i + 1]], z = v[corners[3 * i + 2]];
+            original = cross(y - x, z - x);
+        }
+        if (!(dot(original, n) > 0)) atomicMin(error, 2u);
         volume = dot(p - vertices[0], n);
     }
     scan(volume, sum);
@@ -209,5 +220,18 @@ extern "C" __global__ void mesh_fans(const U *twin, const U *head, const U *degr
             return;
         }
     }
+}
+
+// CPU indexing emits an edge when it sees its second half. Scan those
+// flags in source order so both the chosen direction and the ordinal are
+// independent of which CUDA thread first claimed a hash bucket.
+extern "C" __global__ void mesh_edge_flags(const U *twin, U n, U *flags) {
+    U h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h < n) flags[h] = twin[h] < h;
+}
+extern "C" __global__ void mesh_emit_edges(const U *f, const U *twin, U n, const U *offsets,
+                                           uint4 *edges) {
+    U h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h < n && twin[h] < h) edges[offsets[h]] = make_uint4(f[h], f[next(h)], h / 3, twin[h] / 3);
 }
 } // namespace validation

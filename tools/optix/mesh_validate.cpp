@@ -1,4 +1,4 @@
-// Launch the device-side weld, deterministic compaction and topology checks.
+// Share CUDA welding, deterministic compaction and topology checks across both operands and output.
 #include "mesh_device.h"
 #include <algorithm>
 #include <limits>
@@ -7,7 +7,7 @@ namespace bob_mesh {
 namespace {
 using namespace bob_cuda;
 using Count = unsigned long long;
-static_assert(threads == 256 && sizeof(Vec) == 24 && sizeof(Tri) == 12);
+static_assert(threads == 256 && sizeof(Vec) == 24 && sizeof(Tri) == 12 && sizeof(Edge) == 16);
 
 Count scanBlocks(Device &d, CUdeviceptr base, U n) {
     d.launch("mesh_bases", threads, base, n);
@@ -23,7 +23,7 @@ void checkStatus(CUdeviceptr status) {
     case ~0u:
         return;
     case 1:
-        throw Ambiguous("Invalid output vertex");
+        throw Ambiguous("Invalid mesh coordinates or vertex index");
     case 2:
         throw Ambiguous("Triangle flipped or collapsed at mesh precision");
     case 3:
@@ -54,15 +54,15 @@ U scanDevice(Device &d, CUdeviceptr counts, U n) {
     return U(total);
 }
 
-void validateDevice(Device &d, CUdeviceptr verts, U nv, CUdeviceptr faces, U nf, Mesh &out) {
-    if (!nf) throw Ambiguous("Empty Boolean result");
-    if (!nv || nf > maxFaces || nv > maxFaces + maxHits || !verts || !faces)
-        throw Ambiguous("Invalid CUDA result dimensions");
-
-    // Use the larger of the two hash tables. Four slots per face bounds
-    // the load below 75% even if no edge has a matching partner.
+namespace {
+// A null face buffer denotes input triangle soup. Output uses indices into
+// the assembled positions and may shed collapsed edges at float precision.
+Operand indexMesh(Device &d, CUdeviceptr verts, U nv, CUdeviceptr faces, U nf) {
+    const bool input = !faces;
+    // At most three distinct points or edges per face, even for malformed
+    // soups. Four slots per face bounds the table load at 75%.
     U size = 8;
-    while (size < std::max(2 * nv, 4 * nf))
+    while (size < 4 * nf)
         size <<= 1;
     auto words = [&](U n) { return d.alloc(n * sizeof(U)); };
     CUdeviceptr table = words(size), reps = words(3 * nf), first = words(nv), error = words(1);
@@ -77,10 +77,11 @@ void validateDevice(Device &d, CUdeviceptr verts, U nv, CUdeviceptr faces, U nf,
     d.launch("mesh_ranks", nf, reps, first, nf, rank, base);
     Count total = scanBlocks(d, base, nb);
     U count = U(total), triangles = U(total >> 32);
+    if (input && triangles != nf) throw Ambiguous("Degenerate mesh triangle");
     if (!triangles) throw Ambiguous("Empty Boolean result");
     if (count < 4 || count > nv || count > triangles || triangles > nf)
         throw Ambiguous("Expected a closed triangular solid");
-    CUdeviceptr remap = words(nv), v = d.alloc(count * sizeof(Vec)),
+    CUdeviceptr remap = words(nv + 1), v = d.alloc(count * sizeof(Vec)),
                 f = d.alloc(triangles * sizeof(Tri));
     CUdeviceptr volumes = d.alloc(nb * sizeof(double));
     d.launch("mesh_vertices", nf, verts, faces, reps, first, nf, rank, base, remap, v);
@@ -97,10 +98,42 @@ void validateDevice(Device &d, CUdeviceptr verts, U nv, CUdeviceptr faces, U nf,
     d.launch("mesh_fans", count, twin, head, degree, count, error);
     checkStatus(error);
 
-    out.v.resize(count);
-    out.f.resize(triangles);
+    Operand result{v, f, 0, 0, 0, 0, count, triangles, 0, 0};
+    if (input) {
+        // For a triangle soup remap has one slot per corner and a sentinel.
+        d.launch("mesh_edge_flags", nv, twin, nv, remap);
+        result.ne = scanDevice(d, remap, nv);
+        if (2 * result.ne != nv) throw Ambiguous("Open mesh edges");
+        result.edges = d.alloc(result.ne * sizeof(Edge));
+        d.launch("mesh_emit_edges", nv, f, twin, nv, remap, result.edges);
+        // Release input-only scratch before processing the other operand,
+        // its BVH and the assembled result. The context owns all allocations
+        // on failure.
+        for (CUdeviceptr ptr : {verts, table, reps, first, error, rank, base, remap, volumes})
+            CU(cuMemFree(ptr));
+    }
+    return result;
+}
+} // namespace
+
+Operand prepareDevice(Device &d, const double *xyz, U n) {
+    if (!valid(xyz) || n < 4 || n > maxFaces)
+        throw std::invalid_argument("Invalid CUDA input dimensions");
+    size_t bytes = 3 * n * sizeof(Vec);
+    CUdeviceptr raw = d.alloc(bytes);
+    CU(cuMemcpyHtoD(raw, xyz, bytes));
+    return indexMesh(d, raw, 3 * n, 0, n);
+}
+
+void validateDevice(Device &d, CUdeviceptr verts, U nv, CUdeviceptr faces, U nf, Mesh &out) {
+    if (!nf) throw Ambiguous("Empty Boolean result");
+    if (!nv || nf > maxFaces || nv > maxFaces + maxHits || !verts || !faces)
+        throw Ambiguous("Invalid CUDA result dimensions");
+    Operand result = indexMesh(d, verts, nv, faces, nf);
+    out.v.resize(result.nv);
+    out.f.resize(result.nf);
     out.edges.clear();
-    CU(cuMemcpyDtoH(out.v.data(), v, count * sizeof(Vec)));
-    CU(cuMemcpyDtoH(out.f.data(), f, triangles * sizeof(Tri)));
+    CU(cuMemcpyDtoH(out.v.data(), result.v, result.nv * sizeof(Vec)));
+    CU(cuMemcpyDtoH(out.f.data(), result.f, result.nf * sizeof(Tri)));
 }
 } // namespace bob_mesh

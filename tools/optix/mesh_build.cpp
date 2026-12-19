@@ -1,7 +1,6 @@
 // GPU loop assembly. Reuse the uploaded operands, classifications and sorted
 // crossings from mesh_query. Only scalar sizes and status leave the device.
 #include "mesh_device.h"
-#include <algorithm>
 
 namespace bob_mesh {
 namespace {
@@ -68,14 +67,25 @@ bool assembleDevice(Device &d, const Operand *inputs, U op, Result &out) {
         CU(cuMemsetD32(rings, 0, 3 * nf));
     }
     d.launch("mesh_loop_counts", entries, job, next, counts, rings, holes);
-    if (nh) d.launch("mesh_ring_sizes", std::max(nf, arcs), job, rings, counts);
+    if (nh) d.launch("mesh_ring_sizes", nf, job, next, rings, holes, counts);
     out.nf = scanDevice(d, counts, entries);
     if (!finished(job.status)) return false;
     if (!out.nf) throw Ambiguous("Empty Boolean result");
     if (out.nf > maxFaces) throw std::length_error("Boolean result exceeds face limit");
     out.faces = d.alloc(out.nf * sizeof(Tri));
     auto scratch = nh ? words(3 * out.nf) : CUdeviceptr(0);
-    d.launch("mesh_emit_loops", entries, job, next, counts, scratch, out.faces, rings, holes);
+    // Each entry in the queue owns at least 1025 - 2 output triangles.
+    auto large = nh ? words(1 + out.nf / 1023) : CUdeviceptr(0);
+    if (nh) CU(cuMemsetD32(large, 0, 1));
+    d.launch("mesh_emit_loops", entries, job, next, counts, scratch, out.faces, rings, holes,
+             large);
+    if (nh) {
+        CU(cuMemcpyDtoH(&out.large_loops, large, sizeof(U)));
+        if (out.large_loops)
+            d.launchBlocks("mesh_emit_large", out.large_loops, 128, job, counts, scratch, out.faces,
+                           large);
+        CU(cuMemFree(large));
+    }
     bool ok = finished(job.status);
     if (nh) {
         CU(cuMemFree(scratch));
