@@ -1304,6 +1304,13 @@ impl Interp {
 
     fn op(&mut self, name: &str, a: Args) -> Result<Value, String> {
         match name {
+            "move" | "translate" | "rot" | "rotate" | "scale" | "mirror" | "array" | "radial" | "bevel" | "fillet" | "chamfer" | "shell" | "solidify" | "hollow" | "offset" | "subsurf" | "subdivide" | "align" | "align_z0" | "on" | "mat" | "material" | "color" | "shader" => {
+                let m = a.mesh(0, "part")?;
+                return Ok(mesh_val(self.part_op(name, m, &a)?));
+            }
+            _ => {}
+        }
+        match name {
             "add" | "union" => {
                 if a.pos.len() == 1 && a.kw("at").is_none() {
                     return Ok(mesh_val(a.mesh(0, "parts")?));
@@ -1321,151 +1328,6 @@ impl Interp {
                 let base = a.mesh(0, "base")?;
                 let tool = self.tool(&a)?;
                 Ok(mesh_val(boolean(&base, &tool, Op::Intersect)))
-            }
-            "move" | "translate" => {
-                let m = a.mesh(0, "part")?;
-                let t = match a.get(1, "x") {
-                    Some(Value::List(_)) => a.vec3(1, "x", V3::zero())?,
-                    _ => v3(a.num(1, "x", rl(0.0))?, a.num(2, "y", rl(0.0))?, a.num(3, "z", rl(0.0))?),
-                };
-                Ok(mesh_val(m.transformed(&Mat::translate(t))))
-            }
-            "rot" | "rotate" => {
-                let m = a.mesh(0, "part")?;
-                let r = match a.get(1, "rx") {
-                    Some(Value::List(_)) => a.vec3(1, "rx", V3::zero())?,
-                    _ => v3(a.num(1, "rx", rl(0.0))?, a.num(2, "ry", rl(0.0))?, a.num(3, "rz", rl(0.0))?),
-                };
-                let mut mm = m;
-                if let Some(c) = a.kw("origin") {
-                    let o = to_v3(c).unwrap_or(V3::zero());
-                    let t = Mat::translate(o).mul(&Mat::euler_deg(r)).mul(&Mat::translate(o.neg()));
-                    mm.transform(&t);
-                } else {
-                    mm.transform(&Mat::euler_deg(r));
-                }
-                Ok(mesh_val(mm))
-            }
-            "scale" => {
-                let m = a.mesh(0, "part")?;
-                let s = match a.get(1, "sx") {
-                    Some(Value::List(_)) => a.vec3(1, "sx", vf(1.0, 1.0, 1.0))?,
-                    _ => {
-                        let sx = a.num(1, "sx", rl(1.0))?;
-                        if a.pos.len() == 2 && a.kw.is_empty() {
-                            V3::splat(sx)
-                        } else {
-                            v3(sx, a.num(2, "sy", rl(1.0))?, a.num(3, "sz", rl(1.0))?)
-                        }
-                    }
-                };
-                if !(s.x.is_finite() && s.y.is_finite() && s.z.is_finite()) || s.x == rl(0.0) || s.y == rl(0.0) || s.z == rl(0.0) {
-                    return Err(String::from("scale: factors must be finite and non-zero"));
-                }
-                Ok(mesh_val(m.transformed(&Mat::scale(s))))
-            }
-            "mirror" => {
-                let m = a.mesh(0, "part")?;
-                let ax = axis_index(&a.word(1, "axis", "x"));
-                let s = if ax == 0 {
-                    vf(-1.0, 1.0, 1.0)
-                } else if ax == 1 {
-                    vf(1.0, -1.0, 1.0)
-                } else {
-                    vf(1.0, 1.0, -1.0)
-                };
-                let mm = m.transformed(&Mat::scale(s));
-                Ok(mesh_val(union_all(vec![m, mm])))
-            }
-            "array" => {
-                let m = a.mesh(0, "part")?;
-                let n = copies_of(&a, rl(2.0))?;
-                let step = a.vec3(2, "step", vf(1.0, 0.0, 0.0))?;
-                Ok(mesh_val(ops::array(&m, n, step)))
-            }
-            "radial" => {
-                let m = a.mesh(0, "part")?;
-                let n = copies_of(&a, rl(6.0))?;
-                let r = a.num(2, "r", rl(0.0))?;
-                let ax = axis_index(&a.word(3, "axis", "z"));
-                Ok(mesh_val(ops::radial(&m, n, r, ax)))
-            }
-            "bevel" | "fillet" | "chamfer" => {
-                let m = a.mesh(0, "part")?;
-                let sel = a.word(1, "edges", "all");
-                let w = a.num(2, "w", rl(0.1))?;
-                let segs = count_of(&a, 3, "segs", if name == "fillet" { rl(4.0) } else { rl(1.0) }, 1.0, 64.0)?;
-                Ok(mesh_val(ops::bevel(&m, &sel, w, segs)))
-            }
-            "shell" | "solidify" | "hollow" => {
-                let m = a.mesh(0, "part")?;
-                let t = a.num(1, "t", rl(0.1))?;
-                let open = a.boolean(2, "open_top", name == "shell");
-                let r = ops::shell(&m, t, open);
-                // A wall thicker than the solid has room for folds the inner
-                // surface through itself and opens the result. Like a bevel
-                // cut that would open a closed solid, it is left out.
-                if report(&m).watertight && !report(&r).watertight {
-                    self.scene.log.push(cat!(name, ": thickness ", fmt_num(t), " is more than the walls have room for (the inner surface folds through itself); part left solid"));
-                    return Ok(mesh_val(m));
-                }
-                Ok(mesh_val(r))
-            }
-            "offset" => {
-                let m = a.mesh(0, "part")?;
-                let t = a.num(1, "t", rl(0.1))?;
-                Ok(mesh_val(ops::offset_inward(&m, -t)))
-            }
-            "subsurf" | "subdivide" => {
-                let m = a.mesh(0, "part")?;
-                let l = count_of(&a, 1, "levels", rl(1.0), 0.0, 4.0)?;
-                Ok(mesh_val(ops::subsurf(&m, l)))
-            }
-            "align" => {
-                let m = a.mesh(0, "part")?;
-                let ax = axis_index(&a.word(1, "axis", "z"));
-                let mode = a.word(2, "mode", "center");
-                let val = a.num(3, "val", rl(0.0))?;
-                Ok(mesh_val(ops::align(&m, ax, &mode, val)))
-            }
-            "align_z0" => {
-                let m = a.mesh(0, "part")?;
-                let z = a.num(1, "z", rl(0.0))?;
-                Ok(mesh_val(ops::align(&m, 2, "min", z)))
-            }
-            "on" => {
-                let m = a.mesh(0, "part")?;
-                let base = a.mesh(1, "base")?;
-                let (_, hi) = base.bbox();
-                Ok(mesh_val(ops::align(&m, 2, "min", hi.z)))
-            }
-            "mat" | "material" => {
-                let mut m = a.mesh(0, "part")?;
-                apply_material(&mut m.mat, &a, 1)?;
-                Ok(mesh_val(m))
-            }
-            "color" => {
-                let mut m = a.mesh(0, "part")?;
-                let c = match a.get(1, "r") {
-                    Some(Value::List(_)) => a.vec3(1, "r", m.mat.color)?,
-                    _ => v3(a.num(1, "r", rl(0.8))?, a.num(2, "g", rl(0.8))?, a.num(3, "b", rl(0.8))?),
-                };
-                m.mat.color = c;
-                Ok(mesh_val(m))
-            }
-            "shader" => {
-                let mut m = a.mesh(0, "part")?;
-                m.mat.shader = a.word(1, "kind", "");
-                if let Some(v) = a.kw("color2") {
-                    m.mat.color2 = to_v3(v).unwrap_or(m.mat.color2);
-                }
-                if let Some(Value::Num(s)) = a.kw("scale") {
-                    m.mat.shader_scale = *s;
-                }
-                if let Some(Value::Num(s)) = a.kw("bump") {
-                    m.mat.bump = *s;
-                }
-                Ok(mesh_val(m))
             }
             "smooth" => {
                 if a.pos.is_empty() || !matches!(a.pos[0], Value::Mesh(_) | Value::List(_)) {
@@ -1651,6 +1513,141 @@ impl Interp {
                 Ok(Value::None)
             }
             _ => Err(cat!("unknown function '", name, "' (see `bob spec`)")),
+        }
+    }
+
+    /// The operations that take a part first and give back a changed part.
+    fn part_op(&mut self, name: &str, mut m: Mesh, a: &Args) -> Result<Mesh, String> {
+        match name {
+            "move" | "translate" => {
+                let t = match a.get(1, "x") {
+                    Some(Value::List(_)) => a.vec3(1, "x", V3::zero())?,
+                    _ => v3(a.num(1, "x", rl(0.0))?, a.num(2, "y", rl(0.0))?, a.num(3, "z", rl(0.0))?),
+                };
+                Ok(m.transformed(&Mat::translate(t)))
+            }
+            "rot" | "rotate" => {
+                let r = match a.get(1, "rx") {
+                    Some(Value::List(_)) => a.vec3(1, "rx", V3::zero())?,
+                    _ => v3(a.num(1, "rx", rl(0.0))?, a.num(2, "ry", rl(0.0))?, a.num(3, "rz", rl(0.0))?),
+                };
+                if let Some(c) = a.kw("origin") {
+                    let o = to_v3(c).unwrap_or(V3::zero());
+                    let t = Mat::translate(o).mul(&Mat::euler_deg(r)).mul(&Mat::translate(o.neg()));
+                    m.transform(&t);
+                } else {
+                    m.transform(&Mat::euler_deg(r));
+                }
+                Ok(m)
+            }
+            "scale" => {
+                let s = match a.get(1, "sx") {
+                    Some(Value::List(_)) => a.vec3(1, "sx", vf(1.0, 1.0, 1.0))?,
+                    _ => {
+                        let sx = a.num(1, "sx", rl(1.0))?;
+                        if a.pos.len() == 2 && a.kw.is_empty() {
+                            V3::splat(sx)
+                        } else {
+                            v3(sx, a.num(2, "sy", rl(1.0))?, a.num(3, "sz", rl(1.0))?)
+                        }
+                    }
+                };
+                if !(s.x.is_finite() && s.y.is_finite() && s.z.is_finite()) || s.x == rl(0.0) || s.y == rl(0.0) || s.z == rl(0.0) {
+                    return Err(String::from("scale: factors must be finite and non-zero"));
+                }
+                Ok(m.transformed(&Mat::scale(s)))
+            }
+            "mirror" => {
+                let ax = axis_index(&a.word(1, "axis", "x"));
+                let s = if ax == 0 {
+                    vf(-1.0, 1.0, 1.0)
+                } else if ax == 1 {
+                    vf(1.0, -1.0, 1.0)
+                } else {
+                    vf(1.0, 1.0, -1.0)
+                };
+                let mm = m.transformed(&Mat::scale(s));
+                Ok(union_all(vec![m, mm]))
+            }
+            "array" => {
+                let n = copies_of(a, rl(2.0))?;
+                let step = a.vec3(2, "step", vf(1.0, 0.0, 0.0))?;
+                Ok(ops::array(&m, n, step))
+            }
+            "radial" => {
+                let n = copies_of(a, rl(6.0))?;
+                let r = a.num(2, "r", rl(0.0))?;
+                let ax = axis_index(&a.word(3, "axis", "z"));
+                Ok(ops::radial(&m, n, r, ax))
+            }
+            "bevel" | "fillet" | "chamfer" => {
+                let sel = a.word(1, "edges", "all");
+                let w = a.num(2, "w", rl(0.1))?;
+                let segs = count_of(a, 3, "segs", if name == "fillet" { rl(4.0) } else { rl(1.0) }, 1.0, 64.0)?;
+                Ok(ops::bevel(&m, &sel, w, segs))
+            }
+            "shell" | "solidify" | "hollow" => {
+                let t = a.num(1, "t", rl(0.1))?;
+                let open = a.boolean(2, "open_top", name == "shell");
+                let r = ops::shell(&m, t, open);
+                // A wall thicker than the solid has room for folds the inner
+                // surface through itself and opens the result. Like a bevel
+                // cut that would open a closed solid, it is left out.
+                if report(&m).watertight && !report(&r).watertight {
+                    self.scene.log.push(cat!(name, ": thickness ", fmt_num(t), " is more than the walls have room for (the inner surface folds through itself); part left solid"));
+                    return Ok(m);
+                }
+                Ok(r)
+            }
+            "offset" => {
+                let t = a.num(1, "t", rl(0.1))?;
+                Ok(ops::offset_inward(&m, -t))
+            }
+            "subsurf" | "subdivide" => {
+                let l = count_of(a, 1, "levels", rl(1.0), 0.0, 4.0)?;
+                Ok(ops::subsurf(&m, l))
+            }
+            "align" => {
+                let ax = axis_index(&a.word(1, "axis", "z"));
+                let mode = a.word(2, "mode", "center");
+                let val = a.num(3, "val", rl(0.0))?;
+                Ok(ops::align(&m, ax, &mode, val))
+            }
+            "align_z0" => {
+                let z = a.num(1, "z", rl(0.0))?;
+                Ok(ops::align(&m, 2, "min", z))
+            }
+            "on" => {
+                let base = a.mesh(1, "base")?;
+                let (_, hi) = base.bbox();
+                Ok(ops::align(&m, 2, "min", hi.z))
+            }
+            "mat" | "material" => {
+                apply_material(&mut m.mat, &a, 1)?;
+                Ok(m)
+            }
+            "color" => {
+                let c = match a.get(1, "r") {
+                    Some(Value::List(_)) => a.vec3(1, "r", m.mat.color)?,
+                    _ => v3(a.num(1, "r", rl(0.8))?, a.num(2, "g", rl(0.8))?, a.num(3, "b", rl(0.8))?),
+                };
+                m.mat.color = c;
+                Ok(m)
+            }
+            "shader" => {
+                m.mat.shader = a.word(1, "kind", "");
+                if let Some(v) = a.kw("color2") {
+                    m.mat.color2 = to_v3(v).unwrap_or(m.mat.color2);
+                }
+                if let Some(Value::Num(s)) = a.kw("scale") {
+                    m.mat.shader_scale = *s;
+                }
+                if let Some(Value::Num(s)) = a.kw("bump") {
+                    m.mat.bump = *s;
+                }
+                Ok(m)
+            }
+            _ => Ok(m),
         }
     }
 
