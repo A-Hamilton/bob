@@ -23,11 +23,12 @@ def _model(source, path, device, *, export=False, **time_args):
         result = curve_model.model(source, path, device, export=export, **time_args)
         if result is not None:
             return result
-    import pattern
+    if "array" in source or "radial" in source:
+        import pattern
 
-    result = pattern.model(source, path, device, export=export, **time_args)
-    if result is not None:
-        return result
+        result = pattern.model(source, path, device, export=export, **time_args)
+        if result is not None:
+            return result
     import boolean_model
 
     return boolean_model.model(source, path, device, export=export, **time_args)
@@ -162,7 +163,12 @@ def export_model(path, output, device):
                 np.savetxt(stream, vertices, fmt="v %.17g %.17g %.17g")
                 np.savetxt(stream, faces + 1, fmt="f %u %u %u")
             elif ext == ".stl":
-                _stl(stream, vertices, faces)
+                if info.get("method") == "mesh":
+                    import mesh_csg
+
+                    mesh_csg.write_stl(stream, vertices, faces)
+                else:
+                    _stl(stream, vertices, faces)
             else:
                 _glb(stream, data, name)
         os.replace(tmp, output)

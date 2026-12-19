@@ -1,8 +1,6 @@
-"""Evaluate the operands in Bob and replace one supported Boolean on CUDA."""
+"""Evaluate solids in Bob and run terminal Boolean operations on CUDA."""
 
 import secrets
-
-import numpy as np
 
 import bob_scene
 from model_source import _call, _split, statements
@@ -29,7 +27,7 @@ def _plan(source):
     if not all(stages):
         return None
     matches = [i for i, stage in enumerate(stages) if i and stage[0][0] in _OPS]
-    if len(matches) != 1:
+    if not matches or matches[-1] - matches[0] + 1 != len(matches):
         return None
     index = matches[0]
     call = stages[index]
@@ -76,7 +74,18 @@ def _plan(source):
         prints.append(f'print("{tag}:at",[{tag}P*1 for {tag}P in ({text(extra[2:])})])')
     material = ""
     transforms = []
-    for stage in stages[index + 1 :]:
+    tools = [(call[0][0], tag, text(fields[0]))]
+    for i in matches[1:]:
+        stage = stages[i]
+        if not _call(stage):
+            return None
+        args = stage[2:-1]
+        if args and args[-1][0] == ",":
+            args = args[:-1]
+        if not args or len(list(_split(args, ","))) != 1 or (len(args) > 1 and args[1][0] == "="):
+            return None
+        tools.append((stage[0][0], f"{tag}Tool{i}", text(args)))
+    for stage in stages[matches[-1] + 1 :]:
         if not _call(stage):
             return None
         key = stage[0][0]
@@ -100,11 +109,15 @@ def _plan(source):
     before = source[: stages[index - 1][-1].end()]
     if prefix and tool[0].start() < len(before):
         before = before[: tool[0].start()] + tag + "Array" + before[tool[0].end() :]
-    rewritten = ";".join([before + material, f"{tag} = {text(fields[0])}", *prints])
-    return name, call[0][0], tag, prefix + rewritten + source[row[-1].end() :], transforms, required
+    operands = [f"{key} = {expr}" for _, key, expr in tools]
+    rewritten = ";".join([before + material, *operands, *prints])
+    steps = [(op, key) for op, key, _ in tools]
+    return name, steps, tag, prefix + rewritten + source[row[-1].end() :], transforms, required
 
 
 def _offsets(values):
+    import numpy as np
+
     def coords(value):
         xyz = np.asarray(value)
         if (
@@ -132,6 +145,8 @@ def _offsets(values):
 
 
 def _operand(data, name):
+    import numpy as np
+
     part = data["parts"][name]
     if not part["watertight"] or part["components"] != 1 or part["genus"] != 0:
         raise ValueError("Expected one closed, hole-free solid per operand")
@@ -171,7 +186,8 @@ def _operand(data, name):
     return bounds, xy, box
 
 
-def _compute(data, name, tool, op, offsets, device):
+def _prisms(data, name, tool, op, offsets, device):
+
     a, outer, base_box = _operand(data, name)
     b, ring, tool_box = _operand(data, tool)
     tools = b + offsets[:, None, :]
@@ -187,8 +203,39 @@ def _compute(data, name, tool, op, offsets, device):
     return drill.generate(outer, offsets[:, :2] + center, ring - center, a[0, 2], a[1, 2], device)
 
 
+def _triangles(data, name):
+    mid = data["mesh_names"].index(name)
+    return data["vertices"].reshape(-1, 3, 3)[data["ids"] == mid]
+
+
+def _compute(data, name, tool, op, offsets, device):
+    import numpy as np
+
+    try:
+        return _prisms(data, name, tool, op, offsets, device)
+    except ValueError:
+        # Other operands need triangle/triangle crossings, including partial
+        # depth cuts, nonconvex parts and surfaces of arbitrary genus.
+        pass
+    import mesh_csg
+
+    a, b = _triangles(data, name), _triangles(data, tool)
+    if len(offsets) > 1:
+        if len(offsets) > 256 or len(b) * len(offsets) + len(a) > mesh_csg._MAX_FACES:
+            raise ValueError("Too many Boolean mesh copies")
+        extent = np.ptp(b.reshape(-1, 3).astype(np.float64), axis=0)
+        for i, offset in enumerate(offsets):
+            if (np.abs(offsets[:i] - offset) <= extent).all(axis=1).any():
+                raise ValueError("Expected separate bounding boxes for repeated Boolean tools")
+    if offsets.any() or len(offsets) != 1:
+        b = (b + offsets[:, None, None, :]).reshape(-1, 3, 3)
+    return mesh_csg.generate(a, b, op, device)
+
+
 def _shade(vertices, faces):
     """Emit split flat normals, including the inward-facing walls of holes."""
+    import numpy as np
+
     xyz = vertices.astype(np.float32)
     pos = xyz[faces]
     normals = np.empty_like(pos)
@@ -207,21 +254,45 @@ def model(source, path, device, *, export=False, **kwargs):
     plan = _plan(source)
     if plan is None:
         return None
-    name, op, tag, rewritten, transforms, required = plan
+    name, steps, tag, rewritten, transforms, required = plan
     log = []
     data = bob_scene.read_scene(path, source=rewritten, log=log, **kwargs)
-    if sorted(data["mesh_names"]) != sorted([name, tag]) or set(data["parts"]) != {name, tag}:
+    expected = [name, *(key for _, key in steps)]
+    if sorted(data["mesh_names"]) != sorted(expected) or set(data["parts"]) != set(expected):
         raise ValueError("CUDA Booleans require one visible part and one material per operand")
     values = bob_scene.probe_values(log, tag)
     if set(values) != required:
         raise ValueError("Bob could not supply all Boolean parameters")
     offsets = _offsets(values)
+    op, _ = steps[0]
     vertices, faces, info = _compute(data, name, tag, op, offsets, device)
     info.update(operation=op, tools=len(offsets), triangles=len(faces))
+    if len(steps) > 1:
+        import mesh_csg
+
+        reports = [info]
+        for op, key in steps[1:]:
+            vertices, faces, info = mesh_csg.generate(
+                vertices[faces], _triangles(data, key), op, device
+            )
+            info.update(operation=op, tools=1, triangles=len(faces))
+            reports.append(info)
+        info = {
+            "method": "mesh",
+            "operation": " | ".join(op for op, _ in steps),
+            "operations": [op for op, _ in steps],
+            "steps": reports,
+            "compute_ms": sum(step["compute_ms"] for step in reports),
+            "triangles": len(faces),
+            "device": info["device"],
+            "ordinal": info["ordinal"],
+        }
     return _finish(data, name, vertices, faces, info, values, transforms, export)
 
 
 def _finish(data, name, vertices, faces, info, values, transforms, export):
+    import numpy as np
+
     for key in transforms:
         amount = values.get(key)
         if type(amount) not in (int, float) or not np.isfinite(amount):
@@ -234,8 +305,21 @@ def _finish(data, name, vertices, faces, info, values, transforms, export):
             raise ValueError("Expected positive uniform scale")
     if not np.isfinite(vertices).all() or np.max(np.abs(vertices)) > np.finfo("f").max:
         raise ValueError("Boolean result exceeds float32 range")
-    if len(np.unique(vertices.astype(np.float32), axis=0)) != len(vertices):
+    if (transforms or info.get("method") != "mesh") and len(
+        np.unique(vertices.astype(np.float32), axis=0)
+    ) != len(vertices):
         raise ValueError("Boolean vertices coincide at mesh precision")
+    if transforms and info.get("method") == "mesh":
+        # Applying a transform after clipping introduces a second float32
+        # rounding. Check it before either renderer or exporter sees the mesh.
+        rounded = vertices.astype(np.float32).astype(np.float64)
+        for start in range(0, len(faces), 65536):
+            chunk = faces[start : start + 65536]
+            a, b, c = vertices[chunk].transpose(1, 0, 2)
+            x, y, z = rounded[chunk].transpose(1, 0, 2)
+            if (np.sum(np.cross(b - a, c - a) * np.cross(y - x, z - x), axis=1) <= 0).any():
+                raise ValueError("Boolean transform collapses or reverses a triangle")
+        vertices = rounded
 
     material = data["materials"][data["mesh_names"].index(name)]
     part = {

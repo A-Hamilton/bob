@@ -148,8 +148,68 @@ plate = box(12*n,12*n,5,at=(6*(n-1),6*(n-1),0))
 
 The speedup depends on operation and batch size. For small jobs CUDA startup
 and transfers often cost more than the CPU Boolean. Use regular `eval` or
-`render --gpu` for arbitrary mesh intersections, bevels, chained operations
-or scripts outside this subset. The latter keeps OptiX rendering enabled.
+`render --gpu` for scripts outside the supported subset. The latter keeps
+OptiX rendering enabled.
+
+## General Curved Mesh Booleans
+
+Use `add` (union), `cut` (difference) and `intersect` on closed solids with
+arbitrary orientations and multiple shells. You can chain adjacent operations.
+For example, save this as `joint.pipe`.
+
+```text
+p = sphere(2)
+  | add(sphere(1.6,at=(1,0,0)))
+  | cut(cyl(.4,6,rot=(30,9,4)))
+  | mat("aluminum")
+```
+
+For a dense test, save the following as `grid.pipe`. This crosses two sets
+of 24 rods at different elevations. Replace `add` with `cut` or `intersect`
+to test the other operations. Change `n` to 128 to halve the segments.
+
+```text
+n = 256
+_a = [(.00019,.00617*(i-11.5),-.00027) for i in range(24)]
+_b = [(.00587*(j-11.5),-.00013,.00098) for j in range(24)]
+p = cyl(.00203,.220,segs=n,rot=(0,90,7.63),at=_a)
+  | add(cyl(.00169,.2217,segs=n,rot=(0,90,96.71),at=_b))
+```
+
+```powershell
+& $bob eval --json --out cpu.stl grid.pipe
+& $bob eval --gpu --json --out gpu.stl grid.pipe
+& $bob render --gpu --gpu-model --json --out joint.png joint.pipe
+```
+
+Bob evaluates the operand expressions and produces triangulated surfaces.
+The host welds identical positions, checks orientation and builds a bounding
+volume hierarchy for each mesh. CUDA classifies vertices by ray parity and
+computes edge/triangle intersections in both directions in double precision.
+The host connects the shared crossing indices into loops, triangulates each
+clipped face including holes, reverses the inner walls for subtraction and
+checks the result at float32 precision. There is no voxel grid. Accuracy is
+limited by Bob's input tessellation and the scene GLB coordinates.
+
+- In JSON, look for `modeling.method` equal to `mesh`. For a chain, read
+  `modeling.steps`. `crossings` counts edge/face records, not connected holes.
+  `compute_ms` covers CUDA query launches and synchronization. `mesh_ms`
+  includes host processing and device setup. Time the command through exit
+  to include operand evaluation, startup and writing the file.
+- Use closed, consistently oriented, non-self-intersecting inputs. A contact
+  retry can break a tie at a shared edge for connectivity only. It recomputes
+  coordinates on the original surfaces. Empty results, unstable contacts,
+  coplanar overlaps and non-manifold outputs can fail. Use CPU Bob for these
+  cases. The topology checks do not detect every self-intersection.
+- Use one visible output and one material per operand. The first operation
+  supports `at=` and up to 256 repeated tools with disjoint bounds. Place
+  later tools inside their own expressions. The combined input and each
+  output are limited to 8,388,608 triangles per step, with at most 2,097,152
+  crossings. Each step reuses the previous result at mesh precision.
+- Many crossings can favor CUDA. Small models and even highly tessellated
+  pairs with a short intersection curve can be faster on CPU. The GPU path
+  can produce more triangles, increasing memory use and file size. Compare
+  the same script and output format on both paths.
 
 ## Curved Booleans For Gears And Pipe Tees
 
@@ -199,8 +259,9 @@ and triangulates the walls and rims. The host compacts shared endpoints.
 
 Use a single visible solid with the argument forms above. You can change
 dimensions and segment counts, omit the alignment and positive uniform
-scale, or append a material. Arbitrary curved mesh pairs, user-defined
-functions and subsequent modeling steps are outside this subset.
+scale, or append a material. These two specialized paths take precedence
+over the mesh path. Custom functions and subsequent modeling steps remain
+outside this subset.
 
 ```powershell
 & $bob eval --json --out cpu.stl gear.pipe

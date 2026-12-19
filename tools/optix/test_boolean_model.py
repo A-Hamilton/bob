@@ -27,7 +27,8 @@ class BooleanReader(unittest.TestCase):
     def test_reject_unsafe_rewrites(self):
         for script in (
             "def cut(a,b)=a; p=box() | cut(box())",
-            "p=box() | cut(box()) | cut(box())",
+            "p=box() | cut(box()) | rot(10,0,0) | cut(box())",
+            "p=box() | cut(box()) | cut(box(), other=1)",
             "p=box() | cut(box()) | rot(0,0,90)",
             "p=box() | cut(box()) | mat(part=box())",
             "p=box() | cut(box()); print(volume(p))",
@@ -42,8 +43,10 @@ class BooleanReader(unittest.TestCase):
                 self.assertIsNone(boolean_model._plan(script))
 
     def test_placement_and_material(self):
-        name, op, tag, source, transforms, required = boolean_model._plan(PLATE)
-        self.assertEqual((name, op, transforms), ("plate", "cut", ["align_z0", "scale"]))
+        name, steps, tag, source, transforms, required = boolean_model._plan(PLATE)
+        self.assertEqual(
+            (name, steps, transforms), ("plate", [("cut", tag)], ["align_z0", "scale"])
+        )
         self.assertNotIn("| cut", source)
         log = []
         data = bob_scene.read_scene(None, source=source, log=log)
@@ -58,10 +61,6 @@ class BooleanReader(unittest.TestCase):
 
     def test_unsupported_geometry_before_cuda(self):
         for script in (
-            "p=box(5) | cut(cyl(1,1))",
-            "p=box(5) | add(cyl(1,7))",
-            "p=box(5) | cut(cyl(1,7,axis=x))",
-            "p=box(5) | cut(cone(1,2,7))",
             "p=box(5) | cut(cyl(1,7),at=[(0,0,0),(0,0,0)])",
             "a=box(); p=box(5) | cut(box(1))",
             "p=box(5) | cut(box(1),at=(1,2,3,4,5))",
@@ -122,7 +121,7 @@ class NativeBoolean(unittest.TestCase):
             self.assertEqual([r["modeling"]["holes"] for r in frames], [1, 1, 1])
             self.assertTrue(all(r["device"] == r["modeling"]["device"] for r in frames))
             self.assertEqual(len({p.read_bytes() for p in Path(tmp).glob("test_*.png")}), 3)
-            path.write_text("p=box(8) | cut(cyl(1,4))", encoding="utf-8")
+            path.write_text("p=box(8) | cut(sphere(12))", encoding="utf-8")
             output = Path(tmp) / "old.stl"
             output.write_bytes(b"previous")
             result = subprocess.run(
@@ -133,5 +132,5 @@ class NativeBoolean(unittest.TestCase):
                 timeout=120,
             )
             self.assertEqual(result.returncode, 1)
-            self.assertIn("through-cut", json.loads(result.stdout)["error"])
+            self.assertIn("Empty Boolean result", json.loads(result.stdout)["error"])
             self.assertEqual(output.read_bytes(), b"previous")

@@ -8,7 +8,8 @@ if(NOT CUDAToolkit_NVCC_EXECUTABLE)
 endif()
 
 # The native executable and Python library share exactly the same implementation.
-add_library(bob_device OBJECT host.cpp terrain.cpp pattern.cpp box_csg.cpp drill.cpp gear.cpp tee.cpp)
+add_library(bob_device OBJECT host.cpp terrain.cpp pattern.cpp box_csg.cpp drill.cpp gear.cpp tee.cpp
+                              mesh_csg.cpp mesh_query.cpp mesh_assemble.cpp)
 set_target_properties(bob_device PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(bob_device PUBLIC cxx_std_17)
 target_include_directories(bob_device PRIVATE "${OPTIX_INCLUDE_DIR}")
@@ -19,7 +20,7 @@ endif()
 
 # Emit portable PTX. Keep double precision and separate multiplies and adds for
 # geometric predicates. Fast math is only used in the path tracer.
-foreach(program IN ITEMS pathtrace terrain pattern box_csg drill gear tee)
+foreach(program IN ITEMS pathtrace terrain pattern box_csg drill gear tee mesh_query)
     if(program STREQUAL "pathtrace")
         set(math_flags --use_fast_math)
     else()
@@ -51,7 +52,7 @@ if(BOB_NATIVE)
     add_executable(bob native.cpp)
     target_link_libraries(bob PRIVATE bob_device Python3::Python)
     foreach(module IN ITEMS animation bob_cli bob_command bob_gpu bob_scene boolean_model box_csg
-                            curve curve_model drill gpu_runtime model_source modeling pattern setup_scene terrain)
+                            curve curve_model drill gpu_runtime mesh_csg model_source modeling pattern setup_scene terrain)
         configure_file(${module}.py runtime/${module}.py COPYONLY)
         list(APPEND modules "${CMAKE_CURRENT_SOURCE_DIR}/${module}.py")
     endforeach()
