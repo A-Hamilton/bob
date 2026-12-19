@@ -273,7 +273,7 @@ impl Bvh {
                                             if (*opaque.at(mi)) {
                                                 return Some(Hit { t: tt, u, v, tri: k });
                                             }
-                                            *tr = tr.hadamard(pass_through(&(*mats.at(mi)), t.e1.cross(t.e2).norm(), d));
+                                            *tr = tr.hadamard(pass_through(&(*mats.at(mi)), t.e1.cross(t.e2).norm(), d, tt));
                                             if tr.max_comp() < rl(1e-3) {
                                                 return Some(Hit { t: tt, u, v, tri: k });
                                             }
@@ -330,15 +330,32 @@ impl Bvh {
 /// Fraction of light a shadow ray carries through a see-through surface:
 /// the alpha cutout passes untinted, glass passes what Fresnel does not
 /// reflect, tinted once on entry.
-fn pass_through(m: &Material, ng: V3, d: V3) -> V3 {
+fn pass_through(m: &Material, ng: V3, d: V3, t: Real) -> V3 {
     let alpha = clamp(m.alpha, rl(0.0), rl(1.0));
     let tm = alpha * clamp(m.transmission, rl(0.0), rl(1.0)) * (1.0 - clamp(m.metallic, rl(0.0), rl(1.0)));
     let cos = ng.dot(d);
     let front = cos < rl(0.0);
     let ior = fmax(m.ior, rl(1.0001));
     let fr = fresnel_dielectric(cos.abs(), if front { ior } else { 1.0 / ior });
-    let tint = if front { m.color } else { V3::splat(rl(1.0)) };
+    // With an absorption depth, the ray is taken to start inside the medium it leaves.
+    let tint = if m.depth > rl(0.0) { if front { V3::splat(rl(1.0)) } else { absorb(medium(m), t) } } else if front { m.color } else { V3::splat(rl(1.0)) };
     V3::splat(1.0 - alpha).add(tint.mul(tm * (1.0 - fr)))
+}
+
+/// Medium of a material with an absorption depth: (colour, 1 / depth), else depth 0.
+fn medium(m: &Material) -> (V3, Real) {
+    if m.depth > rl(0.0) && m.transmission > rl(0.0) {
+        (m.color.max(V3::splat(rl(1e-4))), 1.0 / m.depth)
+    } else {
+        (V3::zero(), rl(0.0))
+    }
+}
+
+/// Beer-Lambert transmittance over distance t of medium (c, k): c^(t k).
+#[inline(never)]
+fn absorb(md: (V3, Real), t: Real) -> V3 {
+    let e = md.1 * t;
+    v3(md.0.x.powf(e), md.0.y.powf(e), md.0.z.powf(e))
 }
 
 /// Entry distance of the ray into the box, or 1e301 when it misses.
@@ -1042,6 +1059,7 @@ struct Branch {
     o: V3,
     d: V3,
     beta: V3,
+    sig: (V3, Real),
     bounce: usize,
 }
 
@@ -1070,7 +1088,8 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
     let mut bounce = 0;
     // Branches split off at smooth dielectric surfaces along the camera's
     // specular chain (see below), traced after the current one ends.
-    let mut pend: [Branch; 4] = [Branch { o: V3::zero(), d: V3::zero(), beta: V3::zero(), bounce: 0 }; 4];
+    let mut pend: [Branch; 4] = [Branch { o: V3::zero(), d: V3::zero(), beta: V3::zero(), sig: (V3::zero(), rl(0.0)), bounce: 0 }; 4];
+    let mut sig = (V3::zero(), rl(0.0)); // absorption of the medium the ray is in
     let mut np = 0usize;
     let mut splits = 0usize;
     loop {
@@ -1080,6 +1099,9 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
             Some((t, _)) => *t,
             None => rl(1e30),
         };
+        if sig.1 > rl(0.0) {
+            beta = beta.hadamard(absorb(sig, tmax));
+        }
         // Homogeneous distance fog: world(fog=density per metre, fog_color=).
         if c.world.fog > rl(0.0) {
             let tr = (-c.world.fog * tmax).exp();
@@ -1174,14 +1196,18 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
                 if rd.dot(s.ng) > rl(0.0) && c2 >= rl(0.0) {
                     let td = wo.neg().mul(k).add(h.mul(k * cos_i - c2.sqrt())).norm();
                     if td.dot(s.ng) < rl(0.0) {
-                        pend[np] = Branch { o: s.p.add(rd.mul(eps)), d: rd, beta: beta.mul(f), bounce: bounce + 1 };
+                        pend[np] = Branch { o: s.p.add(rd.mul(eps)), d: rd, beta: beta.mul(f), sig, bounce: bounce + 1 };
                         np += 1;
                         splits += 1;
                         beta = beta.mul(1.0 - f);
-                        if s.front {
+                        let ms = medium(raw);
+                        if s.front && ms.1 <= rl(0.0) {
                             beta = beta.hadamard(m.base);
+                        }
+                        if s.front {
                             tint = tint.hadamard(m.base);
                         }
+                        sig = if s.front { ms } else { (V3::zero(), rl(0.0)) };
                         d = td;
                         o = s.p.add(d.mul(eps));
                         prev_pdf = rl(0.0);
@@ -1203,10 +1229,14 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
                     if nd.dot(s.ng) >= rl(0.0) {
                         break;
                     }
-                    if s.front {
+                    let ms = medium(raw);
+                    if s.front && ms.1 <= rl(0.0) {
                         beta = beta.hadamard(m.base);
+                    }
+                    if s.front {
                         tint = tint.hadamard(m.base);
                     }
+                    sig = if s.front { ms } else { (V3::zero(), rl(0.0)) };
                 }
             }
             if refl {
@@ -1303,6 +1333,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
     o = b.o;
     d = b.d;
     beta = b.beta;
+    sig = b.sig;
     bounce = b.bounce;
     prev_pdf = rl(0.0);
     after_opaque = false;
