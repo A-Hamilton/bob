@@ -47,6 +47,40 @@ class CheckGlbTest(unittest.TestCase):
         errs, _ = self.check_bytes(glb(MINIMAL, POS))
         self.assertEqual(errs, [])
 
+    def interleaved(self):
+        doc = json.loads(json.dumps(MINIMAL))
+        # Each 24-byte vertex contains a position followed by a normal.
+        normal = (0, 0, 1)
+        data = b''.join(struct.pack('<6f', *p, *normal)
+                        for p in [(0, 0, 0), (1, 0, 0), (0, 1, 0)])
+        doc['buffers'][0]['byteLength'] = len(data)
+        doc['bufferViews'][0].update(byteLength=len(data), byteStride=24, target=34962)
+        doc['accessors'].append({'bufferView': 0, 'byteOffset': 12, 'componentType': 5126,
+                                 'count': 3, 'type': 'VEC3'})
+        doc['meshes'][0]['primitives'][0]['attributes']['NORMAL'] = 1
+        return doc, data
+
+    def test_interleaved_position_and_normal(self):
+        doc, data = self.interleaved()
+        errs, _ = self.check_bytes(glb(doc, data))
+        self.assertEqual(errs, [])
+
+    def test_interleaved_last_element_fits_in_its_view(self):
+        doc, data = self.interleaved()
+        # Truncate the final normal by one component without shrinking the BIN chunk.
+        doc['bufferViews'][0]['byteLength'] -= 4
+        errs, _ = self.check_bytes(glb(doc, data))
+        self.assertIn('accessor 1 overruns its bufferView', errs)
+        self.assertNotIn('accessor 0 overruns its bufferView', errs)
+
+    def test_interleaved_invalid_stride(self):
+        doc, data = self.interleaved()
+        for bad in (8, 13, 256, "24", None):
+            with self.subTest(stride=bad):
+                doc['bufferViews'][0]['byteStride'] = bad
+                errs, _ = self.check_bytes(glb(doc, data))
+                self.assertIn('accessor 0 has invalid byte stride', errs)
+
     def test_material_index_checked_only_when_present(self):
         doc = json.loads(json.dumps(MINIMAL))
         doc['materials'] = [{'pbrMetallicRoughness': {}}]
