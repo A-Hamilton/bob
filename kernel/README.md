@@ -1,7 +1,7 @@
 # kernel
 
 The part of Bob written in plain Rattle (`.rt`), with contracts that the compiler proves when it builds
-the crate. Everything else in Bob is in `../src`, also plain Rattle, with its proofs not yet written.
+the crate. Everything else in Bob is in `../src`, also plain Rattle; its proofs are not written yet.
 
 | Function | Contract |
 |---|---|
@@ -14,5 +14,11 @@ The definitions behind these contracts are in `specs/Lib.antt`. The proofs go in
 
 ## Status
 
-The contracts and specs are written. The proofs are not finished yet. Until `bazel build //kernel`
-exits with 0, the kernel is built with `proved = False` and nothing here is guaranteed.
+Proved. `bazel build //kernel` exits with 0: every `ensures` above holds for every input, checked by
+Rattle's prover. The proofs are in `proofs/Lib.antt` (lemmas and answers to goals) and
+`proofs/Invariants.antt` (loop invariants).
+
+How `is_closed` is proved: after sorting, the keys are the triangles' edges in another order. The first
+scan saw no two equal neighbours, so with the order the keys strictly increase and have no repeats
+(`strict-nodup`). The second scan saw each key's reverse among them, and no key that is its own reverse.
+A permutation keeps members and repeats, so both carry over to the edges.
