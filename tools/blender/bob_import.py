@@ -11,7 +11,7 @@
 bl_info = {
     "name": "Bob scene importer",
     "author": "Bob",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (4, 0, 0),
     "location": "File > Import > Bob scene (.glb/.pipe)",
     "description": "Import Bob scenes with node materials that match Bob's shaders",
@@ -30,9 +30,9 @@ import sys
 import tempfile
 
 import bpy
-from bpy.props import BoolProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 # ---------------------------------------------------------------------------
 # Bob's material presets (src/lang.rt `preset`): what a material's name adds that the
@@ -148,7 +148,8 @@ def read_pipe(path):
     'render': kw, 'lights': [kw], 'dir': folder}."""
     hints = {"mats": {}, "world": None, "ground": None, "render": {}, "lights": [], "camera": {}, "dir": os.path.dirname(os.path.abspath(path))}
     try:
-        text = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as source:
+            text = source.read()
     except OSError:
         return hints
     stmts = []
@@ -350,7 +351,7 @@ def _find_file(rel, hints):
     return None
 
 
-def build_material(mat, info, centre, half_h, hints=None):
+def build_material(mat, info, centre, half_h, hints=None, origin=None):
     """Rebuild `mat` as a Principled BSDF tree approximating Bob's shader.
 
     info: {'shader', 'color', 'color2', 'scale', 'metallic', 'roughness', 'alpha',
@@ -378,7 +379,12 @@ def build_material(mat, info, centre, half_h, hints=None):
 
     tc = g.node("ShaderNodeTexCoord")
     # Bob's patterns live in the part's own space, centred on its bounding box.
-    p = g.vmath("SUBTRACT", tc.outputs["Object"], tuple(centre))
+    coords = tc.outputs["Object"]
+    if origin is not None:
+        # Photo projections and snow height still use the original Bob coordinates.
+        coords = g.vmath("ADD", coords, tuple(origin))
+        centre = centre + origin
+    p = g.vmath("SUBTRACT", coords, tuple(centre))
     p.node.label = "p (part space)"
     q = g.vmath("MULTIPLY_ADD", p, (scale, scale, scale), (1.234e-4,) * 3)
     q.node.label = "q = p * scale"
@@ -583,7 +589,7 @@ def build_material(mat, info, centre, half_h, hints=None):
         if not f:
             return None
         if tex_vec is None:
-            tex_vec = g.vmath("SCALE", tc.outputs["Object"], scale=1.0 / tscale)
+            tex_vec = g.vmath("SCALE", coords, scale=1.0 / tscale)
             tex_vec.node.label = "world / tscale"
         img = bpy.data.images.load(f, check_existing=True)
         if not colour:
@@ -875,16 +881,13 @@ def studio_rig(lo, hi):
 AREA_POWER_SCALE = 1.0
 
 
-def fix_lights(objs, gl, hints, import_lights):
+def fix_lights(objs, gl, hints):
     lights = (gl.get("extensions", {}).get("KHR_lights_punctual", {}) or {}).get("lights", [])
     by_name = {l.get("name"): l for l in lights}
     hint_lights = [h for h in (hints or {}).get("lights", [])]
     hint_area = [h for h in hint_lights if h.get("_kind") == "area"]
     ai = 0
     for ob in sorted([o for o in objs if o.type == "LIGHT"], key=lambda o: o.name):
-        if not import_lights:
-            bpy.data.objects.remove(ob, do_unlink=True)
-            continue
         L = ob.data
         src = by_name.get(L.name.split(".")[0]) or by_name.get(L.name)
         if not src:
@@ -939,14 +942,65 @@ def fix_lights(objs, gl, hints, import_lights):
 
 def run_bob(binary, pipe, out_glb):
     cmd = [binary, "eval", "--scene", "--out", out_glb, pipe]
-    r = subprocess.run(cmd, cwd=os.path.dirname(os.path.abspath(pipe)) or None, capture_output=True, text=True)
+    try:
+        r = subprocess.run(cmd, cwd=os.path.dirname(os.path.abspath(pipe)) or None,
+                           capture_output=True, text=True, timeout=120, check=False)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise RuntimeError(f"Bob could not finish the import: {exc}") from exc
     if r.returncode != 0 or not os.path.isfile(out_glb):
         raise RuntimeError("bob eval failed:\n" + (r.stderr or r.stdout)[-2000:])
     return out_glb
 
 
+def place_origins(objs, pivot):
+    """Move a static mesh's local origin while keeping its vertices in world space."""
+    if pivot == "origin":
+        return {}
+    if pivot not in ("center", "base"):
+        raise ValueError("Expected pivot origin, center or base")
+    parents = {ob.parent for ob in objs}
+    users = {}
+    for ob in objs:
+        if ob.type == "MESH":
+            users.setdefault(ob.data, []).append(ob)
+    offsets = {}
+    for mesh, instances in users.items():
+        # An animated transform or a child depends on the original frame.
+        # Never modify a mesh used by an object outside this import.
+        if (mesh.users != len(instances) or mesh.shape_keys or mesh.animation_data or not mesh.vertices or
+                any(ob in parents or ob.animation_data or ob.modifiers or ob.constraints for ob in instances)):
+            continue
+        corners = instances[0].bound_box
+        lo = Vector(map(min, *corners))
+        hi = Vector(map(max, *corners))
+        offset = (lo + hi) * 0.5
+        if pivot == "base":
+            offset.z = lo.z
+        if offset.length_squared == 0:
+            continue
+        mesh.transform(Matrix.Translation(-offset))
+        for ob in instances:
+            ob.location += ob.matrix_basis.to_3x3() @ offset
+        offsets[mesh] = offset
+    if offsets:
+        bpy.context.view_layer.update()
+    return offsets
+
+
+def load_objects(glb):
+    gl = read_glb_json(glb)
+    before = set(bpy.data.objects)
+    try:
+        status = bpy.ops.import_scene.gltf(filepath=glb, export_import_convert_lighting_mode="RAW")
+    except TypeError:
+        status = bpy.ops.import_scene.gltf(filepath=glb)
+    if "FINISHED" not in status:
+        raise RuntimeError("Blender could not import the scene")
+    return gl, [o for o in bpy.data.objects if o not in before]
+
+
 def import_bob(context, filepath, rebuild_materials=True, use_camera=True, import_lights=True,
-               bob_world=True, bob_ground=True, bob_binary="", pipe_hints=True, report=print):
+               bob_world=True, bob_ground=True, bob_binary="", pipe_hints=True, report=print, pivot="origin"):
     filepath = os.path.abspath(filepath)
     hints = None
     if filepath.lower().endswith(".pipe"):
@@ -954,22 +1008,29 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
         if not binary or not os.path.isfile(binary):
             raise RuntimeError("Set the Bob binary in the add-on preferences to import .pipe files")
         hints = read_pipe(filepath)
-        glb = os.path.join(tempfile.mkdtemp(prefix="bob_"), os.path.splitext(os.path.basename(filepath))[0] + ".glb")
-        run_bob(binary, filepath, glb)
+        with tempfile.TemporaryDirectory(prefix="bob_") as folder:
+            glb = run_bob(os.path.abspath(binary), filepath, os.path.join(folder, "scene.glb"))
+            gl, objs = load_objects(glb)
     else:
         glb = filepath
         side = os.path.splitext(filepath)[0] + ".pipe"
         if pipe_hints and os.path.isfile(side):
             hints = read_pipe(side)
-    gl = read_glb_json(glb)
+        gl, objs = load_objects(glb)
     scene = context.scene
-    before = set(bpy.data.objects)
-    kw = {"filepath": glb}
-    try:
-        bpy.ops.import_scene.gltf(**kw, export_import_convert_lighting_mode="RAW")
-    except TypeError:
-        bpy.ops.import_scene.gltf(**kw)
-    objs = [o for o in bpy.data.objects if o not in before]
+    # Removing a Blender object invalidates its Python handle immediately.
+    # Keep only live objects for the origin, light and camera passes.
+    skip = set()
+    if not import_lights:
+        skip.add("LIGHT")
+    if not use_camera:
+        skip.add("CAMERA")
+    if skip:
+        omitted = [ob for ob in objs if ob.type in skip]
+        objs = [ob for ob in objs if ob.type not in skip]
+        for ob in omitted:
+            bpy.data.objects.remove(ob, do_unlink=True)
+    offsets = place_origins(objs, pivot)
     coll = objs[0].users_collection[0] if objs else scene.collection
 
     # Material extras by glTF mesh name.
@@ -1016,41 +1077,38 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
         centre = (bmin + bmax) * 0.5
         mat = ob.data.materials[0].copy() if ob.data.materials[0].users > 1 else ob.data.materials[0]
         ob.data.materials[0] = mat
-        build_material(mat, info, centre, (bmax.z - bmin.z) * 0.5, hints)
+        build_material(mat, info, centre, (bmax.z - bmin.z) * 0.5, hints, offsets.get(ob.data))
         n_rebuilt += 1
 
-    fix_lights(objs, gl, hints, import_lights)
+    if import_lights:
+        fix_lights(objs, gl, hints)
     cams = [o for o in objs if o.type == "CAMERA"]
     if cams:
-        if use_camera:
-            scene.camera = cams[0]
-            cams[0].data.lens_unit = "FOV"
-            cams[0].data.sensor_fit = "VERTICAL"
-            yfov = (gl.get("cameras") or [{}])[0].get("perspective", {}).get("yfov")
-            if yfov:
-                cams[0].data.angle_y = yfov
-            cam_h = (hints or {}).get("camera", {})
-            ap = cam_h.get("aperture", 0)
-            if isinstance(ap, (int, float)) and ap > 0:
-                # Bob's aperture is the lens diameter in metres.
-                cd = cams[0].data
-                cd.dof.use_dof = True
-                cd.dof.aperture_fstop = cd.lens / 1000.0 / ap
-                fo = cam_h.get("focus", 0)
-                if not (isinstance(fo, (int, float)) and fo > 0) and isinstance(cam_h.get("look"), tuple):
-                    fo = (Vector(cam_h["look"]) - cams[0].location).length
-                if isinstance(fo, (int, float)) and fo > 0:
-                    cd.dof.focus_distance = fo
-            ar = (gl.get("cameras") or [{}])[0].get("perspective", {}).get("aspectRatio")
-            size = (hints or {}).get("render", {}).get("size")
-            if isinstance(size, tuple) and len(size) == 2 and all(isinstance(v, (int, float)) for v in size):
-                scene.render.resolution_x, scene.render.resolution_y = int(size[0]), int(size[1])
-            elif ar:
-                scene.render.resolution_y = 1080
-                scene.render.resolution_x = int(round(1080 * ar))
-        else:
-            for c in cams:
-                bpy.data.objects.remove(c, do_unlink=True)
+        scene.camera = cams[0]
+        cams[0].data.lens_unit = "FOV"
+        cams[0].data.sensor_fit = "VERTICAL"
+        yfov = (gl.get("cameras") or [{}])[0].get("perspective", {}).get("yfov")
+        if yfov:
+            cams[0].data.angle_y = yfov
+        cam_h = (hints or {}).get("camera", {})
+        ap = cam_h.get("aperture", 0)
+        if isinstance(ap, (int, float)) and ap > 0:
+            # Bob's aperture is the lens diameter in metres.
+            cd = cams[0].data
+            cd.dof.use_dof = True
+            cd.dof.aperture_fstop = cd.lens / 1000.0 / ap
+            fo = cam_h.get("focus", 0)
+            if not (isinstance(fo, (int, float)) and fo > 0) and isinstance(cam_h.get("look"), tuple):
+                fo = (Vector(cam_h["look"]) - cams[0].location).length
+            if isinstance(fo, (int, float)) and fo > 0:
+                cd.dof.focus_distance = fo
+        ar = (gl.get("cameras") or [{}])[0].get("perspective", {}).get("aspectRatio")
+        size = (hints or {}).get("render", {}).get("size")
+        if isinstance(size, tuple) and len(size) == 2 and all(isinstance(v, (int, float)) for v in size):
+            scene.render.resolution_x, scene.render.resolution_y = int(size[0]), int(size[1])
+        elif ar:
+            scene.render.resolution_y = 1080
+            scene.render.resolution_x = round(1080 * ar)
 
     if hints is not None:
         if bob_world:
@@ -1155,6 +1213,11 @@ class IMPORT_SCENE_OT_bob(bpy.types.Operator, ImportHelper):
     filename_ext = ".glb"
     filter_glob: StringProperty(default="*.glb;*.gltf;*.pipe", options={"HIDDEN"})
 
+    pivot: EnumProperty(name="Part origins", default="origin", items=[
+        ("origin", "As exported", "Keep the original mesh origins"),
+        ("center", "Center", "Use each static mesh's bounding box center"),
+        ("base", "Base", "Use the center of the bottom of each static mesh"),
+    ])
     rebuild_materials: BoolProperty(name="Rebuild Bob materials", default=True,
                                     description="Rebuild Bob's procedural shaders as node trees")
     use_camera: BoolProperty(name="Use Bob camera", default=True,
@@ -1175,7 +1238,7 @@ class IMPORT_SCENE_OT_bob(bpy.types.Operator, ImportHelper):
         try:
             import_bob(context, self.filepath, self.rebuild_materials, self.use_camera, self.import_lights,
                        self.bob_world, self.bob_ground, bpy.path.abspath(binary) if binary else "",
-                       self.pipe_hints, self.report)
+                       self.pipe_hints, self.report, self.pivot)
         except RuntimeError as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
@@ -1201,16 +1264,56 @@ def unregister():
         bpy.utils.unregister_class(c)
 
 
+def save_scene(output):
+    if "FINISHED" not in bpy.ops.file.pack_all():
+        raise RuntimeError("Blender could not pack the scene resources")
+    # Publish the completed file in one step. A link fails if another process
+    # created the destination during conversion, even after our initial check.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(output)) as folder:
+        temporary = os.path.join(folder, "scene.blend")
+        status = bpy.ops.wm.save_as_mainfile(filepath=temporary, copy=True, relative_remap=False)
+        if "FINISHED" not in status:
+            raise RuntimeError("Blender could not save the scene")
+        try:
+            os.link(temporary, output)
+        except FileExistsError as exc:
+            raise RuntimeError("Output already exists. Choose a new .blend file for --save") from exc
+        except OSError as exc:
+            raise RuntimeError(f"Choose a new .blend path on a filesystem supporting hard links: {exc}") from exc
+
+
+def main(argv):
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Import a Bob scene into Blender")
+    parser.add_argument("scene", help="Bob .pipe script or glTF scene")
+    parser.add_argument("--bob", default="", help="Path to Bob for .pipe scripts")
+    parser.add_argument("--pivot", choices=("origin", "center", "base"), default="origin")
+    parser.add_argument("--save", help="Save a new, packed .blend file in background mode")
+    for name in ("materials", "camera", "lights", "world", "ground"):
+        parser.add_argument("--no-" + name, action="store_true")
+    args = parser.parse_args(argv)
+    if args.save is not None:
+        if not bpy.app.background or bpy.data.filepath:
+            raise RuntimeError("--save requires a fresh background Blender process")
+        output = os.path.abspath(args.save)
+        if not output.lower().endswith(".blend") or os.path.lexists(output):
+            raise RuntimeError("Choose a new .blend file for --save")
+        if not os.path.isdir(os.path.dirname(output)):
+            raise RuntimeError("Create the destination directory before running --save")
+        if "FINISHED" not in bpy.ops.wm.read_factory_settings(use_empty=True):
+            raise RuntimeError("Blender could not start an empty scene")
+    import_bob(bpy.context, args.scene, not args.no_materials, not args.no_camera, not args.no_lights,
+               not args.no_world, not args.no_ground, args.bob, report=lambda lvl, msg: print(msg),
+               pivot=args.pivot)
+    if args.save is not None:
+        save_scene(output)
+
+
 if __name__ == "__main__":
-    # blender [-b] --python bob_import.py -- scene.glb|scene.pipe [--bob BIN] [--no-materials]
-    #   [--no-camera] [--no-lights] [--no-world] [--no-ground]
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     if argv:
-        path = argv[0]
-        binary = argv[argv.index("--bob") + 1] if "--bob" in argv else ""
-        import_bob(bpy.context, path, "--no-materials" not in argv, "--no-camera" not in argv,
-                   "--no-lights" not in argv, "--no-world" not in argv, "--no-ground" not in argv,
-                   binary, True, lambda lvl, msg: print(msg))
+        main(argv)
     else:
         try:
             register()
