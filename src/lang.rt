@@ -987,7 +987,7 @@ struct Args {
 const WORDS: &str = " vertical horizontal top_rim bottom_rim outer_rim rim rims convex sharp seam cut_rim boundary all top bottom front back left right sides side x y z min center mid max true True false False ";
 
 /// Sculta's other names for keywords, as " alias:name " pairs.
-const ALIASES: &str = " radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha ";
+const ALIASES: &str = " radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha z:teeth n:teeth m:module pa:pressure_angle bore_r:bore ";
 
 impl Args {
     #[inline(never)]
@@ -3002,9 +3002,120 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             let sy = a.num(1, "sy", sx)?;
             make_box(sx, sy, a.num(99, "t", rl(0.001))?)
         }
+        "gear" => gear_prim(a)?,
         _ => return Ok(None),
     };
     Ok(Some(m))
+}
+
+/// Half the angle one tooth of an involute gear spans at radius `r`: `pitch_half` (the half
+/// angle at the pitch circle, plus the involute function there) less the involute function at
+/// `r`. Inside the base circle `rb` the flank runs radially, so the angle stays `pitch_half`.
+#[inline(never)]
+fn tooth_half_angle(pitch_half: Real, rb: Real, r: Real) -> Real {
+    if r <= rb {
+        return pitch_half;
+    }
+    let phi = clamp(rb / r, rl(-1.0), rl(1.0)).acos();
+    pitch_half - (phi.tan() - phi)
+}
+
+/// gear(teeth, module=1, h=1, pressure_angle=20, bore=0): an involute spur gear with standard
+/// full-depth teeth (addendum `module`, dedendum 1.25 `module`) and 0.04 `module` of backlash,
+/// centred on z = 0 with tooth 0 on +x, as in Sculta. Two gears of one module mesh at centre
+/// distance module * (z1 + z2) / 2, the second turned by 180 / z2 degrees when z2 is even.
+/// `bore` cuts a 32-sided round hole of that radius through the middle.
+#[inline(never)]
+fn gear_prim(a: &Args) -> Result<Mesh, String> {
+    let z = a.req(0, "teeth")?;
+    if !(z >= rl(4.0) && z <= rl(200.0)) || z != z.floor() {
+        return Err(cat!("gear: teeth must be a whole number from 4 to 200, not ", fmt_num(z)));
+    }
+    let m = a.num(1, "module", rl(1.0))?;
+    let h = a.num(2, "h", rl(1.0))?;
+    let pa = a.num(3, "pressure_angle", rl(20.0))?;
+    let bore = a.num(4, "bore", rl(0.0))?;
+    if !(m > rl(0.0)) || !m.is_finite() {
+        return Err(st("gear: module must be a positive number"));
+    }
+    if !(h > rl(0.0)) || !h.is_finite() {
+        return Err(st("gear: h must be a positive number"));
+    }
+    if !(pa >= rl(5.0) && pa <= rl(45.0)) {
+        return Err(st("gear: pressure_angle must be from 5 to 45 degrees"));
+    }
+    let rp = m * z * 0.5;
+    let ra = rp + m;
+    // At least 0.75 module, since teeth >= 4.
+    let rf = rp - m * 1.25;
+    let alpha = deg(pa);
+    let rb = rp * alpha.cos();
+    if !(bore >= rl(0.0)) || !(bore < rf) {
+        return Err(cat!("gear: bore must be from 0 to below the root radius ", Fixed(rf, 4)));
+    }
+    let half_pitch = PI / z;
+    // Each flank gives up half of the backlash at the pitch circle.
+    let pitch_half = half_pitch * 0.5 - m * 0.02 / rp + (alpha.tan() - alpha);
+    // The tooth is never thinner than `thin` nor wider than 0.9 of its pitch, so its tip and
+    // the gap between teeth keep some width. Teeth so few or so steep that the flanks would
+    // meet below the addendum circle have their tips cut where they reach `thin`.
+    let thin = half_pitch * 0.05;
+    let wide = half_pitch * 0.9;
+    let low = fmax(rb, rf);
+    let mut tip = ra;
+    if tooth_half_angle(pitch_half, rb, ra) < thin {
+        let mut lo = low;
+        let mut hi = ra;
+        let mut k = 0;
+        while k < 40 {
+            let mid = (lo + hi) * 0.5;
+            if tooth_half_angle(pitch_half, rb, mid) < thin { hi = mid; } else { lo = mid; }
+            k += 1;
+        }
+        tip = lo;
+    }
+    let n = z.to_usize();
+    // Points along each flank, from the root (or base circle) to the tip. Four keep the area
+    // within 0.4% of Sculta's for every tooth count and pressure angle; big gears need fewer.
+    let nf: usize = if n <= 64 { 4 } else { 3 };
+    let mut flank: Vec<(Real, Real)> = Vec::with_capacity(nf);
+    let mut j = 0;
+    while j < nf {
+        let r = low + (tip - low) * (j.f64()) / ((nf - 1).f64());
+        flank.push((r, clamp(tooth_half_angle(pitch_half, rb, r), thin, wide)));
+        j += 1;
+    }
+    let root_step = rf < rb;
+    let root_half = flank.at(0).1;
+    let polar = |r: Real, t: Real| (r * t.cos(), r * t.sin());
+    let mut pts: Vec<(Real, Real)> = Vec::new();
+    let mut k = 0;
+    while k < n {
+        let c = 2.0 * PI * (k.f64()) / z;
+        pts.push(polar(rf, c - half_pitch));
+        if root_step {
+            pts.push(polar(rf, c - root_half));
+        }
+        for p in &flank {
+            pts.push(polar(p.0, c - p.1));
+        }
+        pts.push(polar(tip, c));
+        let mut j = nf;
+        while j > 0 {
+            j -= 1;
+            let p = flank.at(j);
+            pts.push(polar(p.0, c + p.1));
+        }
+        if root_step {
+            pts.push(polar(rf, c + root_half));
+        }
+        k += 1;
+    }
+    let g = extrude2d(&pts, -h * 0.5, h * 0.5);
+    if bore > rl(0.0) {
+        return Ok(boolean(&g, &extrude2d(&circle(bore, 32), -h, h), Op::Subtract));
+    }
+    Ok(g)
 }
 
 /// As in Sculta, a loop that crosses itself is an error: the surface built from it would
@@ -3071,6 +3182,7 @@ Args go by position or name; Sculta's other names work (radius=, segments=, widt
 Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz) degrees):
  box(sx,sy=sx,sz=sy) cyl(r,h,segs=32,axis=z) cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) icosphere(r,subdiv) torus(R,r,segs=32,rings=) pipe(ro,ri,h,segs=32)
  revolve([(r,z),...],segs=32; last=first makes a ring) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube([(x,y,z),...],r=0.08|[r,...],segs=12) arc_tube(center,rx,rz=rx,start=-90,end=90,r=0.08,segs=24) plane(sx,sy)
+ gear(teeth,module=1,h=1,pressure_angle=20,bore=0): involute spur gear centred on z=0, tooth 0 on +x; mesh two at distance module*(z1+z2)/2, the second turned 180/z2 deg if z2 is even
  sweep([(x,y),...],path,scale_end=1|scale=[s,...],twist=deg,closed=false): profile carried along a 3D path, framed as in Sculta (x along d x Z, y along d x x); scale and twist run over the points
  loft([(z,[(x,y),...]),...],segs=24,t=0,align=true): Sculta's loft, sections sorted by z; fewer points gain some on their longest edges; t>0 is an open wall
  loft([[(x,y,z),...],...],closed=false): skins 3D sections of the same point count in order (a one-point section is a tip)

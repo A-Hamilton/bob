@@ -134,10 +134,11 @@ More scenes are in [examples/](examples).
 
 ## What it does
 
-- **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes and terrain, with
-  sweeps along 3D paths, lofts through cross-sections, thickened sheets and spline and Bezier
-  curves for organic parts. Union, cut and intersect with exact local booleans and a BSP
-  fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
+- **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes, terrain and
+  involute spur gears, with sweeps along 3D paths, lofts through cross-sections, thickened sheets
+  and spline and Bezier curves for organic parts. Union, cut and intersect with exact local
+  booleans and a BSP fallback. Bevel, shell, solidify, subdivision surface, mirror, array and
+  radial copies.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
   its own mistakes and fix them.
@@ -237,8 +238,8 @@ Prerequisites are in [bench/README.md](bench/README.md).
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop. The Windows installer has not yet been
   tried on a real PC.
-- **Not all of Sculta:** no `deform`, `inst`, `text3d`, `gear`, `thread` or `nurbs` yet. On
-  Sculta's own scripts, docs and tests, 596 of 719 give the same result in Bob (`bench/compat.py`).
+- **Not all of Sculta:** no `deform`, `inst`, `text3d`, `thread` or `nurbs` yet. On
+  Sculta's own scripts, docs and tests, 614 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
 - **Denoising:** Bob's denoiser is simple; for final frames Blender's OIDN denoiser is likely
   better.

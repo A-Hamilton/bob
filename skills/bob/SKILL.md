@@ -52,8 +52,9 @@ also shows you the PNG) and `inspect`.
   also works: sections may differ in point count, and `t=` makes an open wall (a skirt, a lampshade).
 - `sheet(rows, t=0.02)` thickens a grid of 3D points into a thin solid: cloth, a leaf, a cushion top.
   `wrap_u=true` joins each row's ends (a poncho, a drum).
-- Involute gears are a few `def`s: see `examples/gear_train.pipe`. `examples/` also has an office
-  chair, guitar, teapot, bicycle, table lamp, sneaker and V8 engine built this way.
+- `gear(teeth, module=1, h=1, pressure_angle=20, bore=0)` is an involute spur gear centred on z=0
+  with tooth 0 on +x. Two gears of one module mesh at centre distance `module * (z1 + z2) / 2`, the
+  second turned `180 / z2` degrees when `z2` is even. `examples/` also has an office chair, guitar, teapot, bicycle, table lamp, sneaker and V8 engine built this way.
 
 ## Common mistakes
 
