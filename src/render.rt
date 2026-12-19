@@ -1694,6 +1694,11 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     }
     let t_dn = clock() - t_start;
     let exp = (2.0f64).powf(rs.exposure.get());
+    // Bloom: auto turns on at night (a dark world with no sun).
+    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
+    if bl > rl(0.0) {
+        color = bloom(&color, w, h, fmin(bl, rl(1.0)), rl(1.0 / exp));
+    }
     let mut rgb = Vec::with_capacity(w.times(h).times(3));
     for c in &color {
         let ag = if rs.tonemap == "agx" { agx(c.mul(rl(exp))) } else { V3::zero() };
@@ -1712,6 +1717,56 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     }
     let stats = cat!("render ", w, "x", h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", lights.len(), " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
     Image { w, h, rgb, stats }
+}
+
+/// Glare: light above `thr` spreads over three widening blurs (box passes, so the cost does
+/// not grow with radius) and is taken from the pixel it left, so energy is kept.
+fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
+    let mut out = c.clone();
+    let mut cur = c.clone();
+    let mut i = 0;
+    while i < out.len() {
+        let v = (*c.at(i));
+        let b = v.mul(fmax(v.max_comp() - thr, rl(0.0)) / fmax(v.max_comp(), rl(1e-9)));
+        (*cur.at_mut(i)) = b;
+        (*out.at_mut(i)) = v.sub(b.mul(k));
+        i += 1;
+    }
+    let mut r = (h / 360).max(1);
+    let mut wt = rl(0.55);
+    let mut p = 0;
+    while p < 12 {
+        // Alternate axes: (lines, length, element stride, line stride).
+        let (n, len, es, ls) = if p % 2 == 0 { (h, w, 1, w) } else { (w, h, w, 1) };
+        let mut pre = vec![V3::zero(); len.plus(1)];
+        let mut l = 0;
+        while l < n {
+            let mut i = 0;
+            while i < len {
+                (*pre.at_mut(i.plus(1))) = (*pre.at(i)).add((*cur.at(l.times(ls).plus(i.times(es)))));
+                i += 1;
+            }
+            i = 0;
+            while i < len {
+                let a = if i > r { i.minus(r) } else { 0 };
+                let b = i.plus(r).plus(1).min(len);
+                (*cur.at_mut(l.times(ls).plus(i.times(es)))) = (*pre.at(b)).sub((*pre.at(a))).mul(rl(1.0) / b.minus(a).f64());
+                i += 1;
+            }
+            l += 1;
+        }
+        p += 1;
+        if p % 4 == 0 {
+            let mut i = 0;
+            while i < out.len() {
+                (*out.at_mut(i)) = (*out.at(i)).add((*cur.at(i)).mul(k * wt));
+                i += 1;
+            }
+            r = r.times(4);
+            wt = if p < 8 { rl(0.3) } else { rl(0.15) };
+        }
+    }
+    out
 }
 
 /// Edge-aware a-trous wavelet filter guided by albedo and normals. Lighting
