@@ -1012,6 +1012,7 @@ fn vexp(v: V3) -> V3 {
     v3(v.x.exp(), v.y.exp(), v.z.exp())
 }
 
+#[inline(never)]
 fn sky(w: &World, d: V3) -> V3 {
     let z = d.z;
     let glow = w.glow.mul((-fmax(z, rl(0.0)) / fmax(w.glow_height, rl(1e-3))).exp());
@@ -1044,6 +1045,51 @@ fn sky(w: &World, d: V3) -> V3 {
     c.mul(w.strength).add(glow)
 }
 
+
+/// An equirectangular HDR image lighting the scene (Blender's mapping); without one, the
+/// procedural sky.
+#[derive(Drop)]
+struct Env<'a> {
+    w: usize,
+    h: usize,
+    img: &'a [V3],
+    k: Real,
+    rot: Real,
+}
+
+impl<'a> Env<'a> {
+    #[inline(never)]
+    fn new(world: &World, img: Option<&'a Img>) -> Env<'a> {
+        let (w, h, px) = match img {
+            Some(i) => (i.w, i.h, i.px.as_slice()),
+            None => (1, 1, &[][..]),
+        };
+        Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot) }
+    }
+
+    #[inline(never)]
+    fn pix(&self, d: V3) -> (Real, Real) {
+        let u = 0.5 - (d.y.atan2(d.x) - self.rot) / (2.0 * PI);
+        ((u - u.floor()) * self.w.f64(), clamp(d.z, rl(-1.0), rl(1.0)).acos() / PI * self.h.f64())
+    }
+
+    #[inline(never)]
+    fn le(&self, world: &World, d: V3) -> V3 {
+        if self.img.is_empty() {
+            return sky(world, d);
+        }
+        // Bilinear, wrapping around in x.
+        let (fx, fy) = self.pix(d);
+        let (x0, y0) = ((fx - 0.5).floor(), clamp((fy - 0.5).floor(), rl(0.0), rl((self.h - 1) as f64)));
+        let (tx, ty) = (fx - 0.5 - x0, clamp(fy - 0.5 - y0, rl(0.0), rl(1.0)));
+        let w = self.w.i64();
+        let at = |x: i64, y: Real| (*self.img.at(y.to_usize().min(self.h - 1).times(self.w).plus(x.rem_euclid(w).usize())));
+        let xi = x0.to_i64();
+        at(xi, y0).lerp(at(xi.plus(1), y0), tx).lerp(at(xi, y0 + 1.0).lerp(at(xi.plus(1), y0 + 1.0), tx), ty).mul(self.k)
+    }
+
+}
+
 // ------------------------------------------------------------------ tracer
 
 #[derive(Drop)]
@@ -1071,6 +1117,7 @@ struct Ctx<'a> {
     emit_cdf: Vec<Real>,
     emit_total: Real,
     pix: Real, // angle of one pixel, for ray footprints
+    env: &'a Env<'a>,
 }
 
 fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<(Real, Surf)> {
@@ -1254,7 +1301,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         }
         let (th, s) = match hit {
             None => {
-                let sk = sky(c.world, d);
+                let sk = c.env.le(c.world, d);
                 l = acc(l, beta.hadamard(sk), bounce >= 2, c.clamp);
                 if guide {
                     albedo = tint.hadamard(sk);
@@ -1661,8 +1708,9 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         rlights.push(prep_light(&ws, true));
     }
     let cam = frame_camera(sc, lo, hi, rl(w.f64()) / h.f64());
+    let env = Env::new(&world, sc.images.first());
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64() };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64(), env: &env };
     let mut k = 0;
     while k < bvh.tris.len() {
         let m = &(*mats.at((*bvh.attrs.at(k)).mat as usize));

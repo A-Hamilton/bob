@@ -7,6 +7,8 @@ use crate::math::*;
 use crate::mesh::*;
 use crate::text::{st, Fixed, Piece};
 use crate::{export, render};
+use crate::conv::{Strict, ToUsize};
+use crate::at::{At, AtMut};
 
 const VERSION: &str = "0.1.0";
 
@@ -163,6 +165,95 @@ fn write_file(path: &str, data: &Vec<u8>) -> Result<(), String> {
     std::fs::write(path, data).map_err(|e| cat!("writing ", path, ": ", e))
 }
 
+
+/// Reads the pictures the scene names (paths from the working directory).
+#[unconfined]
+fn load_images(sc: &mut Scene) -> Result<(), String> {
+    if !sc.world.hdri.is_empty() {
+        match std::fs::read(&sc.world.hdri).ok().and_then(|d| decode_hdr(&d)) {
+            Some((w, h, px)) => sc.images.push(Img { w, h, px }),
+            None => return Err(String::from("world: can't read the hdri picture")),
+        }
+    }
+    Ok(())
+}
+
+/// The byte at `i`, or 0 past the end.
+#[inline(never)]
+fn byte(b: &[u8], i: usize) -> usize {
+    match b.get(i) {
+        Some(c) => *c as usize,
+        None => 0,
+    }
+}
+
+/// Radiance .hdr (run-length scanlines, as every current tool writes them), in linear light.
+#[inline(never)]
+fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
+    let g = |i: usize| byte(b, i);
+    let mut i = 2usize;
+    // The resolution line follows the blank line that ends the header.
+    while i < b.len() && (g(i) != 10 || g(i.plus(1)) != 10) {
+        i += 1;
+    }
+    let mut nums = [0usize; 2];
+    let mut k = 0;
+    while k < 2 && i < b.len() {
+        let c = g(i);
+        i += 1;
+        if c >= 48 && c <= 57 && nums[k] < 100000 {
+            nums[k] = nums[k] * 10 + c - 48;
+            let d = g(i);
+            if d < 48 || d > 57 {
+                k += 1;
+            }
+        }
+    }
+    i = i.plus(1);
+    let (w, h) = (nums[1], nums[0]);
+    if g(0) != 35 || w == 0 {
+        return None;
+    }
+    let mut px: Vec<V3> = Vec::with_capacity(w.times(h));
+    // One scanline, channel by channel.
+    let mut sl = vec![0usize; w.times(4)];
+    while px.len() < w.times(h) {
+        if i > b.len() {
+            return None;
+        }
+        if g(i) != 2 || g(i.plus(1)) != 2 {
+            return None;
+        }
+        i = i.plus(4);
+        let mut j = 0;
+        while j < sl.len() && i <= b.len() {
+            let c = g(i);
+            i += 1;
+            let run = c > 128;
+            let mut n = if run { c - 128 } else { c };
+            while n > 0 && j < sl.len() {
+                *sl.at_mut(j) = g(i);
+                if !run {
+                    i += 1;
+                }
+                j += 1;
+                n -= 1;
+            }
+            if run {
+                i += 1;
+            }
+        }
+        let mut x = 0;
+        while x < w {
+            let e = (*sl.at(w.times(3).plus(x)));
+            let f = if e == 0 { rl(0.0) } else { rl(f64::from_bits(((e + 887) as u64) << 52)) };
+            px.push(v3(f * (*sl.at(x)) as f64, f * (*sl.at(w.plus(x))) as f64, f * (*sl.at(w.times(2).plus(x))) as f64));
+            x += 1;
+        }
+    }
+    Some((w, h, px))
+}
+
 #[unconfined]
 fn cmd_eval(o: &Opts) -> Result<(), String> {
     let t0 = std::time::Instant::now();
@@ -218,6 +309,9 @@ fn cmd_eval(o: &Opts) -> Result<(), String> {
             Ok(n) => n.get(),
             Err(_) => 4,
         };
+    }
+    if !o.renders.is_empty() {
+        load_images(sc)?;
     }
     for path in &o.renders {
         // Renders show every finished part. Parts that only fed another
