@@ -148,7 +148,9 @@ More scenes are in [examples/](examples).
   and photo textures mapped onto any mesh with no UVs (`tools/totex.py` converts photos).
 - **Light and rendering:** point, spot, area and sun lights, HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
-  mapping.
+  mapping. An optional [CUDA/OptiX build](tools/optix/README.md) adds NVIDIA GPU rendering
+  for stills and animations, plus CUDA modeling for terrain, disjoint patterns, box
+  Booleans, through-hole grids, gears, pipe tees and curved mesh Booleans.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
@@ -231,9 +233,10 @@ Prerequisites are in [bench/README.md](bench/README.md).
 
 ## Limits
 
-- **The release binary renders on the CPU.** A 1280x720 still takes from a few seconds
-  to a couple of minutes depending on the scene and machine. On Apple Silicon, you can build an
-  [experimental Metal renderer](tools/metal/README.md) separately.
+- **The release binary renders on the CPU.** A 1280x720 still takes from a few seconds to a
+  couple of minutes depending on the scene and machine. Two experimental GPU renderers can be
+  built separately and support a subset of scenes: [Metal on Apple Silicon](tools/metal/README.md)
+  and [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
 - **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL.
   On Apple Silicon, Rosetta emulation gives wrong bevels and hangs on cuts
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
