@@ -1756,6 +1756,9 @@ impl Interp {
                 for (k, v) in kwargs {
                     kw.push((st(k), self.eval(v)?));
                 }
+                if let (true, Some(Expr::Name(n))) = (is(name, "inst") || is(name, "instance"), args.first()) {
+                    kw.push((st("_n"), Value::Str(st(n.trim_start_matches('_')))));
+                }
                 let a = Args { pos, kw, fname: st(name), asked: Cell::new(st(" ")), used: Cell::new(0) };
                 let v = self.call(name, &a)?;
                 a.unknown()?;
@@ -1874,6 +1877,37 @@ impl Interp {
             "units" => {
                 self.scene.units = a.word(0, "unit", "m");
                 Ok(Value::None)
+            }
+            "inst" | "instance" => {
+                // Copies of a part as parts NAME_0, NAME_1, ... (NAME from name= or the part's own name).
+                let p = a.mesh(0, "part")?;
+                let at = match a.get(1, "at").and_then(placements) { Some(x) if !x.is_empty() => x, _ => return Err(bad_at(&a.fname)) };
+                let n = at.len();
+                let each = |v: Option<&Value>, d: V3| -> Option<Vec<V3>> {
+                    let xs = match v {
+                        None => vec![d],
+                        Some(Value::Num(s)) => vec![V3::splat(*s)],
+                        Some(v) => placements(v)?,
+                    };
+                    if xs.len() == 1 { Some(vec![*xs.at(0); n]) } else if xs.len() == n { Some(xs) } else { None }
+                };
+                // As in Sculta, a flat triple of unequal scales for 3 copies could mean either form.
+                let flat = matches!(a.get(3, "scale"), Some(Value::List(xs)) if xs.len() == 3 && xs.iter().all(|x| matches!(x, Value::Num(_))));
+                let (rot, sc) = match (each(a.get(2, "rot"), V3::zero()), each(a.get(3, "scale"), V3::splat(rl(1.0)))) {
+                    (Some(r), Some(s)) if s.iter().all(|s| s.x.min(s.y).min(s.z) > rl(1e-9)) && !(flat && n == 3 && (s.at(0).x != s.at(0).y || s.at(0).y != s.at(0).z)) => (r, s),
+                    _ => return Err(st("inst: rot= and scale= need one value or one for each at= point, scales above 0 (for 3 copies write scale=[(sx, sy, sz)] or [(s, s, s), ...])")),
+                };
+                let base = a.word(99, "name", &a.word(99, "_n", "inst"));
+                let mut i = 0;
+                while i < n {
+                    let mut c = p.transformed(&Mat::translate(*at.at(i)).mul(&Mat::euler_deg(*rot.at(i))).mul(&Mat::scale(*sc.at(i))));
+                    if c.smooth == rl(0.0) {
+                        c.smooth = self.scene.default_smooth;
+                    }
+                    self.scene.set_part(&cat!(base, '_', i), c);
+                    i += 1;
+                }
+                Ok(Value::Num(rl(n.f64())))
             }
             "del" => {
                 let n = a.word(0, "name", "");
@@ -3079,6 +3113,7 @@ Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz) degrees):
 Ops: add(b,at=) cut(b,at=) intersect(b)  (also a+b, a-b, a*b)  mirror(x|y|z) array(n,step) radial(n,r=,axis=)
  bevel(vertical|top_rim|bottom_rim|outer_rim|rim|convex|all, w, segs=1; on a prism vertical rounds inner corners too) fillet(same args, segs=4) shell(t,open_top=true) solidify(t) offset(t) subsurf(levels)
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
+ inst(part,at=[...],rot=,scale=,name=): copies as parts name_0, name_1, ... (name defaults to the part's)
  smooth(angle=35) flat() units("mm") del("name") section(part,z) clearance(a,b) volume(p) bbox(p) print(...)
 Sculta-Pipe aliases: cube=box cylinder=cyl uvsphere=sphere tube_cyl=pipe lathe=revolve prism=extrude2d ngon=polygon
  translate=move rotate=rot chamfer=bevel hollow=solidify subdivide=subsurf union=add subtract=cut difference=cut material=mat lamp=light sky=world settings=render

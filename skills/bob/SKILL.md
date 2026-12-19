@@ -35,6 +35,8 @@ also shows you the PNG) and `inspect`.
 - `bevel(vertical, w)` rounds the vertical edges. Use `segs=1` for a chamfer, and more for a round.
   On an extruded outline it rounds the inside corners too, as Sculta does.
 - `shell(t)` hollows a solid; `open_top=true` leaves the top open, as for a cup or box.
+- `inst(_peg, at=[(0,0,0), (2,0,0)], rot=, scale=)` makes copies of a part, named `peg_0`, `peg_1`, ...
+  (`name=` sets the stem). `rot=` and `scale=` take one value for all or one per point.
 - `subsurf(n)` smooths a coarse cage. Keep cages simple; each level quadruples the faces.
 
 ## Curved and organic shapes
