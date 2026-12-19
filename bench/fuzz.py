@@ -22,7 +22,7 @@ Usage:
   fuzz.py show SEED               print the script for one seed
 Exit status is nonzero if any case fails (run) or any repro passes/fails (check, see --expect).
 """
-import argparse, copy, json, math, os, random, re, resource, subprocess, sys, tempfile
+import argparse, copy, json, math, os, random, re, resource, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -675,6 +675,48 @@ def check_y4m(src, size):
     return [("y4m", str(size), f"exit {p.returncode}, {got} bytes: {(p.stderr + p.stdout).strip()[-200:]}")]
 
 
+def check_normals(src):
+    """'# check: normals *': every part is revolved about z; its exported vertex normals must lie in
+    the plane through the axis (no twist around it), and corners sharing a vertex must agree unless
+    a crease (30 degrees or more) separates them."""
+    with tempfile.NamedTemporaryFile("w", suffix=".pipe", delete=False) as f:
+        f.write(src)
+        path = f.name
+    try:
+        p = subprocess.run([BOB, "eval", "--out", path + ".glb", path], capture_output=True, timeout=TIMEOUT,
+                           preexec_fn=_limit)
+        if p.returncode != 0:
+            return [("normals", "*", f"exit {p.returncode}")]
+        d = open(path + ".glb", "rb").read()
+    finally:
+        for f in (path, path + ".glb"):
+            if os.path.exists(f):
+                os.unlink(f)
+    jl = struct.unpack_from("<I", d, 12)[0]
+    j = json.loads(d[20:20 + jl])
+    b = d[28 + jl:]
+
+    def vec3(i):
+        a = j["accessors"][i]
+        v = j["bufferViews"][a["bufferView"]]
+        o = v.get("byteOffset", 0) + a.get("byteOffset", 0)
+        return [struct.unpack_from("<3f", b, o + 12 * k) for k in range(a["count"])]
+    worst = 0.0
+    for m in j["meshes"]:
+        for pr in m["primitives"]:
+            seen = {}
+            for (x, y, z), n in zip(vec3(pr["attributes"]["POSITION"]), vec3(pr["attributes"]["NORMAL"])):
+                r = math.hypot(x, z)  # glTF is y-up: the revolve axis is y
+                if r > 1e-6:
+                    worst = max(worst, abs(n[2] * x - n[0] * z) / r)
+                for q in seen.setdefault((round(x, 5), round(y, 5), round(z, 5)), []):
+                    c = sum(u * w for u, w in zip(n, q))
+                    if 1e-6 < 1 - c < 1 - math.cos(math.radians(30)):
+                        worst = max(worst, 1 - c)
+                seen[(round(x, 5), round(y, 5), round(z, 5))].append(n)
+    return [] if worst < 3e-3 else [("normals", "*", f"normal off by {worst:.4f}")]
+
+
 def check_file(path):
     src = open(path).read()
     m = re.search(r"^# check: (\S+) (\S+)", src, re.M)
@@ -687,6 +729,8 @@ def check_file(path):
         return check_cli(src, "render", ok=True)
     if kind == "y4m":
         return check_y4m(src, int(part))
+    if kind == "normals":
+        return check_normals(src)
     lm = re.search(r"^# loose: (.*)$", src, re.M)
     loose = set(lm.group(1).split()) if lm else set()
     b, s = run_script(src)
