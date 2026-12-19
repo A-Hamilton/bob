@@ -32,6 +32,9 @@ Install Bob from github.com/bndrwe/bob by running its installer: tools/install.s
 macOS, tools/install.ps1 in PowerShell on Windows. Then run `bob spec` to learn the language.
 ```
 
+Cloud agents and Linux run Bob natively. On your own Mac or Windows PC the installer runs it
+through Docker or WSL.
+
 **2. Ask for what you want, in plain words.**
 
 > A white ceramic coffee mug on a walnut table, soft morning light from a window. Render it at
@@ -82,9 +85,11 @@ On Windows, in PowerShell:
 irm https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.ps1 | iex
 ```
 
-Bob is a 64-bit Linux program (its compiler, Rattle, only targets x86-64 Linux). On Linux it runs
-natively. On macOS the installer runs it through Docker (Docker Desktop, OrbStack or Colima), and
-on Windows through WSL, so the `bob` command works the same everywhere. Both installers also save
+Bob is a 64-bit Linux program (its compiler, Rattle, only targets x86-64 Linux), which is where
+most agents already run: cloud agents (Claude Code on the web, Codex cloud, Devin, Copilot's
+coding agent), CI and dev containers all run Bob natively. On your own Mac the installer runs it
+through Docker (Docker Desktop, OrbStack or Colima), and on Windows through WSL, so the `bob`
+command works the same everywhere. Both installers also save
 `skills/bob/SKILL.md` as a Claude Code skill; for other agents, put it wherever the agent reads its
 instructions.
 
