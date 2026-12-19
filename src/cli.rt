@@ -24,6 +24,9 @@ struct Opts {
     quiet: bool,
     frames: usize,
     fps: usize,
+    /// `--json` with every field at full precision, as before compact output.
+    full: bool,
+    preview: bool,
 }
 
 /// ASCII lowercase of a byte.
@@ -99,7 +102,14 @@ fn say(s: &str) {
 #[unconfined]
 #[inline(never)]
 fn complain(e: &str) {
-    let line = cat!("error: ", e, '\n');
+    complain_as("error: ", e);
+}
+
+/// Writes a prefixed line to standard error.
+#[unconfined]
+#[inline(never)]
+fn complain_as(pre: &str, e: &str) {
+    let line = cat!(pre, e, '\n');
     if std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).is_err() {
         core::panicking::abort_at("failed printing to stderr", b"");
     }
@@ -108,13 +118,13 @@ fn complain(e: &str) {
 fn usage() -> String {
     st(
         "bob - headless 3D modeling + lighting/rendering engine for AI agents\n\
-         usage:\n  bob eval [--json] [--out FILE.glb|.stl|.obj]... [--render FILE.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [SCRIPT|-]\n  \
+         usage:\n  bob eval [--json|--full] [--preview] [--out FILE.glb|.stl|.obj]... [--render FILE.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [SCRIPT|-]\n  \
          bob render --out FILE.png|.gif|.y4m [--spp N] [--size WxH] [--frames N] [--fps F] SCRIPT\n  bob inspect FILE.stl|FILE.obj\n  bob spec\n  bob version",
     )
 }
 
 fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
-    let mut o = Opts { json: false, outs: Vec::new(), renders: Vec::new(), scene: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0 };
+    let mut o = Opts { json: false, outs: Vec::new(), renders: Vec::new(), scene: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false };
     let mut i = start;
     while i < args.len() {
         let a = args[i].as_str();
@@ -127,6 +137,11 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
         };
         match a {
             "--json" => o.json = true,
+            "--full" => {
+                o.json = true;
+                o.full = true;
+            }
+            "--preview" => o.preview = true,
             "--quiet" | "-q" => o.quiet = true,
             "--scene" => o.scene = true,
             "--strict" | "--no-strict" => {}
@@ -204,14 +219,65 @@ impl Piece for Jn {
     }
 }
 
+/// A number for JSON: exact with `.1`, else 4 significant digits written as briefly as they
+/// read back, and nearly zero as 0; a non-finite number is null.
+#[derive(Clone, Copy)]
+struct G(Real, bool);
 
-fn part_json(name: &str, m: &Mesh) -> (String, String) {
+impl Piece for G {
+    #[inline(never)]
+    fn put_to(self, out: &mut String) {
+        let x = self.0;
+        let a = x.abs();
+        if self.1 || !x.is_finite() {
+            return Jn(x).put_to(out);
+        }
+        if a < rl(1e-9) {
+            return put!(*out, '0');
+        }
+        let (mut y, mut d) = (a, 3usize);
+        while y >= rl(10.0) && d > 0 {
+            y = y / 10.0;
+            d -= 1;
+        }
+        while y < rl(1.0) && d < 15 {
+            y = y * 10.0;
+            d += 1;
+        }
+        match parse_f64(&cat!(Fixed(x, d))) {
+            Some(v) => rl(v).put_to(out),
+            None => x.put_to(out),
+        }
+    }
+}
+
+/// `[x,y,z]`, exact with `full`.
+#[inline(never)]
+fn jv(p: V3, full: bool) -> String {
+    cat!('[', G(p.x, full), ',', G(p.y, full), ',', G(p.z, full), ']')
+}
+
+/// A part's checks as JSON and as a text line. Compact JSON leaves out what is plain
+/// (vertex and triangle counts, area, the default material, zero leak counts); `full` keeps
+/// every field, exact.
+fn part_json(name: &str, m: &Mesh, full: bool) -> (String, String) {
     let r = report(m);
     let (lo, hi) = m.bbox();
-    let o = r.open_at;
-    let oj = if r.watertight { String::new() } else { cat!(",\"open_at\":[", Jn(o.x), ',', Jn(o.y), ',', Jn(o.z), ']') };
-    let json = cat!(Quoted(name, true), ":{\"verts\":", r.verts, ",\"faces\":", r.faces, ",\"tris\":", r.tris, ",\"watertight\":", r.watertight, ",\"boundary_edges\":", r.boundary_edges, ",\"non_manifold_edges\":", r.nonmanifold_edges, ",\"components\":", r.shells, ",\"genus\":", r.genus, ",\"volume\":", Jn(r.volume), ",\"surface_area\":", Jn(r.area), ",\"bbox_min\":[", Jn(lo.x), ',', Jn(lo.y), ',', Jn(lo.z), "],\"bbox_max\":[", Jn(hi.x), ',', Jn(hi.y), ',', Jn(hi.z), "],\"material\":", Quoted(&m.mat.name, true), &oj, '}');
-    let text = cat!("- ", name, ": V=", r.verts, " F=", r.faces, " WT=", if r.watertight { "ok" } else { "NO" }, " NM=", r.nonmanifold_edges, " B=", r.boundary_edges, " g=", r.genus, " vol=", Fixed(r.volume, 3), " bbox=[", Fixed(lo.x, 2), ',', Fixed(lo.y, 2), ',', Fixed(lo.z, 2), "]..[", Fixed(hi.x, 2), ',', Fixed(hi.y, 2), ',', Fixed(hi.z, 2), ']');
+    let mut json = cat!(Quoted(name, true), ":{\"faces\":", r.faces, ",\"watertight\":", r.watertight, ",\"components\":", r.shells, ",\"genus\":", r.genus, ",\"volume\":", G(r.volume, full), ",\"bbox_min\":", jv(lo, full), ",\"bbox_max\":", jv(hi, full));
+    if full {
+        put!(json, ",\"verts\":", r.verts, ",\"tris\":", r.tris, ",\"surface_area\":", G(r.area, true));
+    }
+    if full || !is(&m.mat.name, "default") {
+        put!(json, ",\"material\":", Quoted(&m.mat.name, true));
+    }
+    if full || !r.watertight {
+        put!(json, ",\"boundary_edges\":", r.boundary_edges, ",\"non_manifold_edges\":", r.nonmanifold_edges);
+    }
+    if !r.watertight {
+        put!(json, ",\"open_at\":", jv(r.open_at, full));
+    }
+    put!(json, '}');
+    let text = cat!("- ", name, ": V=", r.verts, " F=", r.faces, " WT=", if r.watertight { "ok" } else { "NO" }, " NM=", r.nonmanifold_edges, " B=", r.boundary_edges, " g=", r.genus, " vol=", G(r.volume, false), " bbox=[", Fixed(lo.x, 2), ',', Fixed(lo.y, 2), ',', Fixed(lo.z, 2), "]..[", Fixed(hi.x, 2), ',', Fixed(hi.y, 2), ',', Fixed(hi.z, 2), ']');
     (json, text)
 }
 
@@ -241,6 +307,13 @@ fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize)
     if o.size.0 > 0 {
         r.width = o.size.0;
         r.height = o.size.1;
+    } else if o.preview && r.width > 400 {
+        // A quick look: 400 pixels wide at the script's aspect, few samples.
+        r.height = (r.height.times(400) / r.width).max(1);
+        r.width = 400;
+    }
+    if o.preview && o.spp == 0 {
+        r.spp = r.spp.min(8);
     }
     Ok(())
 }
@@ -425,7 +498,8 @@ fn cmd_eval(o: &Opts) -> Result<(), String> {
     let t_eval = t0.elapsed().as_secs_f64() * 1000.0;
     if let Err(e) = res {
         if o.json {
-            say(&cat!("{\"ok\":false,\"error\":", Quoted(&e, true), ",\"elapsed_ms\":", Jn(rl(t_eval)), "}\n"));
+            let ms = if o.full { cat!(",\"elapsed_ms\":", Jn(rl(t_eval))) } else { String::new() };
+            say(&cat!("{\"ok\":false,\"error\":", Quoted(&e, true), &ms, "}\n"));
         } else {
             complain(&e);
         }
@@ -469,34 +543,41 @@ fn cmd_eval(o: &Opts) -> Result<(), String> {
         render_stats = render_frame(&mut it, &src, o, k, n, fps, &mut written)?;
         k += 1;
     }
+    let found = std::mem::take(&mut it.scene.warn);
     let sc = &it.scene;
     let total = (rl(t0.elapsed().as_secs_f64()) * 1000.0).0;
     if o.quiet {
         return Ok(());
     }
-    near_misses(sc);
+    let warns = warnings(sc, found);
     let mut pj = String::new();
     let mut pt = String::new();
     for (n, m) in &sc.parts {
-        let (j, t) = part_json(n, m);
+        let (j, t) = part_json(n, m, o.full);
         put!(pj, Sep);
         put!(pj, j);
         put!(pt, &t);
         put!(pt, '\n');
     }
     if o.json {
-        let mut logs = String::new();
-        for l in &sc.log {
-            put!(logs, Sep);
-            put!(logs, Quoted(l, true));
-        }
-        let mut wr = String::new();
-        for w in &written {
-            put!(wr, Sep);
-            put!(wr, Quoted(w, true));
-        }
-        say(&cat!("{\"ok\":true,\"elapsed_ms\":", Jn(rl(total)), ",\"eval_ms\":", Jn(rl(t_eval)), ",\"parts\":{", pj, "},\"lights\":", sc.lights.len(), ",\"log\":[", logs, "],\"written\":[", wr, "],\"render\":", Quoted(&render_stats, true), "}\n"));
+        let list = |key: &str, xs: &Vec<String>| -> String {
+            if xs.is_empty() && !o.full {
+                return String::new();
+            }
+            let mut l = cat!(",\"", key, "\":[");
+            for (i, x) in xs.iter().enumerate() {
+                put!(l, if i > 0 { "," } else { "" }, Quoted(x, true));
+            }
+            put!(l, ']');
+            l
+        };
+        let head = if o.full { cat!(Jn(rl(total)), ",\"eval_ms\":", Jn(rl(t_eval))) } else { cat!(G(rl(total), false)) };
+        let rs = if render_stats.is_empty() && !o.full { String::new() } else { cat!(",\"render\":", Quoted(&render_stats, true)) };
+        say(&cat!("{\"ok\":true,\"elapsed_ms\":", &head, ",\"parts\":{", pj, "},\"lights\":", sc.lights.len(), &list("warnings", &warns), &list("log", &sc.log), &list("written", &written), &rs, "}\n"));
     } else {
+        for w in &warns {
+            complain_as("warning: ", w);
+        }
         say(&cat!("OK [", Fixed(rl(total), 2), "ms] parts=", sc.parts.len(), '\n', pt));
         for l in &sc.log {
             say(&cat!(l, '\n'));
@@ -659,7 +740,7 @@ fn real_main() -> Result<(), String> {
                 return Err(st("inspect needs a file"));
             }
             let m = load_mesh(&args[2])?;
-            let (_, t) = part_json(&args[2], &m);
+            let (_, t) = part_json(&args[2], &m, false);
             say(&cat!(t, '\n'));
             Ok(())
         }

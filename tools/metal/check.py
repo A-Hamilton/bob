@@ -65,7 +65,7 @@ def main():
         parser.error(f"build {binary} first or pass --bin PATH")
 
     def invoke(verb, *options, script=""):
-        cmd = [binary, verb, "--json", *options]
+        cmd = [binary, verb, "--full", *options]
         start = time.perf_counter()
         proc = subprocess.run(cmd, input=script, capture_output=True, text=True,
                               timeout=600 if verb == "render" else 30)

@@ -30,7 +30,7 @@ def run(binary, path):
     times = []
     for _ in range(REPS):
         try:
-            out = subprocess.run([binary, "eval", "--json", path], capture_output=True, text=True, timeout=TIMEOUT)
+            out = subprocess.run([binary, "eval", "--full" if binary == BOB else "--json", path], capture_output=True, text=True, timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": "timeout"}
         except OSError as e:

@@ -574,7 +574,7 @@ def bench_task(tid, pipe_path, bpy_src, reps, workdir):
     for eng, binary, key in (("bob", BOB, "eval_ms"), ("sculta", SCULTA, "elapsed_ms")):
         ts, info = [], None
         for i in range(reps + 1):
-            p = subprocess.run([binary, "eval", "--json", pipe_path], capture_output=True, text=True)
+            p = subprocess.run([binary, "eval", "--full" if eng == "bob" else "--json", pipe_path], capture_output=True, text=True)
             try:
                 d = json.loads(p.stdout)
             except Exception:

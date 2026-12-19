@@ -99,7 +99,7 @@ def run(binary, src):
         path = f.name
     t = time.time()
     try:
-        p = subprocess.run([binary, "eval", "--json", path], capture_output=True, text=True, timeout=TIMEOUT,
+        p = subprocess.run([binary, "eval", "--full" if binary == BOB else "--json", path], capture_output=True, text=True, timeout=TIMEOUT,
                            cwd=tempfile.gettempdir())
         d = json.loads(p.stdout)
         if not isinstance(d, dict):

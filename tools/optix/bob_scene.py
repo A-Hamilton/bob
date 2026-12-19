@@ -251,7 +251,7 @@ def _evaluate(source, *, frame=0, frames=None, fps=None):
         cmd = [
             *_bob_command(),
             "eval",
-            "--json",
+            "--full",
             "--scene",
             "--out",
             out.relative_to(cwd).as_posix(),
@@ -287,7 +287,7 @@ def _evaluate(source, *, frame=0, frames=None, fps=None):
         if not out.is_file():
             raise RuntimeError("Bob returned success without writing the scene GLB.")
         raw = out.read_bytes()
-    return result, raw, errors.splitlines()
+    return result, raw, ["warning: " + w for w in result["warnings"]] + errors.splitlines()
 
 
 def _zup(v):

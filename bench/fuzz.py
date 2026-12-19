@@ -330,8 +330,9 @@ def render(case, parts=("A", "B", "U", "I", "D"), xfs=("", "t", "r")):
 # ---------------------------------------------------------------- run + check
 def run_engine(binary, path):
     try:
-        p = subprocess.run([binary, "eval", "--json", path], capture_output=True, text=True, timeout=TIMEOUT,
-                           preexec_fn=_limit)
+        # Bob's --full keeps every number exact, for the invariance checks.
+        p = subprocess.run([binary, "eval", "--full" if binary == BOB else "--json", path], capture_output=True,
+                           text=True, timeout=TIMEOUT, preexec_fn=_limit)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "timeout", "crash": True}
     try:
@@ -661,14 +662,18 @@ def check_cli(src, how, ok=False):
 
 
 def check_warns(src, want):
-    """'# check: warns N': eval must succeed and print exactly N near-miss warnings on stderr."""
+    """'# check: warns N': eval must succeed and report exactly N near-miss warnings."""
     with tempfile.NamedTemporaryFile("w", suffix=".pipe", delete=False) as f:
         f.write(src)
         path = f.name
     try:
         p = subprocess.run([BOB, "eval", "--json", path], capture_output=True, text=True, timeout=TIMEOUT,
                            preexec_fn=_limit)
-        out = (p.returncode, [l for l in p.stderr.splitlines() if "almost touch" in l])
+        try:
+            warns = json.loads(p.stdout).get("warnings", [])
+        except ValueError:
+            warns = []
+        out = (p.returncode, [w for w in warns if "almost touch" in w])
     except subprocess.TimeoutExpired:
         out = ("timeout", [])
     finally:

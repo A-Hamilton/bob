@@ -22,7 +22,7 @@ tee = cyl({r}, {length}, axis=x, segs={n})
   | cut(cyl({bore}, {height + 1}, segs={n}, z0=0))
 """
     proc = subprocess.run(
-        [*bob_command(), "eval", "--json", "-"],
+        [*bob_command(), "eval", "--full", "-"],
         input=script.encode(),
         capture_output=True,
         check=True,
