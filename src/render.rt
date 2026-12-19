@@ -491,6 +491,16 @@ fn voronoi(p: V3) -> Real {
     clamp(best, rl(0.0), rl(1.0))
 }
 
+/// Mortar lines of the brick pattern, in pattern space.
+fn mortar(q: V3) -> bool {
+    let row = q.z.floor();
+    let off = if (row.to_i64() as i64).rem_euclid(2) == 0 { 0.0 } else { 0.5 };
+    let bx = q.x * 0.5 + off;
+    let by = q.y * 0.5 + off;
+    let m = rl(0.06);
+    bx - bx.floor() < m || q.z - row < m * 2.0 || (by - by.floor() < m && (q.y.abs() > rl(1e-9)))
+}
+
 /// Scalar pattern in [0, 1] for the named shader.
 fn pattern(kind: &str, p: V3, scale: Real) -> Real {
     // The tiny offset keeps faces lying exactly on a cell boundary (the
@@ -524,15 +534,7 @@ fn pattern(kind: &str, p: V3, scale: Real) -> Real {
             late * late * 0.75 + 0.25 * streak
         }
         "brick" => {
-            let row = q.z.floor();
-            let off = if (row.to_i64() as i64).rem_euclid(2) == 0 { 0.0 } else { 0.5 };
-            let bx = q.x * 0.5 + off;
-            let by = q.y * 0.5 + off;
-            let fx = bx - bx.floor();
-            let fy = by - by.floor();
-            let fz = q.z - row;
-            let m = rl(0.06);
-            if fx < m || fz < m * 2.0 || (fy < m && (q.y.abs() > rl(1e-9))) {
+            if mortar(q) {
                 rl(1.0)
             } else {
                 0.15 * fbm(q.mul(rl(3.0)), 3)
@@ -575,11 +577,17 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real)) -> (Mat, V3) {
     if !m.shader.is_empty() {
         let k = m.shader.as_str();
         let p = pw.sub(tex.0);
-        // Noise comes with its exact gradient for the bump below.
+        // Noise, and the stone inside bricks, come with exact gradients for the bump below.
+        let q = p.mul(m.shader_scale).add(V3::splat(rl(1.234e-4)));
+        let mut iv = rl(0.0);
         let (s, gn) = if k == "gradient" {
             (clamp(0.5 + 0.5 * p.z / fmax(tex.1, rl(1e-9)), rl(0.0), rl(1.0)), V3::zero())
         } else if k == "noise" {
-            fbm_d(p.mul(m.shader_scale).add(V3::splat(rl(1.234e-4))), 5)
+            fbm_d(q, 5)
+        } else if k == "brick" {
+            let (v, g) = fbm_d(q.mul(rl(3.0)), 3);
+            iv = 0.15 * v;
+            (if mortar(q) { rl(1.0) } else { iv }, g.mul(rl(0.45)))
         } else {
             (pattern(k, p, m.shader_scale), V3::zero())
         };
@@ -591,6 +599,14 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real)) -> (Mat, V3) {
             let e = 0.5 / fmax(m.shader_scale, rl(1e-3)) * 0.05;
             let g = if k == "noise" {
                 gn.mul(m.shader_scale)
+            } else if k == "brick" {
+                // Differences across the mortar edges, the stone linearised.
+                let d = e * m.shader_scale;
+                let at = |ax: V3| -> Real {
+                    let qq = q.add(ax.mul(d));
+                    ((if mortar(qq) { rl(1.0) } else { iv + gn.dot(ax) * d }) - s) / e
+                };
+                v3(at(vf(1.0, 0.0, 0.0)), at(vf(0.0, 1.0, 0.0)), at(vf(0.0, 0.0, 1.0)))
             } else {
                 v3(
                     (pattern(k, p.add(v3(e, rl(0.0), rl(0.0))), m.shader_scale) - s) / e,
