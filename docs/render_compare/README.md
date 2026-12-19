@@ -45,3 +45,24 @@ no denoising, back to back:
 
 Rerun `python3 docs/render_compare/run_compare.py --spp 64 --reps 3` on an
 idle machine for numbers worth quoting.
+
+# Equal-time noise: `equal_time/`
+
+`equal_time/equal_time.py` compares noise at equal render time on three scenes: a porcelain
+espresso cup at 30 cm (HDRI, area light, depth of field, subsurface ceramic, steel spoon), the
+daylight interior of `bench/photoreal/interior.pipe` and the glass and aluminium still life of
+`bench/photoreal/product.pipe`, both with their procedural patterns, rounded edges and
+anisotropy removed so Cycles can match the materials. Cycles imports the GLB Bob writes, so
+geometry and shading normals are the same; `SCENE.json` holds the matching camera, lights,
+world and Principled settings (`cycles_scene.py`). Run `bench/photoreal/fetch_hdr.sh` first.
+
+Both engines render each budget twice with different seeds, without denoising, and the noise
+is estimated from the pair (RMSE = sqrt(mean((a - b)^2) / 2) of the 8-bit sRGB image), which
+needs no converged reference. Bob gets the spp that fills the budget from a pilot render;
+Cycles uses its own time limit with default adaptive sampling (`--cycles both` adds a run
+without it). Times are Bob's bvh+trace+denoise and the time around Cycles' `render()`.
+
+    python3 docs/render_compare/equal_time/equal_time.py --bobs after=bazel-bin/bob --cycles both
+
+It measures noise only: bias (Bob's clamps and path regularisation, Cycles' own) and the
+differences between the two engines' shading models are not in the number.
