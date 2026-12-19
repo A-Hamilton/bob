@@ -656,14 +656,13 @@ class Job:
         send({"jsonrpc": "2.0", "method": "notifications/progress", "params": p})
 
 
-def call_tool(rid, params):
+def call_tool(job, params):
+    rid = job.rid
     name = params.get("name")
     args = params.get("arguments") or {}
-    token = (params.get("_meta") or {}).get("progressToken")
-    job = Job(rid, token)
-    with _jobs_lock:
-        _jobs[rid] = job
     try:
+        if job.cancelled:
+            return
         if not isinstance(args, dict):
             raise ToolError("arguments must be an object")
         content, failed = HANDLERS[name](args, job)
@@ -743,7 +742,16 @@ def handle(msg):
         if params.get("name") not in HANDLERS:
             error(rid, -32602, "Unknown tool: %s" % params.get("name"))
             return
-        threading.Thread(target=call_tool, args=(rid, params), daemon=True).start()
+        token = meta.get("progressToken") if isinstance(meta, dict) else None
+        job = Job(rid, token)
+        with _jobs_lock:
+            _jobs[rid] = job
+        try:
+            threading.Thread(target=call_tool, args=(job, params), daemon=True).start()
+        except RuntimeError:
+            with _jobs_lock:
+                _jobs.pop(rid, None)
+            error(rid, -32603, "Unable to start tool worker")
     elif method in ("resources/list", "prompts/list"):
         key = method.split("/")[0]
         result(rid, {key: [], "ttlMs": 3600000, "cacheScope": "public"})

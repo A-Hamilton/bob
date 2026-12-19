@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import zlib
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -237,6 +238,31 @@ def test_timeout_and_cancel(d):
     c.close()
 
 
+def test_cancel_before_worker_starts():
+    server = load_server()
+    dispatched, evaluations, replies = [], [], []
+
+    class DelayedThread:
+        def __init__(self, *, target, args, daemon):
+            self.run = lambda: target(*args)
+
+        def start(self):
+            dispatched.append(self.run)
+
+    def evaluate(args, job):
+        evaluations.append(args)
+        return [], False
+
+    server.HANDLERS["eval"] = evaluate
+    with patch.object(server.threading, "Thread", DelayedThread), patch.object(server, "send", replies.append):
+        server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "eval", "arguments": {"script": "box(1,1,1)"}}})
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})
+        dispatched.pop()()
+    check(not evaluations and not replies, "cancel before dispatch neither calls Bob nor sends a result")
+    check(not server._jobs, "cancel before dispatch leaves no active job")
+
+
 def test_windows_paths(d):
     m = load_server()
     cwd = r"C:\Users\ann\proj"
@@ -278,6 +304,7 @@ def main():
         test_tools(c, d)
         c.close()
         test_timeout_and_cancel(d)
+        test_cancel_before_worker_starts()
         test_windows_paths(d)
     finally:
         shutil.rmtree(d, ignore_errors=True)
