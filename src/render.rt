@@ -34,10 +34,9 @@ struct TriAttr {
 struct Node {
     lo: V3,
     hi: V3,
-    // Leaf when count > 0: tris [start, start+count). Otherwise left = start, right = start + 1... stored explicitly.
+    // Leaf when count > 0: tris [start, start+count). Otherwise left = start and right = start + 1.
     start: u32,
     count: u32,
-    right: u32,
 }
 
 #[derive(Drop)]
@@ -91,8 +90,8 @@ impl Bvh {
             idx.push(i);
             i += 1;
         }
-        let mut nodes: Vec<Node> = Vec::with_capacity(2 * n + 1);
-        nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0, right: 0 });
+        let mut nodes: Vec<Node> = Vec::with_capacity(n);
+        nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
         // Work stack: (node index, start, end)
         let mut stack: Vec<(usize, usize, usize)> = vec![(0, 0, n)];
         while let Some((ni, s, e)) = stack.pop() {
@@ -184,10 +183,9 @@ impl Bvh {
                     // All centroids coincide: split in the middle.
                     let mid = (s.plus(e)) / 2;
                     let l = nodes.len();
-                    nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0, right: 0 });
-                    nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0, right: 0 });
+                    nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
+                    nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
                     (*nodes.at_mut(ni)).start = l.u32();
-                    (*nodes.at_mut(ni)).right = (l + 1).u32();
                     stack.push((l, s, mid));
                     stack.push((l + 1, mid, e));
                     continue;
@@ -216,10 +214,9 @@ impl Bvh {
             }
             let mid = a;
             let l = nodes.len();
-            nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0, right: 0 });
-            nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0, right: 0 });
+            nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
+            nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
             (*nodes.at_mut(ni)).start = l.u32();
-            (*nodes.at_mut(ni)).right = (l + 1).u32();
             stack.push((l, s, mid));
             stack.push((l + 1, mid, e));
         }
@@ -308,7 +305,7 @@ impl Bvh {
             } else {
                 // Test both children, descend into the nearer, defer the other.
                 let l = node.start;
-                let r = node.right;
+                let r = node.start.plus(1);
                 let ln = &(*self.nodes.at(l as usize));
                 let rn = &(*self.nodes.at(r as usize));
                 let tl = slab(ln.lo, ln.hi, o, inv, tbest);
@@ -2201,7 +2198,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
                 (*color.at_mut(i)) = (*r.at(x));
                 (*alb.at_mut(i)) = (*r.at(w.plus(x)));
                 (*nrm.at_mut(i)) = (*r.at(w.times(2).plus(x)));
-                (*var.at_mut(i)) = (*r.at(w.times(3).plus(x))).x;
+                (*var.at_mut(i)) = (*r.at(w.times(3).plus(x / 3))).axis(x % 3);
                 x += 1;
             }
             y += 1;
@@ -2401,7 +2398,7 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
 /// One row of the image: colour, albedo, normal and (variance, 0, 0) per pixel.
 #[inline(never)]
 fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, y: usize) -> Vec<V3> {
-    let mut rc = vec![V3::zero(); w.times(4)];
+    let mut rc = vec![V3::zero(); w.times(3).plus(w.plus(2) / 3)];
     // BVH traversal stack, set up once per row.
     let mut st: Stack = [(0, rl(0.0)); 64];
     let mut x = 0;
@@ -2450,9 +2447,19 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
         (*rc.at_mut(x)) = acc.mul(inv);
         (*rc.at_mut(w.plus(x))) = aa.mul(inv);
         (*rc.at_mut(w.times(2).plus(x))) = an.mul(inv);
-        // Variance of the pixel mean (luminance).
+        // Variance of the pixel mean (luminance), packed three to a V3.
         let ml = acc.lum() * inv;
-        (*rc.at_mut(w.times(3).plus(x))) = v3(fmax(l2 * inv - ml * ml, rl(0.0)) * inv, rl(0.0), rl(0.0));
+        let vv = fmax(l2 * inv - ml * ml, rl(0.0)) * inv;
+        let vi = w.times(3).plus(x / 3);
+        let mut cell = (*rc.at(vi));
+        if x % 3 == 0 {
+            cell.x = vv;
+        } else if x % 3 == 1 {
+            cell.y = vv;
+        } else {
+            cell.z = vv;
+        }
+        (*rc.at_mut(vi)) = cell;
         x += 1;
     }
     rc
