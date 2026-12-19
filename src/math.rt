@@ -1,8 +1,8 @@
 // Small linear-algebra kit: 3-vectors and 4x4 affine transforms.
 
 pub use crate::real::{rl, Real};
-use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
-use crate::at::{At, AtMut};
+use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
+use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct V3 {
@@ -284,7 +284,7 @@ pub fn sort_order(keys: &Vec<u64>) -> Vec<usize> {
     let mut kt: Vec<u64> = vec![0; n];
     let mut it: Vec<usize> = vec![0; n];
     let mut count = [0usize; 256];
-    let mut sh = 0;
+    let mut sh = 0u32;
     while sh < 64 {
         if (diff >> sh) & 255 != 0 {
             let mut c = 0;
@@ -367,7 +367,7 @@ fn big_mul_add(a: &mut Vec<u32>, m: u32, c: u32) {
     let mut carry = c as u64;
     let mut i = 0;
     while i < a.len() {
-        let t = a[i] as u64 * m as u64 + carry;
+        let t = (a[i] as u64 * m as u64).plus(carry);
         a[i] = (t & 0xffff_ffff) as u32;
         carry = t >> 32;
         i += 1;
@@ -397,8 +397,8 @@ fn big_shl(a: &Vec<u32>, s: i64) -> Vec<u32> {
         if b == 0 {
             out.push(*x);
         } else {
-            out.push((*x << b) | carry);
-            carry = *x >> (32.minus(b));
+            out.push((*x).lsh(b) | carry);
+            carry = (*x).rsh(32.minus(b));
         }
     }
     out.push(carry);
@@ -424,7 +424,7 @@ fn big_sub_if_ge(a: &mut Vec<u32>, b: &Vec<u32>) -> bool {
     let mut i = 0;
     while i < a.len() {
         let y = if i < b.len() { b[i] as i64 } else { 0 };
-        let t = a[i] as i64 - y - borrow;
+        let t = (a[i] as i64).minus(y).minus(borrow);
         borrow = if t < 0 { 1 } else { 0 };
         a[i] = ((t + (borrow << 32)) & 0xffff_ffff) as u32;
         i += 1;
@@ -435,7 +435,7 @@ fn big_sub_if_ge(a: &mut Vec<u32>, b: &Vec<u32>) -> bool {
 /// q * 2^e2 (plus a nonzero tail when sticky), correctly rounded to f64.
 fn round_f64(q: u128, sticky: bool, e2: i64) -> f64 {
     let l = 128 - q.leading_zeros() as i64;
-    let ue = l - 1 + e2;
+    let ue = (l - 1).plus(e2);
     if ue > 1023 {
         return f64::INFINITY;
     }
@@ -455,7 +455,7 @@ fn round_f64(q: u128, sticky: bool, e2: i64) -> f64 {
         }
     }
     let mut x = Real(m.f64());
-    let mut k = e2 + drop;
+    let mut k = e2.plus(drop);
     while k > 1023 {
         x *= f64::from_bits(2046u64 << 52);
         k -= 1023;
@@ -464,7 +464,7 @@ fn round_f64(q: u128, sticky: bool, e2: i64) -> f64 {
         x *= f64::from_bits(1u64 << 52);
         k += 1022;
     }
-    (x * f64::from_bits(((k.plus(1023)) as u64) << 52)).get()
+    (x * f64::from_bits((k.plus(1023)).cast_unsigned() << 52)).get()
 }
 
 /// Decimal string to f64, correctly rounded (same results as str::parse);
@@ -477,7 +477,7 @@ pub fn parse_f64(s: &str) -> Option<f64> {
         neg = b[i] == b'-';
         i += 1;
     }
-    let rest = s[i..].to_ascii_lowercase();
+    let rest = s.span(i, s.len()).to_ascii_lowercase();
     if rest == "inf" || rest == "infinity" || rest == "nan" {
         let v = if rest == "nan" { f64::NAN } else { f64::INFINITY };
         return Some(if neg { -v } else { v });
@@ -518,7 +518,7 @@ pub fn parse_f64(s: &str) -> Option<f64> {
         let mut ed = false;
         while i < b.len() && b[i] >= b'0' && b[i] <= b'9' {
             if ex < 100000 {
-                ex = ex.times(10) + (b[i] - b'0') as i64;
+                ex = ex.times(10).plus((b[i] - b'0') as i64);
             }
             ed = true;
             i += 1;
@@ -526,7 +526,7 @@ pub fn parse_f64(s: &str) -> Option<f64> {
         if !ed {
             return None;
         }
-        e10 = e10.plus(if eneg { -ex } else { ex });
+        e10 = e10.plus(if eneg { 0i64.minus(ex) } else { ex });
     }
     if i != b.len() {
         return None;
@@ -573,7 +573,7 @@ pub fn parse_f64(s: &str) -> Option<f64> {
     }
     if sticky_tail {
         big_mul_add(&mut n, 10, 1);
-        e10 -= 1;
+        e10 = e10.minus(1);
     }
     let mut p10: Vec<u32> = vec![1];
     let mut k = 0;
@@ -588,14 +588,14 @@ pub fn parse_f64(s: &str) -> Option<f64> {
         while j < p10.len() {
             let mut t = n.clone();
             big_mul_add(&mut t, p10[j], 0);
-            let ts = big_shl(&t, 32 * j as i64);
+            let ts = big_shl(&t, j.i64().times(32));
             let mut carry = 0u64;
             let mut i = 0;
             while i < ts.len() || carry > 0 {
                 if i >= x.len() {
                     x.push(0);
                 }
-                let s2 = (*x.at(i)) as u64 + if i < ts.len() { (*ts.at(i)) as u64 } else { 0 } + carry;
+                let s2 = ((*x.at(i)) as u64).plus(if i < ts.len() { (*ts.at(i)) as u64 } else { 0 }).plus(carry);
                 (*x.at_mut(i)) = (s2 & 0xffff_ffff) as u32;
                 carry = s2 >> 32;
                 i = i.plus(1);
@@ -622,18 +622,18 @@ pub fn parse_f64(s: &str) -> Option<f64> {
         // Scale so the quotient has 66-67 bits.
         let s2 = big_bits(&p10).plus(66).minus(big_bits(&n));
         let mut r = big_shl(&n, if s2 > 0 { s2 } else { 0 });
-        let den = big_shl(&p10, if s2 < 0 { -s2 } else { 0 });
+        let den = big_shl(&p10, if s2 < 0 { 0i64.minus(s2) } else { 0 });
         let mut q: u128 = 0;
         let mut bit: i64 = 70;
         while bit >= 0 {
             let d = big_shl(&den, bit);
             if big_sub_if_ge(&mut r, &d) {
-                q |= 1u128 << bit;
+                q |= 1u128.lsh(bit.u32());
             }
             bit -= 1;
         }
         let st = big_bits(&r) > 0;
-        round_f64(q, st, -s2)
+        round_f64(q, st, 0i64.minus(s2))
     };
     Some((sign * v).get())
 }

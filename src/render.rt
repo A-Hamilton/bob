@@ -3,8 +3,8 @@
 // point/spot/area/sun lights, sky, procedural shaders with bump mapping,
 // an edge-aware denoiser and filmic tone mapping.
 
-use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
-use crate::at::{At, AtMut};
+use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
+use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
 use crate::export::shade;
 use crate::lang::*;
 use crate::math::*;
@@ -371,7 +371,7 @@ struct Surf {
 }
 
 fn hash3(x: i64, y: i64, z: i64) -> Real {
-    let mut h = (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ z.wrapping_mul(83492791)) as u64;
+    let mut h = (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ z.wrapping_mul(83492791)).cast_unsigned();
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51afd7ed558ccd);
     h ^= h >> 33;
@@ -1320,7 +1320,7 @@ fn studio_rig(lo: V3, hi: V3) -> Vec<Light> {
 
 /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
 /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
-pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
+pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
     let rs = &sc.render;
     let w = if rs.width < 8 { 8 } else { rs.width };
     let h = if rs.height < 8 { 8 } else { rs.height };
@@ -1394,7 +1394,7 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
         };
         rlights.push(prep_light(&ws, true));
     }
-    let cam = frame_camera(sc, lo, hi, rl(w.f64() / h.f64()));
+    let cam = frame_camera(sc, lo, hi, rl(w.f64()) / h.f64());
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
     let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0) };
     let mut k = 0;
@@ -1412,12 +1412,12 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
     }
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
-    let aspect = w.f64() / h.f64();
+    let aspect = rl(w.f64()) / h.f64();
     // Render rows interleaved across threads.
     let mut color = vec![V3::zero(); w.times(h)];
     let mut alb = vec![V3::zero(); w.times(h)];
-    let mut nrm = vec![V3::zero(); w * h];
-    let mut var = vec![rl(0.0); w * h];
+    let mut nrm = vec![V3::zero(); w.times(h)];
+    let mut var = vec![rl(0.0); w.times(h)];
     {
         let ctx_ref = &ctx;
         let cam_ref = &cam;
@@ -1429,7 +1429,7 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
                 let mut rv = Vec::with_capacity(w);
                 let mut x = 0;
                 while x < w {
-                    let mut rng = Rng::new(sc.render.seed.wrapping_mul(0x9E3779B97F4A7C15) ^ ((y.times(w).plus(x)) as u64), (y.times(w).plus(x)) as u64 + 1);
+                    let mut rng = Rng::new(sc.render.seed.wrapping_mul(0x9E3779B97F4A7C15) ^ ((y.times(w).plus(x)) as u64), ((y.times(w).plus(x)) as u64).plus(1));
                     let mut acc = V3::zero();
                     let mut aa = V3::zero();
                     let mut an = V3::zero();
@@ -1468,10 +1468,10 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
                         an = an.add(n);
                         s += 1;
                     }
-                    let inv = 1.0 / (spp.f64());
-                    rc.push(acc.mul(rl(inv)));
-                    ra.push(aa.mul(rl(inv)));
-                    rn.push(an.mul(rl(inv)));
+                    let inv = rl(1.0) / spp.f64();
+                    rc.push(acc.mul(inv));
+                    ra.push(aa.mul(inv));
+                    rn.push(an.mul(inv));
                     // Variance of the pixel mean (luminance).
                     let ml = acc.lum() * inv;
                     rv.push(fmax(l2 * inv - ml * ml, rl(0.0)) * inv);
@@ -1490,10 +1490,11 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
             let r = &(*rows.at(y));
             let mut x = 0;
             while x < w {
-                (*color.at_mut(y * w + x)) = (*r.at(x));
-                (*alb.at_mut(y * w + x)) = (*r.at(w + x));
-                (*nrm.at_mut(y * w + x)) = (*r.at(2 * w + x));
-                (*var.at_mut(y * w + x)) = (*r.at(3 * w + x)).x;
+                let i = y.times(w).plus(x);
+                (*color.at_mut(i)) = (*r.at(x));
+                (*alb.at_mut(i)) = (*r.at(w.plus(x)));
+                (*nrm.at_mut(i)) = (*r.at(w.times(2).plus(x)));
+                (*var.at_mut(i)) = (*r.at(w.times(3).plus(x))).x;
                 x += 1;
             }
             y += 1;
@@ -1505,7 +1506,7 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
     }
     let t_dn = clock() - t_start;
     let exp = (2.0f64).powf(rs.exposure.get());
-    let mut rgb = Vec::with_capacity(w * h * 3);
+    let mut rgb = Vec::with_capacity(w.times(h).times(3));
     for c in &color {
         let mut k = 0;
         while k < 3 {
@@ -1515,7 +1516,7 @@ pub fn render<C: Fn() -> Real + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) 
                 "filmic" => clamp(1.0 - (-v * 1.2).exp(), rl(0.0), rl(1.0)),
                 _ => aces(v * 0.8),
             };
-            rgb.push((clamp(srgb(t), rl(0.0), rl(1.0)) * 255.0 + 0.5).to_usize() as u8);
+            rgb.push((clamp(srgb(t), rl(0.0), rl(1.0)) * 255.0 + 0.5).to_usize().min(255) as u8);
             k += 1;
         }
     }
@@ -1537,7 +1538,7 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
     let mut sd: Vec<Real> = Vec::with_capacity(n);
     let mut i = 0;
     while i < n {
-        let (x, y) = (i % w, i / w);
+        let (x, y) = (i.modulo(w), i.over(w));
         let mut nmax = rl(0.0);
         let mut vs = rl(0.0);
         let mut dy = -1i64;
@@ -1547,7 +1548,7 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
                 let xx = x.i64().plus(dx);
                 let yy = y.i64().plus(dy);
                 if xx >= 0 && yy >= 0 && xx < w.i64() && yy < h.i64() {
-                    let j = yy as usize * w + xx as usize;
+                    let j = yy.usize().times(w).plus(xx.usize());
                     vs += (*var.at(j));
                     if dx != 0 || dy != 0 {
                         nmax = fmax(nmax, (*lum.at(j)));
@@ -1569,7 +1570,7 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
     let iters = 4;
     let mut it = 0;
     while it < iters {
-        let step = 1usize << it;
+        let step = 1usize.lsh(it.u32());
         let mut next = vec![V3::zero(); n];
         {
             let cr = &cur;
@@ -1578,7 +1579,7 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
             let rows = par_rows(h, threads, &f);
             let mut y = 0;
             while y < h {
-                next[y * w..(y + 1) * w].copy_from_slice(&(*rows.at(y)));
+                next.span_mut(y.times(w), (y.plus(1)).times(w)).copy_from_slice(&(*rows.at(y)));
                 y += 1;
             }
         }
@@ -1616,13 +1617,13 @@ fn atrous_row(cur: &Vec<V3>, sd: &Vec<Real>, nrm: &Vec<V3>, alb: &Vec<V3>, w: us
         let mut ws = rl(0.0);
         let mut dy = 0;
         while dy < 5 {
-            let yy = y.i64() + (dy.i64().minus(2)) * step.i64();
+            let yy = y.i64().plus((dy.i64().minus(2)).times(step.i64()));
             if yy >= 0 && yy < h.i64() {
                 let mut dx = 0;
                 while dx < 5 {
-                    let xx = x.i64() + (dx.i64().minus(2)) * step.i64();
+                    let xx = x.i64().plus((dx.i64().minus(2)).times(step.i64()));
                     if xx >= 0 && xx < w.i64() {
-                        let qi = yy as usize * w + xx as usize;
+                        let qi = yy.usize().times(w).plus(xx.usize());
                         let q = (*cur.at(qi));
                         let mut wn = fmax(pn.dot((*nrm.at(qi))), rl(0.0));
                         wn *= wn;
@@ -1650,7 +1651,7 @@ fn atrous_row(cur: &Vec<V3>, sd: &Vec<Real>, nrm: &Vec<V3>, alb: &Vec<V3>, w: us
 
 /// Runs f on every row 0..h, rows interleaved across threads; returns the
 /// rows in order. One non-generic helper keeps the binary small.
-fn par_rows(h: usize, threads: usize, f: &(dyn Fn(usize) -> Vec<V3> + Sync)) -> Vec<Vec<V3>> {
+fn par_rows(h: usize, threads: usize, f: &(dyn Fn(usize) -> Vec<V3> + Sync + Unconditional)) -> Vec<Vec<V3>> {
     let mut out: Vec<Vec<V3>> = Vec::with_capacity(h);
     let parts: Vec<Vec<Vec<V3>>> = std::thread::scope(|scope| {
         let mut hs = Vec::new();
@@ -1662,7 +1663,7 @@ fn par_rows(h: usize, threads: usize, f: &(dyn Fn(usize) -> Vec<V3> + Sync)) -> 
                 let mut y = t0;
                 while y < h {
                     rows.push(f(y));
-                    y += threads;
+                    y = y.plus(threads);
                 }
                 rows
             }));
@@ -1672,7 +1673,7 @@ fn par_rows(h: usize, threads: usize, f: &(dyn Fn(usize) -> Vec<V3> + Sync)) -> 
     });
     let mut y = 0;
     while y < h {
-        out.push((*(*parts.at(y % threads)).at(y / threads)).clone());
+        out.push((*(*parts.at(y.modulo(threads))).at(y.over(threads))).clone());
         y += 1;
     }
     out

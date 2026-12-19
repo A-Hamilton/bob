@@ -4,7 +4,7 @@ A 3D modeling, lighting and rendering engine for AI agents, written in Rattle.
 
 An agent writes a short script. Bob builds solid parts from it, checks that each one is a closed
 solid, writes GLB, STL or OBJ for other tools (Blender, three.js, slicers), and can render a
-physically based picture of the scene. It is one program under 1 MB with no runtime dependencies.
+physically based picture of the scene. It is one program of about 1.3 MB with no runtime dependencies.
 
 ```
 plate = box(4.0, 2.0, 0.4)
@@ -65,8 +65,9 @@ Bob is written in [Rattle](https://github.com/anthropics/rattle), Anthropic's ve
 language. Every source file is `.rt`.
 
 - `src/*.rt`: the modeller, booleans, exporters and path tracer, in plain Rattle. Only `cli.rt` does
-  IO; every other module is confined. Their proofs (no overflow, index out of range or NaN) are not
-  written yet, so `bazel build //:bob` skips them.
+  IO; every other module is confined. `bazel build //:bob_proved` proves every operator, index,
+  cast and float operation in them safe. Where a bound depends on the input (a face's vertex index,
+  a count of faces), `src/at.rt` and `src/conv.rt` check it at run time and panic, as Rust would.
 - `kernel/`: plain Rattle (`.rt`) with proved contracts, for the closed-solid check and the GLB
   container. See [kernel/README.md](kernel/README.md) for what is proved so far.
 
