@@ -530,6 +530,14 @@ def tool_eval(args, job):
     return [text(msg)], failed
 
 
+def render_paths(cwd, out, written, path=os.path):
+    """Bob writes every frame next to out. Keep the host directory, since Bob may
+    report a WSL path like /mnt/d/renders/a_0000.png, and take just the filenames."""
+    target = path.normpath(path.join(cwd, out))
+    parent = path.dirname(target)
+    return [path.join(parent, path.basename(w)) for w in written] or [target]
+
+
 def tool_render(args, job):
     script = get_str(args, "script", True)
     out = get_str(args, "out", True)
@@ -560,7 +568,7 @@ def tool_render(args, job):
             written = json.loads(stdout).get("written") or []
         except ValueError:
             written = []
-        host = [os.path.normpath(os.path.join(cwd, w)) for w in written] or [os.path.join(cwd, out)]
+        host = render_paths(cwd, out, written)
         shown = len(host) if len(host) <= 4 else 2
         names = host[:shown] + (["... (%d files)" % len(host), host[-1]] if shown < len(host) else [])
         msg = "wrote: " + ", ".join(names) + "\n" + msg
