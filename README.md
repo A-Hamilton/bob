@@ -125,7 +125,7 @@ render(size=(1280,720), spp=64)
 
 ```sh
 bob eval --json --out plate.glb --render plate.png plate.pipe
-bob spec        # the whole language on one screen
+bob spec        # the language; bob spec all for every topic
 ```
 
 More scenes are in [examples/](examples).
@@ -161,24 +161,10 @@ so some larger Sculta scenes don't run (see [Limits](#limits)).
 
 ## Animation
 
-Set `render(frames=48, fps=24)`, or pass `--frames 48 --fps 24`, and Bob runs the script once per
-frame with `t` (seconds), `frame`, `frames` and `fps` set. Any number can move:
-
-```
-swing = 35 * cos(radians(180 * t))
-pendulum = sphere(0.2, at=(0, 0, 0.6)) | rot(swing, 0, 0, origin=(0, 0, 2.2))
-a = radians(360 * frame / frames)
-camera((5 * sin(a), -5 * cos(a), 2), (0, 0, 1))
-```
-
-`lerp(a, b, x)`, `ease(x)` and `clamp(x, lo, hi)` help with timing. The output format follows the
-extension: `out.png` writes numbered frames, `out.gif` a looping GIF, and `out.y4m` a video that
-VLC and mpv play. To make an MP4:
-
-```sh
-bob render --out clip.y4m examples/animation.pipe
-ffmpeg -i clip.y4m -pix_fmt yuv420p clip.mp4
-```
+Anything can move: `render(frames=48, fps=24)` reruns the script for every frame with `t`
+(seconds) and `frame` set, so `| rot(0, 0, 90 * t)` spins a part. `--render clip.gif` writes a
+looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numbered frames
+(`bob spec anim`).
 
 ## Using Bob's files in other tools
 
