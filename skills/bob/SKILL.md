@@ -44,6 +44,11 @@ Bob reads a script (`.pipe`), builds each named part, checks it, and writes file
 - Light with one large `area` light as key and one or two dimmer ones as fill. `power` is in watts.
 - `camera(at, look, fov=)` frames the shot. Without one, `render(view=iso)` picks a view.
 - `render(spp=64)` is a good preview; 256 and up for a final picture. The denoiser is on by default.
+- Landscapes: `terrain(sx, sy, height, res=250, ridged=true, falloff=0.15)` with `mat("alpine",
+  snow=z)`, lit by `world(physical=1, sun=(x,y,z))`; a low sun z gives a sunset. Add `fog=0.01,
+  fog_height=5` so distant ranges turn hazy blue. `flat=(x,y,r)` carves a lake basin.
+- Night cities: `box(...) | mat("windows", lit=0.5)` lights windows one by one; a dark `world(color=)`
+  and a glossy ground show their reflections. `tonemap="agx"` keeps bright lights from clipping.
 - `--out x.glb` writes the last part built; add `--scene` to write every part. A GLB also carries
   the script's lights and camera, which three.js and Blender read.
 
