@@ -1,12 +1,45 @@
-# bob
+# Bob
 
-A 3D modeling, lighting and rendering engine for AI agents, written in Rattle.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.03 MB file, no dependencies.
 
 If you want to support future work on Bob, you can [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
 An agent writes a short script. Bob builds solid parts from it, checks that each one is a closed
-solid, writes GLB, STL or OBJ for other tools (Blender, three.js, slicers), and can render a
-physically based picture of the scene. It is one program of 1.03 MB (1,029,632 bytes) with no runtime dependencies.
+solid, exports GLB, STL or OBJ for other tools, and renders a physically based picture or animation
+of the scene.
+
+- **Small:** a single static binary of 1,033,952 bytes.
+- **Fast:** 220x faster than Blender and 2.0x faster than Sculta on 31 benchmark parts ([numbers](#benchmarks)).
+- **Photoreal:** a path tracer with HDRI and physical skies, real metals, glass, photo textures, depth of field and lens effects.
+- **Made for agents:** the whole language fits on one screen (`bob spec`), and every part comes back with checks an agent can read.
+
+![Bob against Sculta and Blender](bench/results/figures/summary.png)
+
+## Quick start
+
+Paste this to your coding agent (Claude Code, Codex, Cursor, or any agent with a shell):
+
+```
+Install Bob from github.com/bndrwe/bob: download bob-linux-x86_64 from the latest release into
+~/.local/bin/bob and make it executable, then save skills/bob/SKILL.md from the repo as a skill
+(for Claude Code: ~/.claude/skills/bob/SKILL.md). Run `bob spec` to learn the language.
+```
+
+Or install it yourself:
+
+```sh
+mkdir -p ~/.local/bin ~/.claude/skills/bob
+curl -L -o ~/.local/bin/bob https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64
+chmod +x ~/.local/bin/bob
+curl -L -o ~/.claude/skills/bob/SKILL.md https://raw.githubusercontent.com/bndrwe/bob/main/skills/bob/SKILL.md
+bob version
+```
+
+The binary is for 64-bit Linux. On macOS or Windows, run it in WSL or a container, or
+[build it](#building). For agents other than Claude Code, put `SKILL.md` wherever the agent reads
+its instructions.
+
+Then write a script, `plate.pipe`:
 
 ```
 plate = box(4.0, 2.0, 0.4)
@@ -24,73 +57,73 @@ bob eval --json --out plate.glb --render plate.png plate.pipe
 bob spec        # the whole language on one screen, for an agent's context
 ```
 
-## Download
-
-Get the latest `bob-linux-x86_64` from [Releases](https://github.com/bndrwe/bob/releases). It is a
-single static file for 64-bit Linux with nothing to install:
-
-```sh
-curl -LO https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64
-chmod +x bob-linux-x86_64 && ./bob-linux-x86_64 version
-```
-
-To build it yourself, see [Building with Rattle](#building-with-rattle).
+More scenes are in [examples/](examples).
 
 ## What it does
 
-- **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes. Union, cut and
-  intersect on polygon meshes, with exact local booleans and a BSP fallback. Bevel, shell,
-  solidify, subdivision surface, mirror, array and radial copies.
-- **Checks:** every part is reported with watertightness, non-manifold and boundary edges, shell
-  count, genus, volume, area and bounding box.
-- **Materials and light:** a Principled-style BSDF (metal, roughness, glass, clearcoat, sheen,
-  emission), procedural shaders (checker, noise, marble, wood, brick, voronoi and more), photo
-  textures (colour, roughness and bump maps boxed onto any mesh, no UVs; `tools/totex.py` converts
-  photos), point, spot, area and sun lights, and sky.
-- **Rendering:** a path tracer with a BVH and denoiser, using every core: HDRI and physical sky
-  lighting, depth of field, bloom, lens effects (vignetting, chromatic aberration, grain), and AgX
-  or ACES tone mapping.
-- **Export:** GLB with PBR materials, lights (KHR_lights_punctual) and camera, plus STL and OBJ.
-- **Animation:** the script runs once a frame with the time `t` set, so anything can move; Bob
-  writes numbered PNG frames, a looping GIF or a Y4M video.
+- **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes and terrain. Union,
+  cut and intersect with exact local booleans and a BSP fallback. Bevel, shell, solidify,
+  subdivision surface, mirror, array and radial copies.
+- **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
+  genus, volume, area and bounding box, so an agent can see its own mistakes and fix them.
+- **Materials:** a Principled-style BSDF (metal, roughness, glass, clearcoat, sheen, emission) with
+  energy-conserving rough metals, measured metal edge tints and brushed metal. Procedural shaders
+  (wood and floor planks, marble, brick, noise, voronoi, water ripples, wear and dirt, and more)
+  and photo textures mapped onto any mesh with no UVs (`tools/totex.py` converts photos).
+- **Light and rendering:** point, spot, area and sun lights, HDRI and physical skies. A path tracer
+  with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
+  mapping.
+- **Animation:** the script runs once per frame with the time `t` set, so anything can move. Bob
+  writes PNG frames, a looping GIF or a Y4M video.
+- **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
 
 The language is compatible with Sculta-Pipe, so scripts for Sculta (formerly Forma) run unchanged.
 
 ## Animation
 
-`render(frames=48, fps=24)` (or `--frames 48 --fps 24` on the command line, which wins) makes Bob
-run the script once for each frame with `t` (seconds), `frame` (from 0), `frames` and `fps` set.
-Without them `t` is 0 and every script renders one still, as before. Any number can move:
+Set `render(frames=48, fps=24)`, or pass `--frames 48 --fps 24`, and Bob runs the script once per
+frame with `t` (seconds), `frame`, `frames` and `fps` set. Any number can move:
 
 ```
 swing = 35 * cos(radians(180 * t))
 pendulum = sphere(0.2, at=(0, 0, 0.6)) | rot(swing, 0, 0, origin=(0, 0, 2.2))
 a = radians(360 * frame / frames)
 camera((5 * sin(a), -5 * cos(a), 2), (0, 0, 1))
-light("point", at=(2, 2, 3), power=lerp(20, 80, ease(t / 2)))
 ```
 
-`lerp(a, b, x)`, `ease(x)` (smoothstep on 0..1) and `clamp(x, lo, hi)` help with the timing. The
-output picks the format by extension: `out.png` writes `out_0000.png`, `out_0001.png` and so on,
-`out.gif` a looping GIF (6x7x6 colour cube with ordered dither), and `out.y4m` an uncompressed
-YUV4MPEG2 video that VLC and mpv play. Frames stream to the file as they render. For an MP4:
+`lerp(a, b, x)`, `ease(x)` and `clamp(x, lo, hi)` help with timing. The output format follows the
+extension: `out.png` writes numbered frames, `out.gif` a looping GIF, and `out.y4m` a video that
+VLC and mpv play. To make an MP4:
 
 ```sh
 bob render --out clip.y4m examples/animation.pipe
-ffmpeg -i clip.y4m -pix_fmt yuv420p clip.mp4           # or, from PNG frames:
-ffmpeg -framerate 30 -i out_%04d.png -pix_fmt yuv420p out.mp4
+ffmpeg -i clip.y4m -pix_fmt yuv420p clip.mp4
 ```
 
-`--out` with GLB, STL or OBJ exports frame 0.
+## Using Bob's files in other tools
+
+- **Blender, three.js, Unity, Unreal, Godot:** use GLB. It carries meshes, PBR materials, lights
+  and the camera. In Blender: File > Import > glTF.
+- **3D printing and slicers:** use STL.
+- **Everything else:** OBJ.
+
+`--out` saves only the last part of a script, since earlier parts are usually build steps. Add
+`--scene` to save every part:
+
+```sh
+bob eval --scene --out scene.glb scene.pipe
+```
+
+Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so other tools get
+their base colour, with the shader's settings stored in the material's `extras`.
 
 ## Benchmarks
 
-32 test parts in `bench/tasks`, run on a shared 4-core machine, 5 runs each. Each figure is a
-geometric mean over 31 parts: the chess pawn is left out because Blender's script for it uses no
-boolean, so it is not the same job. Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
-Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+32 test parts in `bench/tasks`, 5 runs each on a shared 4-core machine. Each figure is a geometric
+mean over 31 parts; the chess pawn is left out because Blender's script for it uses no boolean, so
+it is not the same job. Every engine starts, builds the part and saves a GLB.
 
-| | Bob | Sculta 0.4.8 (formerly Forma) | Blender 4.0.2 |
+| | Bob | Sculta 0.4.8 | Blender 4.0.2 |
 |---|---|---|---|
 | Whole run (start, build, save GLB) | 2.89 ms | 5.81 ms (2.0x slower) | 637 ms (220x slower) |
 | Modeling step only | 1.07 ms | 2.51 ms (2.3x slower) | 29.0 ms (27x slower) |
@@ -101,65 +134,29 @@ Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDE
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
 Bob is faster than Sculta on all 31 parts (1.45x to 2.94x) and faster than Blender on every part's
-whole run. Page 3 of the PDF times three parts step by step on all three tools; the scripts and
-harness are in [bench/steps](bench/steps).
+whole run. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
-`python3 bench/compare.py` checks every part against Sculta (volume, watertightness, components,
-genus) and times both. `python3 bench/blender_bench.py` adds Blender, and `python3 bench/figures.py`
-redraws the PDF. `bench/tests.sh` runs the regression suite (tasks, handmade cases, fuzz seeds).
+To run them: `python3 bench/compare.py` checks and times every part against Sculta,
+`python3 bench/blender_bench.py` adds Blender, and `bench/tests.sh` runs the regression suite.
+Prerequisites are in [bench/README.md](bench/README.md).
 
-### Bench prerequisites
-
-- Python packages for the figure scripts: `pip install -r bench/requirements.txt` (matplotlib; numpy/Pillow only for `docs/render_compare/run_compare.py`'s side-by-side images).
-- A Sculta binary: point `SCULTA` at it (`compare.py` defaults to `sculta` on your PATH; `tests.sh` and `fuzz.py` default to a path under `/home/user`, so set the env var elsewhere).
-- Blender benchmarks: Blender 4.0.2 and GNU time (`apt install blender time`). `fuzz.py` and `blender_bench.py` are Linux-only (resource limits, `wait4`, `ldd`).
-- HDR examples (`examples/hdri_lighting.pipe`, `examples/wear_and_dirt.pipe`, `bench/photoreal/*.pipe`) need the environment maps from `bench/photoreal/fetch_hdr.sh`, which downloads them into the gitignored `bench/photoreal/hdr/`.
-
-## For agents
-
-### Install it in your agent
-
-Paste this to your coding agent (Claude Code, Codex, Cursor, or any agent with a shell):
-
-```
-Install Bob from github.com/bndrwe/bob: download bob-linux-x86_64 from the latest release into
-~/.local/bin/bob and make it executable, then save skills/bob/SKILL.md from the repo as a skill
-(for Claude Code: ~/.claude/skills/bob/SKILL.md). Run `bob spec` to learn the language.
-```
-
-Or run it yourself:
-
-```sh
-mkdir -p ~/.local/bin ~/.claude/skills/bob
-curl -L -o ~/.local/bin/bob https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64
-chmod +x ~/.local/bin/bob
-curl -L -o ~/.claude/skills/bob/SKILL.md https://raw.githubusercontent.com/bndrwe/bob/main/skills/bob/SKILL.md
-bob version
-```
-
-For agents other than Claude Code, put SKILL.md wherever that agent reads instructions (or paste
-it into its context). The binary is for 64-bit Linux; on macOS or Windows, run it in Linux, WSL or
-a container, or [build it](#building-with-rattle).
-
-[skills/bob/SKILL.md](skills/bob/SKILL.md) teaches an agent the language, the checks to read and
-the common mistakes. `bob spec` prints the whole language on one screen.
-
-## Building with Rattle
+## Building
 
 Bob is written in [Rattle](https://github.com/anthropics/rattle), Anthropic's verified systems
 language. Every source file is `.rt`.
 
-- `src/*.rt`: the modeller, booleans, exporters and path tracer, in plain Rattle. Only `cli.rt` does
-  IO; every other module is confined. `bazel build //:bob_proved` proves every operator, index,
-  cast and float operation in them safe. Where a bound depends on the input (a face's vertex index,
-  a count of faces), `src/at.rt` and `src/conv.rt` check it at run time and panic, as Rust would.
-- `kernel/`: plain Rattle (`.rt`) with proved contracts, for the closed-solid check and the GLB
-  container. See [kernel/README.md](kernel/README.md) for what is proved so far.
+- `src/*.rt`: the modeller, booleans, exporters and path tracer. Only `cli.rt` does IO; every other
+  module is confined. `bazel build //:bob_proved` proves every operator, index, cast and float
+  operation safe. Where a bound depends on the input, `src/at.rt` and `src/conv.rt` check it at
+  run time and panic, as Rust would.
+- `kernel/`: Rattle with proved contracts for the closed-solid check and the GLB container. See
+  [kernel/README.md](kernel/README.md).
 
 ```sh
 ln -s /path/to/rattle third_party/rattle   # a checkout of anthropics/rattle, with build/rattle bootstrapped
 bazel build //:bob                         # optimized, proofs skipped
-bazel build //:bob_with_symbols            # the same program with its function names, for profilers
+bazel build //:bob_with_symbols            # with function names, for profilers
 bazel build //:bob_proved                  # proves the kernel's contracts and the whole program safe
 ```
 
