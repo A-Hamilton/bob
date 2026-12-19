@@ -3,6 +3,7 @@
 use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
 use crate::at::{At, AtMut};
 use crate::math::*;
+use crate::render::value_noise;
 
 #[derive(Drop, Clone, Debug)]
 pub struct Material {
@@ -454,6 +455,98 @@ pub fn make_sphere(r: Real, segs: usize, rings: usize) -> Mesh {
         i = i.plus(1);
     }
     revolve(&prof, segs, rl(0.0))
+}
+
+/// Heightfield value at (x, y) in noise units: eroded fbm (slopes damp the
+/// finer octaves, as in Quilez's terrain) or a ridged multifractal.
+fn terrain_h(x: Real, y: Real, z: Real, oct: usize, ridged: Real) -> Real {
+    let (mut s, mut a, mut w, mut g) = (rl(0.0), rl(0.5), rl(1.0), V3::zero());
+    let (mut px, mut py) = (x, y);
+    let mut i = 0;
+    while i < oct {
+        let (n, dn) = value_noise(v3(px, py, z));
+        let r = 1.0 - (2.0 * n - 1.0).abs();
+        let r = r * r * w;
+        w = clamp(r * 2.0, rl(0.0), rl(1.0));
+        g = g.add(dn.mul(a));
+        s += a * (ridged * r + (1.0 - ridged) * (2.0 * n - 1.0) / (1.0 + g.x * g.x + g.y * g.y));
+        let qx = px * 1.6 - py * 1.2 + 3.1;
+        py = px * 1.2 + py * 1.6 + 7.7;
+        px = qx;
+        a *= 0.5;
+        i += 1;
+    }
+    s
+}
+
+fn smooth_step(a: Real, b: Real, x: Real) -> Real {
+    let t = clamp((x - a) / (b - a), rl(0.0), rl(1.0));
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Watertight heightfield solid over [-sx/2, sx/2] x [-sy/2, sy/2], peaks at `height`,
+/// flat ground at z = 0 and a thin base below. `falloff` (fraction of the size) fades the
+/// relief to flat ground at the edges; `flat` = (x, y, r) carves a shallow basin. Built as
+/// rows along y, each a closed loop (the profile, then two base corners), joined by quads.
+#[inline(never)]
+pub fn make_terrain(sx: Real, sy: Real, height: Real, res: usize, seed: Real, oct: usize, ridged: Real, falloff: Real, feature: Real, flat: V3) -> Mesh {
+    let long = fmax(sx, sy);
+    let nx = fmax(rl(2.0), (res.f64() * sx / long).round()).to_usize();
+    let ny = fmax(rl(2.0), (res.f64() * sy / long).round()).to_usize();
+    let f = if feature > rl(0.0) { feature } else { long * 0.3 };
+    let dip = if flat.z > rl(0.0) { height * 0.03 } else { rl(0.0) };
+    let zb = -dip - height * 0.005;
+    let w = nx.plus(3);
+    let mut m = Mesh::new();
+    let (mut lo, mut hi) = (rl(1e300), rl(-1e300));
+    let mut k = 0;
+    while k < w.times(ny.plus(1)) {
+        let i = k.modulo(w);
+        let ix = if i > nx { nx.plus(2).minus(i).times(nx) } else { i };
+        let x = sx * (rl(ix.f64()) / nx.f64() - 0.5);
+        let y = sy * (rl(k.over(w).f64()) / ny.f64() - 0.5);
+        let h = if i > nx { zb } else { terrain_h(x / f + 0.37, y / f + 0.61, seed * 3.71 + 0.5, oct, ridged) };
+        if i <= nx {
+            lo = fmin(lo, h);
+            hi = fmax(hi, h);
+        }
+        m.add_vert(v3(x, y, h));
+        k += 1;
+    }
+    let mut k = 0;
+    while k < m.verts.len() {
+        let p = (*m.verts.at(k));
+        if k.modulo(w) <= nx {
+            let mut h = (p.z - lo) / fmax(hi - lo, rl(1e-9));
+            h = h * h.sqrt() * height;
+            let d = fmin(sx * 0.5 - p.x.abs(), sy * 0.5 - p.y.abs()) / fmax(falloff * long, rl(1e-12));
+            h *= smooth_step(rl(0.0), rl(1.0), d);
+            let d = (v3(p.x - flat.x, p.y - flat.y, rl(0.0)).len()) / fmax(flat.z, rl(1e-12));
+            let b = dip * fmax(1.0 - d * d, rl(0.0));
+            (*m.verts.at_mut(k)).z = (h + b) * smooth_step(rl(1.0), rl(2.0), d) - b;
+        }
+        k += 1;
+    }
+    let mut first: Vec<u32> = Vec::with_capacity(w);
+    let mut last: Vec<u32> = Vec::with_capacity(w);
+    let top = ny.times(w).u32();
+    let mut k = 0;
+    while k < w {
+        first.push(w.minus(1).minus(k).u32());
+        last.push(top.plus(k.u32()));
+        let mut j = 0;
+        while j < ny {
+            let a = j.times(w).plus(k).u32();
+            let b = j.times(w).plus(k.plus(1).modulo(w)).u32();
+            m.faces.push(vec![a, b, b.plus(w.u32()), a.plus(w.u32())]);
+            j += 1;
+        }
+        k += 1;
+    }
+    m.faces.push(first);
+    m.faces.push(last);
+    m.smooth = rl(70.0);
+    m
 }
 
 pub fn make_torus(big_r: Real, r: Real, segs: usize, rings: usize) -> Mesh {
