@@ -2,10 +2,10 @@
 
 **A 3D modeling, lighting and rendering engine for AI agents.** One 1.02 MB file, no dependencies.
 
-> **Bob is built for AI agents, not for people clicking around a 3D app.** There is no GUI. You tell
-> your agent (Claude Code, Codex, Cursor, or any agent with a shell) what you want, the agent writes
-> a short Bob script, reads the checks Bob sends back, fixes its own mistakes and hands you the model,
-> picture or video. When you want to edit by hand, open Bob's files in Blender or any 3D tool.
+> **Bob is built for AI agents.** You tell your agent (Claude Code, Codex, Cursor, or any agent with
+> a shell) what you want, the agent writes a short Bob script, reads the checks Bob sends back,
+> fixes its own mistakes and hands you the model, picture or video. When you want to edit by hand,
+> open Bob's files in Blender or any 3D tool.
 
 If you want to support future work on Bob, you can [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
@@ -25,24 +25,27 @@ of the scene.
 Paste this to your coding agent (Claude Code, Codex, Cursor, or any agent with a shell):
 
 ```
-Install Bob from github.com/bndrwe/bob: download bob-linux-x86_64 from the latest release into
-~/.local/bin/bob and make it executable, then save skills/bob/SKILL.md from the repo as a skill
-(for Claude Code: ~/.claude/skills/bob/SKILL.md). Run `bob spec` to learn the language.
+Install Bob from github.com/bndrwe/bob by running its installer: tools/install.sh on Linux or
+macOS, tools/install.ps1 in PowerShell on Windows. Then run `bob spec` to learn the language.
 ```
 
-Or install it yourself:
+Or install it yourself. On Linux or macOS:
 
 ```sh
-mkdir -p ~/.local/bin ~/.claude/skills/bob
-curl -L -o ~/.local/bin/bob https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64
-chmod +x ~/.local/bin/bob
-curl -L -o ~/.claude/skills/bob/SKILL.md https://raw.githubusercontent.com/bndrwe/bob/main/skills/bob/SKILL.md
-bob version
+curl -fsSL https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.sh | sh
 ```
 
-The binary is for 64-bit Linux. On macOS or Windows, run it in WSL or a container, or
-[build it](#building). For agents other than Claude Code, put `SKILL.md` wherever the agent reads
-its instructions.
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.ps1 | iex
+```
+
+Bob is a 64-bit Linux program (its compiler, Rattle, only targets x86-64 Linux). On Linux it runs
+natively. On macOS the installer runs it through Docker (Docker Desktop, OrbStack or Colima), and
+on Windows through WSL, so the `bob` command works the same everywhere. Both installers also save
+`skills/bob/SKILL.md` as a Claude Code skill; for other agents, put it wherever the agent reads its
+instructions.
 
 Then write a script, `plate.pipe`:
 
