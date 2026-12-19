@@ -119,13 +119,24 @@ def check(path):
             values.append(None)
             continue
         start = v.get('byteOffset', 0) + a.get('byteOffset', 0)
-        need = count * n * size
+        element_size = n * size
+        stride = v.get('byteStride', element_size)
+        if 'byteStride' in v and (not isinstance(stride, int)
+                                  or not element_size <= stride <= 252 or stride % 4):
+            errs.append('accessor %d has invalid byte stride' % i)
+            values.append(None)
+            continue
+        need = (count - 1) * stride + element_size
         if a.get('byteOffset', 0) + need > v.get('byteLength', 0):
             errs.append('accessor %d overruns its bufferView' % i)
             values.append(None)
             continue
         try:
-            vals = struct.unpack_from('<%d%s' % (count * n, fmt), bin_, start)
+            if stride == element_size:
+                vals = struct.unpack_from('<%d%s' % (count * n, fmt), bin_, start)
+            else:
+                unpack = struct.Struct('<%d%s' % (n, fmt)).unpack_from
+                vals = tuple(x for j in range(count) for x in unpack(bin_, start + j * stride))
         except struct.error:
             errs.append('accessor %d data runs past the end of the BIN chunk' % i)
             values.append(None)
