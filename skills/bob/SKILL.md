@@ -47,8 +47,12 @@ Bob reads a script (`.pipe`), builds each named part, checks it, and writes file
 - Landscapes: `terrain(sx, sy, height, res=250, ridged=true, falloff=0.15)` with `mat("alpine",
   snow=z)`, lit by `world(physical=1, sun=(x,y,z))`; a low sun z gives a sunset. Add `fog=0.01,
   fog_height=5` so distant ranges turn hazy blue. `flat=(x,y,r)` carves a lake basin.
-- Night cities: `box(...) | mat("windows", lit=0.5)` lights windows one by one; a dark `world(color=)`
-  and a glossy ground show their reflections. `tonemap="agx"` keeps bright lights from clipping.
+- Night cities: `box(...) | mat("windows", lit=0.5)` lights offices floor by floor and fades to a
+  smooth glow far away. For blue hour use a deep blue `world(top=, horizon=)` with
+  `glow=(0.09, 0.05, 0.03)` for city light over the skyline. Water that streaks lights like a real
+  river: `mat(color=(0.004, 0.008, 0.015), roughness=0.03, shader="ripple", scale=0.3, bump=8)`.
+  Bloom turns on by itself in a dark world (`render(bloom=0)` turns it off); `tonemap="agx"` keeps
+  bright lights from clipping.
 - `--out x.glb` writes the last part built; add `--scene` to write every part. A GLB also carries
   the script's lights and camera, which three.js and Blender read.
 
