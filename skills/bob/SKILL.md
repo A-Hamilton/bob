@@ -29,6 +29,7 @@ also shows you the PNG) and `inspect`.
 - Names that start with `_` are helpers and are not exported.
 - `def f(a=1) = expr` and list comprehensions keep repeated features short.
 - `bevel(vertical, w)` rounds the vertical edges. Use `segs=1` for a chamfer, and more for a round.
+  On an extruded outline it rounds the inside corners too, as Sculta does.
 - `shell(t)` hollows a solid; `open_top=true` leaves the top open, as for a cup or box.
 - `subsurf(n)` smooths a coarse cage. Keep cages simple; each level quadruples the faces.
 
