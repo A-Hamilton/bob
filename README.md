@@ -11,8 +11,8 @@ line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
 - **Small:** one static binary of 1,076,720 bytes, no dependencies.
-- **Fast:** on Bob's 31-part benchmark set, up to 497x faster than Blender (220x on average) and
-  up to 2.9x faster than Sculta (2.0x on average) ([numbers and limits](#benchmarks)).
+- **Fast:** on Bob's 31-part benchmark set, up to 407x faster than Blender (192x on average) and
+  up to 4.3x faster than Sculta (1.9x on average) ([numbers and limits](#benchmarks)).
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
   scattering, photo textures, depth of field and lens effects.
 - **Made for agents:** the core language fits on one screen (`bob spec`, about 1,300 tokens), and
@@ -99,8 +99,8 @@ because Docker's default Rosetta emulation gives wrong results for Bob
 for other agents, put it wherever the agent reads its instructions.
 
 To download the binary by hand, take it from the
-[latest release](https://github.com/bndrwe/bob/releases/latest). Every new build on `main` is
-published as a release automatically and kept in [`dist/`](dist).
+[latest release](https://github.com/bndrwe/bob/releases/latest). Each new binary on `main` is
+kept in [`dist/`](dist) and published as a release automatically.
 
 ```sh
 curl -LO https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64
@@ -159,7 +159,7 @@ More scenes are in [examples/](examples).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
-operations Bob has run unchanged. Bob does not have Sculta's `deform("curve")`, `gear` or `thread` yet,
+operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)). Bob does not have Sculta's `deform("curve")`, `gear` or `thread` yet,
 so some larger Sculta scenes don't run (see [Limits](#limits)).
 
 ## Animation
@@ -195,26 +195,30 @@ and set each part's origin to its centre or base.
 
 32 test parts in `bench/tasks`, 5 runs each on a shared 4-core machine. Each figure is a geometric
 mean over 31 parts; the chess pawn is left out because Blender's script for it uses no boolean, so
-it is not the same job. Every engine starts, builds the part and saves a GLB. Bob's timings
-were measured on an earlier version and have not been rerun since.
+it is not the same job. Every engine starts, builds the part and saves a GLB. Measured with Bob
+0.1.7.
 
 | | Bob | Sculta 0.4.8 | Blender 4.0.2 |
 |---|---|---|---|
-| Whole run (start, build, save GLB) | 2.89 ms | 5.81 ms (2.0x slower) | 637 ms (220x slower) |
-| Modeling step only | 1.07 ms | 2.51 ms (2.3x slower) | 29.0 ms (27x slower) |
-| Peak memory | 1.98 MB | 5.86 MB (3.0x more) | 220 MB (111x more) |
-| Cold start | 0.97 ms | 1.52 ms | 425 ms |
+| Whole run (start, build, save GLB) | 3.20 ms | 6.22 ms (1.9x slower) | 614 ms (192x slower) |
+| Modeling step only | 1.12 ms | 2.39 ms (2.1x slower) | 28.9 ms (26x slower) |
+| Peak memory | 1.90 MB | 6.20 MB (3.3x more) | 219 MB (115x more) |
+| Cold start | 0.95 ms | 1.67 ms | 413 ms |
 | Program size | 1.08 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
-| Script size (o200k tokens) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
+| Script size (words and symbols) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
-Bob is faster than Sculta on all 31 parts (1.45x to 2.94x) and faster than Blender on every part's
-whole run (70x to 497x). These are Bob's own test parts, small and quick to build, so Blender's
-startup time dominates its numbers; on a large scene (Shanghai, 62 meshes) Bob built it about 7x
-faster than Blender. Outside this set, an outside test found Bob about 1.5x faster than Sculta on
-random parts without bevels. Large bevels used to be far slower; a 400-point outline now bevels
-in about 0.02 s (Sculta about 0.04 s), `bevel(all)` on it in about 0.05 s (Sculta 0.02 s) and its
-top rim with a hole cut through it in about 0.06 s (Sculta 0.02 s). Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+Bob is faster than Sculta on all 31 parts (1.28x to 4.3x) and faster than Blender on every part's
+whole run (70x to 407x). The machine is shared, so single-part ratios carry some noise. These are
+Bob's own test parts, small and quick to build, so Blender's startup time dominates its numbers; on
+a large scene (Shanghai, 62 meshes) an earlier Bob built it about 7x faster than Blender.
+
+Outside this set, an outside test of 2,919 Sculta models on Bob 0.1.5 found Bob used less CPU time
+than Sculta on 69% of the models that built, but a few very slow ones made its total about 3x
+Sculta's; the three they checked were slow bevels on outlines with holes, fixed in 0.1.6. On a
+400-point outline Bob now bevels in about 0.02 s (Sculta about 0.04 s), runs `bevel(all)` in about
+0.05 s (Sculta 0.02 s) and bevels its top rim with a hole cut through it in about 0.06 s (Sculta
+0.02 s). Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
 To run them: `python3 bench/compare.py` checks and times every part against Sculta,
