@@ -574,6 +574,7 @@ struct Mat {
     cc_a: Real, // clearcoat GGX alpha
     edge: V3,   // metal edge tint, zero = Schlick
     asp: Real,  // anisotropy: alpha along the brush frame's t is a / asp, along b a * asp
+    lam: bool,  // plain Lambert (where a subsurface walk leaves the surface)
 }
 
 /// Floor boards `w` wide along x, 7 times as long, rows staggered: each board shifts the grain
@@ -721,6 +722,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             cc_a: rl(0.0025),
             edge: m.edge,
             asp: (1.0 - 0.9 * clamp(m.aniso, rl(0.0), rl(1.0))).sqrt(),
+            lam: false,
         },
         nn,
     )
@@ -890,6 +892,9 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
     if nl <= rl(0.0) || nv <= rl(0.0) {
         return V3::zero();
     }
+    if m.lam {
+        return m.base.mul(nl / PI);
+    }
     let h = wo.add(wi).norm();
     let nh = fmax(n.dot(h), rl(0.0));
     let vh = fmax(wo.dot(h), rl(0.0));
@@ -937,6 +942,9 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
 /// Lobe selection probabilities (diffuse, specular, clearcoat) for sampling.
 #[inline(never)]
 fn lobe_probs(m: &Mat, nv: Real) -> (Real, Real, Real) {
+    if m.lam {
+        return (rl(1.0), rl(0.0), rl(0.0));
+    }
     let f0 = V3::splat(rl(0.04)).lerp(m.base, m.metallic).lum();
     let fw = (1.0 - clamp(nv, rl(0.0), rl(1.0))).powi(5);
     let ws = f0 + (1.0 - f0) * fw;
@@ -1470,6 +1478,44 @@ fn acc(l: V3, v: V3, indirect: bool, clampv: Real) -> V3 {
     l.add(v)
 }
 
+/// Random-walk subsurface scattering into the material under p (geometric normal ng, shading
+/// normal n, viewer wo): enters through the surface, scatters isotropically inside with the
+/// albedo inversion of Chiang et al. 2016 (the walk's total albedo matches `alb`), one
+/// channel's distance chosen per step and weighted over all three. Returns the exit point,
+/// its outward geometric and shading normals, and the path weight; None if absorbed.
+#[inline(never)]
+fn walk(c: &Ctx, raw: &Material, alb: V3, p: V3, ng: V3, n: V3, wo: V3, ior: Real, rng: &mut Rng, st: &mut Stack) -> Option<(V3, V3, V3, V3)> {
+    let co = |k: usize| -> (Real, Real) {
+        let a = clamp(alb.axis(k), rl(0.0), rl(0.999));
+        let s = 1.9 - a + 3.5 * (a - 0.8) * (a - 0.8);
+        let t = 1.0 / fmax(raw.sss_radius.axis(k) * s, rl(1e-7));
+        (t, t * (1.0 - (a * (-5.09406 + a * (2.61188 - a * 4.31805))).exp()))
+    };
+    let (c0, c1, c2) = (co(0), co(1), co(2));
+    let (sig_t, sig_s) = (v3(c0.0, c1.0, c2.0), v3(c0.1, c1.1, c2.1));
+    let mut w = V3::splat(1.0 - fresnel_dielectric(n.dot(wo), ior));
+    let mut d = cosine_sample(ng.neg(), rng.f(), rng.f());
+    let mut o = p.sub(ng.mul(1e-5 * (1.0 + p.len())));
+    let mut i = 0;
+    while i < 256 {
+        let k = (rng.f() * 3.0).to_usize().min(2);
+        let t = -(1.0 - rng.f()).ln() / sig_t.axis(k);
+        let hit = intersect_scene(c, o, d, t, st);
+        let tr = vexp(sig_t.mul(-(match &hit { Some((th, _)) => *th, None => t })));
+        if let Some((_, s)) = hit {
+            return Some((s.p, s.ng.neg(), s.n.neg(), w.hadamard(tr).mul(3.0 / (tr.x + tr.y + tr.z))));
+        }
+        let pd = sig_t.hadamard(tr);
+        w = w.hadamard(sig_s.hadamard(tr)).mul(3.0 / (pd.x + pd.y + pd.z + 1e-300));
+        o = o.add(d.mul(t));
+        let z = 1.0 - 2.0 * rng.f();
+        let (r, phi) = (fmax(1.0 - z * z, rl(0.0)).sqrt(), 2.0 * PI * rng.f());
+        d = v3(r * phi.cos(), r * phi.sin(), z);
+        i += 1;
+    }
+    None
+}
+
 /// Returns (radiance, denoiser albedo, denoiser normal). The guide buffers
 /// follow mirror-like bounces so reflections and refractions stay sharp.
 fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V3, V3) {
@@ -1679,12 +1725,33 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         if guide {
             tint = tint.hadamard(V3::splat(rl(0.04)).lerp(m.base, m.metallic));
         }
+        let (mut m, mut n, mut wo, mut sp, mut sng) = (m, n, wo, s.p, s.ng);
+        if raw.sss > rl(0.0) && s.front {
+            // Subsurface: half the time the light goes in and walks (weight 2 x the diffuse
+            // share), else the surface keeps only its gloss and the non-subsurface diffuse.
+            let sw = clamp(raw.sss, rl(0.0), rl(1.0)) * (1.0 - m.metallic);
+            if rng.f() < 0.5 * sw {
+                let alb = if raw.sss_color.max_comp() > rl(0.0) { raw.sss_color } else { m.base };
+                match walk(c, raw, alb, s.p, s.ng, n, wo, m.ior, rng, st) {
+                    Some((p, g, ns, w)) => {
+                        beta = beta.hadamard(w).mul(rl(2.0));
+                        (sp, sng, n, wo) = (p, g, ns, ns);
+                        m = Mat { base: V3::splat(rl(1.0)), metallic: rl(0.0), rough: rl(1.0), transmission: rl(0.0), ior: m.ior, clearcoat: rl(0.0), sheen: rl(0.0), emit: V3::zero(), alpha: rl(1.0), cc_a: m.cc_a, edge: V3::zero(), asp: rl(1.0), lam: true };
+                    }
+                    None => break,
+                }
+            } else {
+                m.base = m.base.mul(1.0 - sw);
+                beta = beta.mul(1.0 / (1.0 - 0.5 * sw));
+            }
+        }
         // Direct lighting (next-event estimation), MIS against BSDF sampling.
         let lp = lobe_probs(&m, n.dot(wo));
-        let po = s.p.add(s.ng.mul(eps));
+        let eps = 1e-5 * (1.0 + sp.len());
+        let po = sp.add(sng.mul(eps));
         for lt in c.lights.iter() {
-            if let Some(ls) = sample_light(lt, s.p, rng) {
-                if ls.wi.dot(s.ng) <= rl(0.0) {
+            if let Some(ls) = sample_light(lt, sp, rng) {
+                if ls.wi.dot(sng) <= rl(0.0) {
                     continue;
                 }
                 let f = eval_opaque(&m, n, wo, ls.wi);
@@ -1701,7 +1768,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         // One sample of the environment image.
         if !c.env.img.is_empty() {
             let (wi, epdf) = c.env.sample(rng);
-            if epdf > rl(0.0) && wi.dot(s.ng) > rl(0.0) {
+            if epdf > rl(0.0) && wi.dot(sng) > rl(0.0) {
                 let f = eval_opaque(&m, n, wo, wi);
                 let tr = shadow(c, po, wi, rl(1e30), st);
                 if f.max_comp() > rl(0.0) && tr.max_comp() > rl(0.0) {
@@ -1712,8 +1779,8 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         }
         // One sample of the emissive triangles, chosen by power.
         if c.emit_total > rl(0.0) {
-            if let Some((wi, dist, le, lpdf)) = sample_emitter(c, s.p, rng) {
-                if wi.dot(s.ng) > rl(0.0) {
+            if let Some((wi, dist, le, lpdf)) = sample_emitter(c, sp, rng) {
+                if wi.dot(sng) > rl(0.0) {
                     let f = eval_opaque(&m, n, wo, wi);
                     if f.max_comp() > rl(0.0) {
                         let tr = shadow(c, po, wi, dist, st);
@@ -1743,7 +1810,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             let h = ggx_sample_vndf(n, tb, wo, ax, ay, rng.f(), rng.f());
             h.mul(2.0 * wo.dot(h)).sub(wo).norm()
         };
-        if wi.dot(s.ng) <= rl(0.0) {
+        if wi.dot(sng) <= rl(0.0) {
             break;
         }
         let pdf = pdf_opaque(&m, n, wo, wi, lp);

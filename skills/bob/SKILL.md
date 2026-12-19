@@ -40,7 +40,8 @@ Bob reads a script (`.pipe`), builds each named part, checks it, and writes file
 ## Scenes and rendering
 
 - `mat(...)` sets the material of the part it follows. Presets such as `steel`, `glass` and `walnut`
-  work by name.
+  work by name. `subsurface=1, sss_radius=0.002` lets light soak into porcelain, marble, wax or
+  skin (radius in metres, or `(r,g,b)` for warm skin); the `ceramic` and `marble` presets use it.
 - Light with one large `area` light as key and one or two dimmer ones as fill. `power` is in watts.
 - `camera(at, look, fov=)` frames the shot. Without one, `render(view=iso)` picks a view.
 - `render(spp=64)` is a good preview; 256 and up for a final picture. The denoiser is on by default.
