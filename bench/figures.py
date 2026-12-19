@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Benchmark figures for Bob vs Forma (Sculta) vs Blender, on US Letter pages.
+"""Benchmark figures for Bob vs Sculta (formerly Forma) vs Blender, on US Letter pages.
 
-Reads bench/results/blender.json (written by bench/blender_bench.py) and writes
+Reads bench/results/blender.json (written by bench/blender_bench.py) and
+bench/results/steps.json (bench/steps/), and writes
 bench/results/figures/benchmarks.pdf, plus one PNG per page.
 
   python3 bench/figures.py
@@ -33,7 +34,8 @@ plt.rcParams.update({
 })
 
 GREY = "#d3d3d3"
-NAMES = ("Blender", "Forma", "Bob")
+NAMES = ("Blender", "Sculta", "Bob")
+STEPS = json.loads((ROOT / "results" / "steps.json").read_text())
 EXCLUDED = ("chess_pawn",)
 TASKS = [t for t in DATA["tasks"] if t["task"] not in EXCLUDED]
 N = len(TASKS)
@@ -112,17 +114,17 @@ def page1(pdf):
     s = DATA["sizes"]
     blender_mb = (s["blender_binary"] + s["blender_share_dir"]) / 1e6
     blender_all = blender_mb + s["blender_shared_libs"] / 1e6
-    forma_mb = s["sculta_binary"] / 1e6
+    sculta_mb = s["sculta_binary"] / 1e6
     bob_mb = s["bob_binary"] / 1e6
 
     # Figure 1: footprint, horizontal, log.
     ax = fig.add_axes([0.30, 0.70, 0.58, 0.20])
-    vals = [blender_mb, forma_mb, bob_mb]
+    vals = [blender_mb, sculta_mb, bob_mb]
     ax.barh([2, 1, 0], vals, height=0.42, color=[GREY, GREY, "black"], edgecolor="black", linewidth=1.0)
     style(ax, "x")
     decade_labels(ax, 0, 3, "x")
     ax.set_yticks([2, 1, 0])
-    ax.set_yticklabels(["Blender 4.0.2", "Forma (Sculta 0.4.8)", "Bob"])
+    ax.set_yticklabels(["Blender 4.0.2", "Sculta 0.4.8", "Bob"])
     ax.get_yticklabels()[-1].set_fontweight("bold")
     ax.tick_params(axis="y", length=0, pad=10)
     ax.set_xlabel("Installed size (MB, log scale)", labelpad=10)
@@ -130,7 +132,7 @@ def page1(pdf):
         ax.text(v * 1.12, yy, fmt(v), va="center", fontweight="bold" if yy == 0 else "normal")
     caption(fig, 0.625, (
         f"Figure 1. Installed footprint. Bob is one {bob_mb:.2f} MB executable that links nothing beyond libc. "
-        f"Forma, built from its repository, is a {forma_mb:.2f} MB executable. Blender is {blender_mb:.0f} MB of "
+        f"Sculta (formerly Forma), built from its repository, is a {sculta_mb:.2f} MB executable. Blender is {blender_mb:.0f} MB of "
         f"program and data, and maps a further {s['blender_shared_libs'] / 1e6:.0f} MB of shared libraries "
         f"({blender_all:.0f} MB in all). Lower is better; note the log scale ({blender_mb / bob_mb:.0f}x)."))
 
@@ -148,7 +150,7 @@ def page1(pdf):
         f"Figure 2. (a) Time to start and exit: each program's version command, and Blender with an empty script; "
         f"Bob starts {cs['blender']['wall_ms'] / cs['bob']['wall_ms']:.0f}x faster than Blender. (b) Peak resident "
         f"memory, geometric mean over the {N} parts: Bob uses {geomean('sculta_rss_mb') / geomean('bob_rss_mb'):.1f}x "
-        f"less than Forma and {geomean('blender_rss_mb') / geomean('bob_rss_mb'):.0f}x less than Blender."))
+        f"less than Sculta and {geomean('blender_rss_mb') / geomean('bob_rss_mb'):.0f}x less than Blender."))
     pdf.savefig(fig)
     fig.savefig(OUT / "benchmarks-1.png", dpi=200)
     plt.close(fig)
@@ -169,12 +171,12 @@ def page2(pdf):
     panel_label(ax2, "(b) Modeling step only")
     caption(fig, 0.585, (
         f"Figure 3. Time per part, geometric mean over {N} test parts, median of {DATA['reps']} runs each "
-        f"({m['cores']}-core Intel Xeon). (a) Bob is {sw / bw:.1f}x faster than Forma and "
+        f"({m['cores']}-core Intel Xeon). (a) Bob is {sw / bw:.1f}x faster than Sculta and "
         f"{xw / bw:.0f}x faster than Blender. (b) In-process modeling alone: {sm / bm:.1f}x and {xm / bm:.0f}x. "
-        f"The chess pawn is left out: Blender's script builds it from rings with "
-        f"no boolean, so it is not the same job."))
+        f"One of the 32 benchmark parts is left out because Blender's script for it uses no boolean, "
+        f"so it is not the same job."))
 
-    # Figure 4: script tokens, and per-task speedup over Forma.
+    # Figure 4: script tokens, and per-task speedup over Sculta.
     ax3 = fig.add_axes([0.12, 0.22, 0.33, 0.22])
     full, body, bob = geomean("bpy_tokens_with_header"), geomean("bpy_tokens"), geomean("bob_tokens")
     x = [0, 1, 2]
@@ -182,7 +184,7 @@ def page2(pdf):
     style(ax3)
     ax3.set_ylim(0, 800)
     ax3.set_xticks(x)
-    ax3.set_xticklabels(["Blender\n(bpy + helpers)", "Blender\n(bpy body)", "Bob = Forma\n(.pipe)"])
+    ax3.set_xticklabels(["Blender\n(bpy + helpers)", "Blender\n(bpy body)", "Bob = Sculta\n(.pipe)"])
     ax3.get_xticklabels()[-1].set_fontweight("bold")
     ax3.tick_params(axis="x", length=0, pad=6)
     ax3.set_title("o200k tokens", loc="left", fontsize=11, pad=12)
@@ -198,15 +200,55 @@ def page2(pdf):
     ax4.set_ylim(0, math.ceil(max(sp) * 2) / 2)
     ax4.set_xticks([])
     ax4.set_xlabel(f"{N} test parts, sorted", labelpad=6)
-    ax4.set_title("Speedup over Forma (x)", loc="left", fontsize=11, pad=12)
-    panel_label(ax4, "(b) Bob vs Forma, part by part")
+    ax4.set_title("Speedup over Sculta (x)", loc="left", fontsize=11, pad=12)
+    panel_label(ax4, "(b) Bob vs Sculta, part by part")
     caption(fig, 0.105, (
         f"Figure 4. (a) Size of the script for each part in OpenAI's o200k tokens, geometric mean. Bob reads "
-        f"Forma's pipe language, so both run the same {bob:.0f}-token script; Blender needs {body / bob:.1f}x as many "
+        f"Sculta's pipe language, so both run the same {bob:.0f}-token script; Blender needs {body / bob:.1f}x as many "
         f"in the body alone, or {full / bob:.0f}x with the bmesh helpers it relies on. (b) Whole-run speedup of Bob "
-        f"over Forma on each part, from {sp[0]:.2f}x to {sp[-1]:.2f}x; the dashed line is the same speed."))
+        f"over Sculta on each part, from {sp[0]:.2f}x to {sp[-1]:.2f}x; the dashed line is the same speed."))
     pdf.savefig(fig)
     fig.savefig(OUT / "benchmarks-2.png", dpi=200)
+    plt.close(fig)
+
+
+def page3(pdf):
+    fig = plt.figure(figsize=(8.5, 11))
+    parts = STEPS["parts"]
+    tops = [0.71, 0.44, 0.17]
+    names = {"gear_blank": "Gear blank", "pipe_tee": "Pipe tee", "pegboard": "Pegboard"}
+    for k, (p, d) in enumerate(parts.items()):
+        ax = fig.add_axes([0.30, tops[k], 0.60, 0.19])
+        bl = d["blender"]
+        rows = [("Blender", ["start"] + d["steps"] + ["save GLB", "exit"],
+                 [bl["start"]] + bl["steps"] + [bl["export"], bl["exit"]], GREY),
+                ("Sculta", d["steps"], d["sculta"], GREY),
+                ("Bob", d["steps"], d["bob"], "black")]
+        for r, (eng, labs, ts, col) in enumerate(rows):
+            y = 2 - r
+            ax.barh(y, ts[-1], height=0.5, color=col, edgecolor="black", linewidth=1.0)
+            for t in ts[:-1]:
+                ax.plot([t, t], [y - 0.25, y + 0.25], color="white" if col == "black" else "black", linewidth=1.0)
+            ax.text(ts[-1] * 1.12, y, fmt(ts[-1]) + " ms", va="center", fontweight="bold" if eng == "Bob" else "normal")
+        style(ax, "x")
+        decade_labels(ax, -1, 3, "x")
+        ax.set_yticks([2, 1, 0])
+        ax.set_yticklabels(["Blender 4.0.2", "Sculta 0.4.8", "Bob"])
+        ax.get_yticklabels()[-1].set_fontweight("bold")
+        ax.tick_params(axis="y", length=0, pad=10)
+        ax.set_ylim(-0.6, 2.6)
+        ax.set_title(f"({'abc'[k]}) {names[p]}: " + ", then ".join(d["steps"]), loc="left", fontsize=11, pad=10)
+        if k == 2:
+            ax.set_xlabel("Milliseconds from launch (log scale)", labelpad=8)
+    g = parts["gear_blank"]
+    caption(fig, 0.105, (
+        "Figure 5. The same part built step by step. Each bar runs from launch to exit; the ticks inside it mark "
+        "when each step finished. Bob and Sculta: median of 21 runs of the script cut off after each step "
+        "(build and save GLB). Blender: time stamps printed inside the run, median of 9. Blender spends "
+        f"{g['blender']['start']:.0f} ms starting before its first step; Bob finishes the whole gear in "
+        f"{g['bob'][-1]:.1f} ms, against {g['sculta'][-1]:.1f} ms for Sculta and {g['blender']['exit']:.0f} ms for Blender."))
+    pdf.savefig(fig)
+    fig.savefig(OUT / "benchmarks-3.png", dpi=200)
     plt.close(fig)
 
 
@@ -215,6 +257,7 @@ def main():
     with PdfPages(OUT / "benchmarks.pdf") as pdf:
         page1(pdf)
         page2(pdf)
+        page3(pdf)
     print("wrote", OUT / "benchmarks.pdf")
 
 
