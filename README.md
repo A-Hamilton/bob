@@ -2,16 +2,21 @@
 
 **A 3D modeling, lighting and rendering engine for AI agents.** One 1.02 MB file, no dependencies.
 
+> **Bob is built for AI agents, not for people clicking around a 3D app.** There is no GUI. You tell
+> your agent (Claude Code, Codex, Cursor, or any agent with a shell) what you want, the agent writes
+> a short Bob script, reads the checks Bob sends back, fixes its own mistakes and hands you the model,
+> picture or video. When you want to edit by hand, open Bob's files in Blender or any 3D tool.
+
 If you want to support future work on Bob, you can [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-An agent writes a short script. Bob builds solid parts from it, checks that each one is a closed
+From the agent's script, Bob builds solid parts, checks that each one is a closed
 solid, exports GLB, STL or OBJ for other tools, and renders a physically based picture or animation
 of the scene.
 
-- **Small:** a single static binary of 1,019,456 bytes.
+- **Small:** a single static binary of 1,023,552 bytes.
 - **Fast:** up to 497x faster than Blender (220x on average) and up to 2.9x faster than Sculta (2.0x on average) on 31 benchmark parts ([numbers](#benchmarks)).
 - **Photoreal:** a path tracer with HDRI and physical skies, real metals, glass, photo textures, depth of field and lens effects.
-- **Made for agents:** the whole language fits on one screen (`bob spec`), and every part comes back with checks an agent can read.
+- **Made for agents:** the whole language fits on one screen (`bob spec`) so it fits in an agent's context, and every part comes back with machine-readable checks (closed solid, genus, volume, near-miss warnings) so the agent can see and fix its own mistakes.
 
 ![Bob against Sculta and Blender](bench/results/figures/summary.png)
 
