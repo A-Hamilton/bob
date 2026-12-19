@@ -572,6 +572,22 @@ struct Mat {
     emit: V3,
     alpha: Real,
     cc_a: Real, // clearcoat GGX alpha
+    edge: V3,   // metal edge tint, zero = Schlick
+    asp: Real,  // anisotropy: alpha along the brush frame's t is a / asp, along b a * asp
+}
+
+/// Floor boards `w` wide along x, 7 times as long, rows staggered: each board shifts the grain
+/// (returned point) and its tone; joints are thin dark lines blended over the pixel footprint.
+#[inline(never)]
+fn planks(p: V3, w: Real, fp: Real) -> (V3, Real, Real) {
+    let len = w * 7.0;
+    let j = (p.y / w).floor();
+    let u = p.x / len + hash3(j.to_i64(), 3, 11);
+    let h = hash3(u.floor().to_i64(), j.to_i64(), 5);
+    let (fy, fx) = ((p.y / w - j) * w, (u - u.floor()) * len);
+    let e = fmin(fmin(fy, w - fy), fmin(fx, len - fx));
+    let h7 = h * 7.0;
+    (p.add(v3(h * 40.0, (h7 - h7.floor()) * 4.0, h)), 0.8 + 0.35 * h, 1.0 - smooth_step(rl(0.0008), rl(0.0008) + fp + 1e-4, e))
 }
 
 /// `tex` = (part centre, half height): patterns live in object space so
@@ -584,7 +600,11 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real) 
     let mut nn = n;
     if !m.shader.is_empty() {
         let k = m.shader.as_str();
-        let p = pw.sub(tex.0);
+        let mut p = pw.sub(tex.0);
+        let (mut pt, mut gap) = (rl(1.0), rl(0.0));
+        if m.snow > rl(0.0) && k == "wood" {
+            (p, pt, gap) = planks(p, m.snow, fp);
+        }
         // Noise, and the stone inside bricks, come with exact gradients for the bump below.
         let q = p.mul(m.shader_scale).add(V3::splat(rl(1.234e-4)));
         let mut iv = rl(0.0);
@@ -606,7 +626,8 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real) 
         } else {
             (pattern(k, p, m.shader_scale), V3::zero())
         };
-        base = m.color.lerp(m.color2, s);
+        base = m.color.lerp(m.color2, s).mul(pt * (1.0 - 0.8 * gap));
+        rough += (0.9 - rough) * gap;
         if k == "alpine" {
             // Grass on gentle low ground, rock on steep faces, snow above the snow line
             // except where it is too steep to stay; the noise breaks up every border.
@@ -695,6 +716,8 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real) 
             emit,
             alpha: clamp(m.alpha, rl(0.0), rl(1.0)),
             cc_a: rl(0.0025),
+            edge: m.edge,
+            asp: (1.0 - 0.9 * clamp(m.aniso, rl(0.0), rl(1.0))).sqrt(),
         },
         nn,
     )
@@ -765,6 +788,49 @@ fn ggx_sample_h(n: V3, a: Real, r1: Real, r2: Real) -> V3 {
     t.mul(st * phi.cos()).add(b.mul(st * phi.sin())).add(n.mul(ct)).norm()
 }
 
+/// Conductor Fresnel from reflectivity r and edge tint g (Gulbrandsen 2014): the complex IOR
+/// they map to, then the exact unpolarised Fresnel term.
+#[inline(never)]
+fn fresnel_metal(c: Real, r: Real, g: Real) -> Real {
+    let r = clamp(r, rl(0.0), rl(0.99));
+    let sr = r.sqrt();
+    let n = g * (1.0 - r) / (1.0 + r) + (1.0 - g) * (1.0 + sr) / (1.0 - sr);
+    let k2 = fmax(((n + 1.0) * (n + 1.0) * r - (n - 1.0) * (n - 1.0)) / (1.0 - r), rl(0.0));
+    let c2 = c * c;
+    let s2 = 1.0 - c2;
+    let t0 = n * n - k2 - s2;
+    let ab = (t0 * t0 + 4.0 * n * n * k2).sqrt();
+    let a = fmax(0.5 * (ab + t0), rl(0.0)).sqrt();
+    let t1 = ab + c2;
+    let t2 = 2.0 * a * c;
+    let rs = (t1 - t2) / (t1 + t2);
+    let t3 = c2 * ab + s2 * s2;
+    let t4 = t2 * s2;
+    0.5 * rs * (1.0 + (t3 - t4) / (t3 + t4))
+}
+
+/// Brush frame of an anisotropic surface: t, the rough direction, runs around vertical faces
+/// (the grooves run up them) and along x on flat tops and bottoms (grooves along y).
+#[inline(never)]
+fn brush_frame(n: V3) -> (V3, V3) {
+    let c = vf(0.0, 0.0, 1.0).cross(n);
+    let t = c.add(vf(0.3, 0.0, 0.0).mul(fmax(1.0 - c.len() * 5.0, rl(0.0))));
+    let t = t.sub(n.mul(t.dot(n))).norm();
+    (t, n.cross(t))
+}
+
+/// Anisotropic GGX: D(h) and Smith G1(v) with alphas a / asp along t and a * asp along b.
+#[inline(never)]
+fn aniso_dg(n: V3, h: V3, v: V3, a: Real, asp: Real) -> (Real, Real) {
+    let (t, b) = brush_frame(n);
+    let (ax, ay) = (fmin(a / asp, rl(1.0)), a * asp);
+    let (hx, hy, hz) = (h.dot(t) / ax, h.dot(b) / ay, n.dot(h));
+    let k = hx * hx + hy * hy + hz * hz;
+    let vz = n.dot(v);
+    let (vx, vy) = (v.dot(t) * ax, v.dot(b) * ay);
+    (1.0 / (PI * ax * ay * k * k + 1e-30), 2.0 * vz / (vz + (vx * vx + vy * vy + vz * vz).sqrt()))
+}
+
 /// Opaque BSDF value * cos for directions wo (to viewer) and wi (to light).
 fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
     let nl = n.dot(wi);
@@ -777,10 +843,26 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
     let vh = fmax(wo.dot(h), rl(0.0));
     let a = m.rough * m.rough;
     let f0 = V3::splat(rl(0.04)).lerp(m.base, m.metallic);
-    let f = schlick(f0, vh);
-    let d = ggx_d(nh, a);
-    let g = smith_g1(nl, a) * smith_g1(nv, a);
-    let spec = f.mul(d * g / (4.0 * nv * nl + 1e-12));
+    let mut f = schlick(f0, vh);
+    if m.metallic > rl(0.0) && m.edge.max_comp() > rl(0.0) {
+        let b = m.base;
+        f = schlick(V3::splat(rl(0.04)), vh).lerp(v3(fresnel_metal(vh, b.x, m.edge.x), fresnel_metal(vh, b.y, m.edge.y), fresnel_metal(vh, b.z, m.edge.z)), m.metallic);
+    }
+    let (d, g) = if m.asp < rl(1.0) {
+        let (d, go) = aniso_dg(n, h, wo, a, m.asp);
+        (d, go * aniso_dg(n, h, wi, a, m.asp).1)
+    } else {
+        (ggx_d(nh, a), smith_g1(nl, a) * smith_g1(nv, a))
+    };
+    let mut spec = f.mul(d * g / (4.0 * nv * nl + 1e-12));
+    if m.metallic > rl(0.0) {
+        // Multiple scattering (Turquin 2019): single-scatter GGX loses up to 70% of the light
+        // on rough metal. e = directional albedo for F = 1, a polynomial fit (7%) in r and nv.
+        let r = m.rough;
+        let q = |c0: f64, c1: f64, c2: f64| c0 + nv * (c1 + nv * c2);
+        let e = clamp(1.0 - r * r * (q(2.297, -5.805, 2.597) + r * (q(-4.639, 16.53, -8.45) + r * q(2.77, -10.374, 5.775))), rl(0.25), rl(1.0));
+        spec = spec.hadamard(V3::splat(rl(1.0)).add(f0.mul(1.0 / e - 1.0)));
+    }
     // Transmission is chosen stochastically before this lobe is evaluated,
     // so it must not scale the diffuse weight again.
     let kd = V3::splat(rl(1.0)).sub(f).mul(1.0 - m.metallic);
@@ -823,9 +905,9 @@ fn ggx_pdf(n: V3, wo: V3, h: V3, a: Real) -> Real {
 /// Heitz 2018: sample a microfacet normal from the GGX distribution of
 /// normals visible from wo; the weight f/pdf stays bounded at grazing angles.
 #[inline(never)]
-fn ggx_sample_vndf(n: V3, wo: V3, a: Real, u1: Real, u2: Real) -> V3 {
-    let (t, b) = onb(n);
-    let vh = v3(a * wo.dot(t), a * wo.dot(b), fmax(wo.dot(n), rl(1e-6))).norm();
+fn ggx_sample_vndf(n: V3, tb: (V3, V3), wo: V3, a: Real, ay: Real, u1: Real, u2: Real) -> V3 {
+    let (t, b) = tb;
+    let vh = v3(a * wo.dot(t), ay * wo.dot(b), fmax(wo.dot(n), rl(1e-6))).norm();
     let l2 = vh.x * vh.x + vh.y * vh.y;
     let t1 = if l2 > rl(0.0) { v3(-vh.y, vh.x, rl(0.0)).mul(1.0 / l2.sqrt()) } else { vf(1.0, 0.0, 0.0) };
     let t2 = vh.cross(t1);
@@ -835,7 +917,7 @@ fn ggx_sample_vndf(n: V3, wo: V3, a: Real, u1: Real, u2: Real) -> V3 {
     let s = 0.5 * (1.0 + vh.z);
     let p2 = (1.0 - s) * (1.0 - p1 * p1).max(rl(0.0)).sqrt() + s * r * phi.sin();
     let nh = t1.mul(p1).add(t2.mul(p2)).add(vh.mul((1.0 - p1 * p1 - p2 * p2).max(rl(0.0)).sqrt()));
-    let ne = v3(a * nh.x, a * nh.y, fmax(nh.z, rl(0.0))).norm();
+    let ne = v3(a * nh.x, ay * nh.y, fmax(nh.z, rl(0.0))).norm();
     t.mul(ne.x).add(b.mul(ne.y)).add(n.mul(ne.z)).norm()
 }
 
@@ -846,7 +928,14 @@ fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3, lp: (Real, Real, Real)) -> Real {
     }
     let (pd, ps, pc) = lp;
     let h = wo.add(wi).norm();
-    let mut p = pd * nl / PI + ps * ggx_pdf(n, wo, h, m.rough * m.rough);
+    let a = m.rough * m.rough;
+    let mut p = pd * nl / PI
+        + ps * if m.asp < rl(1.0) {
+            let (d, g) = aniso_dg(n, h, wo, a, m.asp);
+            d * g / (4.0 * fmax(n.dot(wo), rl(1e-6)))
+        } else {
+            ggx_pdf(n, wo, h, a)
+        };
     if pc > rl(0.0) {
         p += pc * ggx_pdf(n, wo, h, m.cc_a);
     }
@@ -1590,8 +1679,15 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             blur = rl(0.6);
             cosine_sample(n, rng.f(), rng.f())
         } else {
-            let a = if r < pd + ps { m.rough * m.rough } else { m.cc_a };
-            let h = ggx_sample_vndf(n, wo, a, rng.f(), rng.f());
+            let a = m.rough * m.rough;
+            let (tb, ax, ay) = if r >= pd + ps {
+                (onb(n), m.cc_a, m.cc_a)
+            } else if m.asp < rl(1.0) {
+                (brush_frame(n), fmin(a / m.asp, rl(1.0)), a * m.asp)
+            } else {
+                (onb(n), a, a)
+            };
+            let h = ggx_sample_vndf(n, tb, wo, ax, ay, rng.f(), rng.f());
             h.mul(2.0 * wo.dot(h)).sub(wo).norm()
         };
         if wi.dot(s.ng) <= rl(0.0) {
@@ -2066,7 +2162,10 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
             dy += 1;
         }
         let lim = nmax * 2.0 + 0.02;
-        let ci = if (*lum.at(i)) > lim { (*c.at(i)).mul(lim / (*lum.at(i))) } else { (*c.at(i)) };
+        // One with a standard error under half its value (several samples agree) is a real
+        // glint, not a firefly, and stays.
+        let li = (*lum.at(i));
+        let ci = if li > lim && (*var.at(i)).sqrt() * 2.0 > li { (*c.at(i)).mul(lim / li) } else { (*c.at(i)) };
         let a = (*alb.at(i));
         irr.push(v3(ci.x / fmax(a.x, rl(0.01)), ci.y / fmax(a.y, rl(0.01)), ci.z / fmax(a.z, rl(0.01))));
         // Standard error of the demodulated pixel, from the 3x3 mean variance.
