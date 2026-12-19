@@ -573,6 +573,8 @@ struct Mat {
 fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real)) -> (Mat, V3) {
     let mut base = m.color;
     let mut rough = m.roughness;
+    let mut metallic = m.metallic;
+    let mut emit = m.emissive.mul(m.emission_strength);
     let mut nn = n;
     if !m.shader.is_empty() {
         let k = m.shader.as_str();
@@ -601,6 +603,39 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real)) -> (Mat, V3) {
             let grain = fbm(q.mul(rl(5.0)), 3);
             base = m.color.mul(0.7 + 0.6 * s).lerp(m.color2.mul(0.6 + 0.8 * grain), rock).lerp(vf(0.9, 0.92, 0.96), snow);
             rough = 0.9 - 0.45 * snow;
+        }
+        if m.lit > rl(0.0) {
+            emit = emit.mul(s);
+        }
+        if k == "windows" {
+            // Bays of `scale` per metre on the walls (never the roof): a frame with a
+            // mullion around glass that reflects, or glows in a per-window random state.
+            let side = n.x.abs() > n.y.abs();
+            let u = (if side { p.y } else { p.x }) * m.shader_scale;
+            let v = p.z * m.shader_scale;
+            let (fu, fv) = (u - u.floor(), v - v.floor());
+            emit = V3::zero();
+            if n.z.abs() < rl(0.5) && fu > rl(0.12) && fu < rl(0.88) && fv > rl(0.2) && fv < rl(0.85) {
+                base = m.color2;
+                metallic = rl(0.6);
+                rough = rl(0.05);
+                if fu < rl(0.15) || fu > rl(0.85) || fv < rl(0.23) || fv > rl(0.82) || (fu - 0.5).abs() < rl(0.015) {
+                    base = m.color2.mul(rl(0.4));
+                    rough = rl(0.4);
+                } else {
+                    let f = (tex.0.x * 7.3 + tex.0.y * 3.1 + (if side { n.x } else { n.y * 2.0 }).signum() * 5.0).to_i64();
+                    let (iu, iv) = (u.floor().to_i64(), v.floor().to_i64());
+                    let lit = if m.lit > rl(0.0) { m.lit } else { rl(0.5) };
+                    let r = hash3(iu, iv, f);
+                    if r < lit {
+                        let b = r / lit;
+                        let warm = vf(1.0, 0.7, 0.4).lerp(vf(0.85, 0.92, 1.0), hash3(iv, f, iu));
+                        emit = m.emissive.hadamard(warm).mul(m.emission_strength * (if b < rl(0.2) { rl(0.1) } else { b }) * (0.7 + 0.5 * fv));
+                        base = vf(0.04, 0.035, 0.03);
+                        metallic = rl(0.0);
+                    }
+                }
+            }
         }
         if k == "marble" || k == "wood" {
             rough = clamp(rough + (s - 0.5) * 0.1, rl(0.02), rl(1.0));
@@ -631,13 +666,13 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real)) -> (Mat, V3) {
     (
         Mat {
             base,
-            metallic: clamp(m.metallic, rl(0.0), rl(1.0)),
+            metallic: clamp(metallic, rl(0.0), rl(1.0)),
             rough: clamp(rough, rl(0.02), rl(1.0)),
             transmission: clamp(m.transmission, rl(0.0), rl(1.0)),
             ior: fmax(m.ior, rl(1.0001)),
             clearcoat: clamp(m.clearcoat, rl(0.0), rl(1.0)),
             sheen: clamp(m.sheen, rl(0.0), rl(1.0)),
-            emit: m.emissive.mul(m.emission_strength),
+            emit,
             alpha: clamp(m.alpha, rl(0.0), rl(1.0)),
             cc_a: rl(0.0025),
         },
@@ -1077,6 +1112,9 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
         return None; // emitters glow from their front side only
     }
     let pdf = le.lum() * dist2 / (c.emit_total * cos_l);
+    let mi = (*c.bvh.attrs.at(k)).mat as usize;
+    let mt = &(*c.mats.at(mi));
+    let le = if mt.shader.is_empty() { le } else { eval_material(mt, q, ng, (*c.tex.at(mi))).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
@@ -1188,7 +1226,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng) -> (V3, V3, V3) {
         if m.emit.max_comp() > rl(0.0) && s.front && !(prev_pdf == rl(0.0) && after_opaque) {
             let mut w = rl(1.0);
             if prev_pdf > rl(0.0) && c.emit_total > rl(0.0) {
-                let lpdf = m.emit.lum() * th * th / (c.emit_total * fmax(-s.ng.dot(d), rl(1e-9)));
+                let lpdf = raw.emissive.mul(raw.emission_strength).lum() * th * th / (c.emit_total * fmax(-s.ng.dot(d), rl(1e-9)));
                 w = power_heuristic(prev_pdf, lpdf);
             }
             l = acc(l, beta.hadamard(m.emit).mul(w), bounce >= 2, c.clamp);
