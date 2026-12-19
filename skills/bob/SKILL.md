@@ -44,6 +44,8 @@ also shows you the PNG) and `inspect`.
   needs the same number of points, starting on the same side; write them with one comprehension
   (`def sec(z, w) = [(w * cos(radians(a)), w * sin(radians(a)), z) for a in range(0, 360, 10)]`).
   A section of one point closes the end in a tip.
+- Involute gears are a few `def`s: see `examples/gear_train.pipe`. `examples/` also has an office
+  chair, guitar, teapot, bicycle, table lamp, sneaker and V8 engine built this way.
 
 ## Common mistakes
 
