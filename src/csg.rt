@@ -1466,6 +1466,23 @@ fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<Vec<V
 /// become separate closed shells. Only applied when every edge is balanced
 /// (as many a->b as b->a half-edges); open or inconsistent meshes are left as is.
 pub fn split_nonmanifold(m: &mut Mesh) {
+    let mut paired = m.clone();
+    if !split_fans(&mut paired, true) {
+        split_fans(m, false);
+        return;
+    }
+    // Pairing faces by the solid between them can disagree with how the fans
+    // at the edge's ends connect; keep whichever split leaves fewer open edges.
+    split_fans(m, false);
+    if open_edges(&paired) <= open_edges(m) {
+        *m = paired;
+    }
+}
+
+/// Gives each fan of faces around a vertex its own copy of the vertex. With
+/// `radial`, faces around a non-manifold edge are first paired by the solid
+/// between them (see pair_radial). Returns whether there was such an edge.
+fn split_fans(m: &mut Mesh, radial: bool) -> bool {
     use std::collections::HashMap;
     let mut cnt: HashMap<(u32, u32), i32> = HashMap::new();
     let mut corners: Vec<(usize, usize)> = Vec::new();
@@ -1484,7 +1501,7 @@ pub fn split_nonmanifold(m: &mut Mesh) {
     for (e, c) in &cnt {
         let r = *cnt.get(&(e.1, e.0)).unwrap_or(&0);
         if *c != r {
-            return; // boundary or inconsistent winding: not ours to fix
+            return false; // boundary or inconsistent winding: not ours to fix
         }
         if *c != 1 {
             nonman = true;
@@ -1509,6 +1526,9 @@ pub fn split_nonmanifold(m: &mut Mesh) {
             x = g;
         }
         x
+    }
+    if nonman && radial {
+        pair_radial(m, &cnt, &corners, &mut parent);
     }
     for (e, _) in &cnt {
         if manifold(e.0, e.1) {
@@ -1549,7 +1569,105 @@ pub fn split_nonmanifold(m: &mut Mesh) {
         }
         ci += 1;
     }
-    let _ = nonman || split;
+    let _ = split;
+    nonman
+}
+
+/// Around each non-manifold edge, pairs every face that runs a->b with the
+/// face that runs b->a next to it on the solid side, and joins their corners
+/// as a manifold edge would. Two solids that touch along an edge then split
+/// into separate fans at the edge's pinched ends only, instead of opening up
+/// wherever the edge ends at a vertex that also joins them.
+fn pair_radial(m: &Mesh, cnt: &std::collections::HashMap<(u32, u32), i32>, corners: &Vec<(usize, usize)>, parent: &mut Vec<usize>) {
+    use std::collections::HashMap;
+    let mut start: Vec<usize> = Vec::with_capacity(m.faces.len());
+    let mut acc = 0usize;
+    for f in &m.faces {
+        start.push(acc);
+        acc = acc.plus(f.len());
+    }
+    // Corners leaving along each non-manifold directed edge.
+    let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let mut ci = 0;
+    while ci < corners.len() {
+        let (fi, i) = (*corners.at(ci));
+        let f = &(*m.faces.at(fi));
+        let k = f.len();
+        let a = (*f.at(i));
+        let b = (*f.at((i.plus(1)).modulo(k)));
+        if *cnt.get(&(a, b)).unwrap_or(&0) > 1 {
+            by_edge.entry((a, b)).or_insert(Vec::new()).push(ci);
+        }
+        ci = ci.plus(1);
+    }
+    for ((a, b), fwd) in &by_edge {
+        if *a > *b {
+            continue;
+        }
+        let bwd = match by_edge.get(&(*b, *a)) {
+            Some(x) => x,
+            None => continue,
+        };
+        let pa = (*m.verts.at(*a as usize));
+        let d = (*m.verts.at(*b as usize)).sub(pa).norm();
+        let u = if d.x.abs() < rl(0.9) { v3(rl(1.0), rl(0.0), rl(0.0)) } else { v3(rl(0.0), rl(1.0), rl(0.0)) };
+        let u = u.sub(d.mul(u.dot(d))).norm();
+        let w = d.cross(u);
+        // (angle key, corner, runs a->b)
+        let mut ks: Vec<u64> = Vec::new();
+        let mut cs: Vec<(usize, bool)> = Vec::new();
+        for (list, is_fwd) in [(fwd, true), (bwd, false)] {
+            for c in list {
+                let fi = (*corners.at(*c)).0;
+                let n = m.face_normal(&(*m.faces.at(fi)));
+                // Direction from the edge into the face.
+                let t = if is_fwd { n.cross(d) } else { d.cross(n) };
+                ks.push(fkey(t.dot(w).atan2(t.dot(u))));
+                cs.push((*c, is_fwd));
+            }
+        }
+        let ord = sort_order(&ks);
+        let nn = ord.len();
+        // Faces must alternate in direction around the edge, with no ties.
+        let mut ok = nn >= 4 && nn % 2 == 0;
+        let mut j = 0;
+        while ok && j < nn {
+            let p = (*ord.at(j));
+            let q = (*ord.at((j.plus(1)).modulo(nn)));
+            if (*cs.at(p)).1 == (*cs.at(q)).1 || (*ks.at(p)) == (*ks.at(q)) {
+                ok = false;
+            }
+            j = j.plus(1);
+        }
+        if !ok {
+            continue;
+        }
+        let mut j = 0;
+        while j < nn {
+            let (cf, is_fwd) = (*cs.at((*ord.at(j))));
+            if is_fwd {
+                // The solid lies on the side of decreasing angle.
+                let (cg, _) = (*cs.at((*ord.at((j.plus(nn).minus(1)).modulo(nn)))));
+                let (ff, fi_) = (*corners.at(cf));
+                let (gf, gi) = (*corners.at(cg));
+                let kf = (*m.faces.at(ff)).len();
+                let kg = (*m.faces.at(gf)).len();
+                // F: a at fi_, b at fi_+1. G: b at gi, a at gi+1.
+                let f_a = (*start.at(ff)).plus(fi_);
+                let f_b = (*start.at(ff)).plus((fi_.plus(1)).modulo(kf));
+                let g_b = (*start.at(gf)).plus(gi);
+                let g_a = (*start.at(gf)).plus((gi.plus(1)).modulo(kg));
+                for (x, y) in [(f_a, g_a), (f_b, g_b)] {
+                    let rx = uf_find(parent, x);
+                    let ry = uf_find(parent, y);
+                    if rx != ry {
+                        (*parent.at_mut(rx)) = ry;
+                    }
+                }
+            }
+            j = j.plus(1);
+        }
+    }
 }
 
 pub fn cleanup(m: &mut Mesh) {
