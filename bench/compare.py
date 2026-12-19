@@ -19,6 +19,9 @@ def last_name(src):
 
 
 REPS = int(os.environ.get("REPS", "5"))
+TIMEOUT = float(os.environ.get("COMPARE_TIMEOUT", "10"))
+if REPS < 1:
+    sys.exit("REPS must be at least 1")
 
 
 def run(binary, path):
@@ -26,11 +29,18 @@ def run(binary, path):
     best = None
     times = []
     for _ in range(REPS):
-        out = subprocess.run([binary, "eval", "--json", path], capture_output=True, text=True)
+        try:
+            out = subprocess.run([binary, "eval", "--json", path], capture_output=True, text=True, timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "timeout"}
+        except OSError as e:
+            return {"ok": False, "error": str(e)}
         try:
             d = json.loads(out.stdout)
         except Exception:
             return {"ok": False, "error": out.stderr[-300:]}
+        if not isinstance(d, dict):
+            return {"ok": False, "error": "bad JSON output: " + out.stdout[:300]}
         times.append(d.get("elapsed_ms", 0.0))
         best = d
     best["elapsed_ms"] = statistics.median(times)
@@ -55,23 +65,30 @@ def main():
             print(f"{tid:18} BOB FAILED {b.get('error')}")
             fails += 1
             continue
+        if not s.get("ok"):
+            print(f"{tid:18} SCULTA FAILED {s.get('error')}")
+            fails += 1
+            continue
+        if sp is None:
+            print(f"{tid:18} SCULTA FAILED no part named {name}")
+            fails += 1
+            continue
         line = f"{tid:18} bob: wt={bp['watertight']!s:5} comp={bp['components']} g={bp['genus']} vol={bp['volume']:.4f} {b['elapsed_ms']:7.2f}ms"
         ok = bp["watertight"]
-        if sp:
-            dv = abs(bp["volume"] - sp["volume"]) / max(abs(sp["volume"]), 1e-9)
-            same_topo = bp["genus"] == sp["genus"] and bp["components"] == sp["components"]
-            line += f" | sculta: wt={sp['watertight']!s:5} comp={sp['components']} g={sp['genus']} vol={sp['volume']:.4f} {s['elapsed_ms']:7.2f}ms | dvol={dv*100:.2f}% topo={'same' if same_topo else 'DIFF'}"
-            ok = ok and dv < 0.01 and same_topo
-            # Subdivision output depends on the cage's face layout, which
-            # legitimately differs between engines after a boolean.
-            if not ok and "subsurf" in src and bp["watertight"] and same_topo and dv < 0.10:
-                layout.append(tid)
-                ok = True
-                line += " (subsurf cage layout differs)"
-            r = s["elapsed_ms"] / max(b["elapsed_ms"], 1e-6)
-            ratios.append(r)
-            wins += 1 if r > 1.0 else 0
-            line += f" | {r:5.2f}x"
+        dv = abs(bp["volume"] - sp["volume"]) / max(abs(sp["volume"]), 1e-9)
+        same_topo = bp["genus"] == sp["genus"] and bp["components"] == sp["components"]
+        line += f" | sculta: wt={sp['watertight']!s:5} comp={sp['components']} g={sp['genus']} vol={sp['volume']:.4f} {s['elapsed_ms']:7.2f}ms | dvol={dv*100:.2f}% topo={'same' if same_topo else 'DIFF'}"
+        ok = ok and dv < 0.01 and same_topo
+        # Subdivision output depends on the cage's face layout, which
+        # legitimately differs between engines after a boolean.
+        if not ok and "subsurf" in src and bp["watertight"] and same_topo and dv < 0.10:
+            layout.append(tid)
+            ok = True
+            line += " (subsurf cage layout differs)"
+        r = s["elapsed_ms"] / max(b["elapsed_ms"], 1e-6)
+        ratios.append(r)
+        wins += 1 if r > 1.0 else 0
+        line += f" | {r:5.2f}x"
         print(("PASS " if ok else "FAIL ") + line)
         fails += 0 if ok else 1
     print(f"{len(tasks) - fails}/{len(tasks)} match" + (f" ({len(layout)} within 10% after subdivision: {', '.join(layout)})" if layout else ""))
