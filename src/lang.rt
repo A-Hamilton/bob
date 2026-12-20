@@ -1001,6 +1001,10 @@ pub struct Interp {
     loose: Option<V3>,
     /// Where the innermost failed call is, for the error.
     err_at: Option<Pos>,
+    /// Mesh files read by the CLI, keyed by their path.
+    pub assets: Vec<(String, Mesh)>,
+    /// Mesh paths the script asked for that are not loaded yet, with their line.
+    pub missing_assets: Vec<(String, usize)>,
     /// The frame being evaluated, the number of frames and frames a second.
     pub time: [Real; 3],
 }
@@ -1540,7 +1544,15 @@ pub fn axis_index(s: &str) -> usize {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, time: [rl(0.0), rl(1.0), rl(30.0)] }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)] }
+    }
+
+    /// Reset per-frame evaluation state while retaining loaded mesh assets.
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        let assets = std::mem::take(&mut self.assets);
+        *self = Interp::new();
+        self.assets = assets;
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -1907,7 +1919,8 @@ impl Interp {
             return Ok(v);
         }
         // Primitives.
-        if let Some(m) = primitive(name, &a)? {
+        let line = self.line;
+        if let Some(m) = primitive(name, &a, &mut self.assets, &mut self.missing_assets, line)? {
             return Ok(mesh_val(place(m, &a)?));
         }
         // Operations on meshes (first argument).
@@ -3058,7 +3071,7 @@ fn segs_of(a: &Args, i: usize, dflt: Real) -> Result<usize, String> {
     count_of(a, i, "segs", dflt, 3.0, 4096.0)
 }
 
-fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
+fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &mut Vec<(String, usize)>, line: usize) -> Result<Option<Mesh>, String> {
     let m = match name {
         "box" | "cube" => {
             let sx = a.num(0, "sx", rl(1.0))?;
@@ -3232,6 +3245,45 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
         }
         "gear" => gear_prim(a)?,
         "thread" | "helix" => thread_prim(a)?,
+        "load" | "import" => {
+            let pv = match a.kw("path") {
+                Some(v) => Some(v),
+                None => match a.kw("file") {
+                    Some(v) => Some(v),
+                    None => a.get(0, "path"),
+                },
+            };
+            let path = match pv {
+                Some(Value::Str(s)) => st(s),
+                Some(Value::Sym(s)) => st(s),
+                _ => return Err(st("load: missing path string")),
+            };
+            let up = a.boolean(99, "yup", false);
+            let mut i = 0;
+            let mut found: Option<Mesh> = None;
+            while i < assets.len() {
+                if (*assets.at(i)).0 == path {
+                    found = Some((*assets.at(i)).1.clone());
+                    break;
+                }
+                i = i.plus(1);
+            }
+            match found {
+                Some(mut m) => {
+                    if up {
+                        for v in m.verts.iter_mut() {
+                            let p = *v;
+                            *v = v3(p.x, -p.z, p.y);
+                        }
+                    }
+                    m
+                }
+                None => {
+                    missing.push((path, line));
+                    Mesh::new()
+                }
+            }
+        }
         _ => return Ok(None),
     };
     Ok(Some(m))
@@ -3546,6 +3598,7 @@ sweep(profile2d,path3d,scale_end=1|scale=[...],twist=deg,closed=false): profile 
 gear(teeth,module=1,h=1,pressure_angle=20,bore=0): involute spur gear on z=0, tooth 0 on +x; two mesh at module*(z1+z2)/2
 thread(r_minor,r_major=1.15*r_minor,pitch=0.3*r_minor,turns=4,segs=28): screw thread from z=0 to pitch*turns
 text3d("TEXT",size=0.5,depth=0.1): block letters A-Z 0-9 - . _ : on z=0
+load("file.obj|.stl",yup=): import an OBJ or STL mesh (alias import; yup turns Y-up into Z-up)
 bezier(pts,segs=24) spline(pts,n=8,closed=false): smooth 2D/3D curves for paths and profiles
 inst(part,at=[...],rot=,scale=,name=): copies as parts name_0 name_1 ... (name: the part's)
 tube(...,segs=12) arc_tube(...,segs=24): ring segments
