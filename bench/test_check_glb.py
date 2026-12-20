@@ -148,6 +148,79 @@ class CheckGlbTest(unittest.TestCase):
         errs, _ = self.check_bytes(glb(doc, POS))
         self.assertTrue(any('meshes must be an array' in e for e in errs))
 
+    def test_sparse_accessor_with_buffer_view_is_rejected(self):
+        doc = json.loads(json.dumps(MINIMAL))
+        doc['accessors'][0]['sparse'] = {
+            'count': 1,
+            'indices': {'bufferView': 0, 'componentType': 5123},
+            'values': {'bufferView': 0},
+        }
+        errs, _ = self.check_bytes(glb(doc, POS))
+        self.assertTrue(any('sparse' in e for e in errs))
+
+    def test_negative_and_boolean_indexes_are_rejected(self):
+        doc = json.loads(json.dumps(MINIMAL))
+        doc['extensionsUsed'] = ['KHR_lights_punctual']
+        doc['extensions'] = {'KHR_lights_punctual': {'lights': [{'type': 'point', 'intensity': 1}]}}
+        doc['nodes'][0]['mesh'] = -1
+        doc['nodes'][0]['extensions'] = {'KHR_lights_punctual': {'light': -1}}
+        errs, _ = self.check_bytes(glb(doc, POS))
+        self.assertIn('node 0 mesh out of range', errs)
+        self.assertIn('node 0 light out of range', errs)
+
+        doc = json.loads(json.dumps(MINIMAL))
+        doc['nodes'][0]['mesh'] = False
+        doc['accessors'][0]['bufferView'] = False
+        doc['scene'] = False
+        errs, _ = self.check_bytes(glb(doc, POS))
+        self.assertIn('node 0 mesh out of range', errs)
+        self.assertIn('accessor 0 bufferView index out of range', errs)
+        self.assertTrue(any('scene index' in e for e in errs))
+
+    def test_negative_or_misaligned_offsets_are_rejected(self):
+        doc = json.loads(json.dumps(MINIMAL))
+        doc['bufferViews'][0]['byteOffset'] = -4
+        errs, _ = self.check_bytes(glb(doc, POS))
+        self.assertIn('bufferView 0 out of range', errs)
+
+        doc = json.loads(json.dumps(MINIMAL))
+        doc['accessors'][0]['byteOffset'] = -4
+        errs, _ = self.check_bytes(glb(doc, POS))
+        self.assertIn('accessor 0 has invalid byteOffset', errs)
+
+        doc = json.loads(json.dumps(MINIMAL))
+        doc['accessors'][0]['byteOffset'] = 2
+        errs, _ = self.check_bytes(glb(doc, POS))
+        self.assertIn('accessor 0 byteOffset misaligned', errs)
+
+    def test_malformed_numeric_fields_and_attribute_types_are_reported(self):
+        doc = json.loads(json.dumps(MINIMAL))
+        doc['materials'] = [{'pbrMetallicRoughness': {'metallicFactor': 'bad', 'baseColorFactor': [1, 'x', 0, 1]}}]
+        doc['extensionsUsed'] = ['KHR_lights_punctual']
+        doc['extensions'] = {'KHR_lights_punctual': {'lights': [{'type': 'spot', 'intensity': 'high',
+                                                                 'spot': {'innerConeAngle': 'a', 'outerConeAngle': 1}}]}}
+        doc['cameras'] = [{'type': 'perspective', 'perspective': {'yfov': 'wide', 'znear': 0.1}}]
+        doc['nodes'][0].update(camera=0, rotation=['x', 0, 0, 1], translation='origin')
+        doc['meshes'][0]['primitives'][0]['indices'] = 0  # VEC3 float, invalid as indices
+        errs, _ = self.check_bytes(glb(doc, POS))
+        self.assertIn('material 0 metallicFactor out of [0,1]', errs)
+        self.assertIn('material 0 baseColorFactor out of [0,1]', errs)
+        self.assertIn('light 0 invalid intensity', errs)
+        self.assertTrue(any('spot angles' in e for e in errs))
+        self.assertIn('camera yfov/znear must be > 0', errs)
+        self.assertIn('node 0 rotation not unit', errs)
+        self.assertTrue(any('indices accessor must be unsigned integer SCALAR' in e for e in errs))
+
+    def test_non_vec3_normal_accessor_is_reported(self):
+        doc = json.loads(json.dumps(MINIMAL))
+        data = POS + struct.pack('<6f', 0, 1, 0, 1, 0, 1)
+        doc['buffers'][0]['byteLength'] = len(data)
+        doc['bufferViews'].append({'buffer': 0, 'byteOffset': len(POS), 'byteLength': 24})
+        doc['accessors'].append({'bufferView': 1, 'componentType': 5126, 'count': 3, 'type': 'VEC2'})
+        doc['meshes'][0]['primitives'][0]['attributes']['NORMAL'] = 1
+        errs, _ = self.check_bytes(glb(doc, data))
+        self.assertIn('mesh 0 NORMAL accessor must be VEC3', errs)
+
 
 if __name__ == '__main__':
     unittest.main()
