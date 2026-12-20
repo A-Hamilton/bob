@@ -161,6 +161,21 @@ def probe_values(log, prefix):
     return result
 
 
+_COLOURS = ("color", "color2", "emissive", "edge", "sss_color", "top", "horizon", "bottom", "fog_color", "glow", "sun_color")
+
+
+def _linear(opts):
+    """Script colours are sRGB (numbers 0..1 or "#rrggbb"), as Bob reads them; the GPU wants linear."""
+    for k in _COLOURS:
+        v = opts.get(k)
+        if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v):
+            v = [int(v[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            v = [v] * 3
+        if isinstance(v, list) and len(v) >= 3 and all(isinstance(x, (int, float)) for x in v[:3]):
+            opts[k] = [x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4 for x in v[:3]] + v[3:]
+
+
 def _settings(log, probe, calls, warnings):
     scene = {"camera": {}, "ground": {}, "world": {}, "render": {}, "lights": []}
     pending = [{} for _ in calls]
@@ -176,6 +191,7 @@ def _settings(log, probe, calls, warnings):
             continue
         name, target = calls[i]
         opts, pending[i] = pending[i], {}
+        _linear(opts)
         if name in ("mat", "ground"):
             effects = {k for k in _LOSSY if opts.get(k)}
             if name == "ground":

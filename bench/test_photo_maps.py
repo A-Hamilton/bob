@@ -61,7 +61,8 @@ render(size=({WIDTH},{HEIGHT}),spp=12,bounces=2,seed=17,threads=1,denoise=false,
         tile = self.dir / "albedo.hdr"
         write_tile(tile, lambda x: (128, 16, 8))
         mapped = self.render('texture="albedo.hdr"')
-        self.assertEqual(mapped, self.render("color=(0.5,0.0625,0.03125)"))
+        # Photo maps are linear; colour numbers are sRGB, here linear 0.5, 0.0625, 0.03125.
+        self.assertEqual(mapped, self.render("color=(0.735356983,0.277304177,0.193946850)"))
         # Reuse the same material and path, changing only the image content.
         write_tile(tile, lambda x: (8, 16, 128))
         self.assert_maps_differ(mapped, self.render('texture="albedo.hdr"'))

@@ -130,7 +130,9 @@ print("not a probe # lamp()")
             scene["render"], {"size": [300, 120], "ground": True, "spp": 72, "tonemap": "agx"}
         )
         self.assertEqual(scene["world"]["top"], [1, 1, 1])
-        self.assertEqual(scene["world"]["bottom"], [0.2, 0.3, 0.4])
+        # Script colours are sRGB; the scene holds them in linear light.
+        for got, srgb in zip(scene["world"]["bottom"], (0.2, 0.3, 0.4)):
+            self.assertAlmostEqual(got, ((srgb + 0.055) / 1.055) ** 2.4)
 
     def test_fallback(self):
         # Simulate a script without the extensible log probes.
