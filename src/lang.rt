@@ -1037,6 +1037,8 @@ pub struct Interp {
     pub assets: Vec<(String, Mesh)>,
     /// Mesh paths the script asked for that are not loaded yet, with their line.
     pub missing_assets: Vec<(String, usize)>,
+    /// Whether strict validation rejects self-crossing outlines and discarded parts.
+    pub strict: bool,
     /// The frame being evaluated, the number of frames and frames a second.
     pub time: [Real; 3],
     /// Whether the statement has called inst(), which gives a count, not a part.
@@ -1579,7 +1581,7 @@ pub fn axis_index(s: &str) -> usize {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], inst: false }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], inst: false }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -1637,7 +1639,7 @@ impl Interp {
                 (Expr::Name(_), _) => return Ok(v),
                 (_, Value::Num(x)) if assign && !x.is_finite() => cat!("non-finite numeric result (", *x, ')'),
                 // As in Sculta, a lone part before any other is kept, as "result" (see run).
-                (_, x) if !assign && is_meshes(x) && !self.scene.parts.is_empty() => st("a part made on a line of its own is thrown away; give it a name (part = ...)"),
+                (_, x) if !assign && is_meshes(x) && !self.scene.parts.is_empty() && self.strict => st("a part made on a line of its own is thrown away; give it a name (part = ...)"),
                 _ => return Ok(v),
             },
         };
@@ -1961,7 +1963,7 @@ impl Interp {
         }
         // Primitives.
         let line = self.line;
-        if let Some(m) = primitive(name, &a, &mut self.assets, &mut self.missing_assets, line)? {
+        if let Some(m) = primitive(name, &a, &mut self.assets, &mut self.missing_assets, line, self.strict)? {
             return Ok(mesh_val(place(m, &a)?));
         }
         // Operations on meshes (first argument).
@@ -3148,7 +3150,7 @@ fn segs_of(a: &Args, i: usize, dflt: Real) -> Result<usize, String> {
     count_of(a, i, "segs", dflt, 3.0, 4096.0)
 }
 
-fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &mut Vec<(String, usize)>, line: usize) -> Result<Option<Mesh>, String> {
+fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool) -> Result<Option<Mesh>, String> {
     let m = match name {
         "box" | "cube" => {
             let sx = a.num(0, "sx", rl(1.0))?;
@@ -3216,7 +3218,7 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &m
         "revolve" | "lathe" => {
             let prof = match a.get(0, "profile").and_then(to_pts2) { Some(x) => x, None => return Err(st("revolve: profile must be [(r, z), ...]")) };
             let segs = segs_of(a, 1, rl(32.0))?;
-            revolve(&rev_profile(&prof)?, segs, rl(0.0))
+            revolve(&rev_profile(&prof, strict)?, segs, rl(0.0))
         }
         "extrude2d" | "prism" => {
             let pts = match a.get(0, "pts").and_then(to_pts2) { Some(x) => x, None => return Err(st("extrude2d: points must be [(x, y), ...]")) };
@@ -3225,12 +3227,12 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &m
             if z0 == z1 {
                 return Err(st("extrude2d: z0 and z1 must differ"));
             }
-            no_crossing("extrude2d", "outline", &pts)?;
+            no_crossing("extrude2d", "outline", &pts, strict)?;
             let mut m = extrude2d(&pts, z0, z1);
             if let Some(Value::List(holes)) = a.kw("holes") {
                 for h in holes {
                     let hp = match to_pts2(h) { Some(x) => x, None => return Err(st("extrude2d: bad hole")) };
-                    no_crossing("extrude2d", "hole", &hp)?;
+                    no_crossing("extrude2d", "hole", &hp, strict)?;
                     let d = (z1 - z0).abs();
                     let hm = extrude2d(&hp, fmin(z0, z1) - d, fmax(z0, z1) + d);
                     m = boolean(&m, &hm, Op::Subtract);
@@ -3505,15 +3507,15 @@ fn gear_prim(a: &Args) -> Result<Mesh, String> {
 /// As in Sculta, a loop that crosses itself is an error: the surface built from it would
 /// pass through itself.
 #[inline(never)]
-fn no_crossing(f: &str, what: &str, l: &Vec<(Real, Real)>) -> Result<(), String> {
-    if ops::crosses(l) { Err(cat!(f, ": the ", what, " crosses itself, so the surface would pass through itself")) } else { Ok(()) }
+fn no_crossing(f: &str, what: &str, l: &Vec<(Real, Real)>, strict: bool) -> Result<(), String> {
+    if strict && ops::crosses(l) { Err(cat!(f, ": the ", what, " crosses itself, so the surface would pass through itself")) } else { Ok(()) }
 }
 
 /// The same for a revolve profile, cleaned as Sculta does: repeated points go, and a last
 /// point within 1e-7 of the first closes a ring, checked as it is. An open profile is
 /// checked with its ends joined to the axis.
 #[inline(never)]
-fn rev_profile(prof: &Vec<(Real, Real)>) -> Result<Vec<(Real, Real)>, String> {
+fn rev_profile(prof: &Vec<(Real, Real)>, strict: bool) -> Result<Vec<(Real, Real)>, String> {
     let mut p: Vec<(Real, Real)> = Vec::new();
     for q in prof {
         if p.last().map_or(true, |l: &(Real, Real)| (l.0 - q.0).abs() + (l.1 - q.1).abs() >= rl(1e-9)) {
@@ -3538,7 +3540,7 @@ fn rev_profile(prof: &Vec<(Real, Real)>) -> Result<Vec<(Real, Real)>, String> {
             l.insert(0, (rl(0.0), f.1));
         }
     }
-    no_crossing("revolve", "profile", &l)?;
+    no_crossing("revolve", "profile", &l, strict)?;
     Ok(p)
 }
 
@@ -3684,9 +3686,10 @@ deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[
 solidify(t,offset=-1,open_top=false) subsurf(levels,crease=0); bevel(vertical) rounds a prism's inner corners too
 Sculta names work too: cube cylinder uvsphere tube_cyl lathe prism ngon helix text translate rotate chamfer hollow subdivide union subtract difference material instance remove unit rad lamp sky settings, radius= segments= width=...
 @cli
-bob eval [--json|--full] [--out f.glb|.stl|.obj]... [--render f.png|.gif|.y4m] [--preview] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [script|-]
+bob eval [--json|--full] [--strict|--no-strict] [--out f.glb|.stl|.obj]... [--render f.png|.gif|.y4m] [--preview] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [script|-]
 bob render --out f.png|.gif|.y4m [options] script   bob inspect f.stl|f.obj   bob spec [topic]   bob version
  --json: {"ok","elapsed_ms","parts":{name:{faces,watertight,volume,bbox_min,bbox_max}}} to 4 digits; a part adds components if not 1, genus if not 0,
   material if set, boundary_edges, non_manifold_edges, open_at if leaky; then lights, warnings, log, written, render if any. Error: {"ok":false,"error":"line L col C: ..."}
  volume(p) and bbox(p) return numbers; section(part,z), clearance(a,b), print(...) write to "log"
- --full: every field (verts tris surface_area eval_ms), exact. --out writes the last part, --scene all (GLB keeps lights, camera). --preview: 400 px, 8 spp"#;
+ --full: every field (verts tris surface_area eval_ms), exact. --out writes the last part, --scene all (GLB keeps lights, camera). --preview: 400 px, 8 spp
+ --strict is the default; --no-strict builds self-crossing outlines and silently discards unnamed parts instead of rejecting them"#;
