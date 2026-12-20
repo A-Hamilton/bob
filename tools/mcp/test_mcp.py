@@ -243,11 +243,14 @@ def test_tools(c, d):
 
 def test_timeout_and_cancel(d):
     if os.name == "nt":
-        return
-    fake = os.path.join(d, "slowbob")
-    with open(fake, "w") as f:
-        f.write("#!/bin/sh\nexec sleep 30\n")
-    os.chmod(fake, 0o755)
+        fake = os.path.join(d, "slowbob.cmd")
+        with open(fake, "w", encoding="ascii") as f:
+            f.write('@"%s" -c "import time; time.sleep(30)"\r\n' % sys.executable)
+    else:
+        fake = os.path.join(d, "slowbob")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\nexec sleep 30\n")
+        os.chmod(fake, 0o755)
     c = Client({"BOB": fake, "BOB_MCP_TIMEOUT": "6"})
     notes = []
     r = c.request("tools/call", {"name": "eval", "_meta": {"progressToken": 7},
@@ -291,6 +294,25 @@ def test_cancel_before_worker_starts():
         dispatched.pop()()
     check(not evaluations and not replies, "cancel before dispatch neither calls Bob nor sends a result")
     check(not server._jobs, "cancel before dispatch leaves no active job")
+
+
+def test_thin_png_shrink(d):
+    m = load_server()
+    rgb_path = os.path.join(d, "thin_rgb.png")
+    with open(rgb_path, "wb") as f:
+        f.write(m.png_write(1024, 1, 3, 2, [bytes([100, 150, 200] * 1024)]))
+    data, note = m.png_for_agent(rgb_path, 512)
+    w, h, ch, _, rows = m.png_read(data)
+    check((w, h, ch) == (512, 1, 3) and rows[0][:3] == bytes([100, 150, 200]) and "512x1" in (note or ""),
+          "png: thin RGB banner shrinks to 512x1 instead of 512x0")
+
+    rgba_path = os.path.join(d, "thin_rgba.png")
+    with open(rgba_path, "wb") as f:
+        f.write(m.png_write(1600, 2, 4, 6, [bytes([200, 40, 80, 128] * 1600)] * 2))
+    data, note = m.png_for_agent(rgba_path, 512)
+    w, h, ch, _, rows = m.png_read(data)
+    check((w, h, ch) == (400, 1, 4) and rows[0][:4] == bytes([200, 40, 80, 128]) and "400x1" in (note or ""),
+          "png: thin RGBA banner shrinks to 400x1 with alpha preserved")
 
 
 def test_windows_paths(d):
@@ -350,6 +372,7 @@ def main():
         c.close()
         test_timeout_and_cancel(d)
         test_cancel_before_worker_starts()
+        test_thin_png_shrink(d)
         test_windows_paths(d)
     finally:
         shutil.rmtree(d, ignore_errors=True)

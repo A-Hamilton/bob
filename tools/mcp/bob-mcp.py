@@ -337,7 +337,7 @@ def png_read(data):
         pos += 12 + n
     w, h, depth, color, _, _, interlace = ihdr
     ch = {0: 1, 2: 3, 4: 2, 6: 4}.get(color)
-    if depth != 8 or ch is None or interlace:
+    if w < 1 or h < 1 or depth != 8 or ch is None or interlace:
         raise ValueError("unsupported PNG format")
     raw = zlib.decompress(b"".join(idat))
     stride = w * ch
@@ -374,18 +374,20 @@ def png_read(data):
 
 
 def png_shrink(w, h, ch, rows, k):
-    """Box-filters the image down by a whole factor k. RGBA colour is weighted by alpha, as bob
-    writes straight alpha, so transparent edges keep their colour."""
-    ow, oh, kk = w // k, h // k, k * k
+    """Box-filters the image down by whole factors up to k, keeping at least 1 px per side.
+    RGBA colour is weighted by alpha, as bob writes straight alpha, so transparent edges keep
+    their colour."""
+    kx, ky = min(k, w), min(k, h)
+    ow, oh, area = w // kx, h // ky, kx * ky
     out = []
     if ch == 4:
         for oy in range(oh):
-            band = rows[oy * k : (oy + 1) * k]
+            band = rows[oy * ky : (oy + 1) * ky]
             line = bytearray(ow * 4)
             for ox in range(ow):
                 s = [0, 0, 0, 0]
                 for r in band:
-                    for i in range(ox * k * 4, (ox + 1) * k * 4, 4):
+                    for i in range(ox * kx * 4, (ox + 1) * kx * 4, 4):
                         a = r[i + 3]
                         s[0] += r[i] * a
                         s[1] += r[i + 1] * a
@@ -393,15 +395,15 @@ def png_shrink(w, h, ch, rows, k):
                         s[3] += a
                 if s[3]:
                     line[ox * 4 : ox * 4 + 3] = bytes((v + s[3] // 2) // s[3] for v in s[:3])
-                line[ox * 4 + 3] = (s[3] + kk // 2) // kk
+                line[ox * 4 + 3] = (s[3] + area // 2) // area
             out.append(bytes(line))
         return ow, oh, out
     for oy in range(oh):
-        col = list(map(sum, zip(*rows[oy * k : (oy + 1) * k])))
+        col = list(map(sum, zip(*rows[oy * ky : (oy + 1) * ky])))
         line = bytearray(ow * ch)
         for c in range(ch):
-            parts = [col[j * ch + c :: k * ch][:ow] for j in range(k)]
-            line[c::ch] = bytes((s + kk // 2) // kk for s in map(sum, zip(*parts)))
+            parts = [col[j * ch + c :: kx * ch][:ow] for j in range(kx)]
+            line[c::ch] = bytes((s + area // 2) // area for s in map(sum, zip(*parts)))
         out.append(bytes(line))
     return ow, oh, out
 
@@ -427,6 +429,8 @@ def png_for_agent(path, width=SHOW_WIDTH):
     try:
         w, h = struct.unpack(">II", data[16:24])
     except struct.error:
+        return None, "the PNG could not be read"
+    if w < 1 or h < 1:
         return None, "the PNG could not be read"
     k = max(1, -(-w // max(width, 1)))
     if k == 1 and len(data) <= IMAGE_BYTES:
