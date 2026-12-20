@@ -65,8 +65,10 @@ child objects or users outside the import keep their original origins.
   The two colours sit in a node labelled "Bob colors"; the scale is in the "q = p * scale" node.
 - **Use Bob camera** (on): makes Bob's camera the scene camera with the same vertical field of view
   and image size.
-- **Import lights** (on): point, spot and sun lights keep Bob's power (Blender watts and Bob's use
-  the same convention; the sun is in W/m2). Bob's area lights come back as square area lights.
+- **Import lights** (on) keeps Bob's power for point, spot and area lights in watts and sun
+  strength in W/m². With the `.pipe`, a scalar `size` makes a square area light and
+  `size=(width, height)` makes a rectangle. A list of positions in `at` gives each light
+  the same dimensions.
 - **Bob world** and **Bob ground** (on, need the `.pipe`): sets up Bob's gradient sky, HDRI or
   physical sky, and adds the ground plane Bob draws under the scene (500 m square).
 - With the `.pipe` known, the add-on also copies Bob's render settings: image size, tonemap and
@@ -83,9 +85,10 @@ preset extras (metal edge tint, brushed anisotropy, concrete and alpine bump).
 
 Everything else is read from the `.pipe` source when the add-on knows it: `bump`, `wear`, `dirt`,
 `plank`, `aniso`, `edge`, `lit`, `snow`, `round`, `depth`, photo textures (`texture`, `rough_tex`,
-`bump_tex`, `tscale`), area light sizes, sun angle, `world()`, `ground()` and `render()` (size,
-tonemap, exposure). From a bare GLB these fall back to Bob's defaults: no bump, no wear or dirt,
-1 m area lights, no world and no ground.
+`bump_tex`, `tscale`), area light sizes, point and spot radii, sun angles, `world()`, `ground()`
+and `render()` (size, tonemap, exposure). With a bare GLB the add-on uses 1 m square area
+lights and omits bump, wear, dirt, world and ground. The hint reader handles simple expressions
+without executing the script. If it cannot determine a light's dimensions, it uses the GLB fallback.
 
 ## Run the importer tests
 
@@ -103,7 +106,7 @@ blender -b --factory-startup --python-exit-code 1 --python tools/blender/test_im
 ```
 
 The tests run in disposable scenes, save and reopen real Blender files, and check
-packed textures, part origins, the import operator and failure handling.
+packed textures, part origins, light dimensions and power, the import operator and failure handling.
 
 ## Known limits
 
