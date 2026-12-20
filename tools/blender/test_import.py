@@ -61,6 +61,23 @@ class BlenderOrigins(unittest.TestCase):
         self.assertEqual(tuple(part.location), (0, 0, 0))
 
 
+class MaterialExtras(unittest.TestCase):
+    def test_photo_maps_from_glb_extras(self):
+        info = bob_import.material_info({
+            "name": "oak",
+            "extras": {
+                "bob_texture": "oak.hdr",
+                "bob_rough_tex": "oak_rough.hdr",
+                "bob_bump_tex": "oak_bump.hdr",
+                "bob_tscale": 2.4,
+            },
+        })
+        self.assertEqual(info["texture"], "oak.hdr")
+        self.assertEqual(info["rough_tex"], "oak_rough.hdr")
+        self.assertEqual(info["bump_tex"], "oak_bump.hdr")
+        self.assertEqual(info["tscale"], 2.4)
+
+
 class PipeComments(unittest.TestCase):
     def read(self, text):
         directory = tempfile.TemporaryDirectory()
@@ -76,19 +93,6 @@ class PipeComments(unittest.TestCase):
     def test_hash_inside_string_is_not_a_comment(self):
         hints = self.read('panel = box(1, 1, 1) | mat("wood", texture="a#b.png") # note\n')
         self.assertEqual(hints["mats"]["panel"]["texture"], "a#b.png")
-
-
-class MaterialExtras(unittest.TestCase):
-    def test_photo_maps_from_glb_extras(self):
-        info = bob_import.material_info({
-            "name": "oak",
-            "pbrMetallicRoughness": {"baseColorFactor": [0.6, 0.4, 0.2, 1], "metallicFactor": 0, "roughnessFactor": 0.5},
-            "extras": {"bob_texture": "oak.hdr", "bob_rough_tex": "oak_r.hdr", "bob_bump_tex": "oak_b.hdr", "bob_tscale": 1.5},
-        })
-        self.assertEqual(info["texture"], "oak.hdr")
-        self.assertEqual(info["rough_tex"], "oak_r.hdr")
-        self.assertEqual(info["bump_tex"], "oak_b.hdr")
-        self.assertEqual(info["tscale"], 1.5)
 
 
 class BlenderExport(unittest.TestCase):
