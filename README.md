@@ -152,6 +152,9 @@ More scenes are in [examples/](examples).
   origins, so a character's arm turns at the shoulder in Blender or three.js. OBJ and STL meshes load with `load()`. Union,
   cut and intersect with exact local booleans and a BSP
   fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
+  `part | remesh(voxel_size=0.1)` rebuilds a solid as a quad mesh with Surface Nets.
+  Omit the size or pass zero for the bounding box diagonal divided by 28. The longest
+  axis is capped at 128 samples. Details and gaps smaller than a voxel can disappear.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
   its own mistakes and fix them.
@@ -266,7 +269,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop. `BOB_NATIVE=1` installs a native,
   unproved build instead.
-- **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate`, `bisect` or a separate `pivot`
+- **Not all of Sculta:** no `nurbs`, `unwrap`, `decimate`, `bisect` or a separate `pivot`
   operation yet (`group()` takes `pivot=`). On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
 - **Import:** OBJ and STL meshes load with `load("file.obj")` (and `import()`), with
