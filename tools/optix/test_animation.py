@@ -69,7 +69,8 @@ class AnimationTests(unittest.TestCase):
 
         def trace(scene):
             seen.append(scene["camera"]["at"])
-            self.assertEqual(scene["world"]["top"], [7, 8, 2])
+            # Script colours are sRGB; the scene holds them in linear light.
+            self.assertEqual(scene["world"]["top"], [((v + 0.055) / 1.055) ** 2.4 for v in (7, 8, 2)])
             return solid((0, 0, 0))
 
         render_animation(self.path, self.out, trace, frames=2, fps=12)

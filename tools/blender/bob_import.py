@@ -162,6 +162,27 @@ def _strip_comment(line):
     return line.rstrip()
 
 
+COLOUR_KEYS = ("color", "color2", "emissive", "edge", "sss_color", "top", "horizon", "bottom", "fog_color", "glow", "sun_color")
+
+
+def _lin(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _lin_kw(kw):
+    """Script colours are sRGB (like CSS, or "#rrggbb"); Blender's node colours are linear."""
+    out = dict(kw)
+    for k in COLOUR_KEYS:
+        v = out.get(k)
+        if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v):
+            v = tuple(int(v[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            v = (v, v, v)
+        if isinstance(v, (tuple, list)) and len(v) >= 3 and all(isinstance(x, (int, float)) for x in v[:3]):
+            out[k] = tuple(_lin(float(x)) for x in v[:3]) + tuple(v[3:])
+    return out
+
+
 def read_pipe(path):
     """Hints from a .pipe source: {'mats': {part: kw}, 'world': kw, 'ground': kw|None,
     'render': kw, 'lights': [kw], 'dir': folder}."""
@@ -198,6 +219,7 @@ def read_pipe(path):
             if not c:
                 continue
             fn, args, kw = c
+            kw = _lin_kw(kw)
             if fn == "mat" and name:
                 d = dict(kw)
                 if args and isinstance(args[0], str):

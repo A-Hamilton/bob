@@ -33,20 +33,21 @@ An error gives the line and column and what is wrong: fix exactly that and rerun
 
 ```
 vase = revolve(spline([(0,0), (0.05,0), (0.09,0.06), (0.06,0.18), (0.035,0.24), (0.045,0.28)], 8), segs=64)
-  | shell(0.003) | smooth() | mat("ceramic", color=(0.2,0.35,0.6))
+  | shell(0.003) | smooth() | mat("ceramic", color=(0.485,0.626,0.798))
 render(size=(800,800), spp=64)
 ```
 
 ```
 house = box(6, 4, 3, z0=0) | add(extrude2d([(-3.2,0), (3.2,0), (0,2)], 0, 4.4) | rot(90,0,0) | move(0,2.2,3))
   | cut(box(1, 1, 2, at=(0,-2,1)))
-  | mat(color=(0.85,0.8,0.7), roughness=0.9)
-lawn = box(40, 40, 0.1, z0=-0.1) | mat(color=(0.25,0.45,0.15), roughness=1)
+  | mat(color=(0.931,0.906,0.854), roughness=0.9)
+lawn = box(40, 40, 0.1, z0=-0.1) | mat(color=(0.537,0.701,0.424), roughness=1)
 world(physical=2, sun=(-0.5,-1,0.35))
 camera((12,-14,4), (0,0,2), fov=40)
 render(size=(1280,720), spp=64)
 ```
 
+Colours are sRGB, as in CSS or a colour picker: `color=(0.8, 0.1, 0.1)` (0 to 1) or `color="#cc1a1a"`.
 Light `power` is in watts and falls off with distance: about 10 W for an area light half a metre
 from a small part, 300 W at 2 to 3 metres for a table, and a `world(sun=...)` for outdoors.
 With `light(at=[p1, p2, ...])` each light gets the full `power`, so divide it by the count.
