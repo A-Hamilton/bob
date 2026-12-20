@@ -64,6 +64,8 @@ from a small part, 300 W at 2 to 3 metres for a table, and a `world(sun=...)` fo
 - `gear(teeth, module=1, h=1, pressure_angle=20, bore=0)` is an involute spur gear centred on z=0
   with tooth 0 on +x; two gears of one module mesh at centre distance `module * (z1 + z2) / 2`, the
   second turned `180 / z2` degrees when `z2` is even.
+- `thread(r_minor, r_major, pitch, turns)` is a screw thread from z=0 up to `pitch * turns` (not
+  centred): `align_z0(z)` it onto a bolt head, overlapping the head a little, then `add`.
 - `examples/` has a gear train, office chair, guitar, teapot, bicycle, lamp, sneaker and V8 engine.
 
 ## Other tools
