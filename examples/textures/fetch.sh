@@ -13,4 +13,10 @@ for f in hardwood2_diffuse hardwood2_bump hardwood2_roughness brick_diffuse bric
     case $f in *_diffuse) lin= ;; *) lin=--linear ;; esac
     python3 ../../tools/totex.py "$tmp/$f.jpg" $f.hdr $lin
 done
+# Grass for the outdoor scenes; its brightness doubles as the bump map.
+if [ ! -s grass_diffuse.hdr ]; then
+    curl -sfL -o "$tmp/grass.jpg" "https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/textures/terrain/grasslight-big.jpg"
+    python3 ../../tools/totex.py "$tmp/grass.jpg" grass_diffuse.hdr
+    python3 ../../tools/totex.py "$tmp/grass.jpg" grass_bump.hdr --linear
+fi
 ls -l *.hdr
