@@ -143,6 +143,25 @@ def _call(seg, env):
     return m.group(1), args, kw
 
 
+def _strip_comment(line):
+    """Drop a # comment, but keep # characters inside quoted strings."""
+    quote = None
+    escaped = False
+    for i, c in enumerate(line):
+        if quote:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c == "#":
+            return line[:i].rstrip()
+    return line.rstrip()
+
+
 def read_pipe(path):
     """Hints from a .pipe source: {'mats': {part: kw}, 'world': kw, 'ground': kw|None,
     'render': kw, 'lights': [kw], 'dir': folder}."""
@@ -154,7 +173,7 @@ def read_pipe(path):
         return hints
     stmts = []
     for line in text.splitlines():
-        line = line.split("#", 1)[0].rstrip() if '"' not in line.split("#", 1)[0] else line.rstrip()
+        line = _strip_comment(line)
         if not line.strip():
             continue
         if line.lstrip().startswith("|") and stmts:
