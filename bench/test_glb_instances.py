@@ -66,6 +66,27 @@ inst(_pin, at=[(0,0,0),(5,0,0),(10,0,0)], scale=[(1,1,1),(2,1,1),(2,2,2)])
         self.assertEqual([n["mesh"] for n in nodes], [0, 1, 0])
         self.assertNotIn("matrix", nodes[1])
 
+    def test_stretch_can_change_a_warped_quad_diagonal(self):
+        doc = self.export("""
+def hexp(r, a) = [(r*cos(2*pi*i/6 + a), r*sin(2*pi*i/6 + a)) for i in range(6)]
+_p = loft([(0, hexp(1.4, 0)), (1.5, hexp(1.25, 0.26)), (3, hexp(1.1, 0.52))], segs=24)
+inst(_p, at=[(0,0,0),(8,0,0),(16,0,0)], scale=[(1,1,1),(5,1,1),(1,1,1)])
+""")
+        nodes = [n for n in doc["nodes"] if "mesh" in n]
+        self.assertEqual([n["mesh"] for n in nodes], [0, 1, 0])
+        self.assertNotIn("matrix", nodes[1])
+
+    def test_reused_name_preserves_unreplaced_siblings(self):
+        doc = self.export("""
+_p = box(1,1,1) | mat("steel")
+inst(_p, at=[(i,0,0) for i in range(4)])
+inst(_p | mat("aluminum"), at=[(0,5,0),(1,5,0)], name="p")
+""")
+        nodes = [n for n in doc["nodes"] if "mesh" in n]
+        self.assertEqual([n["mesh"] for n in nodes], [0, 0, 1, 1])
+        self.assertEqual([m["name"] for m in doc["materials"]], ["aluminum", "steel"])
+        self.assertEqual([n["matrix"][14] for n in nodes], [-5, -5, 0, 0])
+
     def test_last_part_stays_baked(self):
         doc = self.export("_p = box(2,2,2)\ninst(_p, at=[(0,0,0),(4,5,6)])\n", scene=False)
         self.assertEqual(doc["nodes"][0], {"name": "p_1", "mesh": 0})
