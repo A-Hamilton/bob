@@ -76,8 +76,16 @@ inst(_part, at=[(2,3,4),(-2,6,1)], rot=[(0,0,0),(25,30,45)], scale=[(1,1,1),(2,1
             np.testing.assert_allclose(normals[:, 0], face, atol=2e-6)
 
     def test_shared_triangle(self):
+        for component, fmt in ((5123, "<3H"), (5125, "<3I")):
+            with self.subTest(component=component):
+                self.check_shared_triangle(component, fmt)
+
+    def check_shared_triangle(self, component, fmt):
         # A sloped face distinguishes the normal matrix from the position matrix.
-        binary = struct.pack("<18f3I", 0,0,0, 1,0,0, 0,1,1, *([0,-0.70710678,0.70710678] * 3), 0,1,2)
+        binary = struct.pack("<18f", 0,0,0, 1,0,0, 0,1,1, *([0,-0.70710678,0.70710678] * 3))
+        indices = struct.pack(fmt, 0, 1, 2)
+        # Padding aligns the BIN chunk but is outside the index buffer view.
+        binary += indices + bytes(-len(indices) % 4)
         matrix = [2,0,0,0, 0,3,0,0, 0,0,4,0, 1,2,3,1]
         doc = {
             "nodes": [{"mesh": 0, "name": "one"}, {"mesh": 0, "name": "two", "matrix": matrix}],
@@ -88,8 +96,8 @@ inst(_part, at=[(2,3,4),(-2,6,1)], rot=[(0,0,0),(25,30,45)], scale=[(1,1,1),(2,1
             "buffers": [{"byteLength": len(binary)}],
             "scenes": [{"nodes": [0, 1]}], "scene": 0, "asset": {"version": "2.0"},
             "bufferViews": [{"buffer": 0, "byteOffset": i*36, "byteLength": n}
-                            for i, n in enumerate((36, 36, 12))],
-            "accessors": [{"count": 3, "bufferView": i, "componentType": 5126 if i < 2 else 5125,
+                            for i, n in enumerate((36, 36, len(indices)))],
+            "accessors": [{"count": 3, "bufferView": i, "componentType": 5126 if i < 2 else component,
                            "type": "VEC3" if i < 2 else "SCALAR"} for i in range(3)],
         }
         data = json.dumps(doc).encode()

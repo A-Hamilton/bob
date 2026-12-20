@@ -371,7 +371,10 @@ def _geometry(raw, scene, rounds, warnings):
     def array(index, indices=False):
         acc = doc["accessors"][index]
         view = doc["bufferViews"][acc["bufferView"]]
-        layout = (5125, "SCALAR", 4) if indices else (5126, "VEC3", 12)
+        if indices:
+            layout = (5123, "SCALAR", 2) if acc["componentType"] == 5123 else (5125, "SCALAR", 4)
+        else:
+            layout = (5126, "VEC3", 12)
         offset, count = view.get("byteOffset", 0), acc["count"]
         if (
             (acc["componentType"], acc["type"], view.get("byteStride", layout[2])) != layout
@@ -385,7 +388,7 @@ def _geometry(raw, scene, rounds, warnings):
         ):
             raise ValueError("Unexpected Bob GLB accessor layout")
         if indices:
-            return np.frombuffer(payload, "<u4", count, offset)
+            return np.frombuffer(payload, "<u2" if layout[2] == 2 else "<u4", count, offset)
         return np.frombuffer(payload, "<f4", count * 3, offset).reshape(-1, 3)
 
     verts, normals, ids = [], [], []
