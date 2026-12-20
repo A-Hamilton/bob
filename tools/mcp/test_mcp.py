@@ -9,6 +9,7 @@ and calls each one with real Bob scripts. Python standard library only.
 import base64
 import importlib.util
 import json
+import ntpath
 import os
 import queue
 import shutil
@@ -190,6 +191,14 @@ def test_tools(c, d):
     check(img and png_size(base64.b64decode(img[0]["data"])) == (160, 90), "render: small image sent as is")
     check("wrote: " + path in body(r), "render: reports the path")
 
+    if os.name == "nt":  # The Docker shim on other platforms may not mount the parent of cwd.
+        work = os.path.join(d, "work")
+        os.mkdir(work)
+        r = c.call("render", {"script": SCENE, "out": "../outside.png", "size": "32x32", "spp": 1, "cwd": work})
+        path = os.path.join(d, "outside.png")
+        check(os.path.isfile(path) and "wrote: " + path in body(r) and len(images(r)) == 1,
+              "render: PNG outside cwd reported and shown")
+
     r = c.call("render", {"script": SCENE, "out": "wide.png", "size": "1800x120", "spp": 1, "cwd": d})
     img = images(r)
     w, h = png_size(base64.b64decode(img[0]["data"])) if img else (0, 0)
@@ -198,6 +207,13 @@ def test_tools(c, d):
         raw = base64.b64decode(img[0]["data"])
         idat = raw[33 + 8 : -12]
         check(len(zlib.decompress(idat)) == (w * 3 + 1) * h, "render: shrunk PNG is valid")
+
+    r = c.call("render", {"script": SCENE + "render(transparent=true)\n", "out": "clear.png", "size": "1024x576", "spp": 1, "cwd": d})
+    img = images(r)
+    raw = base64.b64decode(img[0]["data"]) if img else b""
+    w, h = png_size(raw) if img else (0, 0)
+    check(img and w == 512 and raw[25] == 6 and len(zlib.decompress(raw[41:-12])) == (w * 4 + 1) * h,
+          "render: transparent PNG shrunk as RGBA")
 
     r = c.call("render", {"script": SCENE + "render(size=(1280,720))\n", "out": "pv.png", "preview": True, "cwd": d})
     img = images(r)
@@ -282,6 +298,9 @@ def test_windows_paths(d):
     check(m.bob_path(r"C:\Users\ann\proj\out\a.png", cwd, "wsl", nt=True)[0] == "out/a.png", "win: inside cwd -> relative")
     check(m.bob_path(r"out\a.png", cwd, "wsl", nt=True) == ("out/a.png", r"C:\Users\ann\proj\out\a.png"), "win: relative stays")
     check(m.bob_path(r"D:\renders\a.png", cwd, "wsl", nt=True)[0] == "/mnt/d/renders/a.png", "win: other drive -> /mnt/d")
+    written = ["/mnt/d/renders/a_0000.png", "/mnt/d/renders/a_0001.png"]
+    check(m.render_paths(cwd, r"D:\renders\a.png", written, path=ntpath) ==
+          [r"D:\renders\a_0000.png", r"D:\renders\a_0001.png"], "win: numbered frames on another drive")
     check(m.bob_path(r"C:\Temp\a b.png", cwd, "wsl", nt=True)[0] == "/mnt/c/Temp/a b.png", "win: outside cwd -> /mnt/c")
     check(m.wsl_path(r"\\wsl.localhost\Ubuntu\home\ann\a.png") == "/home/ann/a.png", "win: \\\\wsl.localhost path")
     check(m.wsl_path(r"\\wsl$\Ubuntu\tmp") == "/tmp", "win: \\\\wsl$ path")

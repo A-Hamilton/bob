@@ -63,8 +63,8 @@ impl<'a> crate::text::Piece for TokText<'a> {
             Tok::Num(v) => put!(*out, *v),
             Tok::Str(x) => put!(*out, '"', x, '"'),
             Tok::Id(x) | Tok::Sym(x) => put!(*out, '\'', x, '\''),
-            Tok::Nl => put!(*out, "the end of the line"),
-            Tok::Eof => put!(*out, "the end of the script"),
+            Tok::Nl => put!(*out, "end of line"),
+            Tok::Eof => put!(*out, "end of script"),
         }
     }
 }
@@ -85,9 +85,19 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
     // Where the line starts, for columns.
     let mut ls = 0;
     let mut depth: i64 = 0;
-    while i < b.len() {
-        let c = b[i];
+    // Just past the last character that is not a space, where the script ends, and the
+    // outermost bracket still open.
+    let mut end = Pos(1, 1);
+    let mut open = (0u8, Pos(1, 1));
+    loop {
         let col = i.minus(ls).plus(1);
+        if i > 0 && i <= b.len() && b[i - 1] > b' ' {
+            end = Pos(line, col);
+        }
+        if i >= b.len() {
+            break;
+        }
+        let c = b[i];
         if c == b'#' {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
@@ -143,7 +153,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         if c == b'"' || c == b'\'' {
-            let q = c;
+            let (q, sl) = (c, line);
             i += 1;
             let s = i;
             while i < b.len() && b[i] != q {
@@ -154,7 +164,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 i += 1;
             }
             if i >= b.len() {
-                return Err(cat!(Pos(line, col), ": unterminated string"));
+                return Err(cat!(Pos(sl, col), ": unterminated string"));
             }
             out.push(Token { t: Tok::Str(st(src.span(s, i))), line, col });
             i += 1;
@@ -167,6 +177,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         if c == b'(' || c == b'[' || c == b'{' {
+            if depth == 0 {
+                open = (c, Pos(line, col));
+            }
             depth = depth.plus(1);
         }
         if c == b')' || c == b']' || c == b'}' {
@@ -180,7 +193,12 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         }
         return Err(cat!(Pos(line, col), ": unexpected character '", one, '\''));
     }
-    let col = i.minus(ls).plus(1);
+    if depth > 0 {
+        let (c, at) = open;
+        let close = if c == b'(' { ')' } else if c == b'[' { ']' } else { '}' };
+        return Err(cat!(end, ": missing '", close, "' for the '", c as char, "' at ", at));
+    }
+    let Pos(line, col) = end;
     out.push(Token { t: Tok::Nl, line, col });
     out.push(Token { t: Tok::Eof, line, col });
     // Join lines: a line starting with '|' continues the previous one, and so
@@ -630,9 +648,12 @@ impl Parser {
                                     Tok::Id(v) => vars.push(v),
                                     t => return Err(cat!(Line(line), ": bad loop variable ", TokText(&t))),
                                 }
-                                if self.is_sym(b',') {
-                                    self.next();
-                                } else {
+                                // A trailing comma may end the list in brackets: for (x, z,) in ...
+                                if !self.is_sym(b',') {
+                                    break;
+                                }
+                                self.next();
+                                if paren && self.is_sym(b')') {
                                     break;
                                 }
                             }
@@ -817,6 +838,8 @@ pub struct RenderSettings {
     /// Animation length in frames, and frames a second.
     pub frames: Real,
     pub fps: Real,
+    /// RGBA output: alpha is camera-ray coverage; no ground or backdrop, the sky still lights.
+    pub transparent: bool,
 }
 
 #[derive(Drop)]
@@ -902,6 +925,7 @@ impl Scene {
                 lens: rl(0.0),
                 frames: rl(1.0),
                 fps: rl(30.0),
+                transparent: false,
             },
             units: st("m"),
             log: Vec::new(),
@@ -992,14 +1016,19 @@ struct Args {
     used: Cell<u64>,
     /// How many positional arguments were looked up, to report extra ones.
     npos: Cell<usize>,
+    /// A parameter given both by position and by keyword.
+    twice: Cell<String>,
 }
 
 /// Bare words that are values when no variable has the name, as in Sculta: selectors, axes,
 /// alignments and booleans.
 const WORDS: &str = " vertical horizontal top_rim bottom_rim outer_rim rim rims convex sharp seam cut_rim boundary all top bottom front back left right sides side x y z min center mid max true True false False ";
 
+/// The unit names Sculta takes, in any case.
+const UNITS: &str = " m meter meters metre metres mm millimeter millimeters millimetre millimetres cm centimeter centimeters centimetre centimetres um micron microns micrometer micrometers micrometre micrometres in inch inches ft foot feet ";
+
 /// Sculta's other names for keywords, as " alias:name " pairs.
-const ALIASES: &str = " radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u ";
+const ALIASES: &str = " radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u z:teeth n:teeth m:module pa:pressure_angle bore_r:bore r_min:r_minor r_in:r_minor r0:r_minor r:r_minor r_maj:r_major r_out:r_major r1:r_major p:pitch n:turns ";
 
 impl Args {
     #[inline(never)]
@@ -1008,7 +1037,12 @@ impl Args {
             self.npos.set(i.plus(1));
         }
         match self.kw(name) {
-            Some(v) => Some(v),
+            Some(v) => {
+                if i < self.pos.len() {
+                    self.twice.set(st(name));
+                }
+                Some(v)
+            }
             None => self.pos.get(i),
         }
     }
@@ -1042,6 +1076,10 @@ impl Args {
             // The part before | is the first argument; count only those written in the call.
             let off = if k > 0 && matches!(self.pos.first(), Some(Value::Mesh(_))) { 1 } else { 0 };
             return Err(cat!(self.fname, ": takes ", k.minus(off), " positional arguments, got ", n.minus(off), "; name the others"));
+        }
+        let w = self.twice.take();
+        if !w.is_empty() {
+            return Err(cat!(self.fname, ": '", w, "' is given both by position and by keyword"));
         }
         let mut j = 0;
         while j < self.kw.len() {
@@ -1295,9 +1333,14 @@ fn loft_prim(a: &Args) -> Result<Mesh, String> {
     let zs = z_sections(&xs);
     // Every keyword of either form is known, whichever form the sections take.
     let _ = (a.kw("segs"), a.kw("t"), a.kw("align"), a.kw("closed"));
+    // Sculta's exact=true asks for sections of one point count, which are lofted as they are.
+    let exact = a.boolean(99, "exact", false);
     let mut m = if !zs.is_empty() && zs.len() == xs.len() {
         let k = zs.iter().map(|z| z.1.len()).max().unwrap_or(0);
         let same = zs.iter().all(|z| z.1.len() == k);
+        if exact && !same {
+            return Err(st("loft: exact=true needs sections of one point count"));
+        }
         let n = if same { k } else { count_of(a, 1, "segs", rl(24.0), 8.0, 128.0)?.max(k) };
         let t = a.num(2, "t", rl(0.0))?;
         loft_z(&zs, n, t, a.boolean(99, "align", true))
@@ -1545,6 +1588,7 @@ impl Interp {
             Ok(v) => match (e, &v) {
                 (Expr::Name(_), Value::Sym(w)) if assign && !has_pair(WORDS, w, "") => self.unknown_name(w),
                 (Expr::Name(_), _) => return Ok(v),
+                (_, Value::Num(x)) if assign && !x.is_finite() => cat!("non-finite numeric result (", *x, ')'),
                 (_, x) if !assign && is_meshes(x) => st("a part made on a line of its own is thrown away; give it a name (part = ...)"),
                 _ => return Ok(v),
             },
@@ -1783,7 +1827,7 @@ impl Interp {
                 if let (true, Some(Expr::Name(n))) = (is(name, "inst") || is(name, "instance"), args.first()) {
                     kw.push((st("_n"), Value::Str(st(n.trim_start_matches('_')))));
                 }
-                let a = Args { pos, kw, fname: st(name), asked: Cell::new(st(" ")), used: Cell::new(0), npos: Cell::new(0) };
+                let a = Args { pos, kw, fname: st(name), asked: Cell::new(st(" ")), used: Cell::new(0), npos: Cell::new(0), twice: Cell::new(String::new()) };
                 let r = self.call(name, &a).and_then(|v| a.unknown().map(|_| v));
                 if let Err(e) = r {
                     if self.err_at.is_none() {
@@ -1917,8 +1961,12 @@ impl Interp {
                 m.smooth = rl(0.0);
                 Ok(mesh_val(m))
             }
-            "units" => {
-                self.scene.units = a.word(0, "unit", "m");
+            "units" | "unit" => {
+                let u = a.word(0, "unit", "m");
+                if !has_pair(UNITS, u.trim().to_ascii_lowercase().as_str(), "") {
+                    return Err(cat!("units: unknown unit '", u, "' (valid: m, cm, mm, um, in, ft)"));
+                }
+                self.scene.units = u;
                 Ok(Value::None)
             }
             "inst" | "instance" => {
@@ -1952,9 +2000,18 @@ impl Interp {
                 }
                 Ok(Value::Num(rl(n.f64())))
             }
-            "del" => {
+            "del" | "remove" => {
                 let n = a.word(0, "name", "");
                 self.scene.del_part(&n);
+                // The name is gone too, as in Sculta: using it later is an unknown name.
+                let mut i = self.vars.len();
+                while i > 0 {
+                    i -= 1;
+                    if is(&(*self.vars.at(i)).0, &n) {
+                        self.vars.remove(i);
+                        break;
+                    }
+                }
                 Ok(Value::None)
             }
             "section" => {
@@ -2104,6 +2161,7 @@ impl Interp {
                 r.lens = a.num(99, "lens", r.lens)?;
                 r.frames = a.num(99, "frames", r.frames)?;
                 r.fps = a.num(99, "fps", r.fps)?;
+                r.transparent = a.boolean(99, "transparent", r.transparent);
                 Ok(Value::None)
             }
             "ground" | "floor" => {
@@ -2217,7 +2275,11 @@ impl Interp {
             }
             8 | 9 => {
                 let t = a.num(1, "t", rl(0.1))?;
-                let open = a.boolean(2, "open_top", k == 8);
+                // Sculta's solidify(t, offset=-1, open_top=false): only walls inside (-1) are made.
+                if k == 9 && a.num(2, "offset", rl(-1.0))? != rl(-1.0) {
+                    return Err(st("solidify: only offset=-1 (walls inside the surface) is supported"));
+                }
+                let open = a.boolean(if k == 9 { 3 } else { 2 }, "open_top", k == 8);
                 // A wall thicker than the solid has room for folds the inner
                 // surface through itself, which opens the result or leaves
                 // folds in it. Like a bevel cut that would open a closed
@@ -2236,7 +2298,9 @@ impl Interp {
             }
             11 => {
                 let l = count_of(a, 1, "levels", rl(1.0), 0.0, 4.0)?;
-                ops::subsurf(&m, l)
+                // crease= an angle in degrees, or true for Sculta's 55 (true reads as 1).
+                let c = a.num(2, "crease", rl(0.0))?;
+                ops::subsurf(&m, l, if c == rl(1.0) { rl(55.0) } else { c })
             }
             12 => {
                 let ax = a.axis(1, 2)?;
@@ -2284,21 +2348,35 @@ impl Interp {
             }
             18 => {
                 // Sculta's deform(mode, ...): bend, twist and taper take axis and angle or factor,
-                // lattice 8 corners.
+                // lattice 8 corners; curve bends along a 3D path.
                 let md = match a.word(1, "mode", "").as_str() {
                     "bend" => 0,
                     "twist" => 1,
                     "taper" => 2,
                     "lattice" => 4,
-                    _ => return Err(st("deform: mode must be bend, twist, taper or lattice (Bob has no curve)")),
+                    "curve" => 5,
+                    _ => return Err(st("deform: mode must be bend, twist, taper, lattice or curve")),
                 };
-                let pts = if md > 2 { a.get(2, "corners").and_then(to_pts3).unwrap_or(Vec::new()) } else { Vec::new() };
-                if (md > 2 && pts.len() != 8) || m.faces.is_empty() {
-                    return Err(st("deform: needs a part, and for lattice corners= of 8 points in (x,y,z) bit order"));
+                if md == 5 {
+                    if m.faces.is_empty() {
+                        return Err(st("deform: needs a part"));
+                    }
+                    let path = match a.get(2, "path").and_then(to_pts3) {
+                        Some(x) => x,
+                        None => return Err(st("deform('curve') path must be [(x, y, z), ...]")),
+                    };
+                    let ax = a.axis(3, 2)?;
+                    let n = count_of(a, 99, "subdivs", rl(0.0), 0.0, 24.0)?;
+                    ops::deform_curve(&m, &path, ax, n)?
+                } else {
+                    let pts = if md > 2 { a.get(2, "corners").and_then(to_pts3).unwrap_or(Vec::new()) } else { Vec::new() };
+                    if (md > 2 && pts.len() != 8) || m.faces.is_empty() {
+                        return Err(st("deform: needs a part, and for lattice corners= of 8 points in (x,y,z) bit order"));
+                    }
+                    let ax = if md > 2 { 2 } else { a.axis(2, 2)? };
+                    let (ang, k, n) = if md < 3 { (a.num(3, "angle", rl(45.0))?, a.num(3, "factor", rl(0.5))?, count_of(a, 99, "subdivs", rl(0.0), 0.0, 24.0)?) } else { (rl(0.0), rl(0.0), 0) };
+                    ops::deform(&m, md, ax, ang, k, n, &pts)
                 }
-                let ax = if md > 2 { 2 } else { a.axis(2, 2)? };
-                let (ang, k, n) = if md < 3 { (a.num(3, "angle", rl(45.0))?, a.num(3, "factor", rl(0.5))?, count_of(a, 99, "subdivs", rl(0.0), 0.0, 24.0)?) } else { (rl(0.0), rl(0.0), 0) };
-                ops::deform(&m, md, ax, ang, k, n, &pts)
             }
             _ => m,
         }))
@@ -2778,6 +2856,21 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
         "exp" => f1(a)?.exp(),
         "log" => f1(a)?.ln(),
         "pow" => a.req(0, "x")?.powf(a.req(1, "y")?),
+        // Sculta's rand(i, seed=0): a number in [0, 1) fixed by two whole numbers, from the same
+        // SplitMix64 mix of their bits, so it gives Sculta's numbers.
+        "rand" => {
+            let (i, sd) = (a.req(0, "i")?, a.num(1, "seed", rl(0.0))?);
+            if i != i.floor() || sd != sd.floor() || i.abs().max(sd.abs()) > rl(4294967296.0) {
+                return Err(st("rand: i and seed must be whole numbers from -2^32 to 2^32"));
+            }
+            let mix = |x: u64| -> u64 {
+                let x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                x ^ (x >> 31)
+            };
+            rl((mix((i + 0.0).get().to_bits() ^ mix((sd + 0.0).get().to_bits())) >> 11).f64()) * (rl(1.0) / 9007199254740992.0)
+        }
         "int" => f1(a)?.trunc(),
         "float" => f1(a)?,
         "lerp" => {
@@ -3124,9 +3217,147 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             let sy = a.num(1, "sy", sx)?;
             make_box(sx, sy, a.num(99, "t", rl(0.001))?)
         }
+        "gear" => gear_prim(a)?,
+        "thread" | "helix" => thread_prim(a)?,
         _ => return Ok(None),
     };
     Ok(Some(m))
+}
+
+/// thread(r_minor, r_major=1.15 r_minor, pitch=0.3 r_minor, turns=4, segs=28): Sculta's screw
+/// thread along +z from 0 to pitch * turns (see make_thread), with Sculta's checks, 8 rings per
+/// pitch (8 to 2048 in all) and segs clamped to 12..96.
+#[inline(never)]
+fn thread_prim(a: &Args) -> Result<Mesh, String> {
+    let r0 = a.req(0, "r_minor")?;
+    let r1 = a.num(1, "r_major", r0 * 1.15)?;
+    let p = a.num(2, "pitch", r0 * 0.3)?;
+    let n = a.num(3, "turns", rl(4.0))?;
+    let s = a.num(4, "segs", rl(28.0))?;
+    if !(s >= rl(0.0)) || s != s.floor() {
+        return Err(cat!("thread: segs must be a whole number >= 0, not ", fmt_num(s)));
+    }
+    if !(r0 > rl(1e-5) && r1 > r0 + 1e-5 && r1.is_finite()) {
+        return Err(st("thread: needs finite 0 < r_minor < r_major"));
+    }
+    if !(p > rl(1e-5) && p.is_finite() && n > rl(0.25) && n.is_finite()) {
+        return Err(st("thread: needs finite pitch > 0 and turns > 0.25"));
+    }
+    if !(p * n <= rl(1e9) && r1 <= rl(1e9)) {
+        return Err(st("thread: too big (length and r_major must be at most 1e9)"));
+    }
+    let rings = clamp((n * 8.0).ceil(), rl(8.0), rl(2048.0)).to_usize();
+    Ok(make_thread(r0, r1, p, p * n, clamp(s, rl(12.0), rl(96.0)).to_usize(), rings))
+}
+
+/// Half the angle one tooth of an involute gear spans at radius `r`: `pitch_half` (the half
+/// angle at the pitch circle, plus the involute function there) less the involute function at
+/// `r`. Inside the base circle `rb` the flank runs radially, so the angle stays `pitch_half`.
+#[inline(never)]
+fn tooth_half_angle(pitch_half: Real, rb: Real, r: Real) -> Real {
+    if r <= rb {
+        return pitch_half;
+    }
+    let phi = clamp(rb / r, rl(-1.0), rl(1.0)).acos();
+    pitch_half - (phi.tan() - phi)
+}
+
+/// gear(teeth, module=1, h=1, pressure_angle=20, bore=0): an involute spur gear with standard
+/// full-depth teeth (addendum `module`, dedendum 1.25 `module`) and 0.04 `module` of backlash,
+/// centred on z = 0 with tooth 0 on +x, as in Sculta. Two gears of one module mesh at centre
+/// distance module * (z1 + z2) / 2, the second turned by 180 / z2 degrees when z2 is even.
+/// `bore` cuts a 32-sided round hole of that radius through the middle.
+#[inline(never)]
+fn gear_prim(a: &Args) -> Result<Mesh, String> {
+    let z = a.req(0, "teeth")?;
+    if !(z >= rl(4.0) && z <= rl(200.0)) || z != z.floor() {
+        return Err(cat!("gear: teeth must be a whole number from 4 to 200, not ", fmt_num(z)));
+    }
+    let m = a.num(1, "module", rl(1.0))?;
+    let h = a.num(2, "h", rl(1.0))?;
+    let pa = a.num(3, "pressure_angle", rl(20.0))?;
+    let bore = a.num(4, "bore", rl(0.0))?;
+    if !(m > rl(0.0)) || !m.is_finite() {
+        return Err(st("gear: module must be a positive number"));
+    }
+    if !(h > rl(0.0)) || !h.is_finite() {
+        return Err(st("gear: h must be a positive number"));
+    }
+    if !(pa >= rl(5.0) && pa <= rl(45.0)) {
+        return Err(st("gear: pressure_angle must be from 5 to 45 degrees"));
+    }
+    let rp = m * z * 0.5;
+    let ra = rp + m;
+    // At least 0.75 module, since teeth >= 4.
+    let rf = rp - m * 1.25;
+    let alpha = deg(pa);
+    let rb = rp * alpha.cos();
+    if !(bore >= rl(0.0)) || !(bore < rf) {
+        return Err(cat!("gear: bore must be from 0 to below the root radius ", Fixed(rf, 4)));
+    }
+    let half_pitch = PI / z;
+    // Each flank gives up half of the backlash at the pitch circle.
+    let pitch_half = half_pitch * 0.5 - m * 0.02 / rp + (alpha.tan() - alpha);
+    // The tooth is never thinner than `thin` nor wider than 0.9 of its pitch, so its tip and
+    // the gap between teeth keep some width. Teeth so few or so steep that the flanks would
+    // meet below the addendum circle have their tips cut where they reach `thin`.
+    let thin = half_pitch * 0.05;
+    let wide = half_pitch * 0.9;
+    let low = fmax(rb, rf);
+    let mut tip = ra;
+    if tooth_half_angle(pitch_half, rb, ra) < thin {
+        let mut lo = low;
+        let mut hi = ra;
+        let mut k = 0;
+        while k < 40 {
+            let mid = (lo + hi) * 0.5;
+            if tooth_half_angle(pitch_half, rb, mid) < thin { hi = mid; } else { lo = mid; }
+            k += 1;
+        }
+        tip = lo;
+    }
+    let n = z.to_usize();
+    // Points along each flank, from the root (or base circle) to the tip. Four keep the area
+    // within 0.4% of Sculta's for every tooth count and pressure angle; big gears need fewer.
+    let nf: usize = if n <= 64 { 4 } else { 3 };
+    let mut flank: Vec<(Real, Real)> = Vec::with_capacity(nf);
+    let mut j = 0;
+    while j < nf {
+        let r = low + (tip - low) * (j.f64()) / ((nf - 1).f64());
+        flank.push((r, clamp(tooth_half_angle(pitch_half, rb, r), thin, wide)));
+        j += 1;
+    }
+    let root_step = rf < rb;
+    let root_half = flank.at(0).1;
+    let polar = |r: Real, t: Real| (r * t.cos(), r * t.sin());
+    let mut pts: Vec<(Real, Real)> = Vec::new();
+    let mut k = 0;
+    while k < n {
+        let c = 2.0 * PI * (k.f64()) / z;
+        pts.push(polar(rf, c - half_pitch));
+        if root_step {
+            pts.push(polar(rf, c - root_half));
+        }
+        for p in &flank {
+            pts.push(polar(p.0, c - p.1));
+        }
+        pts.push(polar(tip, c));
+        let mut j = nf;
+        while j > 0 {
+            j -= 1;
+            let p = flank.at(j);
+            pts.push(polar(p.0, c + p.1));
+        }
+        if root_step {
+            pts.push(polar(rf, c + root_half));
+        }
+        k += 1;
+    }
+    let g = extrude2d(&pts, -h * 0.5, h * 0.5);
+    if bore > rl(0.0) {
+        return Ok(boolean(&g, &extrude2d(&circle(bore, 32), -h, h), Op::Subtract));
+    }
+    Ok(g)
 }
 
 /// As in Sculta, a loop that crosses itself is an error: the surface built from it would
@@ -3242,19 +3473,21 @@ pub const SPEC: &str = r#"Bob-Pipe: Z up, metres, degrees, # comments; Sculta-Pi
 part = shape(...) | op(...) | op(...)   (a line starting with | continues; _name is a helper: not exported or shown)
  x = 0.5; def f(a, b=a*2) = expr; [e for i in range(n) if c]; a if c else b; points (x,y,z), lists [...]
  + - * / // % ** sqrt sin cos tan asin acos atan atan2 exp log pow int float abs floor ceil round min max len sum range linspace zip str pi radians degrees
- lerp(a,b,x) ease(x) clamp(x,lo,hi) spline(pts,n=8,closed=false) (smooth curve through 2D/3D points) bezier(pts,segs=24)
+ lerp(a,b,x) ease(x) rand(i,seed=0) clamp(x,lo,hi) spline(pts,n=8,closed=false) (smooth curve through 2D/3D points) bezier(pts,segs=24)
 Args by position or name (also Sculta's: radius= segments= width=...).
 Shapes are centred on the origin; each takes at=(x,y,z) or a list (a copy at each), z0= (bottom at z0, then at= adds), rot=(rx,ry,rz):
  box(sx,sy=sx,sz=sy) cyl(r,h,segs=32,axis=z) cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) icosphere(r,subdiv) torus(R,r,segs=32,rings=) (in XY)
  pipe(ro,ri,h,segs=32) polygon(n,r,h) plane(sx,sy) revolve([(r,z),...],segs=32) (about z, z kept; last=first makes a ring) extrude2d([(x,y),...],z0,z1,holes=)
  tube([(x,y,z),...],r=0.08|[r,...],segs=12) arc_tube(center,rx,rz=rx,start=-90,end=90,r=0.08,segs=24) sweep(profile2d,path3d,scale_end=1|scale=[...],twist=deg,closed=false)
+ gear(teeth,module=1,h=1,pressure_angle=20,bore=0) (involute spur gear on z=0, tooth 0 on +x; two mesh at module*(z1+z2)/2)
+ thread(r_minor,r_major=1.15*r_minor,pitch=0.3*r_minor,turns=4,segs=28) (screw thread from z=0 to pitch*turns)
  text3d("TEXT",size=0.5,depth=0.1) (block letters A-Z 0-9 - . _ : on z=0) loft(sections) sheet(rows,t=0.02,wrap_u=false) terrain(sx,sy,height): see sculta, scene
 Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) array(n,step) radial(n,r=,axis=)
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
  bevel(vertical|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers; vertical rounds a prism's inner corners too) fillet(same,segs=4)
- deform(bend|twist|taper,axis=z,angle=45,factor=0.5,subdivs=) deform(lattice,corners=[8 pts in (x,y,z) bit order])
+ deform(bend|twist|taper,axis=z,angle=45,factor=0.5,subdivs=) deform(curve,path=[(x,y,z),...],axis=z,subdivs=) deform(lattice,corners=[8 pts in (x,y,z) bit order])
  inst(part,at=[...],rot=,scale=,name=): copies as parts name_0, name_1, ... (name defaults to the part's)
- shell(t,open_top=true) solidify(t) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name") section(part,z) clearance(a,b) volume(p) bbox(p) print(...)
+ shell(t,open_top=true) solidify(t,offset=-1,open_top=false) offset(t) subsurf(levels,crease=0) smooth(angle=35) flat() units("mm") del("name") section(part,z) clearance(a,b) volume(p) bbox(p) print(...)
 Look: mat("preset") or mat(color=(r,g,b), metallic=, roughness=, transmission=, emissive=(r,g,b), emission=), more in materials
  presets: steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon
  light("area"|"point"|"spot"|"sun", at=, look=, power=W, size=, color=) camera(at, look, fov=40) render(size=(w,h), spp=32, view=iso)
@@ -3287,8 +3520,8 @@ world(top=, horizon=, bottom=, color=, strength=, sun=(x,y,z), sun_strength=, su
  sun= points toward the sun (low z: sunset); glow= is city light near the horizon
  world(physical=haze 1..10, sun=(x,y,z)): physical sky (day, sunset, twilight); with fog=, fog_height= blue aerial haze
  world(hdri="file.hdr", rotation=deg, strength=): light and backdrop from an equirectangular Radiance .hdr (path from the working dir)
-render(size=(w,h), spp=32, bounces=6, denoise=true, exposure=0, ground=true, view=iso|front|back|left|right|top, tonemap=aces|filmic|agx|none, studio=false, clamp=10, bloom=auto|0..1, round=m, lens=0..1)
- lens: vignetting, colour fringes, grain. ground(color=, roughness=, shader=...)
+render(size=(w,h), spp=32, bounces=6, denoise=true, exposure=0, ground=true, view=iso|front|back|left|right|top, tonemap=aces|filmic|agx|none, studio=false, clamp=10, bloom=auto|0..1, round=m, lens=0..1, transparent=false)
+ lens: vignetting, colour fringes, grain. transparent: RGBA PNG, alpha = coverage, no ground or sky backdrop (sky still lights). ground(color=, roughness=, shader=...)
 terrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=feature size,flat=(x,y,r) lake basin): solid heightfield, flat ground at z=0
 @anim
 render(frames=1, fps=30) reruns the script each frame with t (seconds), frame (0..frames-1), frames and fps set (t=0 frame=0 frames=1 fps=30 otherwise)

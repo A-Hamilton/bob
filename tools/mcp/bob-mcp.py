@@ -374,9 +374,28 @@ def png_read(data):
 
 
 def png_shrink(w, h, ch, rows, k):
-    """Box-filters the image down by a whole factor k."""
+    """Box-filters the image down by a whole factor k. RGBA colour is weighted by alpha, as bob
+    writes straight alpha, so transparent edges keep their colour."""
     ow, oh, kk = w // k, h // k, k * k
     out = []
+    if ch == 4:
+        for oy in range(oh):
+            band = rows[oy * k : (oy + 1) * k]
+            line = bytearray(ow * 4)
+            for ox in range(ow):
+                s = [0, 0, 0, 0]
+                for r in band:
+                    for i in range(ox * k * 4, (ox + 1) * k * 4, 4):
+                        a = r[i + 3]
+                        s[0] += r[i] * a
+                        s[1] += r[i + 1] * a
+                        s[2] += r[i + 2] * a
+                        s[3] += a
+                if s[3]:
+                    line[ox * 4 : ox * 4 + 3] = bytes((v + s[3] // 2) // s[3] for v in s[:3])
+                line[ox * 4 + 3] = (s[3] + kk // 2) // kk
+            out.append(bytes(line))
+        return ow, oh, out
     for oy in range(oh):
         col = list(map(sum, zip(*rows[oy * k : (oy + 1) * k])))
         line = bytearray(ow * ch)
@@ -530,6 +549,14 @@ def tool_eval(args, job):
     return [text(msg)], failed
 
 
+def render_paths(cwd, out, written, path=os.path):
+    """Bob writes every frame next to out. Keep the host directory, since Bob may
+    report a WSL path like /mnt/d/renders/a_0000.png, and take just the filenames."""
+    target = path.normpath(path.join(cwd, out))
+    parent = path.dirname(target)
+    return [path.join(parent, path.basename(w)) for w in written] or [target]
+
+
 def tool_render(args, job):
     script = get_str(args, "script", True)
     out = get_str(args, "out", True)
@@ -560,7 +587,7 @@ def tool_render(args, job):
             written = json.loads(stdout).get("written") or []
         except ValueError:
             written = []
-        host = [os.path.normpath(os.path.join(cwd, w)) for w in written] or [os.path.join(cwd, out)]
+        host = render_paths(cwd, out, written)
         shown = len(host) if len(host) <= 4 else 2
         names = host[:shown] + (["... (%d files)" % len(host), host[-1]] if shown < len(host) else [])
         msg = "wrote: " + ", ".join(names) + "\n" + msg

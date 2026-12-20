@@ -1,6 +1,6 @@
 # Bob
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.08 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.11 MB file, no dependencies.
 
 > **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
 > reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
@@ -10,7 +10,7 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-- **Small:** one static binary of 1,076,720 bytes, no dependencies.
+- **Small:** one static binary of 1,105,392 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 407x faster than Blender (192x on average) and
   up to 4.3x faster than Sculta (1.9x on average) ([numbers and limits](#benchmarks)).
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
@@ -137,10 +137,10 @@ More scenes are in [examples/](examples).
 
 ## What it does
 
-- **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes and terrain, with
-  sweeps along 3D paths, lofts through cross-sections, thickened sheets and spline and Bezier
-  curves for organic parts, bend, twist, taper and lattice deforms, instanced copies and 3D
-  text. Union, cut and intersect with exact local booleans and a BSP
+- **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes, terrain,
+  involute spur gears and screw threads, with sweeps along 3D paths, lofts through cross-sections,
+  thickened sheets and spline and Bezier curves for organic parts, bend, twist, taper, curve and
+  lattice deforms, instanced copies and 3D text. Union, cut and intersect with exact local booleans and a BSP
   fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
@@ -152,15 +152,15 @@ More scenes are in [examples/](examples).
   and photo textures mapped onto any mesh with no UVs (`tools/totex.py` converts photos).
 - **Light and rendering:** point, spot, area and sun lights, HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
-  mapping. Experimental GPU builds, [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on
+  mapping. `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
+  backdrop, while the sky still lights the model. Experimental GPU builds, [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on
   Windows and [Metal](tools/metal/README.md) for Apple Silicon, render a subset of scenes.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
-operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)). Bob does not have Sculta's `deform("curve")`, `gear` or `thread` yet,
-so some larger Sculta scenes don't run (see [Limits](#limits)).
+operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)).
 
 ## Animation
 
@@ -236,8 +236,8 @@ Prerequisites are in [bench/README.md](bench/README.md).
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop. The Windows installer has not yet been
   tried on a real PC.
-- **Not all of Sculta:** no `gear`, `thread`, `nurbs` or `deform("curve")` yet. On
-  Sculta's own scripts, docs and tests, 612 of 719 give the same result in Bob (`bench/compat.py`).
+- **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate`, `bisect`, `group` or `pivot`
+  yet. On Sculta's own scripts, docs and tests, 652 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
   Bob reads colours as linear values (as glTF does), while Sculta reads them as sRGB, so a Sculta
   script's colours look paler in Bob; raise each channel to the power 2.2 to match.

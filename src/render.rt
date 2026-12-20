@@ -1367,6 +1367,8 @@ pub struct Image {
     pub w: usize,
     pub h: usize,
     pub rgb: Vec<u8>,
+    /// Alpha per pixel for `render(transparent=true)`, else empty.
+    pub a: Vec<u8>,
     pub stats: String,
 }
 
@@ -1392,6 +1394,7 @@ struct Ctx<'a> {
     env: &'a Env<'a>,
     edges: &'a Vec<V3>,
     imgs: &'a Vec<Img>,
+    clear: bool, // transparent: camera rays that miss count for alpha only
 }
 
 #[inline(never)]
@@ -1573,9 +1576,9 @@ fn walk(c: &Ctx, raw: &Material, alb: V3, p: V3, ng: V3, n: V3, wo: V3, ior: Rea
     None
 }
 
-/// Returns (radiance, denoiser albedo, denoiser normal). The guide buffers
+/// Returns (radiance, denoiser albedo, denoiser normal, camera ray missed). The guide buffers
 /// follow mirror-like bounces so reflections and refractions stay sharp.
-fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V3, V3) {
+fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V3, V3, bool) {
     let mut l = V3::zero();
     let mut beta = V3::splat(rl(1.0));
     let mut albedo = V3::zero();
@@ -1593,6 +1596,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
     let mut sig = (V3::zero(), rl(0.0)); // absorption of the medium the ray is in
     let mut np = 0usize;
     let mut splits = 0usize;
+    let mut miss = false;
     loop {
     let mut passes = 0usize;
     let mut seg_t = rl(0.0);
@@ -1642,6 +1646,8 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         }
         let (th, s) = match hit {
             None => {
+                // Only the first segment has bounce 0 (split branches start at 1).
+                miss = miss || bounce == 0;
                 let sk = c.env.le(c.world, d);
                 // With an image, light seen through glass after an opaque vertex was counted by
                 // that vertex's transmissive shadow ray; otherwise MIS against image sampling.
@@ -1919,7 +1925,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
     blur = rl(0.0);
     guide = false;
     }
-    (l, albedo, normal)
+    (l, albedo, normal, miss)
 }
 
 // ------------------------------------------------------------------ camera
@@ -2127,7 +2133,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let ntris = tris.len();
     let bvh = Bvh::build(tris, attrs);
     let t_bvh = clock() - t_start;
-    let ground = if rs.ground {
+    let ground = if rs.ground && !rs.transparent {
         mats.push(rs.ground_mat.clone());
         tex.push((V3::zero(), rl(1.0)));
         Some((lo.z, mats.len() - 1))
@@ -2164,7 +2170,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let cam = frame_camera(sc, lo, hi, rl(w.f64()) / h.f64());
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64(), env: &env, edges: &edges, imgs: &sc.images };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
     let mut k = 0;
     while k < bvh.tris.len() {
         let m = &(*mats.at((*bvh.attrs.at(k)).mat as usize));
@@ -2193,6 +2199,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let mut alb = vec![V3::zero(); w.times(h)];
     let mut nrm = vec![V3::zero(); w.times(h)];
     let mut var = vec![rl(0.0); w.times(h)];
+    let mut cov = vec![rl(0.0); w.times(h)];
     {
         let ctx_ref = &ctx;
         let cam_ref = &cam;
@@ -2210,6 +2217,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
                 (*alb.at_mut(i)) = (*r.at(w.plus(x)));
                 (*nrm.at_mut(i)) = (*r.at(w.times(2).plus(x)));
                 (*var.at_mut(i)) = (*r.at(w.times(3).plus(x / 3))).axis(x % 3);
+                (*cov.at_mut(i)) = (*r.at(w.times(3).plus(w.plus(2) / 3).plus(x / 3))).axis(x % 3);
                 x += 1;
             }
             y += 1;
@@ -2223,10 +2231,11 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let exp = (2.0f64).powf(rs.exposure.get());
     // Bloom: auto turns on at night (a dark world with no sun).
     let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
-    if bl > rl(0.0) {
+    // Transparent: no glow or lens, which would spread colour over pixels with alpha 0.
+    if bl > rl(0.0) && !rs.transparent {
         color = bloom(&color, w, h, fmin(bl, rl(1.0)), rl(1.0) / exp);
     }
-    if rs.lens > rl(0.0) {
+    if rs.lens > rl(0.0) && !rs.transparent {
         color = lens(&color, w, h, rs.lens, cam.tan_half, sc.render.seed);
     }
     let mut rgb = Vec::with_capacity(w.times(h).times(3));
@@ -2241,7 +2250,8 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         }
     }
     let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
-    Image { w, h, rgb, stats }
+    let a = if rs.transparent { cov.iter().map(|v| (*v * 255.0 + 0.5).to_usize().min(255) as u8).collect() } else { Vec::new() };
+    Image { w, h, rgb, a, stats }
 }
 
 /// Tone curve `tm` (the place of its name in `render(tonemap=)`'s list) at linear value v; `agx`
@@ -2416,7 +2426,9 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
 /// One row of the image: colour, albedo, normal and (variance, 0, 0) per pixel.
 #[inline(never)]
 fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, y: usize) -> Vec<V3> {
-    let mut rc = vec![V3::zero(); w.times(3).plus(w.plus(2) / 3)];
+    // Colour, albedo, normal, then variance and coverage packed three to a V3.
+    let nv = w.plus(2) / 3;
+    let mut rc = vec![V3::zero(); w.times(3).plus(nv.times(2))];
     // BVH traversal stack, set up once per row.
     let mut st: Stack = [(0, rl(0.0)); 64];
     let mut x = 0;
@@ -2426,6 +2438,7 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
         let mut aa = V3::zero();
         let mut an = V3::zero();
         let mut l2 = rl(0.0);
+        let mut hits = 0usize;
         let mut s = 0;
         while s < spp {
             rng.start((s & 0xffff_ffff) as u32);
@@ -2453,31 +2466,41 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
                     (cam_ref.pos, dir)
                 }
             };
-            let (c, a, n) = trace(ctx_ref, o, d, &mut rng, &mut st);
-            let cc = if c.x.is_finite() && c.y.is_finite() && c.z.is_finite() { c } else { V3::zero() };
-            acc = acc.add(cc);
-            l2 += cc.lum() * cc.lum();
-            aa = aa.add(a);
-            an = an.add(n);
+            let (c, a, n, miss) = trace(ctx_ref, o, d, &mut rng, &mut st);
+            // Transparent: the colour is the mean of the rays that hit (straight alpha).
+            if !(miss && ctx_ref.clear) {
+                let cc = if c.x.is_finite() && c.y.is_finite() && c.z.is_finite() { c } else { V3::zero() };
+                acc = acc.add(cc);
+                l2 += cc.lum() * cc.lum();
+                aa = aa.add(a);
+                an = an.add(n);
+                hits = hits.plus(1);
+            }
             s += 1;
         }
-        let inv = rl(1.0) / spp.f64();
+        let inv = rl(1.0) / hits.max(1).f64();
         (*rc.at_mut(x)) = acc.mul(inv);
         (*rc.at_mut(w.plus(x))) = aa.mul(inv);
         (*rc.at_mut(w.times(2).plus(x))) = an.mul(inv);
         // Variance of the pixel mean (luminance), packed three to a V3.
         let ml = acc.lum() * inv;
         let vv = fmax(l2 * inv - ml * ml, rl(0.0)) * inv;
+        let cv = rl(hits.f64()) / spp.f64();
         let vi = w.times(3).plus(x / 3);
         let mut cell = (*rc.at(vi));
+        let mut cc = (*rc.at(vi.plus(nv)));
         if x % 3 == 0 {
             cell.x = vv;
+            cc.x = cv;
         } else if x % 3 == 1 {
             cell.y = vv;
+            cc.y = cv;
         } else {
             cell.z = vv;
+            cc.z = cv;
         }
         (*rc.at_mut(vi)) = cell;
+        (*rc.at_mut(vi.plus(nv))) = cc;
         x += 1;
     }
     rc

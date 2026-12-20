@@ -5,6 +5,7 @@ use crate::at::{At, AtMut};
 use crate::csg::*;
 use crate::math::*;
 use crate::mesh::*;
+use crate::text::st;
 
 #[derive(Drop)]
 pub struct EdgeInfo {
@@ -1174,20 +1175,23 @@ pub fn shell(m: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
     Some(boolean(m, &inner, Op::Subtract))
 }
 
-/// Catmull-Clark subdivision on a closed polygon mesh.
-pub fn subsurf(m: &Mesh, levels: usize) -> Mesh {
+/// Catmull-Clark subdivision on a closed polygon mesh. Edges whose faces meet at more than
+/// `crease` degrees (none if 0) stay sharp, by Sculta's rules.
+pub fn subsurf(m: &Mesh, levels: usize, crease: Real) -> Mesh {
     let mut cur = m.clone();
     let mut l = 0;
     while l < levels {
-        cur = catmull_clark(&cur);
+        cur = catmull_clark(&cur, crease);
         l += 1;
     }
     cur
 }
 
 #[inline(never)]
-fn catmull_clark(m: &Mesh) -> Mesh {
+fn catmull_clark(m: &Mesh, crease: Real) -> Mesh {
     let nv = m.verts.len();
+    // Two faces meeting at more than `crease` have normals whose dot is below ct; -2 never is.
+    let ct = if crease > rl(0.0) { deg(crease).cos() } else { rl(-2.0) };
     // Edge table.
     let mut list: Vec<(u32, u32, usize)> = Vec::new();
     let mut fi = 0;
@@ -1246,7 +1250,8 @@ fn catmull_clark(m: &Mesh) -> Mesh {
         let (f0, f1) = (*efaces.at(e));
         let pa = (*m.verts.at(a as usize));
         let pb = (*m.verts.at(b as usize));
-        if f1 == usize::MAX {
+        if f1 == usize::MAX || crease > rl(0.0) && m.face_normal(m.faces.at(f0)).dot(m.face_normal(m.faces.at(f1))) < ct {
+            (*efaces.at_mut(e)).1 = usize::MAX;
             epts.push(pa.add(pb).mul(rl(0.5)));
         } else {
             epts.push(pa.add(pb).add((*fpts.at(f0))).add((*fpts.at(f1))).mul(rl(0.25)));
@@ -1266,7 +1271,9 @@ fn catmull_clark(m: &Mesh) -> Mesh {
     }
     let mut esum = vec![V3::zero(); nv];
     let mut ecount = vec![0usize; nv];
-    let mut boundary = flags(nv, false);
+    // The sharp edges at each vertex (on the boundary, or creased) and their midpoints.
+    let mut bsum = vec![V3::zero(); nv];
+    let mut boundary = vec![0usize; nv];
     let mut e = 0;
     while e < ekeys.len() {
         let (a, b) = ekeys[e];
@@ -1276,8 +1283,10 @@ fn catmull_clark(m: &Mesh) -> Mesh {
         (*ecount.at_mut(a as usize)) = (*ecount.at_mut(a as usize)).plus(1);
         (*ecount.at_mut(b as usize)) = (*ecount.at_mut(b as usize)).plus(1);
         if (*efaces.at(e)).1 == usize::MAX {
-            (*boundary.at_mut(a as usize)) = true;
-            (*boundary.at_mut(b as usize)) = true;
+            for v in [a, b] {
+                (*boundary.at_mut(v as usize)) = (*boundary.at(v as usize)).plus(1);
+                (*bsum.at_mut(v as usize)) = (*bsum.at(v as usize)).add(mid);
+            }
         }
         e += 1;
     }
@@ -1288,8 +1297,14 @@ fn catmull_clark(m: &Mesh) -> Mesh {
     while i < nv {
         let p = m.verts[i];
         let n = (*fcount.at(i)).f64();
-        if (*fcount.at(i)) == 0 || (*boundary.at(i)) {
+        let k = (*boundary.at(i));
+        let bs = (*bsum.at(i));
+        if (*fcount.at(i)) == 0 || k > 2 || (k > 0 && crease <= rl(0.0)) {
             out.add_vert(p);
+        } else if k == 2 {
+            out.add_vert(bs.mul(rl(0.25)).add(p.mul(rl(0.5))));
+        } else if k == 1 {
+            out.add_vert(bs.add(p).mul(rl(0.5)));
         } else {
             let fa = (*fsum.at(i)).mul(rl(1.0) / n);
             let r = (*esum.at(i)).mul(rl(1.0) / (*ecount.at(i)).f64());
@@ -1358,6 +1373,32 @@ fn add_tri(o: &mut Mesh, a: V3, b: V3, c: V3) {
     o.tri(v, v.plus(1), v.plus(2));
 }
 
+/// Cuts every triangle of `m` into `n` x `n` pieces and welds the shared vertices.
+#[inline(never)]
+fn deform_grid(m: &Mesh, tv: &Vec<V3>, ts: &Vec<[u32; 3]>, n: usize, tol: Real) -> Mesh {
+    let mut o = m.clone();
+    o.verts = Vec::new();
+    o.faces = Vec::new();
+    for t in ts {
+        let (a, b, c) = (*tv.at(t[0] as usize), *tv.at(t[1] as usize), *tv.at(t[2] as usize));
+        let mut i = 0;
+        while i < n {
+            let mut j = 0;
+            while j.plus(i) < n {
+                let (p, q, r) = (grid(a, b, c, n, i, j), grid(a, b, c, n, i.plus(1), j), grid(a, b, c, n, i, j.plus(1)));
+                add_tri(&mut o, p, q, r);
+                if j.plus(i).plus(1) < n {
+                    add_tri(&mut o, q, grid(a, b, c, n, i.plus(1), j.plus(1)), r);
+                }
+                j = j.plus(1);
+            }
+            i += 1;
+        }
+    }
+    weld(&mut o, tol);
+    o
+}
+
 /// Sculta's deform: mode `md` 0 bend, 1 twist or 2 taper along axis `ax` by `ang` degrees or
 /// factor `k`, or 4 lattice the part's box into the 8 corners in `c8`, in (x, y, z) bit order. The
 /// part is first triangulated and each triangle cut into n x n (n up to 16: up to four halvings,
@@ -1389,26 +1430,7 @@ pub fn deform(m: &Mesh, md: usize, ax: usize, ang: Real, k: Real, steps: usize, 
         n = n.times(2);
         longest = longest * rl(0.5);
     }
-    let mut o = m.clone();
-    o.verts = Vec::new();
-    o.faces = Vec::new();
-    for t in &ts {
-        let (a, b, c) = (*tv.at(t[0] as usize), *tv.at(t[1] as usize), *tv.at(t[2] as usize));
-        let mut i = 0;
-        while i < n {
-            let mut j = 0;
-            while j.plus(i) < n {
-                let (p, q, r) = (grid(a, b, c, n, i, j), grid(a, b, c, n, i.plus(1), j), grid(a, b, c, n, i, j.plus(1)));
-                add_tri(&mut o, p, q, r);
-                if j.plus(i).plus(1) < n {
-                    add_tri(&mut o, q, grid(a, b, c, n, i.plus(1), j.plus(1)), r);
-                }
-                j = j.plus(1);
-            }
-            i += 1;
-        }
-    }
-    weld(&mut o, rl(1e-9) * (lo.len() + hi.len() + rl(1.0)));
+    let mut o = deform_grid(m, &tv, &ts, n, rl(1e-9) * (lo.len() + hi.len() + rl(1.0)));
     let c = lo.lerp(hi, rl(0.5));
     let span = fmax(len, rl(1e-6));
     let g = deg(ang);
@@ -1438,6 +1460,117 @@ pub fn deform(m: &Mesh, md: usize, ax: usize, ang: Real, k: Real, steps: usize, 
     }
     o.orient();
     o
+}
+
+/// Sculta's deform("curve"): bend a part along a 3D polyline `path` by `ax` (the part's length
+/// along that axis maps to the path's arc length).
+#[inline(never)]
+pub fn deform_curve(m: &Mesh, path: &Vec<V3>, ax: usize, steps: usize) -> Result<Mesh, String> {
+    let mut cln: Vec<V3> = Vec::new();
+    let mut last = V3::zero();
+    let mut pi = 0;
+    while pi < path.len() {
+        let q = *path.at(pi);
+        if cln.is_empty() || q.sub(last).len() > rl(1e-12) {
+            cln.push(q);
+            last = q;
+        }
+        pi = pi.plus(1);
+    }
+    let np = cln.len();
+    if np < 2 {
+        return Err(st("deform: curve path needs at least 2 points"));
+    }
+    let (tv, ts) = m.tri_mesh();
+    let (lo, hi) = m.bbox();
+    let sz = hi.sub(lo);
+    let ax = ax % 3;
+    let (l0, len) = (lo.axis(ax), sz.axis(ax));
+    let st_cnt = if steps > 0 {
+        steps.max(2)
+    } else if np < 8 {
+        8
+    } else if np > 24 {
+        24
+    } else {
+        np
+    };
+    let mut longest = rl(0.0);
+    for t in &ts {
+        let (a, b, c) = (*tv.at(t[0] as usize), *tv.at(t[1] as usize), *tv.at(t[2] as usize));
+        longest = fmax(longest, fmax(a.sub(b).len(), fmax(b.sub(c).len(), c.sub(a).len())));
+    }
+    let mut n = 1;
+    while n < 16 && longest > fmax(len / st_cnt.f64(), rl(1e-4)) * rl(1.15) && ts.len().times(n).times(n).times(4) <= 40000 {
+        n = n.times(2);
+        longest = longest * rl(0.5);
+    }
+    let mut o = deform_grid(m, &tv, &ts, n, rl(1e-9) * (sz.len() + rl(1.0)));
+    let mut cum: Vec<Real> = Vec::with_capacity(np);
+    cum.push(rl(0.0));
+    let mut i = 1;
+    while i < np {
+        cum.push((*cum.at(i.minus(1))) + (*cln.at(i)).sub(*cln.at(i.minus(1))).len());
+        i = i.plus(1);
+    }
+    let total = *cum.at(np.minus(1));
+    if total < rl(1e-6) {
+        return Err(st("deform: curve path has zero length"));
+    }
+    let mut frames: Vec<(V3, V3)> = Vec::with_capacity(np);
+    let t0 = (*cln.at(1)).sub(*cln.at(0)).norm();
+    let mut cur_n = if t0.z.abs() < rl(0.9) {
+        t0.cross(vf(0.0, 0.0, 1.0)).norm()
+    } else {
+        t0.cross(vf(0.0, 1.0, 0.0)).norm()
+    };
+    let mut cur_b = t0.cross(cur_n).norm();
+    frames.push((cur_n, cur_b));
+    let mut prev_t = t0;
+    let mut i = 1;
+    while i < np {
+        let next_t = if i.plus(1) == np {
+            (*cln.at(np.minus(1))).sub(*cln.at(np.minus(2))).norm()
+        } else {
+            (*cln.at(i.plus(1))).sub(*cln.at(i.minus(1))).norm()
+        };
+        cur_n = turn(cur_n, prev_t, next_t);
+        cur_b = next_t.cross(cur_n).norm();
+        prev_t = next_t;
+        frames.push((cur_n, cur_b));
+        i = i.plus(1);
+    }
+    let c = lo.lerp(hi, rl(0.5));
+    let span_t = fmax(len, rl(1e-6));
+    let (b1, b2) = if ax == 0 {
+        (vf(0.0, 1.0, 0.0), vf(0.0, 0.0, 1.0))
+    } else if ax == 1 {
+        (vf(1.0, 0.0, 0.0), vf(0.0, 0.0, 1.0))
+    } else {
+        (vf(1.0, 0.0, 0.0), vf(0.0, 1.0, 0.0))
+    };
+    for v in o.verts.iter_mut() {
+        let p = *v;
+        let rel = p.sub(c);
+        let u = (p.axis(ax) - l0) / span_t;
+        let lx = rel.dot(b1);
+        let ly = rel.dot(b2);
+        let target = clamp(u, rl(0.0), rl(1.0)) * total;
+        let mut idx = 0;
+        while idx.plus(2) < np && *cum.at(idx.plus(1)) < target {
+            idx = idx.plus(1);
+        }
+        let seg = fmax((*cum.at(idx.plus(1))) - (*cum.at(idx)), rl(1e-9));
+        let frac = clamp((target - (*cum.at(idx))) / seg, rl(0.0), rl(1.0));
+        let pp = (*cln.at(idx)).lerp(*cln.at(idx.plus(1)), frac);
+        let f0 = *frames.at(idx);
+        let f1 = *frames.at(idx.plus(1));
+        let nn = f0.0.lerp(f1.0, frac).norm();
+        let nb = f0.1.lerp(f1.1, frac).norm();
+        *v = pp.add(nn.mul(lx)).add(nb.mul(ly));
+    }
+    o.orient();
+    Ok(o)
 }
 
 pub fn mirror(m: &Mesh, axis: usize) -> Mesh {
