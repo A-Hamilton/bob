@@ -208,6 +208,13 @@ def test_tools(c, d):
         idat = raw[33 + 8 : -12]
         check(len(zlib.decompress(idat)) == (w * 3 + 1) * h, "render: shrunk PNG is valid")
 
+    r = c.call("render", {"script": SCENE + "render(transparent=true)\n", "out": "clear.png", "size": "1024x576", "spp": 1, "cwd": d})
+    img = images(r)
+    raw = base64.b64decode(img[0]["data"]) if img else b""
+    w, h = png_size(raw) if img else (0, 0)
+    check(img and w == 512 and raw[25] == 6 and len(zlib.decompress(raw[41:-12])) == (w * 4 + 1) * h,
+          "render: transparent PNG shrunk as RGBA")
+
     r = c.call("render", {"script": SCENE + "render(size=(1280,720))\n", "out": "pv.png", "preview": True, "cwd": d})
     img = images(r)
     check(img and png_size(base64.b64decode(img[0]["data"])) == (400, 225), "render: preview is 400 px wide")
