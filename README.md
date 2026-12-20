@@ -234,9 +234,8 @@ Prerequisites are in [bench/README.md](bench/README.md).
 - **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL.
   On Apple Silicon, Rosetta emulation gives wrong bevels and hangs on cuts
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
-  Docker yourself, turn off "Use Rosetta" in Docker Desktop. To skip Docker, you can build an
-  experimental, unproved [native Apple Silicon binary](tools/macos/README.md). The Windows
-  installer has not yet been tried on a real PC.
+  Docker yourself, turn off "Use Rosetta" in Docker Desktop. The Windows installer has not yet been
+  tried on a real PC.
 - **Not all of Sculta:** no `gear`, `thread`, `nurbs` or `deform("curve")` yet. On
   Sculta's own scripts, docs and tests, 612 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
