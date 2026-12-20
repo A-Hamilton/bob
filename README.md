@@ -1,6 +1,6 @@
 # Bob
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.07 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.12 MB file, no dependencies.
 
 > **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
 > reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
@@ -10,9 +10,10 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-- **Small:** one static binary of 1,072,624 bytes, no dependencies.
+- **Small:** one static binary of 1,121,888 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 407x faster than Blender (192x on average) and
-  up to 4.3x faster than Sculta (1.9x on average) ([numbers and limits](#benchmarks)).
+  up to 4.3x faster than Sculta (1.9x on average) ([numbers and limits](#benchmarks)). Bob 1.0's
+  path tracer is about 25% faster, with byte-identical images.
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
   scattering, photo textures, depth of field and lens effects.
 - **Made for agents:** the core language fits on one screen (`bob spec`, about 1,000 tokens), and
@@ -21,7 +22,8 @@ line](#how-to-use-it). If you want to support future work on Bob,
   column and the fix, and `--preview` checks a scene without a full render. Bob 0.1.10 uses 18%
   fewer tokens than 0.1.9, and about half as many as 0.1.6, for an agent to learn Bob and check
   its work (cl100k tokens for SKILL.md, `bob spec`, `eval --json` on the 32 test parts and 3 common
-  errors). Works from the shell or as an
+  errors). Batch runs build many models or variants in one call; through MCP, 20 variants of one
+  part cost about 70% fewer tokens per model than 20 separate calls. Works from the shell or as an
   [MCP server](tools/mcp/README.md).
 
 ![Bob against Sculta and Blender](bench/results/figures/summary.png)
@@ -244,7 +246,9 @@ than Sculta on 69% of the models that built, but a few very slow ones made its t
 Sculta's; the three they checked were slow bevels on outlines with holes, fixed in 0.1.6. On a
 400-point outline Bob now bevels in about 0.02 s (Sculta about 0.04 s), runs `bevel(all)` in about
 0.05 s (Sculta 0.02 s) and bevels its top rim with a hole cut through it in about 0.06 s (Sculta
-0.02 s). Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+0.02 s). In 1.0, a plate with four 64-sided holes and `bevel(all)` builds in 0.05 s, against 184 s
+in 0.1.10, and the bevelled rims are now exact. Bob 1.0's path tracer renders the 24 example scenes
+in 63.2 s instead of 84.7 s before its speedups, with byte-identical images. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
 To run them: `python3 bench/compare.py` checks and times every part against Sculta,
