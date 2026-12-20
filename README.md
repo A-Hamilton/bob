@@ -192,6 +192,8 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 - **3D printing and slicers:** use STL.
 - **Everything else:** OBJ.
 
+For a small, reproducible STL-to-slicer check, see the [3D printing handoff](docs/3d-printing.md).
+
 `--out` saves only the last part of a script, since earlier parts are usually build steps. Add
 `--scene` to save every part:
 
