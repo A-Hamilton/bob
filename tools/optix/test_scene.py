@@ -105,6 +105,10 @@ light("area",at=(2,3,4),look=(2,3,1),power=50,size=.2)
         with self.assertRaisesRegex(ValueError, "unknown function"):
             self.sample("a = missing()\nrender(size=128)")
 
+    def test_clearcoat_mask_warns_about_gpu_approximation(self):
+        scene = self.sample('a=box(1,2,3) | mat(clearcoat_tex="coat.hdr")')
+        self.assertIn("GPU material approximation for clearcoat_tex", scene["warnings"])
+
     def test_no_probe_name_collision(self):
         with self.assertRaisesRegex(ValueError, "built-in print"):
             self.sample("def print(a)=a\nc=box(1,2,3)\nrender(frames=3)")

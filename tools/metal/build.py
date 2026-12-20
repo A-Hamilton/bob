@@ -26,6 +26,16 @@ def prepare(work):
     # Keep the integration points visible together. Fail on context drift.
     subprocess.run(["patch", "-p0", "-f", "-F0", "-s", "-i", HERE / "dispatch.patch"],
                    cwd=work, check=True)
+    # Reject CPU-only masks before opening textures, including in quiet mode.
+    cli = work / "cli.rs"
+    code = cli.read_text(encoding="utf-8")
+    load = "    load_images(sc)?;"
+    if code.count(load) != 1:
+        raise ValueError("expected one image-loading call in cli.rs")
+    cli.write_text(code.replace(load, """    if o.metal && sc.has_coat_map() {
+        return Err(st("Metal does not support clearcoat_tex; use --cpu"));
+    }
+""" + load), encoding="utf-8")
     (work / "render").symlink_to(HERE, target_is_directory=True)
 
 

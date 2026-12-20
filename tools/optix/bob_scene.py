@@ -40,6 +40,7 @@ _LOSSY = {
     "shader",
     "texture",
     "rough_tex",
+    "clearcoat_tex",
     "bump_tex",
     "wear",
     "dirt",
