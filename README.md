@@ -144,17 +144,20 @@ More scenes are in [examples/](examples).
 
 - **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes, terrain,
   involute spur gears and screw threads, with sweeps along 3D paths, lofts through cross-sections,
-  thickened sheets and spline and Bezier curves for organic parts, bend, twist, taper, curve and
-  lattice deforms, instanced copies and 3D text. OBJ and STL meshes load with `load()`. Union,
+  thickened sheets and spline and Bezier curves (with `resample` for even spacing) for organic parts, bend, twist, taper, curve and
+  lattice deforms, instanced copies and 3D text. `join()` merges meshes without a boolean (fast for
+  trees and foliage), and `group("arm/hand", [...], pivot=(x,y,z))` names a hierarchy with joint
+  origins, so a character's arm turns at the shoulder in Blender or three.js. OBJ and STL meshes load with `load()`. Union,
   cut and intersect with exact local booleans and a BSP
   fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
   its own mistakes and fix them.
-- **Materials:** a Principled-style BSDF (metal, roughness, glass, clearcoat, sheen, emission) with
+- **Materials:** colours are sRGB, as in CSS: `(0.8, 0.1, 0.1)` or `"#cc2222"`. A Principled-style BSDF (metal, roughness, glass, clearcoat, sheen, emission) with
   energy-conserving rough metals, measured metal edge tints, brushed metal (straight, spun or
   sunburst), uneven gloss for smudges and prints (`rough_var=`) and subsurface scattering for
-  porcelain, marble and wax. Procedural shaders
+  porcelain, marble and wax. Water and rough glass conserve energy, let sunlight reach the floor
+  beneath them and show ripples. Procedural shaders
   (wood and floor planks, marble, brick, noise, voronoi, water ripples, wear and dirt, and more)
   and photo textures mapped onto any mesh with no UVs (`tools/totex.py` converts photos).
 - **Light and rendering:** point, spot, round or rectangular area and sun lights, rows of lights
@@ -169,7 +172,7 @@ More scenes are in [examples/](examples).
   share one vertex, so files are about a third the size of 0.1.10's), plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
-operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)).
+operations and options Bob has run unchanged, colours included.
 `--strict` is the default; as in Sculta, `--no-strict` builds a self-crossing extrude2d or
 revolve outline, with a warning, instead of rejecting it.
 
@@ -192,6 +195,14 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 
 ```sh
 bob eval --scene --out scene.glb scene.pipe
+```
+
+Many models in one call: list several scripts and an existing output folder, and add `--variant` (or
+`--set`) to change a script's top-level values without editing it. Each run prints one JSON line,
+and one failure does not stop the rest. Through MCP, one `eval` call takes the same list.
+
+```sh
+bob eval --out-dir out --variant w=0.8 --variant 'w=1.6;top="steel"' table.pipe chair.pipe
 ```
 
 In a scene GLB, copies from one `inst` call share a mesh and material. Each copy keeps its own
@@ -251,11 +262,9 @@ Prerequisites are in [bench/README.md](bench/README.md).
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop. `BOB_NATIVE=1` installs a native,
   unproved build instead.
-- **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate`, `bisect`, `group` or `pivot`
-  yet. On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
+- **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate`, `bisect` or a separate `pivot`
+  operation yet (`group()` takes `pivot=`). On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
-  Bob reads colours as linear values (as glTF does), while Sculta reads them as sRGB, so a Sculta
-  script's colours look paler in Bob; raise each channel to the power 2.2 to match.
 - **Import:** OBJ and STL meshes load with `load("file.obj")` (and `import()`), with
   `yup=true` to rotate Y-up files; GLB/3MF/STEP import is not implemented yet.
 - **One material per part:** `a | add(b)` keeps `a`'s material and warns that `b`'s was lost;
