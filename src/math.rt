@@ -230,6 +230,9 @@ pub struct Rng {
     idx: u32,
     dim: u32,
     nxt: u32,
+    /// Per pair of dimensions, the pixel's scrambles (which don't depend on the sample): the
+    /// index shuffle, then the seeds of the first and second point.
+    seeds: [(u32, u32, u32); 12],
 }
 
 const LD: u32 = 24;
@@ -261,10 +264,22 @@ fn lk(v: u32, seed: u32) -> u32 {
     v ^ v.wrapping_mul(0x8d22_f6e6)
 }
 
+/// The scrambles of pixel `key` for dimensions d and d + 1.
+#[inline(never)]
+fn seeds(key: u32, d: u32) -> (u32, u32, u32) {
+    let ps = hash32(key ^ hash32(d));
+    (ps, hash32(ps), hash32(ps ^ 0x5bd1_e995))
+}
+
 impl Rng {
     #[inline(never)]
     pub fn new(seed: u64, stream: u64) -> Rng {
-        let mut r = Rng { state: 0, inc: (stream << 1) | 1, key: ((seed ^ (seed >> 32)) & 0xffff_ffff) as u32, idx: 0, dim: LD, nxt: 0 };
+        let mut r = Rng { state: 0, inc: (stream << 1) | 1, key: ((seed ^ (seed >> 32)) & 0xffff_ffff) as u32, idx: 0, dim: LD, nxt: 0, seeds: [(0, 0, 0); 12] };
+        let mut p = 0;
+        while p < 12 {
+            r.seeds[p] = seeds(r.key, (p as u32) * 2);
+            p += 1;
+        }
         r.next_u32();
         r.state = r.state.wrapping_add(seed);
         r.next_u32();
@@ -283,7 +298,7 @@ impl Rng {
     }
     /// Starts sample `i` of a pixel in low-discrepancy mode.
     pub fn start(&mut self, i: u32) {
-        self.idx = i;
+        self.idx = rev32(i);
         self.dim = 0;
     }
     #[inline(never)]
@@ -295,8 +310,8 @@ impl Rng {
                 self.nxt
             } else {
                 // Shuffle the sample index per pixel and pair, then scramble both points.
-                let ps = hash32(self.key ^ hash32(d));
-                let z = rev32(lk(rev32(self.idx), ps));
+                let (ps, s1, s2) = (*self.seeds.at((d / 2) as usize));
+                let z = rev32(lk(self.idx, ps));
                 // Second Sobol dimension (Pascal matrix): bit k of the reversed result is the
                 // XOR of index bits j with k a subset of j, a superset transform over 5 bits.
                 let mut y = z;
@@ -305,8 +320,8 @@ impl Rng {
                 y ^= (y >> 4) & 0x0f0f_0f0f;
                 y ^= (y >> 8) & 0x00ff_00ff;
                 y ^= y >> 16;
-                self.nxt = rev32(lk(y, hash32(ps ^ 0x5bd1_e995)));
-                rev32(lk(z, hash32(ps)))
+                self.nxt = rev32(lk(y, s2));
+                rev32(lk(z, s1))
             }
         } else {
             self.next_u32()

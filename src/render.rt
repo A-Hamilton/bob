@@ -10,6 +10,10 @@ use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::text::{is, st, Fixed};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::{f64x2, f64x4, mask64x4, Select};
+use std::simd::num::SimdFloat;
 
 // ------------------------------------------------------------------ geometry
 
@@ -39,15 +43,25 @@ struct Node {
     count: u32,
 }
 
+/// The two children of an inner node, for traversal: their boxes as lanes (left, right) of
+/// lo.x, hi.x, lo.y, hi.y, lo.z, hi.z, and each child as (start, count) with count > 0 for a
+/// leaf's triangles and (pair, 0) for an inner node's children.
+#[derive(Clone, Copy)]
+struct Pair {
+    b: [f64x2; 6],
+    kid: [(u32, u32); 2],
+}
+
 #[derive(Drop)]
 struct Bvh {
-    nodes: Vec<Node>,
+    pairs: Vec<Pair>,
+    root: (u32, u32),
     tris: Vec<Tri>,
     attrs: Vec<TriAttr>,
 }
 
-/// Deferred BVH nodes and their entry distances.
-type Stack = [(u32, Real); 64];
+/// Deferred BVH nodes as (start, count) and their entry distances.
+type Stack = [(u32, u32, Real); 64];
 
 #[derive(Drop)]
 struct Hit {
@@ -247,7 +261,23 @@ impl Bvh {
             }
             i += 1;
         }
-        Bvh { nodes, tris, attrs }
+        // Inner node i has children 2p + 1 and 2p + 2: pair p.
+        let kid = |i: usize| -> (u32, u32) {
+            let nd = &(*nodes.at(i));
+            if nd.count > 0 { (nd.start, nd.count) } else { (nd.start / 2, 0) }
+        };
+        let mut pairs: Vec<Pair> = Vec::with_capacity(nodes.len() / 2);
+        let mut i = 1;
+        while i.plus(1) < nodes.len() {
+            let (l, r) = (&(*nodes.at(i)), &(*nodes.at(i.plus(1))));
+            let two = |a: Real, b: Real| f64x2::from_array([a.get(), b.get()]);
+            pairs.push(Pair {
+                b: [two(l.lo.x, r.lo.x), two(l.hi.x, r.hi.x), two(l.lo.y, r.lo.y), two(l.hi.y, r.hi.y), two(l.lo.z, r.lo.z), two(l.hi.z, r.hi.z)],
+                kid: [kid(i), kid(i.plus(1))],
+            });
+            i = i.plus(2);
+        }
+        Bvh { pairs, root: kid(0), tris, attrs }
     }
 
     /// Closest hit; with `opaque`, an any-hit query that returns a hit on an
@@ -258,15 +288,16 @@ impl Bvh {
             return None;
         }
         let inv = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+        let (ox, oy, oz) = (f64x2::splat(o.x.get()), f64x2::splat(o.y.get()), f64x2::splat(o.z.get()));
+        let (ix, iy, iz) = (f64x2::splat(inv.x.get()), f64x2::splat(inv.y.get()), f64x2::splat(inv.z.get()));
         let mut best: Option<Hit> = None;
         let mut tbest = tmax;
         let mut sp = 0usize;
-        let mut cur = 0u32;
+        let (mut cs, mut cc) = self.root;
         loop {
-            let node = &(*self.nodes.at(cur as usize));
-            if node.count > 0 {
-                let mut k = node.start as usize;
-                let end = k + node.count as usize;
+            if cc > 0 {
+                let mut k = cs as usize;
+                let end = k + cc as usize;
                 while k < end {
                     let t = &(*self.tris.at(k));
                     let pv = d.cross(t.e2);
@@ -304,26 +335,37 @@ impl Bvh {
                     k += 1;
                 }
             } else {
-                // Test both children, descend into the nearer, defer the other.
-                let l = node.start;
-                let r = node.start.plus(1);
-                let ln = &(*self.nodes.at(l as usize));
-                let rn = &(*self.nodes.at(r as usize));
-                let tl = slab(ln.lo, ln.hi, o, inv, tbest);
-                let tr2 = slab(rn.lo, rn.hi, o, inv, tbest);
-                if tl < rl(1e300) && tr2 < rl(1e300) {
-                    let (near, far, tf) = if tl <= tr2 { (l, r, tr2) } else { (r, l, tl) };
+                // Test both children (the slab test of each, as lanes), descend into the
+                // nearer, defer the other.
+                let pr = &(*self.pairs.at(cs as usize));
+                let lt = |a: f64x2, b: f64x2| a.simd_lt(b).select(a, b);
+                let gt = |a: f64x2, b: f64x2| a.simd_gt(b).select(a, b);
+                let (tx0, tx1) = ((pr.b[0] - ox) * ix, (pr.b[1] - ox) * ix);
+                let (ty0, ty1) = ((pr.b[2] - oy) * iy, (pr.b[3] - oy) * iy);
+                let (tz0, tz1) = ((pr.b[4] - oz) * iz, (pr.b[5] - oz) * iz);
+                let tn = gt(lt(tx0, tx1), gt(lt(ty0, ty1), lt(tz0, tz1)));
+                let tf = lt(gt(tx0, tx1), lt(gt(ty0, ty1), gt(tz0, tz1)));
+                // Entry distance of each box, or 1e301 for a miss; NaNs from 0 * inf compare false
+                // and keep the box (conservative).
+                let zero = f64x2::splat(0.0);
+                let ok = !tn.simd_gt(tf * f64x2::splat(1.0000001) + f64x2::splat(1e-12)) & tf.simd_gt(zero) & tn.simd_lt(f64x2::splat(tbest.get()));
+                let ent = ok.select(gt(tn, zero), f64x2::splat(1e301));
+                let m = ent.simd_lt(f64x2::splat(1e300)).to_bitmask();
+                let e = ent.to_array();
+                let (l, r) = (pr.kid[0], pr.kid[1]);
+                if m == 3 {
+                    let (near, far, tf) = if e[0] <= e[1] { (l, r, e[1]) } else { (r, l, e[0]) };
                     if sp < 64 {
-                        stack[sp] = (far, tf);
+                        stack[sp] = (far.0, far.1, rl(tf));
                         sp += 1;
                     }
-                    cur = near;
+                    (cs, cc) = near;
                     continue;
-                } else if tl < rl(1e300) {
-                    cur = l;
+                } else if m == 1 {
+                    (cs, cc) = l;
                     continue;
-                } else if tr2 < rl(1e300) {
-                    cur = r;
+                } else if m == 2 {
+                    (cs, cc) = r;
                     continue;
                 }
             }
@@ -331,8 +373,9 @@ impl Bvh {
             let mut found = false;
             while sp > 0 {
                 sp -= 1;
-                if (*stack.at(sp)).1 < tbest {
-                    cur = (*stack.at(sp)).0;
+                let e = (*stack.at(sp));
+                if e.2 < tbest {
+                    (cs, cc) = (e.0, e.1);
                     found = true;
                     break;
                 }
@@ -375,25 +418,6 @@ fn medium(m: &Material) -> (V3, Real) {
 fn absorb(md: (V3, Real), t: Real) -> V3 {
     let e = md.1 * t;
     v3(md.0.x.powf(e), md.0.y.powf(e), md.0.z.powf(e))
-}
-
-/// Entry distance of the ray into the box, or 1e301 when it misses.
-#[inline(always)]
-fn slab(lo: V3, hi: V3, o: V3, inv: V3, tmax: Real) -> Real {
-    let tx0 = (lo.x - o.x) * inv.x;
-    let tx1 = (hi.x - o.x) * inv.x;
-    let ty0 = (lo.y - o.y) * inv.y;
-    let ty1 = (hi.y - o.y) * inv.y;
-    let tz0 = (lo.z - o.z) * inv.z;
-    let tz1 = (hi.z - o.z) * inv.z;
-    let tn = fmax(fmin(tx0, tx1), fmax(fmin(ty0, ty1), fmin(tz0, tz1)));
-    let tf = fmin(fmax(tx0, tx1), fmin(fmax(ty0, ty1), fmax(tz0, tz1)));
-    // NaNs from 0 * inf compare false and keep the box (conservative).
-    if !(tn > tf * 1.0000001 + 1e-12) && tf > rl(0.0) && tn < tmax {
-        fmax(tn, rl(0.0))
-    } else {
-        rl(1e301)
-    }
 }
 
 // ------------------------------------------------------------------ shading
@@ -2269,20 +2293,40 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     if rs.lens > rl(0.0) && !rs.transparent {
         color = lens(&color, w, h, rs.lens, cam.tan_half, sc.render.seed);
     }
+    // Tone map and encode rows in parallel.
+    let tm = rs.tonemap;
+    let cr = &color;
+    let f = |y: usize| tone_row(cr, w, y, tm, exp);
+    let rows = par_rows(h, threads, &f);
     let mut rgb = Vec::with_capacity(w.times(h).times(3));
-    for c in &color {
-        let ag = if rs.tonemap == 1 { agx(c.mul(rl(exp))) } else { V3::zero() };
-        let mut k = 0;
-        while k < 3 {
-            let v = c.axis(k) * exp;
-            let t = tone(rs.tonemap, v, ag.axis(k));
-            rgb.push((clamp(srgb(t), rl(0.0), rl(1.0)) * 255.0 + 0.5).to_usize().min(255) as u8);
-            k += 1;
+    for r in &rows {
+        for c in r {
+            let mut k = 0;
+            while k < 3 {
+                rgb.push(c.axis(k).to_usize().min(255) as u8);
+                k += 1;
+            }
         }
     }
     let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
     let a = if rs.transparent { cov.iter().map(|v| (*v * 255.0 + 0.5).to_usize().min(255) as u8).collect() } else { Vec::new() };
     Image { w, h, rgb, a, stats }
+}
+
+/// Row y of the image tone mapped with curve `tm` at exposure `exp`: 255 x the sRGB value plus
+/// a half, per channel.
+#[inline(never)]
+fn tone_row(color: &Vec<V3>, w: usize, y: usize, tm: usize, exp: f64) -> Vec<V3> {
+    let mut row = Vec::with_capacity(w);
+    let mut i = y.times(w);
+    while i < y.plus(1).times(w) {
+        let c = (*color.at(i));
+        let ag = if tm == 1 { agx(c.mul(rl(exp))) } else { V3::zero() };
+        let q = |k: usize| clamp(srgb(tone(tm, c.axis(k) * exp, ag.axis(k))), rl(0.0), rl(1.0)) * 255.0 + 0.5;
+        row.push(v3(q(0), q(1), q(2)));
+        i += 1;
+    }
+    row
 }
 
 /// Tone curve `tm` (the place of its name in `render(tonemap=)`'s list) at linear value v; `agx`
@@ -2378,18 +2422,15 @@ fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
     out
 }
 
-/// Edge-aware a-trous wavelet filter guided by albedo and normals. Lighting
-/// is filtered on demodulated irradiance so textures stay sharp.
-fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize, h: usize, threads: usize) -> Vec<V3> {
-    let n = w.times(h);
-    // Firefly rejection: a pixel far brighter than all 8 neighbours is
-    // pulled down to the brightest neighbour before filtering.
-    let lum: Vec<Real> = c.iter().map(|v| v.lum()).collect();
-    let mut irr: Vec<V3> = Vec::with_capacity(n);
-    let mut sd: Vec<Real> = Vec::with_capacity(n);
-    let mut i = 0;
-    while i < n {
-        let (x, y) = (i.modulo(w), i.over(w));
+/// Row y of the denoiser's input: the demodulated irradiance of each pixel, then (its standard
+/// error, 0, 0). Firefly rejection: a pixel far brighter than all 8 neighbours is pulled down to
+/// the brightest neighbour.
+#[inline(never)]
+fn denoise_prep(c: &Vec<V3>, alb: &Vec<V3>, var: &Vec<Real>, w: usize, h: usize, y: usize) -> Vec<V3> {
+    let mut out = vec![V3::zero(); w.times(2)];
+    let mut x = 0;
+    while x < w {
+        let i = y.times(w).plus(x);
         let mut nmax = rl(0.0);
         let mut vs = rl(0.0);
         let mut dy = -1i64;
@@ -2402,7 +2443,7 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
                     let j = yy.usize().times(w).plus(xx.usize());
                     vs += (*var.at(j));
                     if dx != 0 || dy != 0 {
-                        nmax = fmax(nmax, (*lum.at(j)));
+                        nmax = fmax(nmax, (*c.at(j)).lum());
                     }
                 }
                 dx += 1;
@@ -2412,13 +2453,33 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
         let lim = nmax * 2.0 + 0.02;
         // One with a standard error under half its value (several samples agree) is a real
         // glint, not a firefly, and stays.
-        let li = (*lum.at(i));
+        let li = (*c.at(i)).lum();
         let ci = if li > lim && (*var.at(i)).sqrt() * 2.0 > li { (*c.at(i)).mul(lim / li) } else { (*c.at(i)) };
         let a = (*alb.at(i));
-        irr.push(v3(ci.x / fmax(a.x, rl(0.01)), ci.y / fmax(a.y, rl(0.01)), ci.z / fmax(a.z, rl(0.01))));
+        (*out.at_mut(x)) = v3(ci.x / fmax(a.x, rl(0.01)), ci.y / fmax(a.y, rl(0.01)), ci.z / fmax(a.z, rl(0.01)));
         // Standard error of the demodulated pixel, from the 3x3 mean variance.
-        sd.push((vs / 9.0).sqrt() / fmax(a.lum(), rl(0.01)));
-        i += 1;
+        (*out.at_mut(w.plus(x))).x = (vs / 9.0).sqrt() / fmax(a.lum(), rl(0.01));
+        x += 1;
+    }
+    out
+}
+
+/// Edge-aware a-trous wavelet filter guided by albedo and normals. Lighting
+/// is filtered on demodulated irradiance so textures stay sharp.
+fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize, h: usize, threads: usize) -> Vec<V3> {
+    let n = w.times(h);
+    // Demodulated irradiance and its standard error, rows in parallel.
+    let f = |y: usize| denoise_prep(c, alb, var, w, h, y);
+    let rows = par_rows(h, threads, &f);
+    let mut irr: Vec<V3> = Vec::with_capacity(n);
+    let mut sd: Vec<Real> = Vec::with_capacity(n);
+    for r in &rows {
+        let mut x = 0;
+        while x < w {
+            irr.push((*r.at(x)));
+            sd.push((*r.at(w.plus(x))).x);
+            x += 1;
+        }
     }
     let mut cur = irr;
     let iters = 4;
@@ -2461,7 +2522,7 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
     let nv = w.plus(2) / 3;
     let mut rc = vec![V3::zero(); w.times(3).plus(nv.times(2))];
     // BVH traversal stack, set up once per row.
-    let mut st: Stack = [(0, rl(0.0)); 64];
+    let mut st: Stack = [(0, 0, rl(0.0)); 64];
     let mut x = 0;
     while x < w {
         let mut rng = Rng::new(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ ((y.times(w).plus(x)) as u64), ((y.times(w).plus(x)) as u64).plus(1));
@@ -2537,79 +2598,141 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
     rc
 }
 
-/// Adds the five taps of kernel row `yy` around pixel x to `sum` and `ws`.
-/// Out of line so the 5x5 loop of `atrous_row` isn't unrolled 25 times.
+/// Four lanes of V3 components.
+type V4 = [f64x4; 3];
+
+/// The V3s at indices `i` of `v`, as lanes.
+#[inline(always)]
+fn gather(v: &Vec<V3>, i: [usize; 4]) -> V4 {
+    let (a, b, c, d) = ((*v.at(i[0])), (*v.at(i[1])), (*v.at(i[2])), (*v.at(i[3])));
+    [
+        f64x4::from_array([a.x.get(), b.x.get(), c.x.get(), d.x.get()]),
+        f64x4::from_array([a.y.get(), b.y.get(), c.y.get(), d.y.get()]),
+        f64x4::from_array([a.z.get(), b.z.get(), c.z.get(), d.z.get()]),
+    ]
+}
+
+#[inline(always)]
+fn lum4(q: V4) -> f64x4 {
+    f64x4::splat(0.2126) * q[0] + f64x4::splat(0.7152) * q[1] + f64x4::splat(0.0722) * q[2]
+}
+
+/// Adds the five taps of kernel row `yy` around the n <= 4 pixels from x, as lanes, to `sum`
+/// and `ws`; `c` holds their normals, albedos, luminances and inverse noise levels. Out of line
+/// so the 5x5 loop of `atrous_row` isn't unrolled 25 times.
 #[inline(never)]
-fn atrous_line(cur: &Vec<V3>, nrm: &Vec<V3>, alb: &Vec<V3>, w: usize, x: usize, yy: usize, step: usize, ky: Real, pn: V3, pa: V3, pl: Real, inv_s: Real, sum: &mut V3, ws: &mut Real) {
+fn atrous_line(cur: &Vec<V3>, nrm: &Vec<V3>, alb: &Vec<V3>, w: usize, x: usize, n: usize, yy: usize, step: usize, ky: f64, c: &(V4, V4, f64x4, f64x4), sum: &mut V4, ws: &mut f64x4) {
     let kernel = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
+    let (pn, pa, pl, inv_s) = c;
+    let zero = f64x4::splat(0.0);
     let mut dx = 0;
     while dx < 5 {
-        let xx = x.i64().plus((dx.i64().minus(2)).times(step.i64()));
-        if xx >= 0 && xx < w.i64() {
-            let qi = yy.times(w).plus(xx.usize());
-            let q = (*cur.at(qi));
-            let mut wn = fmax(pn.dot((*nrm.at(qi))), rl(0.0));
-            wn *= wn;
-            wn *= wn;
-            wn *= wn;
-            wn *= wn;
-            wn *= wn; // ^32
-            let da = pa.sub((*alb.at(qi))).len2();
-            let dl = (pl - q.lum()).abs() * inv_s;
-            let wgt = kernel[dx] * ky * wn * (-(da * 50.0) - dl).exp();
-            *sum = sum.add(q.mul(wgt));
-            *ws += wgt;
+        // A tap off the frame is left out.
+        let mut qi = [yy.times(w); 4];
+        let mut bits = 0u64;
+        let mut j = 0;
+        while j < n {
+            let xx = x.plus(j).i64().plus((dx.i64().minus(2)).times(step.i64()));
+            if xx >= 0 && xx < w.i64() {
+                qi[j] = yy.times(w).plus(xx.usize());
+                bits |= 1u64.lsh(j.u32());
+            }
+            j += 1;
+        }
+        if bits != 0 {
+            let on = mask64x4::from_bitmask(bits);
+            let q = gather(cur, qi);
+            let nq = gather(nrm, qi);
+            let aq = gather(alb, qi);
+            let dot = pn[0] * nq[0] + pn[1] * nq[1] + pn[2] * nq[2];
+            let mut wn = dot.simd_gt(zero).select(dot, zero);
+            wn = wn * wn;
+            wn = wn * wn;
+            wn = wn * wn;
+            wn = wn * wn;
+            wn = wn * wn; // ^32
+            let (ex, ey, ez) = (pa[0] - aq[0], pa[1] - aq[1], pa[2] - aq[2]);
+            let da = ex * ex + ey * ey + ez * ez;
+            let dl = (*pl - lum4(q)).abs() * *inv_s;
+            let a = (-(da * f64x4::splat(50.0)) - dl).to_array();
+            let e = f64x4::from_array([rl(a[0]).exp().get(), rl(a[1]).exp().get(), rl(a[2]).exp().get(), rl(a[3]).exp().get()]);
+            let wgt = f64x4::splat(kernel[dx] * ky) * wn * e;
+            let mut k = 0;
+            while k < 3 {
+                sum[k] = on.select(sum[k] + q[k] * wgt, sum[k]);
+                k += 1;
+            }
+            *ws = on.select(*ws + wgt, *ws);
         }
         dx += 1;
     }
 }
 
-/// One row of one a-trous pass, weighted by normal, albedo and luminance.
+/// One row of one a-trous pass, weighted by normal, albedo and luminance; four pixels at a
+/// time, as lanes.
 fn atrous_row(cur: &Vec<V3>, sd: &Vec<Real>, nrm: &Vec<V3>, alb: &Vec<V3>, w: usize, h: usize, y: usize, step: usize) -> Vec<V3> {
     let kernel = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
     let mut out = Vec::with_capacity(w);
     let mut x = 0;
     while x < w {
-        let ci = y.times(w).plus(x);
-        let p = (*cur.at(ci));
-        let pn = (*nrm.at(ci));
-        let pa = (*alb.at(ci));
-        let pl = p.lum();
-        // Luminance edge-stopping scaled by the local noise level (SVGF).
-        let inv_s = 1.0 / (4.0 * (*sd.at(ci)) + 0.02 * pl + 1e-4);
-        let mut sum = V3::zero();
-        let mut ws = rl(0.0);
+        let n = w.minus(x).min(4);
+        let mut ci = [y.times(w).plus(x); 4];
+        let (mut pl, mut is) = ([0.0f64; 4], [0.0f64; 4]);
+        let mut j = 0;
+        while j < n {
+            ci[j] = y.times(w).plus(x.plus(j));
+            let l = (*cur.at(ci[j])).lum();
+            pl[j] = l.get();
+            // Luminance edge-stopping scaled by the local noise level (SVGF).
+            is[j] = (1.0 / (4.0 * (*sd.at(ci[j])) + 0.02 * l + 1e-4)).get();
+            j += 1;
+        }
+        let c = (gather(nrm, ci), gather(alb, ci), f64x4::from_array(pl), f64x4::from_array(is));
+        let mut sum = [f64x4::splat(0.0); 3];
+        let mut ws = f64x4::splat(0.0);
         let mut dy = 0;
         while dy < 5 {
             let yy = y.i64().plus((dy.i64().minus(2)).times(step.i64()));
             if yy >= 0 && yy < h.i64() {
-                atrous_line(cur, nrm, alb, w, x, yy.usize(), step, rl(kernel[dy]), pn, pa, pl, inv_s, &mut sum, &mut ws);
+                atrous_line(cur, nrm, alb, w, x, n, yy.usize(), step, kernel[dy], &c, &mut sum, &mut ws);
             }
             dy += 1;
         }
-        out.push(if ws > rl(1e-12) { sum.mul(1.0 / ws) } else { p });
-        x += 1;
+        let (sx, sy, sz, wa) = (sum[0].to_array(), sum[1].to_array(), sum[2].to_array(), ws.to_array());
+        let mut j = 0;
+        while j < n {
+            let ws = rl(wa[j]);
+            out.push(if ws > rl(1e-12) { v3(rl(sx[j]), rl(sy[j]), rl(sz[j])).mul(1.0 / ws) } else { (*cur.at(ci[j])) });
+            j += 1;
+        }
+        x = x.plus(4);
     }
     out
 }
 
 
-/// Runs f on every row 0..h, rows interleaved across threads; returns the
-/// rows in order. One non-generic helper keeps the binary small.
+/// Runs f on every row 0..h, each thread taking the next row not yet started (so a slow or
+/// descheduled thread holds up no one); returns the rows in order. One non-generic helper keeps
+/// the binary small.
 #[inline(never)]
 fn par_rows(h: usize, threads: usize, f: &(dyn Fn(usize) -> Vec<V3> + Sync + Unconditional)) -> Vec<Vec<V3>> {
-    let mut out: Vec<Vec<V3>> = Vec::with_capacity(h);
+    let next = AtomicUsize::new(0);
+    let nr = &next;
+    // Each row comes back with its number appended as one more element.
     let mut parts: Vec<Vec<Vec<V3>>> = std::thread::scope(|scope| {
         let mut hs = Vec::new();
         let mut t = 0;
         while t < threads {
-            let t0 = t;
             hs.push(scope.spawn(move || {
                 let mut rows = Vec::new();
-                let mut y = t0;
-                while y < h {
-                    rows.push(f(y));
-                    y = y.plus(threads);
+                loop {
+                    let y = nr.fetch_add(1, Ordering::Relaxed);
+                    if y >= h {
+                        break;
+                    }
+                    let mut r = f(y);
+                    r.push(V3::splat(rl(y.f64())));
+                    rows.push(r);
                 }
                 rows
             }));
@@ -2617,12 +2740,28 @@ fn par_rows(h: usize, threads: usize, f: &(dyn Fn(usize) -> Vec<V3> + Sync + Unc
         }
         hs.into_iter().map(|hd| hd.join()).collect()
     });
+    // Each thread's rows come in increasing order: merge them.
+    let mut out: Vec<Vec<V3>> = Vec::with_capacity(h);
+    let mut cur = vec![0usize; threads];
     let mut y = 0;
     while y < h {
-        let t = y.modulo(threads);
-        let k = y.over(threads);
-        let row = std::mem::take((*parts.at_mut(t)).at_mut(k));
-        out.push(row);
+        let mut t = 0;
+        while t < threads {
+            let k = (*cur.at(t));
+            let p = parts.at_mut(t);
+            if k < p.len() {
+                let r = p.at_mut(k);
+                if let Some(tag) = r.last() {
+                    if tag.x.to_usize() == y {
+                        r.pop();
+                        out.push(std::mem::take(r));
+                        (*cur.at_mut(t)) = k.plus(1);
+                        break;
+                    }
+                }
+            }
+            t = t.plus(1);
+        }
         y += 1;
     }
     out
