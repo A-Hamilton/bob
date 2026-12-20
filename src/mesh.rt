@@ -333,7 +333,11 @@ impl Mesh {
     pub fn tri_mesh(&self) -> (Vec<V3>, Vec<[u32; 3]>) {
         let mut verts = self.verts.clone();
         let mut out = Vec::new();
+        let ws = splits(self);
+        let mut fi = 0;
         for f in &self.faces {
+            let w = *ws.at(fi);
+            fi = fi.plus(1);
             if f.len() < 3 {
                 continue;
             }
@@ -341,7 +345,6 @@ impl Mesh {
                 out.push([f[0], f[1], f[2]]);
                 continue;
             }
-            let w = warped_quad(self, f);
             if w != 0 {
                 let (a, b) = quad_halves(f, w);
                 out.push(a);
@@ -443,19 +446,91 @@ fn quad_halves(f: &Vec<u32>, w: usize) -> ([u32; 3], [u32; 3]) {
     ([c(0), c(1), c(2)], [c(0), c(2), c(3)])
 }
 
+/// The diagonal of quad f that split w takes, as an edge key.
+fn diag_key(f: &Vec<u32>, w: usize) -> u64 {
+    let a = *f.at(w.minus(1));
+    let b = *f.at(w.plus(1));
+    if a < b { pkey(a, b) } else { pkey(b, a) }
+}
+
+/// Each face's warped_quad split. A warped quad takes its other diagonal where the one it
+/// would take is already a diagonal of another face (a convex face's fan, or an earlier
+/// warped quad), as around a repeated point of a loft ring, so that edge does not carry
+/// four triangles.
+#[inline(never)]
+fn splits(m: &Mesh) -> Vec<usize> {
+    let mut ws = Vec::with_capacity(m.faces.len());
+    let mut ks = Vec::new();
+    for f in &m.faces {
+        let w = warped_quad(m, f);
+        if w != 0 {
+            ks.push(diag_key(f, w));
+        }
+        ws.push(w);
+    }
+    if ks.is_empty() {
+        return ws;
+    }
+    sort_keys(&mut ks);
+    // Diagonals two warped quads would share (few, usually none), and the fans' diagonals.
+    let mut dup: Vec<u64> = Vec::new();
+    let mut i = 1;
+    while i < ks.len() {
+        if *ks.at(i) == *ks.at(i.minus(1)) && dup.last() != Some(ks.at(i)) {
+            dup.push(*ks.at(i));
+        }
+        i = i.plus(1);
+    }
+    let mut fan: Vec<u64> = Vec::new();
+    i = 0;
+    for f in &m.faces {
+        if f.len() > 3 && *ws.at(i) == 0 && convexity(m, f) == (true, false) {
+            let mut j = 2;
+            while j.plus(1) < f.len() {
+                fan.push(pkey((*f.at(0)).min(*f.at(j)), (*f.at(0)).max(*f.at(j))));
+                j = j.plus(1);
+            }
+        }
+        i = i.plus(1);
+    }
+    sort_keys(&mut fan);
+    let mut seen: Vec<u64> = Vec::new();
+    i = 0;
+    while i < ws.len() {
+        let w = *ws.at(i);
+        if w != 0 {
+            let k = diag_key(m.faces.at(i), w);
+            if fan.binary_search(&k).is_ok() || seen.contains(&k) {
+                *ws.at_mut(i) = if w == 1 { 2 } else { 1 };
+            } else if dup.contains(&k) {
+                seen.push(k);
+            }
+        }
+        i = i.plus(1);
+    }
+    ws
+}
+
 /// m with every warped quad replaced by the two triangles tri_mesh makes.
 #[inline(never)]
 pub fn split_warped(m: &Mesh) -> Mesh {
+    let ws = splits(m);
     let mut out = m.clone();
+    let mut i = 0;
     for f in &m.faces {
-        let w = warped_quad(m, f);
+        let w = *ws.at(i);
+        i = i.plus(1);
         if w != 0 {
             let (a, b) = quad_halves(f, w);
             out.faces.push(a.to_vec());
             out.faces.push(b.to_vec());
         }
     }
-    out.faces.retain(|f| warped_quad(m, f) == 0);
+    i = 0;
+    out.faces.retain(|_| {
+        i = i.plus(1);
+        i > ws.len() || *ws.at(i.minus(1)) == 0
+    });
     out
 }
 
@@ -1081,9 +1156,14 @@ pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twi
         let c = fmax(t.dot(d_in), rl(0.25));
         let bend = d_out.sub(d_in);
         let k = if bend.len() > rl(1e-9) { bend.norm() } else { V3::zero() };
-        // Parallel transport of the frame: projected for tubes, turned with the path for sweeps
-        // (which keeps it through a square corner, as Sculta's frames do).
-        let u = if up && i > 0 { turn(prev_u, prev_t, t) } else { prev_u.sub(t.mul(prev_u.dot(t))).norm() };
+        // Parallel transport of the frame: turned with the path for sweeps, projected for tubes.
+        // A projection that nearly collapses onto the new tangent is replaced by the turn.
+        let u = if up && i > 0 {
+            turn(prev_u, prev_t, t)
+        } else {
+            let proj = prev_u.sub(t.mul(prev_u.dot(t)));
+            if i > 0 && proj.len() <= rl(1e-2) { turn(prev_u, prev_t, t) } else { proj.norm() }
+        };
         prev_t = t;
         let w = t.cross(u);
         prev_u = u;
@@ -1387,6 +1467,22 @@ pub fn text3d(s: &str, h: Real, d: Real) -> Mesh {
     out
 }
 
+/// The point a fraction `j / n` along the span p1..p2 of a centripetal Catmull-Rom curve
+/// (Barry and Goldman's pyramid).
+#[inline(never)]
+fn span_at(p0: V3, p1: V3, p2: V3, p3: V3, j: Real, n: Real) -> V3 {
+    let t1 = fmax(p1.sub(p0).len().sqrt(), rl(1e-9));
+    let t2 = t1 + fmax(p2.sub(p1).len().sqrt(), rl(1e-9));
+    let t3 = t2 + fmax(p3.sub(p2).len().sqrt(), rl(1e-9));
+    let t = t1 + (t2 - t1) * j / n;
+    let a1 = p0.lerp(p1, t / t1);
+    let a2 = p1.lerp(p2, (t - t1) / (t2 - t1));
+    let a3 = p2.lerp(p3, (t - t2) / (t3 - t2));
+    let b1 = a1.lerp(a2, t / t2);
+    let b2 = a2.lerp(a3, (t - t1) / (t3 - t1));
+    b1.lerp(b2, (t - t1) / (t2 - t1))
+}
+
 /// A smooth curve through the points (centripetal Catmull-Rom, which neither loops nor overshoots
 /// at uneven spacing), `n` points per span; `closed` runs back to the first point.
 #[inline(never)]
@@ -1404,24 +1500,60 @@ pub fn spline(p: &Vec<V3>, n: usize, closed: bool) -> Vec<V3> {
         // Past an open end, mirror the neighbour so the curve runs straight out.
         let p0 = if closed || i > 0 { *p.at((i + m - 1) % m) } else { p1.mul(rl(2.0)).sub(p2) };
         let p3 = if closed || i.plus(2) < m { *p.at(i.plus(2) % m) } else { p2.mul(rl(2.0)).sub(p1) };
-        let t1 = fmax(p1.sub(p0).len().sqrt(), rl(1e-9));
-        let t2 = t1 + fmax(p2.sub(p1).len().sqrt(), rl(1e-9));
-        let t3 = t2 + fmax(p3.sub(p2).len().sqrt(), rl(1e-9));
         let mut j = 0;
         while j < n {
-            let t = t1 + (t2 - t1) * (j.f64()) / (n.f64());
-            let a1 = p0.lerp(p1, t / t1);
-            let a2 = p1.lerp(p2, (t - t1) / (t2 - t1));
-            let a3 = p2.lerp(p3, (t - t2) / (t3 - t2));
-            let b1 = a1.lerp(a2, t / t2);
-            let b2 = a2.lerp(a3, (t - t1) / (t3 - t1));
-            out.push(b1.lerp(b2, (t - t1) / (t2 - t1)));
+            out.push(span_at(p0, p1, p2, p3, rl(j.f64()), rl(n.f64())));
             j += 1;
         }
         i += 1;
     }
     if !closed {
         out.push(*p.at(m - 1));
+    }
+    out
+}
+
+/// Apply one smoothing pass with fixed endpoints, reading the original neighbours.
+pub fn smooth_path(path: &[V3], amount: Real) -> Vec<V3> {
+    let mut out = Vec::with_capacity(path.len());
+    let mut i = 0usize;
+    for p in path {
+        if i == 0 || i.plus(1) == path.len() {
+            out.push(*p);
+        } else {
+            let q = p.mul(rl(0.48)).add(path.at(i.minus(1)).mul(rl(0.26))).add(path.at(i.plus(1)).mul(rl(0.26)));
+            out.push(if amount >= rl(1.0) { q } else { p.lerp(q, amount) });
+        }
+        i = i.plus(1);
+    }
+    out
+}
+
+/// Open path with a fixed total number of intervals, evenly spaced in the point index;
+/// `cubic` follows the same curve as spline, otherwise straight segments.
+#[inline(never)]
+pub fn sample_path(path: &[V3], intervals: usize, cubic: bool) -> Vec<V3> {
+    let mut out = Vec::with_capacity(intervals.plus(1));
+    if path.len() < 2 || intervals == 0 {
+        return out;
+    }
+    let last = path.len() - 1;
+    let mut j = 0usize;
+    while j <= intervals {
+        let u = (rl(j.f64()) / intervals.f64()) * last.f64();
+        let i = u.floor().to_usize().min(last.minus(1));
+        let s = u - i.f64();
+        let a = *path.at(i);
+        let b = *path.at(i.plus(1));
+        if cubic {
+            // Past an open end, mirror the neighbour, as spline does.
+            let before = if i == 0 { a.mul(rl(2.0)).sub(b) } else { *path.at(i.minus(1)) };
+            let after = if i.plus(1) == last { b.mul(rl(2.0)).sub(a) } else { *path.at(i.plus(2)) };
+            out.push(span_at(before, a, b, after, s, rl(1.0)));
+        } else {
+            out.push(a.lerp(b, s));
+        }
+        j = j.plus(1);
     }
     out
 }

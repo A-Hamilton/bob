@@ -378,16 +378,21 @@ def png_shrink(w, h, ch, rows, k):
     RGBA colour is weighted by alpha, as bob writes straight alpha, so transparent edges keep
     their colour."""
     kx, ky = min(k, w), min(k, h)
-    ow, oh, area = w // kx, h // ky, kx * ky
+    ow, oh = w // kx, h // ky
+    # Fold partial boxes into the last column and row without changing preview dimensions.
+    last_x = (ow - 1) * kx
     out = []
-    if ch == 4:
-        for oy in range(oh):
-            band = rows[oy * ky : (oy + 1) * ky]
-            line = bytearray(ow * 4)
+    for oy in range(oh):
+        band = rows[oy * ky : h if oy == oh - 1 else (oy + 1) * ky]
+        line = bytearray(ow * ch)
+        if ch == 4:
             for ox in range(ow):
+                left = ox * kx
+                right = w if ox == ow - 1 else left + kx
+                area = (right - left) * len(band)
                 s = [0, 0, 0, 0]
                 for r in band:
-                    for i in range(ox * kx * 4, (ox + 1) * kx * 4, 4):
+                    for i in range(left * 4, right * 4, 4):
                         a = r[i + 3]
                         s[0] += r[i] * a
                         s[1] += r[i + 1] * a
@@ -396,14 +401,15 @@ def png_shrink(w, h, ch, rows, k):
                 if s[3]:
                     line[ox * 4 : ox * 4 + 3] = bytes((v + s[3] // 2) // s[3] for v in s[:3])
                 line[ox * 4 + 3] = (s[3] + area // 2) // area
-            out.append(bytes(line))
-        return ow, oh, out
-    for oy in range(oh):
-        col = list(map(sum, zip(*rows[oy * ky : (oy + 1) * ky])))
-        line = bytearray(ow * ch)
-        for c in range(ch):
-            parts = [col[j * ch + c :: kx * ch][:ow] for j in range(kx)]
-            line[c::ch] = bytes((s + area // 2) // area for s in map(sum, zip(*parts)))
+        else:
+            col = list(map(sum, zip(*band)))
+            area = kx * len(band)
+            last_area = (w - last_x) * len(band)
+            for c in range(ch):
+                parts = [col[j * ch + c : last_x * ch : kx * ch] for j in range(kx)]
+                line[c : (ow - 1) * ch : ch] = bytes((s + area // 2) // area for s in map(sum, zip(*parts)))
+                tail = sum(col[last_x * ch + c :: ch])
+                line[(ow - 1) * ch + c] = (tail + last_area // 2) // last_area
         out.append(bytes(line))
     return ow, oh, out
 

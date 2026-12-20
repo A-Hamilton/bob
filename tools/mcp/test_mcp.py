@@ -315,6 +315,24 @@ def test_thin_png_shrink(d):
           "png: thin RGBA banner shrinks to 400x1 with alpha preserved")
 
 
+def test_preview_edges():
+    m = load_server()
+    for ch in (3, 4):
+        alpha = b"\xff" if ch == 4 else b""
+        black = bytes(3) + alpha
+        red = bytes([255, 0, 0]) + alpha
+        green = bytes([0, 255, 0]) + alpha
+        rows = [black * 4 + red] * 4 + [green * 5]
+        w, h, preview = m.png_shrink(5, 5, ch, rows, 2)
+        check((w, h) == (2, 2) and preview == [
+            black + bytes([85, 0, 0]) + alpha,
+            bytes([0, 85, 0]) + alpha + bytes([57, 85, 0]) + alpha,
+        ], "png: include bottom and right edges for %d channels" % ch)
+    rows = [bytes(12)] * 2 + [bytes(8) + bytes([255, 0, 0, 255])]
+    check(m.png_shrink(3, 3, 4, rows, 2)[2] == [bytes([255, 0, 0, 28])],
+          "png: weight the last pixel by alpha over the full source area")
+
+
 def test_windows_paths(d):
     m = load_server()
     cwd = r"C:\Users\ann\proj"
@@ -373,6 +391,7 @@ def main():
         test_timeout_and_cancel(d)
         test_cancel_before_worker_starts()
         test_thin_png_shrink(d)
+        test_preview_edges()
         test_windows_paths(d)
     finally:
         shutil.rmtree(d, ignore_errors=True)

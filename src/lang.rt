@@ -1037,6 +1037,8 @@ pub struct Interp {
     pub assets: Vec<(String, Mesh)>,
     /// Mesh paths the script asked for that are not loaded yet, with their line.
     pub missing_assets: Vec<(String, usize)>,
+    /// Whether a self-crossing outline is an error (`--strict`, the default) or a warning.
+    pub strict: bool,
     /// The frame being evaluated, the number of frames and frames a second.
     pub time: [Real; 3],
     /// Whether the statement has called inst(), which gives a count, not a part.
@@ -1579,7 +1581,7 @@ pub fn axis_index(s: &str) -> usize {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], inst: false }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], inst: false }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -1961,7 +1963,7 @@ impl Interp {
         }
         // Primitives.
         let line = self.line;
-        if let Some(m) = primitive(name, &a, &mut self.assets, &mut self.missing_assets, line)? {
+        if let Some(m) = primitive(name, &a, &mut self.assets, &mut self.missing_assets, line, self.strict, &mut self.scene.warn)? {
             return Ok(mesh_val(place(m, &a)?));
         }
         // Operations on meshes (first argument).
@@ -2344,7 +2346,15 @@ impl Interp {
                 ops::radial(&m, n, r, ax)
             }
             6 | 7 => {
-                let sel = a.word(1, "edges", "all");
+                let f = if k == 7 { "fillet" } else { "bevel" };
+                let sel = match a.get(1, "edges") {
+                    None => st("all"),
+                    Some(Value::Str(s)) | Some(Value::Sym(s)) => st(s),
+                    Some(_) => return Err(cat!(f, ": the edges come first, then the width: ", f, "(all, 0.1)")),
+                };
+                if !matches!(sel.as_str(), "vertical" | "horizontal" | "top_rim" | "top" | "bottom_rim" | "bottom" | "outer_rim" | "rims" | "rim" | "sharp" | "all" | "convex" | "concave") {
+                    return Err(cat!(f, ": unknown edge selector '", sel, "' (vertical horizontal top_rim bottom_rim outer_rim rim sharp convex concave all)"));
+                }
                 let w = a.num(2, "w", rl(0.1))?;
                 let segs = count_of(a, 3, "segs", if k == 7 { rl(4.0) } else { rl(1.0) }, 1.0, 64.0)?;
                 ops::bevel(&m, &sel, w, segs)
@@ -3046,6 +3056,23 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
             }
             return Ok(Some(Value::List(out)));
         }
+        "resample" => {
+            let p = match a.get(0, "pts").and_then(to_pts3) {
+                Some(points) if points.len() >= 2 => points,
+                _ => return Err(st("resample: needs 2 or more points")),
+            };
+            let n = count_of(a, 1, "segs", rl(24.0), 1.0, 65536.0)?;
+            let smooth = a.num(99, "smooth", rl(0.0))?;
+            if !smooth.is_finite() || smooth < rl(0.0) || smooth > rl(1.0) {
+                return Err(st("resample: smooth must be between 0 and 1"));
+            }
+            let path = if smooth > rl(0.0) { smooth_path(&p, smooth) } else { p };
+            let mut out = Vec::with_capacity(n.plus(1));
+            for q in sample_path(&path, n, a.boolean(99, "cubic", true)) {
+                out.push(v3val(q));
+            }
+            return Ok(Some(Value::List(out)));
+        }
         "spline" => {
             let v = a.get(0, "pts");
             let p = match v.and_then(to_pts3) { Some(x) => x, None => return Err(st("spline: points must be [(x,y), ...] or [(x,y,z), ...]")) };
@@ -3131,7 +3158,7 @@ fn segs_of(a: &Args, i: usize, dflt: Real) -> Result<usize, String> {
     count_of(a, i, "segs", dflt, 3.0, 4096.0)
 }
 
-fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &mut Vec<(String, usize)>, line: usize) -> Result<Option<Mesh>, String> {
+fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool, warn: &mut Vec<String>) -> Result<Option<Mesh>, String> {
     let m = match name {
         "box" | "cube" => {
             let sx = a.num(0, "sx", rl(1.0))?;
@@ -3199,7 +3226,7 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &m
         "revolve" | "lathe" => {
             let prof = match a.get(0, "profile").and_then(to_pts2) { Some(x) => x, None => return Err(st("revolve: profile must be [(r, z), ...]")) };
             let segs = segs_of(a, 1, rl(32.0))?;
-            revolve(&rev_profile(&prof)?, segs, rl(0.0))
+            revolve(&rev_profile(&prof, strict, warn, line)?, segs, rl(0.0))
         }
         "extrude2d" | "prism" => {
             let pts = match a.get(0, "pts").and_then(to_pts2) { Some(x) => x, None => return Err(st("extrude2d: points must be [(x, y), ...]")) };
@@ -3208,12 +3235,12 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &m
             if z0 == z1 {
                 return Err(st("extrude2d: z0 and z1 must differ"));
             }
-            no_crossing("extrude2d", "outline", &pts)?;
+            no_crossing("extrude2d", "outline", &pts, strict, warn, line)?;
             let mut m = extrude2d(&pts, z0, z1);
             if let Some(Value::List(holes)) = a.kw("holes") {
                 for h in holes {
                     let hp = match to_pts2(h) { Some(x) => x, None => return Err(st("extrude2d: bad hole")) };
-                    no_crossing("extrude2d", "hole", &hp)?;
+                    no_crossing("extrude2d", "hole", &hp, strict, warn, line)?;
                     let d = (z1 - z0).abs();
                     let hm = extrude2d(&hp, fmin(z0, z1) - d, fmax(z0, z1) + d);
                     m = boolean(&m, &hm, Op::Subtract);
@@ -3488,15 +3515,22 @@ fn gear_prim(a: &Args) -> Result<Mesh, String> {
 /// As in Sculta, a loop that crosses itself is an error: the surface built from it would
 /// pass through itself.
 #[inline(never)]
-fn no_crossing(f: &str, what: &str, l: &Vec<(Real, Real)>) -> Result<(), String> {
-    if ops::crosses(l) { Err(cat!(f, ": the ", what, " crosses itself, so the surface would pass through itself")) } else { Ok(()) }
+/// With --no-strict it is built, with a warning.
+fn no_crossing(f: &str, what: &str, l: &Vec<(Real, Real)>, strict: bool, warn: &mut Vec<String>, line: usize) -> Result<(), String> {
+    if ops::crosses(l) {
+        if strict {
+            return Err(cat!(f, ": the ", what, " crosses itself, so the surface would pass through itself"));
+        }
+        warn.push(cat!(Line(line), ": ", f, ": the ", what, " crosses itself, so the surface passes through itself (built: --no-strict)"));
+    }
+    Ok(())
 }
 
 /// The same for a revolve profile, cleaned as Sculta does: repeated points go, and a last
 /// point within 1e-7 of the first closes a ring, checked as it is. An open profile is
 /// checked with its ends joined to the axis.
 #[inline(never)]
-fn rev_profile(prof: &Vec<(Real, Real)>) -> Result<Vec<(Real, Real)>, String> {
+fn rev_profile(prof: &Vec<(Real, Real)>, strict: bool, warn: &mut Vec<String>, line: usize) -> Result<Vec<(Real, Real)>, String> {
     let mut p: Vec<(Real, Real)> = Vec::new();
     for q in prof {
         if p.last().map_or(true, |l: &(Real, Real)| (l.0 - q.0).abs() + (l.1 - q.1).abs() >= rl(1e-9)) {
@@ -3521,7 +3555,7 @@ fn rev_profile(prof: &Vec<(Real, Real)>) -> Result<Vec<(Real, Real)>, String> {
             l.insert(0, (rl(0.0), f.1));
         }
     }
-    no_crossing("revolve", "profile", &l)?;
+    no_crossing("revolve", "profile", &l, strict, warn, line)?;
     Ok(p)
 }
 
@@ -3605,7 +3639,7 @@ Args go by position or name. Shapes are centred on the origin; all take at=(x,y,
  tube([(x,y,z),...],r=0.08|[r,...]) arc_tube(center,rx,rz=rx,start=-90,end=90,r=0.08) sweep(profile2d,path3d)
 Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) array(n,step) radial(n,r=,axis=)
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
- bevel(vertical|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
+ bevel(vertical|horizontal|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
  shell(t,open_top=true) solidify(t) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
  More: gear thread text3d loft sheet bezier deform inst (sculta); terrain (scene); volume bbox section clearance print (cli)
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=) (more: materials), presets:
@@ -3659,6 +3693,7 @@ gear(teeth,module=1,h=1,pressure_angle=20,bore=0): involute spur gear on z=0, to
 thread(r_minor,r_major=1.15*r_minor,pitch=0.3*r_minor,turns=4,segs=28): screw thread from z=0 to pitch*turns
 text3d("TEXT",size=0.5,depth=0.1): block letters A-Z 0-9 - . _ : on z=0
 load("file.obj|.stl",yup=): import an OBJ or STL mesh (alias import; yup turns Y-up into Z-up)
+resample(pts,segs=24,cubic=true,smooth=0): an open path as segs+1 points, evenly spaced by point index; smooth (0 to 1) relaxes corners first
 bezier(pts,segs=24) spline(pts,n=8,closed=false): smooth 2D/3D curves for paths and profiles
 inst(part,at=[...],rot=,scale=,name=): copies as parts name_0 name_1 ... (name: the part's)
 tube(...,segs=12) arc_tube(...,segs=24): ring segments
@@ -3666,9 +3701,10 @@ deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[
 solidify(t,offset=-1,open_top=false) subsurf(levels,crease=0); bevel(vertical) rounds a prism's inner corners too
 Sculta names work too: cube cylinder uvsphere tube_cyl lathe prism ngon helix text translate rotate chamfer hollow subdivide union subtract difference material instance remove unit rad lamp sky settings, radius= segments= width=...
 @cli
-bob eval [--json|--full] [--out f.glb|.stl|.obj]... [--render f.png|.gif|.y4m] [--preview] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [script|-]
+bob eval [--json|--full] [--strict|--no-strict] [--out f.glb|.stl|.obj]... [--render f.png|.gif|.y4m] [--preview] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [script|-]
 bob render --out f.png|.gif|.y4m [options] script   bob inspect f.stl|f.obj   bob spec [topic]   bob version
  --json: {"ok","elapsed_ms","parts":{name:{faces,watertight,volume,bbox_min,bbox_max}}} to 4 digits; a part adds components if not 1, genus if not 0,
   material if set, boundary_edges, non_manifold_edges, open_at if leaky; then lights, warnings, log, written, render if any. Error: {"ok":false,"error":"line L col C: ..."}
  volume(p) and bbox(p) return numbers; section(part,z), clearance(a,b), print(...) write to "log"
- --full: every field (verts tris surface_area eval_ms), exact. --out writes the last part, --scene all (GLB keeps lights, camera). --preview: 400 px, 8 spp"#;
+ --full: every field (verts tris surface_area eval_ms), exact. --out writes the last part, --scene all (GLB keeps lights, camera). --preview: 400 px, 8 spp
+ --no-strict builds a self-crossing extrude2d/revolve outline with a warning instead of an error"#;

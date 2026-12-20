@@ -97,7 +97,10 @@ most agents run anyway: cloud agents, CI and dev containers run it natively. On 
 runs it through Docker (Docker Desktop, OrbStack or Colima), on Windows through WSL, so `bob`
 works the same everywhere. On Apple Silicon the installer runs it under QEMU inside Docker,
 because Docker's default Rosetta emulation gives wrong results for Bob
-([#34](https://github.com/bndrwe/bob/issues/34)). The installers also save `skills/bob/SKILL.md` as a Claude Code skill;
+([#34](https://github.com/bndrwe/bob/issues/34)). To skip Docker on Apple Silicon, run the installer
+with `BOB_NATIVE=1` (`curl -fsSL .../tools/install.sh | BOB_NATIVE=1 sh`): it builds the
+experimental [Metal](tools/metal/README.md) version from source, which needs Rust and Xcode's
+Command Line Tools and is unproved. Without Docker it does this by default. The installers also save `skills/bob/SKILL.md` as a Claude Code skill;
 for other agents, put it wherever the agent reads its instructions.
 
 To download the binary by hand, take it from the
@@ -167,6 +170,8 @@ More scenes are in [examples/](examples).
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
 operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)).
+`--strict` is the default; as in Sculta, `--no-strict` builds a self-crossing extrude2d or
+revolve outline, with a warning, instead of rejecting it.
 
 ## Animation
 
@@ -240,7 +245,8 @@ Prerequisites are in [bench/README.md](bench/README.md).
 - **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL.
   On Apple Silicon, Rosetta emulation gives wrong bevels and hangs on cuts
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
-  Docker yourself, turn off "Use Rosetta" in Docker Desktop.
+  Docker yourself, turn off "Use Rosetta" in Docker Desktop. `BOB_NATIVE=1` installs a native,
+  unproved build instead.
 - **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate`, `bisect`, `group` or `pivot`
   yet. On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
