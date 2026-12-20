@@ -358,7 +358,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         o.smooth = m.smooth;
         return o;
     }
-    let mut cutters: Vec<(Mesh, bool)> = Vec::new();
+    let mut cutters: Vec<(Mesh, bool, V3, Real)> = Vec::new();
     let tris = tri_list(m);
     let mut k = 0;
     for (pa, pb, n1, n2) in es {
@@ -369,7 +369,9 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         // filled in rather than cut.
         let fill = inside(pa.add(pb).mul(rl(0.5)).add(n1.sub(n2).mul(w * 0.01)), &tris);
         if let Some(c) = bevel_cutter(pa, pb, n1, n2, w1, w2, if segs < 1 { 1 } else { segs }, fill) {
-            cutters.push((c, fill));
+            // With a ball holding the cutter, not its box: which cutters share a batch
+            // below must not change when the part is turned.
+            cutters.push((c, fill, pa.add(pb).mul(rl(0.5)), pb.sub(pa).len() * 0.5 + fmax(w1, w2) * 3.0));
         }
     }
     if cutters.is_empty() {
@@ -382,7 +384,6 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     // every cut unchecked.
     let mut out = m.clone();
     let r0 = report(&out);
-    let boxes: Vec<(V3, V3)> = cutters.iter().map(|c| c.0.bbox()).collect();
     let mut work: Vec<Vec<usize>> = Vec::new();
     for pass in [false, true] {
         let first = work.len();
@@ -390,8 +391,8 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         while i > 0 {
             i -= 1;
             if (*cutters.at(i)).1 == pass {
-                let (lo, hi) = (*boxes.at(i));
-                match work.iter_mut().skip(first).find(|b| !b.iter().any(|j| boxes_overlap(lo, hi, (*boxes.at(*j)).0, (*boxes.at(*j)).1, tol))) {
+                let (c, r) = ((*cutters.at(i)).2, (*cutters.at(i)).3);
+                match work.iter_mut().skip(first).find(|b| !b.iter().any(|j| near(c, (*cutters.at(*j)).2, r + (*cutters.at(*j)).3 + tol))) {
                     Some(b) => b.push(i),
                     None => work.push(vec![i]),
                 }
@@ -416,6 +417,13 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         }
     }
     out
+}
+
+/// Whether a and b are at most s apart.
+#[inline(never)]
+fn near(a: V3, b: V3, s: Real) -> bool {
+    let d = a.sub(b);
+    d.dot(d) <= s * s
 }
 
 /// The outline (counter-clockwise) and z range of a solid that is a straight z prism
@@ -809,14 +817,16 @@ fn bevel_cutter(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize,
 
 /// Offsets every vertex inward by t along its face planes.
 pub fn offset_inward(m: &Mesh, t: Real) -> Mesh {
-    let mut out = offset_raw(m, t);
+    let mut out = offset_raw(m, t, rl(0.0), rl(-1.0));
     let (lo, hi) = out.bbox();
     weld(&mut out, 1e-6 * fmax(rl(1.0), hi.sub(lo).len()));
     out
 }
 
-/// Like offset_inward, but keeps the vertex order of `m`.
-fn offset_raw(m: &Mesh, t: Real) -> Mesh {
+/// Like offset_inward, but keeps the vertex order of `m`. A flat top face at
+/// height `top` (within `tol`) moves up by t in place of down (open shells),
+/// so the walls beside it stay parallel to the outside.
+fn offset_raw(m: &Mesh, t: Real, top: Real, tol: Real) -> Mesh {
     let n = m.verts.len();
     let mut vn: Vec<Vec<V3>> = Vec::with_capacity(n);
     let mut i = 0;
@@ -861,7 +871,7 @@ fn offset_raw(m: &Mesh, t: Real) -> Mesh {
         let mut r = [rl(0.0); 3];
         let guess = p.sub(avg.mul(t));
         for q in ns {
-            let d = q.dot(p) - t;
+            let d = if q.z > rl(0.999) && (p.z - top).abs() < tol { q.dot(p) + t } else { q.dot(p) - t };
             let qa = [q.x, q.y, q.z];
             let mut u = 0;
             while u < 3 {
@@ -1130,7 +1140,10 @@ fn erode_convex(m: &Mesh, t: Real, open_top: bool) -> Mesh {
 /// Hollows a solid, leaving walls of thickness t; open_top removes the top cap.
 /// None when a face is narrower than the wall: its offset turns over, and the
 /// inner surface passes through itself.
-pub fn shell(m: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
+pub fn shell(m0: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
+    // Warped quads are offset as the two triangles they are drawn as, so the
+    // inner surface is split the same way as the outer one.
+    let m = &split_warped(m0);
     if is_convex_solid(m) {
         let inner = erode_convex(m, t, open_top);
         if inner.faces.is_empty() {
@@ -1140,7 +1153,7 @@ pub fn shell(m: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
     }
     let (lo, hi) = m.bbox();
     let tol = 1e-6 * fmax(hi.sub(lo).len(), rl(1.0));
-    let mut inner = offset_raw(m, t);
+    let mut inner = offset_raw(m, t, hi.z, if open_top { tol } else { rl(-1.0) });
     // The boolean can still close such a surface, with folds of zero
     // thickness that break the next boolean, so look at the faces themselves:
     // their area along the original normal (corners that shrink to a point
@@ -1163,7 +1176,8 @@ pub fn shell(m: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
     if open_top {
         let mut i = 0;
         while i < m.verts.len() {
-            if (m.verts[i].z - hi.z).abs() < tol {
+            // Top vertices off a flat top face (a peak) still go straight up.
+            if (m.verts[i].z - hi.z).abs() < tol && (*inner.verts.at(i)).z < hi.z + 0.5 * t {
                 (*inner.verts.at_mut(i)).z = hi.z + t + 0.1 * hi.sub(lo).len();
             }
             i += 1;

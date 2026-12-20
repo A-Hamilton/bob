@@ -23,3 +23,26 @@
 - HDR examples (`examples/hdri_lighting.pipe`, `examples/wear_and_dirt.pipe`, `bench/photoreal/*.pipe`)
   need the environment maps from `bench/photoreal/fetch_hdr.sh`, which downloads them into the
   gitignored `bench/photoreal/hdr/`.
+
+## Known differences from Sculta
+
+`compat.py` and the fuzzer's Sculta check flag these, but in each Bob is the one closer to the
+exact solid, or the two engines settle a borderline case in different, equally valid ways:
+
+- **Shells.** Bob hollows a convex solid exactly (its face planes moved in by t) and offsets
+  each vertex along its face planes otherwise. Sculta moves each vertex along an averaged normal
+  with a clamped miter, so its walls are uneven: a 32-sided cone shelled 0.7 thick comes out 2%
+  heavier in Sculta (Bob 406.07, Sculta 414.94, a Monte Carlo estimate of the exact shell 405.97),
+  and an octagonal cylinder shelled 0.05 thick 10% heavier. On twisted lofts Sculta's offset can
+  fold through itself (a turned square duct: Bob 2.365, Sculta 2.785, exact about 2.378).
+- **Twist deform.** Bob subdivides finer, so a twisted box keeps its volume (0.7 x 0.7 x 3 turned
+  90 degrees: exact 1.47, Bob 1.4676, Sculta 1.4930).
+- **Bevel width.** A chamfer wider than half the edges next to it is held at that half, which on a
+  cube makes an octahedron at w = 0.5. Sculta clamps by its own rules (box(1) | bevel(all, 0.8):
+  Bob 0.1667, Sculta 0.4078, with w = 0.45 and 0.5 also giving 0.4078).
+- **bevel(all).** Bob bevels the edges sharper than 30 degrees; Sculta bevels every edge,
+  including the facet edges of a cylinder or sphere (cyl(0.75, 1, segs=16) | bevel(all, 0.1):
+  Bob 1.6965, Sculta 1.6508).
+- **Tangent contact.** Where one solid only touches another's face along a line, Bob's boolean
+  treats the face as moved out by a hair and Sculta as moved in: a box with a hole whose top edge
+  touches the top face is a ring (genus 1) in Bob and a C shape (genus 0) in Sculta, same volume.
