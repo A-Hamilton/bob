@@ -685,6 +685,59 @@ def check_warns(src, want):
     return [("warns", str(want), f"exit {out[0]}: {out[1]}")]
 
 
+def check_glb_tree(src, want):
+    """'# check: glb a/b/part[@x,y,z]': the --scene GLB passes check_glb.py, the node named part
+    hangs under nodes a > b, and its mesh's centre, through the node translations, is at x,y,z
+    (Bob's Z-up metres)."""
+    sys.path.insert(0, HERE)
+    import check_glb
+    path, _, at = want.partition("@")
+    with tempfile.TemporaryDirectory() as d:
+        sf, gf = os.path.join(d, "s.pipe"), os.path.join(d, "s.glb")
+        open(sf, "w").write(src)
+        try:
+            p = subprocess.run([BOB, "eval", "--scene", "--out", gf, sf], capture_output=True, text=True,
+                               timeout=TIMEOUT, preexec_fn=_limit)
+        except subprocess.TimeoutExpired:
+            return [("glb", want, "timeout")]
+        if p.returncode != 0 or not os.path.exists(gf):
+            return [("glb", want, f"exit {p.returncode}: {(p.stderr + p.stdout)[-200:]}")]
+        errs, _ = check_glb.check(gf)
+        if errs:
+            return [("glb", want, "; ".join(errs[:3]))]
+        data = open(gf, "rb").read()
+        g = json.loads(data[20 : 20 + struct.unpack("<I", data[12:16])[0]])
+    nodes, up = g["nodes"], {}
+    for i, n in enumerate(nodes):
+        for k in n.get("children", []):
+            up[k] = i
+    names = path.split("/")
+    for i, n in enumerate(nodes):
+        if n.get("name") != names[-1] or "mesh" not in n:
+            continue
+        # The node's own matrix (inst copies) first, then each translation up the chain.
+        chain, j, off, m = [], i, [0.0, 0.0, 0.0], nodes[i].get("matrix")
+        while True:
+            off = [a + b for a, b in zip(off, nodes[j].get("translation", [0, 0, 0]))]
+            if j not in up:
+                break
+            j = up[j]
+            chain.insert(0, nodes[j].get("name"))
+        if chain != names[:-1]:
+            return [("glb", want, f"{names[-1]} is under {'/'.join(map(str, chain)) or 'the scene'}")]
+        if at:
+            a = g["accessors"][g["meshes"][nodes[i]["mesh"]]["primitives"][0]["attributes"]["POSITION"]]
+            c = [(lo + hi) / 2 for lo, hi in zip(a["min"], a["max"])]
+            if m:
+                c = [sum(m[4 * k + r] * c[k] for k in range(3)) + m[12 + r] for r in range(3)]
+            c = [o + v for o, v in zip(off, c)]
+            x, y, z = map(float, at.split(","))
+            if max(abs(c[0] - x), abs(c[1] - z), abs(c[2] + y)) > 1e-4:
+                return [("glb", want, f"centre at {c[0]:.4g},{-c[2]:.4g},{c[1]:.4g} (Z up)")]
+        return []
+    return [("glb", want, f"no mesh node named {names[-1]}")]
+
+
 def check_y4m(src, size):
     """'# check: y4m BYTES': the script renders (frames from the script) to a .y4m of exactly BYTES."""
     with tempfile.TemporaryDirectory() as d:
@@ -781,6 +834,8 @@ def check_file(path):
         return check_normals(src)
     if kind == "warns":
         return check_warns(src, int(part))
+    if kind == "glb":
+        return check_glb_tree(src, part)
     lm = re.search(r"^# loose: (.*)$", src, re.M)
     loose = set(lm.group(1).split()) if lm else set()
     b, s = run_script(src)

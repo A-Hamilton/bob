@@ -905,6 +905,9 @@ pub struct Scene {
     /// Likely mistakes found while running: `line N: ...`, one each.
     pub warn: Vec<String>,
     pub default_smooth: Real,
+    /// GLB nodes from group(): (part, its group path "a/b", zero), or ("", a group path, its
+    /// origin) from `pivot=`.
+    pub tags: Vec<(String, String, V3)>,
     /// Parts read by a later statement (helpers like `hub` in `gear = hub | ...`).
     pub used: Vec<String>,
     /// Pictures the script names, read by the caller before rendering: the textures, in the
@@ -982,6 +985,7 @@ impl Scene {
             log: Vec::new(),
             warn: Vec::new(),
             default_smooth: rl(0.0),
+            tags: Vec::new(),
         }
     }
 
@@ -1244,6 +1248,32 @@ impl Args {
 #[inline(never)]
 fn not_number(fname: &str, name: &str, v: &Value) -> String {
     bad_arg(fname, name, "a number, got a ", v.kind())
+}
+
+/// Whether part `p` is `w` or one of the copies `w_0`, `w_1`, ... that inst() makes.
+#[inline(never)]
+fn named(p: &str, w: &str) -> bool {
+    let (b, n) = (p.as_bytes(), w.len());
+    let mut i = n.plus(1);
+    while i < b.len() && is_digit(*b.at(i)) {
+        i += 1;
+    }
+    b.get(..n) == Some(w.as_bytes()) && (b.len() == n || (b.len() > n.plus(1) && *b.at(n) == b'_' && i == b.len()))
+}
+
+/// Appends the meshes in `v`, lists included, to `r` (the first one is copied, look and all).
+#[inline(never)]
+fn gather(v: &Value, r: &mut Mesh) {
+    match v {
+        Value::Mesh(m) if r.verts.is_empty() => *r = (**m).clone(),
+        Value::Mesh(m) => r.append(m),
+        Value::List(xs) => {
+            for x in xs {
+                gather(x, r);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `F: argument 'NAME' must be WHAT`, then `tail`.
@@ -2072,6 +2102,43 @@ impl Interp {
                 }
                 self.scene.units = u;
                 Ok(Value::None)
+            }
+            "group" => {
+                // group("a/b", ["part", ...], pivot=(x,y,z)): a name also takes inst's name_0, name_1, ...
+                let g = a.word(0, "path", "");
+                let n = self.scene.tags.len();
+                if let Some(Value::List(xs)) = a.get(1, "parts") {
+                    for x in xs {
+                        let w = match x { Value::Str(w) => w.as_str(), _ => "" };
+                        let mut i = 0;
+                        while i < self.scene.parts.len() {
+                            let pn = st(&self.scene.parts[i].0);
+                            if named(&pn, w) {
+                                self.scene.tags.push((pn, st(&g), V3::zero()));
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                if g.is_empty() || self.scene.tags.len() == n {
+                    return Err(st("group: needs a path and a list of parts made earlier, in quotes: group(\"house/door\", [\"door\"], pivot=(x,y,z))"));
+                }
+                if a.get(2, "pivot").is_some() {
+                    self.scene.tags.push((String::new(), g, a.vec3(2, "pivot", V3::zero())?));
+                }
+                Ok(Value::None)
+            }
+            "join" => {
+                // Meshes kept as they are, without a boolean (the first one's look).
+                let mut r = Mesh::new();
+                for v in &a.pos {
+                    gather(v, &mut r);
+                }
+                a.npos.set(a.pos.len());
+                if r.verts.is_empty() {
+                    return Err(st("join: takes parts or lists of parts"));
+                }
+                Ok(mesh_val(r))
             }
             "inst" | "instance" => {
                 // Copies of a part as parts NAME_0, NAME_1, ... (NAME from name= or the part's own name).
@@ -3687,7 +3754,7 @@ Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) array(n,s
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
  bevel(vertical|horizontal|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
  shell(t,open_top=true) solidify(t) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
- More: gear thread text3d loft sheet bezier deform inst (sculta); terrain (scene); volume bbox section clearance print (cli)
+ More: gear thread text3d loft sheet bezier deform inst group join (sculta); terrain (scene); volume bbox section clearance print (cli)
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=) (more: materials), presets:
  steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon
  light("area"|"point"|"spot"|"sun",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32) (more: scene)
@@ -3742,6 +3809,8 @@ load("file.obj|.stl",yup=): import an OBJ or STL mesh (alias import; yup turns Y
 resample(pts,segs=24,cubic=true,smooth=0): an open path as segs+1 points, evenly spaced by point index; smooth (0 to 1) relaxes corners first
 bezier(pts,segs=24) spline(pts,n=8,closed=false): smooth 2D/3D curves for paths and profiles
 inst(part,at=[...],rot=,scale=,name=): copies as parts name_0 name_1 ... (name: the part's)
+group("a/b",["part",...],pivot=(x,y,z)): GLB parent nodes a > b over the parts (a name takes its inst copies); pivot= is the node origin (hinge, joint)
+join(part,[parts],...): one part of meshes as they are, no boolean: fast for many overlapping pieces (branches)
 tube(...,segs=12) arc_tube(...,segs=24): ring segments
 deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[(x,y,z),...],axis=z) deform(lattice,corners=[8 absolute pts in (x,y,z) bit order]); subdivs= refines (not lattice)
 solidify(t,offset=-1,open_top=false) subsurf(levels,crease=0); bevel(vertical) rounds a prism's inner corners too
