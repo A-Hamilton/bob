@@ -1387,6 +1387,22 @@ pub fn text3d(s: &str, h: Real, d: Real) -> Mesh {
     out
 }
 
+/// The point a fraction `j / n` along the span p1..p2 of a centripetal Catmull-Rom curve
+/// (Barry and Goldman's pyramid).
+#[inline(never)]
+fn span_at(p0: V3, p1: V3, p2: V3, p3: V3, j: Real, n: Real) -> V3 {
+    let t1 = fmax(p1.sub(p0).len().sqrt(), rl(1e-9));
+    let t2 = t1 + fmax(p2.sub(p1).len().sqrt(), rl(1e-9));
+    let t3 = t2 + fmax(p3.sub(p2).len().sqrt(), rl(1e-9));
+    let t = t1 + (t2 - t1) * j / n;
+    let a1 = p0.lerp(p1, t / t1);
+    let a2 = p1.lerp(p2, (t - t1) / (t2 - t1));
+    let a3 = p2.lerp(p3, (t - t2) / (t3 - t2));
+    let b1 = a1.lerp(a2, t / t2);
+    let b2 = a2.lerp(a3, (t - t1) / (t3 - t1));
+    b1.lerp(b2, (t - t1) / (t2 - t1))
+}
+
 /// A smooth curve through the points (centripetal Catmull-Rom, which neither loops nor overshoots
 /// at uneven spacing), `n` points per span; `closed` runs back to the first point.
 #[inline(never)]
@@ -1404,18 +1420,9 @@ pub fn spline(p: &Vec<V3>, n: usize, closed: bool) -> Vec<V3> {
         // Past an open end, mirror the neighbour so the curve runs straight out.
         let p0 = if closed || i > 0 { *p.at((i + m - 1) % m) } else { p1.mul(rl(2.0)).sub(p2) };
         let p3 = if closed || i.plus(2) < m { *p.at(i.plus(2) % m) } else { p2.mul(rl(2.0)).sub(p1) };
-        let t1 = fmax(p1.sub(p0).len().sqrt(), rl(1e-9));
-        let t2 = t1 + fmax(p2.sub(p1).len().sqrt(), rl(1e-9));
-        let t3 = t2 + fmax(p3.sub(p2).len().sqrt(), rl(1e-9));
         let mut j = 0;
         while j < n {
-            let t = t1 + (t2 - t1) * (j.f64()) / (n.f64());
-            let a1 = p0.lerp(p1, t / t1);
-            let a2 = p1.lerp(p2, (t - t1) / (t2 - t1));
-            let a3 = p2.lerp(p3, (t - t2) / (t3 - t2));
-            let b1 = a1.lerp(a2, t / t2);
-            let b2 = a2.lerp(a3, (t - t1) / (t3 - t1));
-            out.push(b1.lerp(b2, (t - t1) / (t2 - t1)));
+            out.push(span_at(p0, p1, p2, p3, rl(j.f64()), rl(n.f64())));
             j += 1;
         }
         i += 1;
@@ -1442,8 +1449,9 @@ pub fn smooth_path(path: &[V3], amount: Real) -> Vec<V3> {
     out
 }
 
-/// Open path with a fixed total number of intervals. Cubic coefficients use
-/// centripetal knot spacing. Evaluate the polynomial even at the last knot.
+/// Open path with a fixed total number of intervals, evenly spaced in the point index;
+/// `cubic` follows the same curve as spline, otherwise straight segments.
+#[inline(never)]
 pub fn sample_path(path: &[V3], intervals: usize, cubic: bool) -> Vec<V3> {
     let mut out = Vec::with_capacity(intervals.plus(1));
     if path.len() < 2 || intervals == 0 {
@@ -1458,32 +1466,16 @@ pub fn sample_path(path: &[V3], intervals: usize, cubic: bool) -> Vec<V3> {
         let a = *path.at(i);
         let b = *path.at(i.plus(1));
         if cubic {
-            let before = if i == 0 { a.sub(b).add(a) } else { *path.at(i.minus(1)) };
-            let after = if i.plus(1) == last { b.sub(a).add(b) } else { *path.at(i.plus(2)) };
-            out.push(hermite(before, a, b, after, s));
+            // Past an open end, mirror the neighbour, as spline does.
+            let before = if i == 0 { a.mul(rl(2.0)).sub(b) } else { *path.at(i.minus(1)) };
+            let after = if i.plus(1) == last { b.mul(rl(2.0)).sub(a) } else { *path.at(i.plus(2)) };
+            out.push(span_at(before, a, b, after, s, rl(1.0)));
         } else {
             out.push(a.lerp(b, s));
         }
         j = j.plus(1);
     }
     out
-}
-
-fn hermite(p: V3, a: V3, b: V3, q: V3, s: Real) -> V3 {
-    let mut left = p.sub(a).len2().powf(rl(0.25));
-    let mut span = a.sub(b).len2().powf(rl(0.25));
-    let mut right = b.sub(q).len2().powf(rl(0.25));
-    if span < rl(1e-4) { span = rl(1.0); }
-    if left < rl(1e-4) { left = span; }
-    if right < rl(1e-4) { right = span; }
-    let component = |w: Real, x: Real, y: Real, z: Real| {
-        let m = ((x - w) / left - (y - w) / (left + span) + (y - x) / span) * span;
-        let n = ((y - x) / span - (z - x) / (span + right) + (z - y) / right) * span;
-        let c = -3.0 * x + 3.0 * y - 2.0 * m - n;
-        let d = 2.0 * x - 2.0 * y + m + n;
-        x + m * s + c * (s * s) + d * (s * s * s)
-    };
-    v3(component(p.x, a.x, b.x, q.x), component(p.y, a.y, b.y, q.y), component(p.z, a.z, b.z, q.z))
 }
 
 // ------------------------------------------------------------- diagnostics

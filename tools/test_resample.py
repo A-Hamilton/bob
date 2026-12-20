@@ -19,9 +19,23 @@ class PathTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         return json.loads(result["log"][0])
 
+    def near(self, got, want):
+        self.assertEqual(len(got), len(want))
+        for g, w in zip(got, want):
+            for a, b in zip(g, w):
+                self.assertAlmostEqual(a, b, places=12)
+
     def test_open(self):
-        self.assertEqual(self.points("resample([(0,0),(1,1),(2,0)],segs=4)"),
-                         [[0, 0, 0], [.5, .625, 0], [1, 1, 0], [1.5, .625, 0], [2, 0, 0]])
+        self.near(self.points("resample([(0,0),(1,1),(2,0)],segs=4)"),
+                  [[0, 0, 0], [.5, .625, 0], [1, 1, 0], [1.5, .625, 0], [2, 0, 0]])
+
+    def test_same_curve_as_spline(self):
+        self.near(self.points("resample([(0,0),(1,3),(2,0),(4,1)],segs=6)"),
+                  self.points("spline([(0,0),(1,3),(2,0),(4,1)],n=2)"))
+
+    def test_repeat_does_not_overshoot(self):
+        for p in self.points("resample([(0,0),(0,0),(1,0),(1,0),(1,0)],segs=12)"):
+            self.assertTrue(-1e-9 <= p[0] <= 1 + 1e-9, p)
 
     def test_linear_smooth(self):
         self.assertEqual(self.points("resample([(0,0),(1,1),(2,0)],4,cubic=false,smooth=1)"),
