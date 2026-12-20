@@ -29,6 +29,20 @@ Through MCP the same steps are the tools `spec`, `eval`, `render` (it shows you 
 
 An error gives the line and column and what is wrong: fix exactly that and rerun.
 
+## Many models at once
+
+Batch when you build several models, or sizes and colours of one, instead of one call each.
+Keep the knobs as top-level variables (`w = 1.2`), then:
+
+- `bob eval --out-dir out a.pipe b.pipe c.pipe` writes `out/a.glb`, `out/b.glb`, ... (the folder
+  must exist; `--ext stl` for other formats) and prints one JSON line per script, `script` first.
+  A failing script does not stop the rest.
+- `--set w=2` replaces the value of `w = ...` in the script, for any run. For a sweep in one call:
+  `bob eval --out-dir out --variant w=0.8 --variant 'w=1.6;top="steel"' table.pipe` writes
+  `out/table_0.glb`, `out/table_1.glb`.
+- Through MCP: `eval` with `sets: [{"w": 0.8}, {"w": 1.6, "top": "steel"}]` and `out_dir`, or
+  `scripts: {"name": script, ...}`. One call returns a compact line per model.
+
 ## Two more examples
 
 ```
