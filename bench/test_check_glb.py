@@ -117,6 +117,16 @@ class CheckGlbTest(unittest.TestCase):
         self.assertTrue(any('mesh out of range' in e for e in errs))
         self.assertTrue(any('scene index' in e for e in errs))
 
+    def test_group_hierarchy(self):
+        doc = json.loads(json.dumps(MINIMAL))
+        doc['nodes'] = [{'mesh': 0}, {'name': 'g', 'translation': [1, 0, 0], 'children': [0]}]
+        doc['scenes'] = [{'nodes': [1]}]
+        self.assertEqual(self.check_bytes(glb(doc, POS))[0], [])
+        doc['scenes'] = [{'nodes': [0, 1]}]
+        self.assertTrue(any('also a child' in e for e in self.check_bytes(glb(doc, POS))[0]))
+        doc['nodes'][0]['children'] = [1]
+        self.assertTrue(any('cycle' in e for e in self.check_bytes(glb(doc, POS))[0]))
+
     def test_missing_scenes_is_ok(self):
         doc = json.loads(json.dumps(MINIMAL))
         doc.pop('scenes')

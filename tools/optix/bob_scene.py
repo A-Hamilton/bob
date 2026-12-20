@@ -161,6 +161,21 @@ def probe_values(log, prefix):
     return result
 
 
+_COLOURS = ("color", "color2", "emissive", "edge", "sss_color", "top", "horizon", "bottom", "fog_color", "glow", "sun_color")
+
+
+def _linear(opts):
+    """Script colours are sRGB (numbers 0..1 or "#rrggbb"), as Bob reads them; the GPU wants linear."""
+    for k in _COLOURS:
+        v = opts.get(k)
+        if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v):
+            v = [int(v[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            v = [v] * 3
+        if isinstance(v, list) and len(v) >= 3 and all(isinstance(x, (int, float)) for x in v[:3]):
+            opts[k] = [x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4 for x in v[:3]] + v[3:]
+
+
 def _settings(log, probe, calls, warnings):
     scene = {"camera": {}, "ground": {}, "world": {}, "render": {}, "lights": []}
     pending = [{} for _ in calls]
@@ -176,6 +191,7 @@ def _settings(log, probe, calls, warnings):
             continue
         name, target = calls[i]
         opts, pending[i] = pending[i], {}
+        _linear(opts)
         if name in ("mat", "ground"):
             effects = {k for k in _LOSSY if opts.get(k)}
             if name == "ground":
@@ -351,12 +367,6 @@ def _geometry(raw, scene, rounds, warnings):
         raise ValueError("Invalid Bob GLB binary chunk")
     doc = json.loads(raw[20 : 20 + length])
     payload = memoryview(raw)[28 + length :]
-    # The Bob exporter bakes transforms into the positions and split normals.
-    if any(
-        "mesh" in node and {"matrix", "rotation", "translation", "scale"}.intersection(node)
-        for node in doc["nodes"]
-    ):
-        raise ValueError("Expected baked Bob mesh transforms")
 
     def array(index, indices=False):
         acc = doc["accessors"][index]
@@ -379,22 +389,47 @@ def _geometry(raw, scene, rounds, warnings):
         return np.frombuffer(payload, "<f4", count * 3, offset).reshape(-1, 3)
 
     verts, normals, ids = [], [], []
-    mats = doc["materials"]
-    mesh_names = [None] * len(mats)
-    for mesh in doc["meshes"]:
+    # Keep a material slot per part even when several nodes use the same mesh.
+    # The modeling tools look up the slot by node name, as do the round probes.
+    mats, mesh_names = [], []
+    for node in doc["nodes"]:
+        if "mesh" not in node:
+            continue
+        if {"rotation", "translation", "scale"}.intersection(node):
+            raise ValueError("Expected a Bob mesh matrix or baked vertices")
+        mesh = doc["meshes"][node["mesh"]]
+        name = node.get("name", mesh["name"])
+        matrix = None
+        if "matrix" in node:
+            values = np.asarray(node["matrix"], dtype=float)
+            if values.shape != (16,) or not np.isfinite(values).all():
+                raise ValueError("Invalid Bob mesh matrix")
+            matrix = values.reshape(4, 4).T  # glTF stores columns
+            if not np.array_equal(matrix[3], [0, 0, 0, 1]):
+                raise ValueError("Expected an affine Bob mesh matrix")
+            try:
+                normal = np.linalg.inv(matrix[:3, :3]).T
+            except np.linalg.LinAlgError as exc:
+                raise ValueError("Singular Bob mesh matrix") from exc
         for prim in mesh["primitives"]:
             idx = array(prim["indices"], indices=True)
             if idx.size % 3 or prim.get("mode", 4) != 4:
                 raise ValueError("Expected Bob GLB triangles")
             for attr, arrays in [("POSITION", verts), ("NORMAL", normals)]:
                 xyz = array(prim["attributes"][attr])[idx]
+                if matrix is not None:
+                    if attr == "POSITION":
+                        xyz[:] = xyz @ matrix[:3, :3].T + matrix[:3, 3]
+                    else:
+                        transformed = xyz @ normal.T
+                        xyz[:] = transformed / np.linalg.norm(transformed, axis=1, keepdims=True)
                 xyz[:, 1], xyz[:, 2] = -xyz[:, 2], xyz[:, 1].copy()
                 arrays.append(xyz)
-            mid = prim["material"]
-            mesh_names[mid] = mesh["name"]
-            ids.append(np.full(idx.size // 3, mid, dtype=np.uint32))
-            mat = mats[mid]
-            mat["round"] = rounds.get(mesh["name"], 0.0)
+            ids.append(np.full(idx.size // 3, len(mats), dtype=np.uint32))
+            mesh_names.append(name)
+            mat = doc["materials"][prim["material"]].copy()
+            mat["round"] = rounds.get(name, 0.0)
+            mats.append(mat)
             if mat.get("extras", {}).get("bob_shader"):
                 warnings.append(f"Using the mean color for procedural material {mat['name']}.")
     if not ids or not any(x.size for x in ids):

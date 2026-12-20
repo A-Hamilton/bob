@@ -8,7 +8,7 @@ use crate::mesh::*;
 
 const EPS: Real = rl(1e-7);
 
-#[derive(Drop, Clone)]
+#[derive(Drop)]
 struct Poly {
     v: Vec<V3>,
     n: V3,
@@ -18,6 +18,14 @@ struct Poly {
     /// What split_local found the fragment to lie on: ON_NONE, ON_SAME or ON_OPP. It sits in
     /// the padding after `id`, so a tagged polygon is no larger than a plain one.
     tag: u8,
+}
+
+impl Clone for Poly {
+    /// Out of line: a derived clone is inlined at every use.
+    #[inline(never)]
+    fn clone(&self) -> Poly {
+        Poly { v: self.v.clone(), n: self.n, w: self.w, id: self.id, tag: self.tag }
+    }
 }
 
 impl Poly {
@@ -225,10 +233,12 @@ impl Bsp {
         let mut work: Vec<(usize, Vec<Poly>)> = vec![(root, polys)];
         while let Some((id, mut ps)) = work.pop() {
             if ps.is_empty() {
+                discard(ps);
                 continue;
             }
             if self.nodes.len() > cap {
                 (*self.nodes.at_mut(id)).polys.append(&mut ps);
+                discard(ps);
                 continue;
             }
             if (*self.nodes.at(id)).plane.is_none() {
@@ -250,18 +260,16 @@ impl Bsp {
                     split(&pl, p, &mut cof, &mut cob, &mut fr, &mut bk, EPS);
                 }
             }
-            for p in cof {
-                (*self.nodes.at_mut(id)).polys.push(p);
-            }
-            for p in cob {
-                (*self.nodes.at_mut(id)).polys.push(p);
-            }
+            (*self.nodes.at_mut(id)).polys.extend(cof);
+            (*self.nodes.at_mut(id)).polys.extend(cob);
             if !fr.is_empty() {
                 if (*self.nodes.at(id)).front == 0 {
                     let n = self.new_node();
                     (*self.nodes.at_mut(id)).front = n;
                 }
                 work.push(((*self.nodes.at(id)).front, fr));
+            } else {
+                discard(fr);
             }
             if !bk.is_empty() {
                 if (*self.nodes.at(id)).back == 0 {
@@ -269,6 +277,8 @@ impl Bsp {
                     (*self.nodes.at_mut(id)).back = n;
                 }
                 work.push(((*self.nodes.at(id)).back, bk));
+            } else {
+                discard(bk);
             }
         }
     }
@@ -299,9 +309,7 @@ impl Bsp {
             let pl = match node.plane.as_ref() {
                 Some(p) => Plane { n: p.n, w: p.w },
                 None => {
-                    for p in ps {
-                        out.push(p);
-                    }
+                    out.extend(ps);
                     continue;
                 }
             };
@@ -323,26 +331,24 @@ impl Bsp {
                     c = c.mul(rl(1.0) / p.v.len().f64());
                     if self.point_outside(nid, c) {
                         out.push(p);
+                    } else {
+                        discard(p);
                     }
                     continue;
                 }
                 split(&pl, p, &mut cof, &mut cob, &mut fr, &mut bk, EPS);
             }
-            for p in cof {
-                fr.push(p);
-            }
-            for p in cob {
-                bk.push(p);
-            }
+            fr.extend(cof);
+            bk.extend(cob);
             if node.front != 0 {
                 work.push((node.front, fr));
             } else {
-                for p in fr {
-                    out.push(p);
-                }
+                out.extend(fr);
             }
             if node.back != 0 {
                 work.push((node.back, bk));
+            } else {
+                discard(bk);
             }
         }
         out
@@ -379,7 +385,7 @@ fn to_polys(m: &Mesh) -> Vec<(Poly, usize)> {
         if f.len() > 3 && !face_is_convex(m, f) {
             // BSP splitting assumes convex polygons.
             single.verts.clear();
-            single.faces.clear();
+            discard(std::mem::take(&mut single.faces));
             for i in f {
                 single.verts.push((*m.verts.at(*i as usize)));
             }
@@ -397,6 +403,7 @@ fn to_polys(m: &Mesh) -> Vec<(Poly, usize)> {
                     out.push((p, fi));
                 }
             }
+            discard(vs);
         } else {
             let mut v = Vec::with_capacity(f.len());
             for i in f {
@@ -413,7 +420,7 @@ fn to_polys(m: &Mesh) -> Vec<(Poly, usize)> {
 
 fn from_polys(polys: Vec<Poly>, mat: &Material, smooth: Real) -> Mesh {
     let mut m = Mesh::new();
-    m.mat = mat.clone();
+    *m.mat = mat.clone();
     m.smooth = smooth;
     for p in polys {
         let mut f = Vec::with_capacity(p.v.len());
@@ -926,6 +933,7 @@ fn merge_fragments(ps: Vec<Poly>, originals: &Vec<(Poly, usize)>, general: bool)
                     }
                     out.push(q);
                 }
+                discard(p);
                 continue;
             }
             (*groups.at_mut(id)).push(p);
@@ -936,6 +944,7 @@ fn merge_fragments(ps: Vec<Poly>, originals: &Vec<(Poly, usize)>, general: bool)
     // Partially kept polygons: merge their fragments into one outline.
     for g in groups {
         if g.is_empty() {
+            discard(g);
             continue;
         }
         if g.len() == 1 {
@@ -949,6 +958,7 @@ fn merge_fragments(ps: Vec<Poly>, originals: &Vec<(Poly, usize)>, general: bool)
                 for v in polys {
                     out.push(Poly { v, n: n0, w: w0, id: g[0].id, tag: 0 });
                 }
+                discard(g);
             }
             None => out.extend(g),
         }
@@ -1039,47 +1049,23 @@ fn merge_group(g: &Vec<Poly>, general: bool) -> Option<Vec<Vec<V3>>> {
         }
         (*next.at_mut(*a as usize)) = *b;
     }
-    let mut used = flags(nv, false);
-    let mut loops: Vec<Vec<V3>> = Vec::new();
+    let loops = walk_loops(&rest, &next, &m.verts)?;
     let mut total = 0usize;
-    for (a, _) in &rest {
-        if (*used.at(*a as usize)) {
-            continue;
-        }
-        let start = *a;
-        let mut l: Vec<V3> = Vec::new();
-        let mut cur = start;
-        loop {
-            if cur == u32::MAX || (*used.at(cur as usize)) {
-                return None;
-            }
-            (*used.at_mut(cur as usize)) = true;
-            l.push((*m.verts.at(cur as usize)));
-            cur = (*next.at(cur as usize));
-            if cur == start {
-                break;
-            }
-        }
+    for l in &loops {
         total = total.plus(l.len());
-        loops.push(l);
     }
     if total != rest.len() {
         return None;
     }
     let n0 = (*g.at(0)).n;
     if loops.len() == 1 {
-        let mut lm = Mesh::new();
-        for v in &loops[0] {
-            lm.add_vert(*v);
-        }
-        lm.faces.push(iota32(loops[0].len().u32()));
-        let nrm = lm.face_normal(&lm.faces[0]);
-        if nrm.dot(n0) < rl(0.5) {
+        let (d, convex) = lone_loop(&loops[0], n0);
+        if d < rl(0.5) {
             return None;
         }
         // BSP clipping needs convex polygons (collinear points allowed).
-        if face_is_convex(&lm, &lm.faces[0]) {
-            return Some(vec![lm.verts]);
+        if convex {
+            return Some(loops);
         }
         if !general {
             return None;
@@ -1272,12 +1258,40 @@ fn pt_in_loop(p: (Real, Real), l: &Vec<(Real, Real)>) -> bool {
 /// Whether the ring, as one face, is convex.
 #[inline(never)]
 fn ring_is_convex(ring3: &Vec<V3>) -> bool {
-    let mut lm = Mesh::new();
-    for v in ring3 {
-        lm.add_vert(*v);
+    ring_shape(ring3).1
+}
+
+/// The unit normal (Newell's) of a ring of points, and whether the ring is convex: what
+/// Mesh::face_normal and face_is_convex find for a face of those points, without the mesh.
+#[inline(never)]
+fn ring_shape(r: &Vec<V3>) -> (V3, bool) {
+    let k = r.len();
+    let mut n = V3::zero();
+    let mut i = 0;
+    while i < k {
+        let a = (*r.at(i));
+        let b = (*r.at((i + 1) % k));
+        n.x += (a.y - b.y) * (a.z + b.z);
+        n.y += (a.z - b.z) * (a.x + b.x);
+        n.z += (a.x - b.x) * (a.y + b.y);
+        i += 1;
     }
-    lm.faces.push(iota32(ring3.len().u32()));
-    face_is_convex(&lm, &lm.faces[0])
+    let n = n.norm();
+    let mut i = 0;
+    while i < k {
+        let a = (*r.at(i));
+        let b = (*r.at((i + 1) % k));
+        let c = (*r.at((i + 2) % k));
+        let e1 = b.sub(a);
+        let e2 = c.sub(b);
+        let cr = e1.cross(e2).dot(n);
+        let scale = e1.len() * e2.len();
+        if cr < rl(-1e-9) * scale {
+            return (n, false);
+        }
+        i += 1;
+    }
+    (n, true)
 }
 
 /// Ear clipping of a simple ring; triangles as ring indices.
@@ -1392,8 +1406,11 @@ fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<Vec<V
             }
             i += 1;
         }
+        discard(l);
         if o.len() >= 3 {
             loops3.push(o);
+        } else {
+            discard(o);
         }
     }
     let loops2: Vec<Vec<(Real, Real)>> = loops3.iter().map(|l| l.iter().map(|p| proj2(*p, n)).collect()).collect();
@@ -2485,6 +2502,8 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
             };
             if keep {
                 out.push(f);
+            } else {
+                discard(f);
             }
         }
         i += 1;
@@ -2531,29 +2550,22 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
             continue;
         }
         let frags = split_local(p.clone(), &crossing, eps, seps);
-        for f in frags {
-            if f.tag != ON_NONE {
-                continue; // coplanar parts are owned by A's side
-            }
-            let ins = ray_a.inside(centroid(&f));
-            match op {
-                Op::Union => {
-                    if !ins {
-                        out.push(f);
-                    }
+        for mut f in frags {
+            // Coplanar parts are owned by A's side.
+            let keep = f.tag == ON_NONE && {
+                let ins = ray_a.inside(centroid(&f));
+                match op {
+                    Op::Union => !ins,
+                    Op::Subtract | Op::Intersect => ins,
                 }
-                Op::Subtract => {
-                    if ins {
-                        let mut g = f;
-                        g.flip();
-                        out.push(g);
-                    }
+            };
+            if keep {
+                if op == Op::Subtract {
+                    f.flip();
                 }
-                Op::Intersect => {
-                    if ins {
-                        out.push(f);
-                    }
-                }
+                out.push(f);
+            } else {
+                discard(f);
             }
         }
         i += 1;
@@ -2659,6 +2671,7 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
                 cands.push(if fwd { (a, b) } else { (b, a) });
                 j += 1;
             }
+            discard(ds);
             continue;
         }
         // Perturb p's plane upward: on-plane vertices count as below.
@@ -2681,11 +2694,15 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
             }
             j += 1;
         }
-        if pts.len() != 2 {
+        let n = pts.len();
+        discard(ds);
+        if n != 2 {
+            discard(pts);
             continue;
         }
         let s0 = pts[0];
         let s1 = pts[1];
+        discard(pts);
         let dir = q.n.cross(np);
         let dir = if keep_outside { dir } else { dir.neg() };
         cands.push(if s1.sub(s0).dot(dir) < rl(0.0) { (s1, s0) } else { (s0, s1) });
@@ -2777,7 +2794,7 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
             for i in &ord {
                 s.push((*l0.at(*i)));
             }
-            (*ins.at_mut(e)) = s;
+            discard(std::mem::replace(&mut (*ins.at_mut(e)), s));
         }
         let l = &mut (*ins.at_mut(e));
         let mut prev = a;
@@ -2865,13 +2882,13 @@ fn chain_region(edges: Vec<(V3, V3)>, np: V3, eps: Real, tol: Real) -> Option<Ve
         }
     }
     let nv = pts.len();
-    let mut next = vec![usize::MAX; nv];
+    let mut next = vec![u32::MAX; nv];
     let mut indeg = vec![0usize; nv];
     for (a, b) in &de {
-        if (*next.at(*a as usize)) != usize::MAX {
+        if (*next.at(*a as usize)) != u32::MAX {
             return None;
         }
-        (*next.at_mut(*a as usize)) = *b as usize;
+        (*next.at_mut(*a as usize)) = *b;
         (*indeg.at_mut(*b as usize)) = (*indeg.at_mut(*b as usize)).plus(1);
     }
     for (a, _) in &de {
@@ -2879,37 +2896,48 @@ fn chain_region(edges: Vec<(V3, V3)>, np: V3, eps: Real, tol: Real) -> Option<Ve
             return None;
         }
     }
-    let mut used = flags(nv, false);
+    let mut loops = walk_loops(&de, &next, &pts)?;
+    if loops.len() == 1 && loops[0].len() >= 3 {
+        let (d, convex) = lone_loop(&loops[0], np);
+        if d > rl(0.5) && convex {
+            return Some(loops);
+        }
+    }
+    triangulate_loops(loops, np, eps)
+}
+
+/// The loops that following `next` from the start of each edge makes, as points of `pts`; None
+/// if a walk runs off its end or comes back to a point it did not start at.
+#[inline(never)]
+fn walk_loops(edges: &Vec<(u32, u32)>, next: &Vec<u32>, pts: &Vec<V3>) -> Option<Vec<Vec<V3>>> {
+    let mut used = flags(pts.len(), false);
     let mut loops: Vec<Vec<V3>> = Vec::new();
-    for (a, _) in &de {
+    for (a, _) in edges {
         if (*used.at(*a as usize)) {
             continue;
         }
-        let start = *a as usize;
+        let start = *a;
         let mut l: Vec<V3> = Vec::new();
         let mut cur = start;
         loop {
-            if cur == usize::MAX || (*used.at(cur)) {
+            if cur == u32::MAX || (*used.at(cur as usize)) {
                 return None;
             }
-            (*used.at_mut(cur)) = true;
-            l.push((*pts.at(cur)));
-            cur = (*next.at(cur));
+            (*used.at_mut(cur as usize)) = true;
+            l.push((*pts.at(cur as usize)));
+            cur = (*next.at(cur as usize));
             if cur == start {
                 break;
             }
         }
         loops.push(l);
     }
-    if loops.len() == 1 && loops[0].len() >= 3 {
-        let mut lm = Mesh::new();
-        for v in &loops[0] {
-            lm.add_vert(*v);
-        }
-        lm.faces.push(iota32(loops[0].len().u32()));
-        if lm.face_normal(&lm.faces[0]).dot(np) > rl(0.5) && face_is_convex(&lm, &lm.faces[0]) {
-            return Some(vec![lm.verts]);
-        }
-    }
-    triangulate_loops(loops, np, eps)
+    Some(loops)
+}
+
+/// A lone loop as a face: the dot of its normal with `n`, and whether it is convex.
+#[inline(never)]
+fn lone_loop(l: &Vec<V3>, n: V3) -> (Real, bool) {
+    let (ln, convex) = ring_shape(l);
+    (ln.dot(n), convex)
 }

@@ -2,7 +2,7 @@
 
 `bob_import.py` opens a Bob scene in Blender with node materials that rebuild Bob's procedural
 shaders, so wood, marble, brick, windows, metals and glass look the same as in Bob's own render
-and stay editable. Tested with Blender 4.0.
+and stay editable. Tested with Blender 4.0 and 5.1.
 
 ## Install
 
@@ -94,6 +94,12 @@ with `bob` on PATH or set `BOB` to the executable path.
 
 ```sh
 python tools/blender/test_import.py -v
+```
+
+Without the package, run them inside Blender itself:
+
+```sh
+blender -b --factory-startup --python-exit-code 1 --python tools/blender/test_import.py -- -v
 ```
 
 The tests run in disposable scenes, save and reopen real Blender files, and check
