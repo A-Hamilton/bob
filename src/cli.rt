@@ -303,7 +303,7 @@ fn write_file(path: &str, data: &Vec<u8>) -> Result<(), String> {
 /// size and samples.
 #[inline(never)]
 fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize) -> Result<(), String> {
-    *it = Interp::new();
+    it.reset();
     it.time = [rl(f.f64()), rl(n.f64()), rl(fps.f64())];
     it.run(src)?;
     let r = &mut it.scene.render;
@@ -434,7 +434,7 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
 #[inline(never)]
 fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, String> {
     if n > 1 {
-        eval_at(it, src, o, k, n, fps).map_err(|e| cat!("frame ", k, ": ", e))?;
+        eval_loaded(it, src, o, k, n, fps).map_err(|e| cat!("frame ", k, ": ", e))?;
     }
     let sc = &mut it.scene;
     if sc.render.threads == 0 {
@@ -516,7 +516,7 @@ fn cmd_eval(o: &Opts) -> Result<(), String> {
     let src = read_script(&o.script)?;
     let fps0 = if o.fps > 0 { o.fps } else { 30 };
     let mut it = Interp::new();
-    let res = eval_at(&mut it, &src, o, 0, o.frames.max(1), fps0);
+    let res = eval_loaded(&mut it, &src, o, 0, o.frames.max(1), fps0);
     let t_eval = t0.elapsed().as_secs_f64() * 1000.0;
     if let Err(e) = res {
         if o.json {
@@ -729,6 +729,46 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
     let (lo, hi) = m.bbox();
     weld(&mut m, 1e-6 * fmax(rl(1.0), hi.sub(lo).len()));
     Ok(m)
+}
+
+/// Evaluates the script, reading mesh files it asks for into `it.assets` and rerunning until
+/// every requested mesh is loaded.
+#[unconfined]
+#[inline(never)]
+fn eval_loaded(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize) -> Result<(), String> {
+    let mut rounds = 0;
+    let mut res = eval_at(it, src, o, f, n, fps);
+    while !it.missing_assets.is_empty() && rounds < 1000 {
+        let wanted = std::mem::take(&mut it.missing_assets);
+        let mut added = false;
+        for item in wanted {
+            let (path, line) = item;
+            let mut have = false;
+            let mut i = 0;
+            while i < it.assets.len() {
+                if (*it.assets.at(i)).0 == path {
+                    have = true;
+                    break;
+                }
+                i = i.plus(1);
+            }
+            if !have {
+                match load_mesh(&path) {
+                    Ok(m) => {
+                        it.assets.push((path, m));
+                        added = true;
+                    }
+                    Err(e) => return Err(cat!("line ", line, ": ", e)),
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+        rounds = rounds.plus(1);
+        res = eval_at(it, src, o, f, n, fps);
+    }
+    res
 }
 
 #[unconfined]

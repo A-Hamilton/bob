@@ -142,7 +142,8 @@ More scenes are in [examples/](examples).
 - **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes, terrain,
   involute spur gears and screw threads, with sweeps along 3D paths, lofts through cross-sections,
   thickened sheets and spline and Bezier curves for organic parts, bend, twist, taper, curve and
-  lattice deforms, instanced copies and 3D text. Union, cut and intersect with exact local booleans and a BSP
+  lattice deforms, instanced copies and 3D text. OBJ and STL meshes load with `load()`. Union,
+  cut and intersect with exact local booleans and a BSP
   fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
@@ -242,6 +243,8 @@ Prerequisites are in [bench/README.md](bench/README.md).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
   Bob reads colours as linear values (as glTF does), while Sculta reads them as sRGB, so a Sculta
   script's colours look paler in Bob; raise each channel to the power 2.2 to match.
+- **Import:** OBJ and STL meshes load with `load("file.obj")` (and `import()`), with
+  `yup=true` to rotate Y-up files; GLB/3MF/STEP import is not implemented yet.
 - **Denoising:** Bob's denoiser is simple; for final frames Blender's OIDN denoiser is likely
   better.
 
