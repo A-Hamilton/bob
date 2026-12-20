@@ -251,7 +251,8 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings, BOOL d
     [enc setBuffer:out offset:0 atIndex:3];
     [enc dispatchThreads:grid threadsPerThreadgroup:group];
     [enc endEncoding];
-    // 后处理和光线追踪使用同一有序队列，提交后再检查最后几批采样。
+    // Post-processing shares the ordered queue with tracing, so the last sample batches
+    // are checked after it is committed.
     [cmd commit];
     double start = f->traceStart;
     for (size_t i = f->submitted > Window ? f->submitted - Window : 0; i < f->submitted; ++i) {
@@ -297,7 +298,8 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
             if (blob.length > device.maxBufferLength || (blob.length && !blob.bytes))
                 return fail(err, [NSString stringWithFormat:@"Invalid Metal input buffer %d", i]);
             if (i == 1) {
-                // 相机、材质和光源不参与几何构建。顶点数相同也要检查变形和重排。
+                // Camera, materials and lights do not enter the build. Equal sizes are not
+                // enough: compare the bytes to catch moved or reordered vertices.
                 @synchronized (p) {
                     if (p->geometry && p->vertices.length == blob.length && blob.length == triangles * 48 &&
                         memcmp(p->vertices.contents, blob.bytes, blob.length) == 0) {
@@ -319,7 +321,8 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
             }
             if (!f.input[i]) return fail(err, [NSString stringWithFormat:@"Cannot allocate Metal buffer %d", i]);
             if (i == 1) {
-                // GPU 构建加速结构期间，CPU 继续上传法线、材质和纹理。
+                // The GPU builds the acceleration structure while the CPU uploads normals,
+                // materials and textures.
                 build = [p->queue commandBuffer];
                 f.scene = buildScene(build, f.input[i], triangles, err);
                 if (!f.scene) return 1;

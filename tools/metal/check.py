@@ -125,7 +125,8 @@ def main():
         print("PASS #34 topology, Metal repeat, transparent shadows, animation")
 
         if args.all:
-            # 前两帧只改变材质和相机，第三帧移动顶点，最后一帧复用新几何。
+            # Frames 0 and 1 change only material and camera, frame 2 moves vertices and
+            # frame 3 reuses the new geometry.
             sequence = tmp / "sequence.png"
             single = tmp / "single.png"
             script = """
@@ -143,7 +144,7 @@ render(size=(96,64), spp=4, frames=4, fps=12)
                        script=f"k = {k}\n" + script)
                 check(path.read_bytes() == single.read_bytes(), f"frame {k} differs from independent render")
             check(len({path.read_bytes() for path in paths}) == 4, "stale frame data")
-            # 下游失败时唤醒上游，优先返回最早出错的帧。
+            # A failing stage must stop the others, and the earliest failing frame is reported.
             for path, source, error, count in [
                 ("bad.png", "k = missing() if frame == 2 else frame\n" + script, "frame 2:", 2),
                 ("missing/out.png", "k = missing() if frame == 1 else frame\n" + script, "writing", 0),
@@ -172,7 +173,8 @@ render(size=(96,64), spp=4, frames=4, fps=12)
             for t in tasks:
                 name, ref = t["task"], t["bob_self"]
                 if name == "subdiv_blob" and report["machine"]["bob_version"] == "bob 0.1.7":
-                    # 7b02f83 改用较短的对角线剖分非平面四边形。此处采用 Linux 0.1.10 的实测体积。
+                    # 7b02f83 splits non-planar quads along the shorter diagonal. Use the volume
+                    # measured with Linux 0.1.10.
                     ref = {**ref, "volume": 0.5683540789406215}
                 parts = invoke("eval", f"bench/tasks/{name}.pipe")[0]["parts"]
                 p = parts[t["part"]]

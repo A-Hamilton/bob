@@ -1,4 +1,4 @@
-use super::{prepare_frame, render_image, write_frame, Interp, Opts};
+use super::{prepare_frame, render_image, write_frame, Interp, Opts, Scene};
 use std::mem;
 use std::sync::mpsc::sync_channel;
 use std::thread;
@@ -23,7 +23,8 @@ pub(super) fn run(
         return Ok(stats);
     }
 
-    // 解释器包含 Rc，保留在主线程。两个同步通道只交接当前场景和成品图像。
+    // The interpreter holds Rc values, so it stays on this thread. Two rendezvous channels
+    // hand over only the current scene and the finished image.
     thread::scope(|scope| {
         let (send_scene, scenes) = sync_channel(0);
         let (send_image, images) = sync_channel(0);
@@ -48,14 +49,15 @@ pub(super) fn run(
         });
         for k in 0..n {
             let scene = prepare_frame(&mut next, src, o, k, n, fps)
-                .map(|_| mem::replace(&mut next, Interp::new()).scene);
+                .map(|_| mem::replace(&mut next.scene, Scene::new()));
             let failed = scene.is_err();
             if send_scene.send(scene).is_err() || failed {
                 break;
             }
         }
         drop(send_scene);
-        // 先报告较早帧的写入错误，再检查后续帧的求值和渲染错误。
+        // Report a write error from an earlier frame before evaluation or render errors
+        // from later ones.
         let stats = writer.join().expect("frame writer panicked")?;
         renderer.join().expect("frame renderer panicked")?;
         Ok(stats)
