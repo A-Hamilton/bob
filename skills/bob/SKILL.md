@@ -86,6 +86,15 @@ With `light(at=[p1, p2, ...])` each light gets the full `power`, so divide it by
   make a round pond. Put a dark bed below and let the bank overlap the edge.
 - No slices or dicts: `[xs[i] for i in range(0, len(xs), 2)]`, lists join with `+`.
   See `examples/tree.pipe`, `character.pipe`, `pond.pipe` and `game_kit.pipe`.
+- Realistic renders: texture every large surface (`def bark(m) = mat(m, texture=, rough_tex=,
+  bump_tex=, tscale=)`; examples/textures has bark, plaster, flagstone, rock, grass, wood), give
+  smooth height maps a big `bump=` (10 to 30), split leaves and grass into 2 or 3 parts in
+  slightly different colours, light with `world(physical=)` and a low sun, and keep the camera low.
+  Water: sink `mat("water", depth=, shader="ripple")` a little into its bed. A cut box must clear
+  the solid on every side, or a thin lid is left over.
+- Motion (`render(frames=)` reruns the script with `t`): waves as travelling sines with
+  `omega = sqrt(9.81 * k)`; wind as sway that grows and lags toward the twigs, a phase offset
+  per limb from `rand(id)`, plus fast leaf flutter. See the `*_real.pipe` examples.
 
 ## Other tools
 
