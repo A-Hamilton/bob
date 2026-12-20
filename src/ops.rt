@@ -357,21 +357,90 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         o.look_of(m);
         return o;
     }
-    let mut cutters: Vec<(Mesh, bool, V3, Real)> = Vec::new();
+    let segs = if segs < 1 { 1 } else { segs };
     let tris = tri_list(m);
+    let n = es.len();
+    // A concave edge has solid just beside it on face 1's outside; like Sculta, it is
+    // filled in rather than cut.
+    let mut fills: Vec<bool> = Vec::with_capacity(n);
     let mut k = 0;
-    for (pa, pb, n1, n2) in es {
+    while k < n {
+        let (pa, pb, n1, n2) = (*es.at(k));
         let (w1, w2) = (*ws.at(k));
-        let w = fmin(w1, w2);
+        fills.push(inside(pa.add(pb).mul(rl(0.5)).add(n1.sub(n2).mul(fmin(w1, w2) * 0.01)), &tris));
         k = k.plus(1);
-        // A concave edge has solid just beside it on face 1's outside; like Sculta, it is
-        // filled in rather than cut.
-        let fill = inside(pa.add(pb).mul(rl(0.5)).add(n1.sub(n2).mul(w * 0.01)), &tris);
-        if let Some(c) = bevel_cutter(pa, pb, n1, n2, w1, w2, if segs < 1 { 1 } else { segs }, fill) {
-            // With a ball holding the cutter, not its box: which cutters share a batch
-            // below must not change when the part is turned.
-            cutters.push((c, fill, pa.add(pb).mul(rl(0.5)), pb.sub(pa).len() * 0.5 + fmax(w1, w2) * 3.0));
+    }
+    // Where a cut edge runs on along a flat face into one other cut edge, turning less than
+    // 45 degrees toward the side being cut (around a hole, say), each edge's cutter, run on
+    // straight past its end, would notch the solid beyond the joint, and the overlapping
+    // slivers of many short edges leave seams the booleans cannot close. Such a run is cut
+    // by one cutter swept along it, mitred at its joints. link[2k + end] is the other edge's
+    // end there (usize::MAX for none, MAX - 1 for more than one).
+    let mut link: Vec<usize> = vec![usize::MAX; n.times(2)];
+    let mut a = 0;
+    while a < n.times(2) {
+        let mut b = (a | 1).plus(1);
+        while b < n.times(2) {
+            if end_of(&es, a).sub(end_of(&es, b)).len() <= tol {
+                (*link.at_mut(a)) = if (*link.at(a)) == usize::MAX { b } else { usize::MAX - 1 };
+                (*link.at_mut(b)) = if (*link.at(b)) == usize::MAX { a } else { usize::MAX - 1 };
+            }
+            b = b.plus(1);
         }
+        a = a.plus(1);
+    }
+    let mut a = 0;
+    while a < n.times(2) {
+        let b = (*link.at(a));
+        if b < n.times(2) && !((*link.at(b)) == a && !(*fills.at(a / 2)) && !(*fills.at(b / 2)) && bends_in(&es, a, b) && bends_in(&es, b, a)) {
+            (*link.at_mut(a)) = usize::MAX;
+        }
+        a = a.plus(1);
+    }
+    // Chains of linked edges, from an end without a link or around a loop, as codes
+    // 2k + forward: edge k run from pa to pb or back.
+    let mut cutters: Vec<(Mesh, bool, V3, Real)> = Vec::new();
+    let mut done: Vec<bool> = flags(n, false);
+    let mut s = 0;
+    while s < n {
+        if (*done.at(s)) {
+            s = s.plus(1);
+            continue;
+        }
+        // Back to the chain's first edge; at = the end it is entered by.
+        let mut at = s.times(2);
+        let mut closed = false;
+        while (*link.at(at)) < n.times(2) && !closed {
+            at = (*link.at(at)) ^ 1;
+            closed = at / 2 == s;
+        }
+        let mut ch: Vec<usize> = Vec::new();
+        while at < n.times(2) && !(*done.at(at / 2)) {
+            ch.push(at ^ 1);
+            (*done.at_mut(at / 2)) = true;
+            at = (*link.at(at ^ 1));
+        }
+        let (pa, pb, _, _) = (*es.at(s));
+        let (w1, w2) = (*ws.at(s));
+        let fill = (*fills.at(s));
+        if let Some(c) = chain_cutter(&es, &ws, &ch, closed, segs, fill) {
+            // With a ball holding the cutter, not its box: which cutters share a batch
+            // below must not change when the part is turned. A chain's is around the mean
+            // of its points.
+            let (mut o, mut r) = (pa.add(pb).mul(rl(0.5)), pb.sub(pa).len() * 0.5 + fmax(w1, w2) * 3.0);
+            if ch.len() > 1 {
+                o = V3::splat(rl(0.0));
+                for p in &c.verts {
+                    o = o.add(p.mul(rl(1.0) / c.verts.len().f64()));
+                }
+                r = tol;
+                for p in &c.verts {
+                    r = fmax(r, p.sub(o).len() + tol);
+                }
+            }
+            cutters.push((c, fill, o, r));
+        }
+        s = s.plus(1);
     }
     if cutters.is_empty() {
         return m.clone();
@@ -738,85 +807,107 @@ fn bevel_planes(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize)
     out
 }
 
+/// End a % 2 (pa, pb) of edge a / 2.
+fn end_of(es: &Vec<(V3, V3, V3, V3)>, a: usize) -> V3 {
+    let e = (*es.at(a / 2));
+    if a % 2 == 0 { e.0 } else { e.1 }
+}
+
+/// Whether edge a / 2 runs on at its end a % 2 into edge b / 2 along a face they share,
+/// turning less than 45 degrees toward the side its cutter takes away.
+#[inline(never)]
+fn bends_in(es: &Vec<(V3, V3, V3, V3)>, a: usize, b: usize) -> bool {
+    let (_, _, n1, n2) = (*es.at(a / 2));
+    let (_, _, m1, m2) = (*es.at(b / 2));
+    let d = end_of(es, a).sub(end_of(es, a ^ 1)).norm();
+    let f = end_of(es, b ^ 1).sub(end_of(es, b)).norm();
+    let j = rl(1.0 - 1e-9);
+    d.dot(f) > rl(0.7071) && f.dot(n1.add(n2)) > rl(1e-6) && fmax(fmax(n1.dot(m1), n1.dot(m2)), fmax(n2.dot(m1), n2.dot(m2))) > j
+}
+
+/// Edge code / 2 of a chain (see bevel), run from pa to pb if code is odd: its start, end,
+/// direction, how far its cutter runs on past an open end (a fill stops at the edge's
+/// ends), the cutter's profile, and its faces' normals, in the order of the faces of the
+/// edge before it, q.
+#[inline(never)]
+fn chain_edge(es: &Vec<(V3, V3, V3, V3)>, ws: &Vec<(Real, Real)>, code: usize, q: (V3, V3), segs: usize, fill: bool) -> Option<(V3, V3, V3, Real, Vec<V3>, (V3, V3))> {
+    let (mut pa, mut pb, mut n1, mut n2) = (*es.at(code / 2));
+    let (mut w1, mut w2) = (*ws.at(code / 2));
+    if code & 1 == 0 {
+        std::mem::swap(&mut pa, &mut pb);
+    }
+    if q.0.dot(n2) + q.1.dot(n1) > q.0.dot(n1) + q.1.dot(n2) {
+        std::mem::swap(&mut n1, &mut n2);
+        std::mem::swap(&mut w1, &mut w2);
+    }
+    let (e, prof) = cutter_profile(pa, pb, n1, n2, w1, w2, segs, fill)?;
+    Some((pa, pb, e, if fill { rl(0.0) } else { fmax(w1, w2) }, prof, (n1, n2)))
+}
+
 /// The prism to subtract along a convex edge, or with `fill` the one to add into a
-/// concave edge (the faces then run toward each other's outside).
-fn bevel_cutter(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize, fill: bool) -> Option<Mesh> {
+/// concave edge (the faces then run toward each other's outside); or one cutter swept
+/// along a chain of edges, mitred where they meet.
+#[inline(never)]
+fn chain_cutter(es: &Vec<(V3, V3, V3, V3)>, ws: &Vec<(Real, Real)>, ch: &Vec<usize>, closed: bool, segs: usize, fill: bool) -> Option<Mesh> {
+    let nc = ch.len();
+    let mut rings: Vec<Vec<V3>> = Vec::new();
+    // The edge before: the last one, round a loop, its faces in the order of the first's.
+    let (_, _, n1, n2) = (*es.at((*ch.at(0)) / 2));
+    let (_, _, mut f, _, mut pf, mut q) = chain_edge(es, ws, (*ch.at(nc.minus(1))), (n1, n2), segs, fill)?;
+    let mut j = 0;
+    while j < nc {
+        let (v, b, e, w, pk, nq) = chain_edge(es, ws, (*ch.at(j)), if j == 0 { (n1, n2) } else { q }, segs, fill)?;
+        // Each profile point at the start, run on past an open end, or at a joint run along
+        // both edges to their bisecting plane; and past the end of an open chain.
+        let mv = e.add(f).norm();
+        let mut r = Vec::new();
+        let mut t = Vec::new();
+        let mut i = 0;
+        while i < pk.len() {
+            let (p, o) = ((*pk.at(i)), (*pf.at(i)));
+            r.push(if j == 0 && !closed { v.sub(e.mul(w)).add(p) } else { v.add(onto(p, e, mv).add(onto(o, f, mv)).mul(rl(0.5))) });
+            t.push(b.add(e.mul(w)).add(p));
+            i = i.plus(1);
+        }
+        rings.push(r);
+        if j.plus(1) == nc && !closed {
+            rings.push(t);
+        }
+        q = nq;
+        f = e;
+        pf = pk;
+        j = j.plus(1);
+    }
+    Some(skin(&rings, closed))
+}
+
+/// p run along e to the plane through the origin across n.
+#[inline(never)]
+fn onto(p: V3, e: V3, n: V3) -> V3 {
+    p.sub(e.mul(p.dot(n) / e.dot(n)))
+}
+
+/// The edge's direction and the cutter's profile in the plane through the origin,
+/// perpendicular to it, with the corner at the origin.
+fn cutter_profile(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize, fill: bool) -> Option<(V3, Vec<V3>)> {
     let w = fmax(w1, w2);
-    let len = pb.sub(pa).len();
-    if len < rl(1e-9) {
-        return None;
-    }
-    let e = pb.sub(pa).mul(1.0 / len);
-    let mut t1 = e.cross(n1).norm();
-    if (t1.dot(n2) > rl(0.0)) != fill {
-        t1 = t1.neg();
-    }
-    let mut t2 = e.cross(n2).norm();
-    if (t2.dot(n1) > rl(0.0)) != fill {
-        t2 = t2.neg();
-    }
-    // Profile in the plane through the origin, perpendicular to e, with the
-    // corner at the origin.
-    let a = t1.mul(w1);
-    let b = t2.mul(w2);
-    let mut prof: Vec<V3> = Vec::new();
-    prof.push(a);
-    let cos_c = t1.dot(t2);
-    let angle_c = clamp(cos_c, rl(-1.0), rl(1.0)).acos();
-    let weight = (angle_c * 0.5).sin();
-    let mut i = 1;
-    while i < segs {
-        let t = rl(i.f64()) / segs.f64();
-        // Rational quadratic Bezier with the corner as control point: a circular arc.
-        let w0 = (1.0 - t) * (1.0 - t);
-        let w1 = 2.0 * t * (1.0 - t) * weight;
-        let w2 = t * t;
-        let p = a.mul(w0).add(b.mul(w2)).mul(1.0 / (w0 + w1 + w2));
-        prof.push(p);
-        i += 1;
-    }
-    prof.push(b);
+    let (e, mut prof) = bevel_profile(pa, pb, n1, n2, w1, w2, segs)?;
     let out_dir = n1.add(n2).norm();
     if fill {
-        // Just the gap between the faces, its corner a hair inside the solid: anything
-        // deeper could poke out where the solid is thin.
+        // The faces run toward each other's outside. Just the gap between them, its corner
+        // a hair inside the solid: anything deeper could poke out where the solid is thin.
+        for p in prof.iter_mut() {
+            *p = p.neg();
+        }
         prof.push(out_dir.mul(w * -0.02));
     } else {
+        let (a, b) = ((*prof.at(0)), (*prof.at(segs)));
         let h = w * 0.75;
         prof.push(b.add(n2.mul(h)));
         prof.push(out_dir.mul(h * 2.0));
         prof.push(a.add(n1.mul(h)));
     }
-    // Extrude along e from pa - e*ext to pb + e*ext; a fill stops at the edge's ends.
-    let ext = if fill { rl(0.0) } else { w };
-    let p0 = pa.sub(e.mul(ext));
-    let p1 = pb.add(e.mul(ext));
-    let mut c = Mesh::new();
-    let k = prof.len();
-    for p in &prof {
-        c.add_vert(p0.add(*p));
-    }
-    for p in &prof {
-        c.add_vert(p1.add(*p));
-    }
-    let mut i = 0;
-    while i < k {
-        let j = (i + 1) % k;
-        c.quad(i.u32(), j.u32(), (j + k).u32(), (i + k).u32());
-        i += 1;
-    }
-    let mut cap0 = Vec::new();
-    let mut cap1 = Vec::new();
-    let mut i = 0;
-    while i < k {
-        cap0.push((k - 1 - i).u32());
-        cap1.push((k + i).u32());
-        i += 1;
-    }
-    c.faces.push(cap0);
-    c.faces.push(cap1);
-    c.orient();
-    Some(c)
+    Some((e, prof))
 }
 
 /// Offsets every vertex inward by t along its face planes.
