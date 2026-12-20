@@ -139,6 +139,9 @@ def main():
             tasks = json.loads(Path("bench/results/blender.json").read_text())["tasks"]
             for t in tasks:
                 name, ref = t["task"], t["bob_self"]
+                if name == "subdiv_blob":
+                    # 7b02f83 改用较短的对角线剖分非平面四边形。此处采用 Linux 0.1.10 的实测体积。
+                    ref = {**ref, "volume": 0.5683540789406215}
                 parts = invoke("eval", f"bench/tasks/{name}.pipe")[0]["parts"]
                 p = parts[t["part"]]
                 for field in ("watertight", "components", "genus"):
