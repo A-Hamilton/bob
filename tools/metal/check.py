@@ -29,6 +29,38 @@ sun((0,0,-1), strength=3)
 camera((0,-3,1), (0,0,0.05), fov=20)
 render(ground=false, denoise=false, bounces=1, bloom=0)
 """
+# Small CPU/Metal comparisons that also run without the example textures.
+MATERIALS = {
+    "subsurface": """
+item = sphere(1, segs=48, rings=24) | mat(color=(0.6,0.2,0.1), subsurface=1, sss_radius=(0.1,0.05,0.05))
+world(color=(0.2,0.2,0.2))
+light("area", at=(-1,-2,2), look=(0,0,0), size=1, power=120)
+camera((0,-4,0.1),(0,0,0),fov=35)
+render(ground=false)
+""",
+    "ripple": """
+water = box(7,7,0.05) | mat("water", shader="ripple", scale=3, bump=3)
+block = box(1,1,2,at=(0,1,1.1)) | mat(color=(1,0.2,0.1))
+floor1 = box(8,8,0.1,at=(0,0,-0.5)) | mat(color=(0.3,0.4,0.5))
+world(physical=1,sun=(0.5,0.2,1))
+camera((0,-4,1),(0,0,0),fov=35)
+""",
+    "rough_glass": """
+orb = sphere(1, segs=64, rings=32) | mat("glass", roughness=0.5)
+box1 = box(1,1,1,at=(0,2,0)) | mat(color=(1,0.1,0.3))
+world(physical=1,sun=(0.5,0.2,1))
+camera((0,-4,0.5),(0,0,0),fov=40)
+""",
+}
+
+
+def missing_assets(scene):
+    # The *_real examples build paths like _T + "grass_bump.hdr".
+    text = scene.read_text()
+    prefixes = dict(re.findall(r'(?m)^\s*(\w+)\s*=\s*"([^"\n]*/)"', text))
+    refs = re.findall(r'(?:(\w+)\s*\+\s*)?"([^"\n]+\.hdr)"', text)
+    paths = {prefixes.get(var, "") + name for var, name in refs}
+    return sorted(path for path in paths if not Path(path).is_file())
 
 
 def check(ok, message):
@@ -125,6 +157,10 @@ def main():
         print("PASS #34 topology, Metal repeat, transparent shadows, animation")
 
         if args.all:
+            for name, source in MATERIALS.items():
+                scene = tmp / f"{name}.pipe"
+                scene.write_text(source)
+                compare(scene, "137x101", 24)
             # Frames 0 and 1 change only material and camera, frame 2 moves vertices and
             # frame 3 reuses the new geometry.
             sequence = tmp / "sequence.png"
@@ -186,8 +222,7 @@ render(size=(96,64), spp=4, frames=4, fps=12)
             examples = sorted(Path("examples").glob("*.pipe"))
             skipped = 0
             for scene in examples:
-                assets = re.findall(r'"([^"]+\.hdr)"', scene.read_text())
-                missing = [path for path in assets if not Path(path).is_file()]
+                missing = missing_assets(scene)
                 if missing:
                     skipped += 1
                     print(f"SKIP {scene.name} (missing {', '.join(missing)})")

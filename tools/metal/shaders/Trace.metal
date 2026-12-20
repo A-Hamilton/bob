@@ -75,12 +75,14 @@ inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat
         beta /= 1.0f - 0.5f * weight;
         return true;
     }
-    float3 a = clamp(max3(raw.sssColor.xyz) > 0.0f ? raw.sssColor.xyz : m.base, 0.0f, 0.999f);
-    float3 scale = 1.9f - a + 3.5f * (a - 0.8f) * (a - 0.8f);
-    float3 extinction = 1.0f / max(raw.sssRadius.xyz * scale, 1e-7f);
+    float3 alb = saturate(max3(raw.sssColor.xyz) > 0.0f ? raw.sssColor.xyz : m.base);
+    float3 a = min(alb, 0.999f);
+    float3 extinction = 1.0f / max(raw.sssRadius.xyz, 1e-7f);
     float3 sigma = extinction * (1.0f - exp(a * (-5.09406f + a * (2.61188f - a * 4.31805f))));
-    float3 w = 1.0f - fresnel_dielectric(dot(n,wo),m.ior);
-    float3 d = sample_diffuse(-s.ng, rng);
+    // Match walk() in render.rt: refract the incoming diffuse sample into the critical cone.
+    float3 w = (1.0f - fresnel_dielectric(dot(n,wo),m.ior)) / (0.8f + 0.2f * alb);
+    float2 r = rng.pair();
+    float3 d = cosine_sample(-s.ng, r.x, r.y / (m.ior * m.ior));
     float3 o = s.p - s.ng*epsilon_at(s.p);
     for (uint i = 0; i < 256; ++i) {
         uint k = min(uint(rng.f()*3.0f),2u);
@@ -212,28 +214,36 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
             seg = 0.0f;
             float3 wo = -d;
             if (m.transmission > 0.0f && rng.f() < m.transmission * (1.0f - m.metallic)) {
-                float3 h = s.n;
-                if (m.rough > 0.03f) {
-                    float2 u = rng.pair();
-                    h = ggx_sample_h(s.n,m.rough*m.rough,u.x,u.y);
-                }
+                // Follow the bumped normal for both smooth and rough dielectrics.
+                bool smooth = m.rough <= 0.03f;
+                float a = m.rough*m.rough;
                 float eta = s.front ? m.ior : 1.0f/m.ior;
-                float ci = dot(wo,h);
-                float fr = fresnel_dielectric(max(ci,0.0f),eta);
                 float k = 1.0f/eta;
-                float c2 = 1.0f - k*k*(1.0f-ci*ci);
-                float3 reflected = unit(h*(2.0f*ci)-wo);
-                float3 transmitted = unit(d*k+h*(k*ci-sqrt(max(0.0f,c2))));
-                // Split the first three sharp dielectric interactions. Tracing
-                // both directions keeps the sky's reflection on glass stable.
-                bool split = !opaque && m.rough <= 0.03f && splits < 3u && fr > 0.0f && fr < 1.0f
-                             && c2 >= 0.0f && dot(reflected,s.ng) > 0.0f && dot(transmitted,s.ng) < 0.0f;
-                if (split) {
-                    pending[queued++] = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1};
-                    ++splits;
-                    beta *= (1.0f-fr);
+                float3 h = smooth ? n : dielectric_normal(n,wo,a,rng);
+                float3 reflected, transmitted;
+                bool refl = false;
+                for (uint tries = 0; tries < 8; ++tries) {
+                    float ci = dot(wo,h);
+                    float fr = fresnel_dielectric(max(ci,0.0f),eta);
+                    float c2 = 1.0f - k*k*(1.0f-ci*ci);
+                    reflected = unit(h*(2.0f*ci)-wo);
+                    transmitted = unit(d*k+h*(k*ci-sqrt(max(0.0f,c2))));
+                    // Trace both directions for the first three sharp interactions.
+                    if (!opaque && smooth && splits < 3u && fr > 0.0f && fr < 1.0f &&
+                        c2 >= 0.0f && dot(reflected,s.ng) > 0.0f && dot(transmitted,s.ng) < 0.0f) {
+                        pending[queued++] = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1};
+                        ++splits;
+                        beta *= (1.0f-fr);
+                        break;
+                    }
+                    refl = c2 < 0.0f || rng.f() < fr;
+                    float3 wi = refl ? reflected : transmitted;
+                    // Resample a masked direction or one on the wrong side, as in render.rt.
+                    if (refl == (dot(wi,s.ng) > 0.0f) &&
+                        (smooth || rng.f() < smith_g1(abs(dot(wi,n)),a))) break;
+                    if (!smooth) h = dielectric_normal(n,wo,a,rng);
                 }
-                if (!split && (rng.f() < fr || c2 < 0.0f)) {
+                if (refl) {
                     if (dot(reflected,s.ng) <= 0.0f) break;
                     d = reflected;
                 } else {
