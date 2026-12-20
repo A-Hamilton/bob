@@ -362,7 +362,12 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         // all (as chamfers): the walls follow the outline with its corners cut, and the caps
         // the outline set in, each cap point repeated for its corner's points on the wall.
         let (cut, own) = if sel == "all" && segs == 1 { round_outline(&pts, w, 1).unwrap_or((Vec::new(), Vec::new())) } else { (Vec::new(), Vec::new()) };
-        let cap: Vec<(Real, Real)> = if cut.is_empty() { Vec::new() } else { let c = inset(&pts, fmin(w, (z1 - z0) * 0.45)); own.iter().map(|i| *c.at(*i)).collect() };
+        let cap: Vec<(Real, Real)> = if cut.is_empty() {
+            Vec::new()
+        } else {
+            let c = inset(&pts, &inset_dirs(&pts, false), fmin(w, (z1 - z0) * 0.45));
+            own.iter().map(|i| *c.at(*i)).collect()
+        };
         let r = if sel == "vertical" {
             round_outline(&pts, w, segs).map(|o| extrude2d(&o.0, z0, z1))
         } else if top && bot && sel == "all" {
@@ -729,16 +734,72 @@ fn round_outline(p: &Vec<(Real, Real)>, w: Real, segs: usize) -> Option<(Vec<(Re
     if crosses(&out) { None } else { Some((out, own)) }
 }
 
-/// The ring with every side moved in by d, each corner along its miter.
+/// Displacement per unit inset on a counter-clockwise outline. Near a pointed
+/// tip the two offset lines meet far down the part. Move one width toward the
+/// mean of the ring instead, as Sculta does for miters longer than sqrt(20).
 #[inline(never)]
-fn inset(p: &Vec<(Real, Real)>, d: Real) -> Vec<(Real, Real)> {
-    let mut out = Vec::with_capacity(p.len());
+fn inset_dirs(p: &Vec<(Real, Real)>, limit_miters: bool) -> Vec<V3> {
+    let mut mean = V3::zero();
+    for &(x, y) in p {
+        mean = mean.add(v3(x, y, rl(0.0)));
+    }
+    let mean = mean.mul(rl(1.0) / p.len().f64());
+    let mut dirs = Vec::with_capacity(p.len());
     let mut i = 0;
     while i < p.len() {
         let (b, u1, u2, _, _) = corner(p, i);
-        let k = d / (1.0 - u1.0 * u2.0 - u1.1 * u2.1);
-        out.push((b.0 + (u1.1 - u2.1) * k, b.1 + (u2.0 - u1.0) * k));
-        i = i.plus(1);
+        let den = 1.0 - u1.0 * u2.0 - u1.1 * u2.1;
+        let dir = if limit_miters && den < rl(0.1) {
+            mean.sub(v3(b.0, b.1, rl(0.0))).norm()
+        } else {
+            v3((u1.1 - u2.1) / den, (u2.0 - u1.0) / den, rl(0.0))
+        };
+        dirs.push(dir);
+        i += 1;
+    }
+    dirs
+}
+
+/// Keep at least a tenth of each edge and leave room for the opposite rim.
+/// A corner can run past the far wall without the final outline crossing itself.
+#[inline(never)]
+fn rim_width(p: &Vec<(Real, Real)>, dirs: &Vec<V3>, mut w: Real) -> Real {
+    let pt = |i: usize| v3(p.at(i).0, p.at(i).1, rl(0.0));
+    let mut gap2 = rl(f64::INFINITY);
+    let mut i = 0;
+    while i < p.len() {
+        let j = (i + 1) % p.len();
+        let a = pt(i);
+        let side = pt(j).sub(a);
+        let len = side.len();
+        let t = side.norm();
+        let shrink = dirs.at(i).sub(*dirs.at(j)).dot(t);
+        if shrink > rl(0.0) {
+            w = fmin(w, 0.9 * len / shrink);
+        }
+        let inward = v3(-t.y, t.x, rl(0.0));
+        let mut k = 0;
+        while k < p.len() {
+            // Skip corners moving away from or nearly parallel to this side.
+            if k != i && k != j && dirs.at(k).dot(inward) < rl(-0.1) {
+                let r = pt(k).sub(a);
+                let gap = r.sub(t.mul(clamp(r.dot(t), rl(0.0), len)));
+                gap2 = fmin(gap2, gap.len2());
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    fmin(w, 0.45 * gap2.sqrt())
+}
+
+fn inset(p: &Vec<(Real, Real)>, dirs: &Vec<V3>, d: Real) -> Vec<(Real, Real)> {
+    let mut out = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        let v = dirs.at(i).mul(d);
+        out.push((p[i].0 + v.x, p[i].1 + v.y));
+        i += 1;
     }
     out
 }
@@ -749,7 +810,10 @@ fn inset(p: &Vec<(Real, Real)>, d: Real) -> Vec<(Real, Real)> {
 fn rim_rings(p: &Vec<(Real, Real)>, z0: Real, z1: Real, w: Real, segs: usize, top: bool, bot: bool, cap: &Vec<(Real, Real)>) -> Option<Mesh> {
     let n = p.len();
     let w = fmin(w, (z1 - z0) * if top && bot { 0.45 } else { 0.9 });
-    if crosses(&if cap.is_empty() { inset(p, w) } else { cap.clone() }) {
+    let dirs = if cap.is_empty() { inset_dirs(p, true) } else { Vec::new() };
+    let w = if cap.is_empty() { rim_width(p, &dirs, w) } else { w };
+    let end = if cap.is_empty() { inset(p, &dirs, w) } else { cap.clone() };
+    if crosses(&end) {
         return None;
     }
     // Rings from the bottom up: the profile from the bottom cap to the side, then from
@@ -770,7 +834,9 @@ fn rim_rings(p: &Vec<(Real, Real)>, z0: Real, z1: Real, w: Real, segs: usize, to
             (w * (1.0 - a.sin()), w * (1.0 - a.cos()))
         };
         if (if up { top } else { bot }) || s == 0 || s == last {
-            for q in if d == w && !cap.is_empty() { cap.clone() } else { inset(p, d) } {
+            let mid = if d != rl(0.0) && d != w { inset(p, &dirs, d) } else { Vec::new() };
+            let ring = if d == rl(0.0) { p } else if d == w { &end } else { &mid };
+            for q in ring {
                 o.add_vert(v3(q.0, q.1, if up { z1 - h } else { z0 + h }));
             }
             k = k.plus(1);
