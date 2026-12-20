@@ -171,7 +171,8 @@ More scenes are in [examples/](examples).
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
 - **Export:** GLB with PBR materials, lights and camera (corners that share a position and normal
-  share one vertex, so files are about a third the size of 0.1.10's), plus STL and OBJ.
+  share one vertex, 16-bit indices when the mesh fits, and photo-texture paths in the material
+  extras), plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
 operations and options Bob has run unchanged, colours included.

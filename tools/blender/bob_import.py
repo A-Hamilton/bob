@@ -11,7 +11,7 @@
 bl_info = {
     "name": "Bob scene importer",
     "author": "Bob",
-    "version": (1, 1, 0),
+    "version": (1, 2, 0),
     "blender": (4, 0, 0),
     "location": "File > Import > Bob scene (.glb/.pipe)",
     "description": "Import Bob scenes with node materials that match Bob's shaders",
@@ -1044,8 +1044,108 @@ def load_objects(glb):
     return gl, [o for o in bpy.data.objects if o not in before]
 
 
+def bake_maps(objs, size=1024):
+    """Bake rebuilt Bob materials to image maps, as Blender's bake would.
+
+    Other tools then see colour, roughness and normals without Bob's node trees.
+    """
+    scene = bpy.context.scene
+    prev_engine = scene.render.engine
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples = 1
+    baked = 0
+    for ob in objs:
+        if ob.type != "MESH" or not ob.data.materials or not ob.data.materials[0]:
+            continue
+        mat = ob.data.materials[0]
+        if not mat.use_nodes or not mat.get("bob_rebuilt"):
+            continue
+        me = ob.data
+        if not me.uv_layers:
+            me.uv_layers.new(name="UVMap")
+        bpy.ops.object.select_all(action="DESELECT")
+        ob.select_set(True)
+        bpy.context.view_layer.objects.active = ob
+        try:
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_all(action="SELECT")
+            bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.02)
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except RuntimeError:
+            if ob.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            continue
+        nt = mat.node_tree
+        images = {}
+        for kind, bake_type, colorspace in (
+            ("color", "DIFFUSE", "sRGB"),
+            ("rough", "ROUGHNESS", "Non-Color"),
+            ("normal", "NORMAL", "Non-Color"),
+        ):
+            img = bpy.data.images.new("%s_%s" % (mat.name, kind), width=size, height=size, alpha=False)
+            img.colorspace_settings.name = colorspace
+            node = nt.nodes.new("ShaderNodeTexImage")
+            node.image = img
+            node.select = True
+            nt.nodes.active = node
+            bake_kw = {"type": bake_type, "margin": 4, "use_clear": True}
+            if bake_type == "DIFFUSE":
+                bake_kw["pass_filter"] = {"COLOR"}
+            try:
+                bpy.ops.object.bake(**bake_kw)
+            except RuntimeError:
+                nt.nodes.remove(node)
+                bpy.data.images.remove(img)
+                continue
+            img.pack()
+            images[kind] = img
+            nt.nodes.remove(node)
+        if "color" not in images:
+            continue
+        # Replace the rebuilt tree with the baked maps.
+        build_baked_material(mat, images)
+        baked += 1
+    scene.render.engine = prev_engine
+    return baked
+
+
+def build_baked_material(mat, images):
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    uv = nt.nodes.new("ShaderNodeUVMap")
+    out.location, bsdf.location, uv.location = (400, 0), (100, 0), (-600, 0)
+    nt.links.new(bsdf.outputs[0], out.inputs[0])
+    if "color" in images:
+        n = nt.nodes.new("ShaderNodeTexImage")
+        n.image = images["color"]
+        n.location = (-300, 200)
+        nt.links.new(uv.outputs[0], n.inputs["Vector"])
+        nt.links.new(n.outputs["Color"], bsdf.inputs["Base Color"])
+    if "rough" in images:
+        n = nt.nodes.new("ShaderNodeTexImage")
+        n.image = images["rough"]
+        n.location = (-300, -50)
+        nt.links.new(uv.outputs[0], n.inputs["Vector"])
+        nt.links.new(n.outputs["Color"], bsdf.inputs["Roughness"])
+    if "normal" in images:
+        n = nt.nodes.new("ShaderNodeTexImage")
+        n.image = images["normal"]
+        n.location = (-300, -300)
+        nt.links.new(uv.outputs[0], n.inputs["Vector"])
+        nm = nt.nodes.new("ShaderNodeNormalMap")
+        nm.location = (-50, -300)
+        nt.links.new(n.outputs["Color"], nm.inputs["Color"])
+        nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+    mat["bob_baked"] = True
+    return mat
+
+
 def import_bob(context, filepath, rebuild_materials=True, use_camera=True, import_lights=True,
-               bob_world=True, bob_ground=True, bob_binary="", pipe_hints=True, report=print, pivot="origin"):
+               bob_world=True, bob_ground=True, bob_binary="", pipe_hints=True, report=print, pivot="origin",
+               bake=False):
     filepath = os.path.abspath(filepath)
     hints = None
     if filepath.lower().endswith(".pipe"):
@@ -1062,6 +1162,10 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
         if pipe_hints and os.path.isfile(side):
             hints = read_pipe(side)
         gl, objs = load_objects(glb)
+    tex_hints = hints if hints is not None else {"mats": {}, "dir": os.path.dirname(os.path.abspath(glb))}
+    if hints is not None and not hints.get("dir"):
+        hints["dir"] = os.path.dirname(os.path.abspath(glb))
+        tex_hints = hints
     scene = context.scene
     # Removing a Blender object invalidates its Python handle immediately.
     # Keep only live objects for the origin, light and camera passes.
@@ -1113,16 +1217,16 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
             if kk in ("bump", "wear", "dirt", "plank", "aniso", "edge", "lit", "snow", "round", "depth",
                       "texture", "rough_tex", "bump_tex", "tscale"):
                 info[kk] = vv
-        if hints and "round" not in info and "round" in hints["render"]:
+        if hints and "round" not in info and "round" in hints.get("render", {}):
             info["round"] = hints["render"]["round"]
-        if not info.get("shader") and info["transmission"] <= 0 and not any(kk in info for kk in ("bump", "wear", "dirt", "aniso", "edge", "texture", "round", "depth")):
+        if not info.get("shader") and info["transmission"] <= 0 and not any(kk in info for kk in ("bump", "wear", "dirt", "aniso", "edge", "texture", "rough_tex", "bump_tex", "round", "depth")):
             continue
         bmin = Vector(map(min, *[Vector(c) for c in ob.bound_box]))
         bmax = Vector(map(max, *[Vector(c) for c in ob.bound_box]))
         centre = (bmin + bmax) * 0.5
         mat = ob.data.materials[0].copy() if ob.data.materials[0].users > 1 else ob.data.materials[0]
         ob.data.materials[0] = mat
-        build_material(mat, info, centre, (bmax.z - bmin.z) * 0.5, hints, offsets.get(ob.data))
+        build_material(mat, info, centre, (bmax.z - bmin.z) * 0.5, tex_hints, offsets.get(ob.data))
         n_rebuilt += 1
 
     if import_lights:
@@ -1187,7 +1291,10 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
         except TypeError:
             pass
         scene.view_settings.exposure = float(r.get("exposure", 0.0))
-    report({"INFO"}, "Bob: %d objects, %d materials rebuilt%s" % (len(objs), n_rebuilt, " (with .pipe hints)" if hints else ""))
+    n_baked = bake_maps(objs) if bake and rebuild_materials else 0
+    report({"INFO"}, "Bob: %d objects, %d materials rebuilt%s%s" % (
+        len(objs), n_rebuilt, " (with .pipe hints)" if hints else "",
+        ", %d baked" % n_baked if n_baked else ""))
     return objs
 
 
@@ -1274,6 +1381,8 @@ class IMPORT_SCENE_OT_bob(bpy.types.Operator, ImportHelper):
                              description="Add Bob's ground plane when the .pipe source is known")
     pipe_hints: BoolProperty(name="Read a .pipe next to the .glb", default=True,
                              description="Use scene.pipe beside scene.glb for what the GLB leaves out")
+    bake_maps: BoolProperty(name="Bake texture maps", default=False,
+                            description="Bake rebuilt Bob materials to colour, roughness and normal maps")
     bob_binary: StringProperty(name="Bob binary", subtype="FILE_PATH", default="",
                                description="Overrides the add-on preference for .pipe files")
 
@@ -1283,7 +1392,7 @@ class IMPORT_SCENE_OT_bob(bpy.types.Operator, ImportHelper):
         try:
             import_bob(context, self.filepath, self.rebuild_materials, self.use_camera, self.import_lights,
                        self.bob_world, self.bob_ground, bpy.path.abspath(binary) if binary else "",
-                       self.pipe_hints, self.report, self.pivot)
+                       self.pipe_hints, self.report, self.pivot, self.bake_maps)
         except RuntimeError as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
@@ -1337,6 +1446,7 @@ def main(argv):
     parser.add_argument("--save", help="Save a new, packed .blend file in background mode")
     for name in ("materials", "camera", "lights", "world", "ground"):
         parser.add_argument("--no-" + name, action="store_true")
+    parser.add_argument("--bake", action="store_true", help="Bake rebuilt materials to texture maps")
     args = parser.parse_args(argv)
     if args.save is not None:
         if not bpy.app.background or bpy.data.filepath:
@@ -1350,7 +1460,7 @@ def main(argv):
             raise RuntimeError("Blender could not start an empty scene")
     import_bob(bpy.context, args.scene, not args.no_materials, not args.no_camera, not args.no_lights,
                not args.no_world, not args.no_ground, args.bob, report=lambda lvl, msg: print(msg),
-               pivot=args.pivot)
+               pivot=args.pivot, bake=args.bake)
     if args.save is not None:
         save_scene(output)
 
