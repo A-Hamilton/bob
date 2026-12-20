@@ -10,7 +10,7 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-- **Small:** one static binary of 1,105,392 bytes, no dependencies.
+- **Small:** one static binary of 1,109,488 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 407x faster than Blender (192x on average) and
   up to 4.3x faster than Sculta (1.9x on average) ([numbers and limits](#benchmarks)).
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
@@ -18,8 +18,10 @@ line](#how-to-use-it). If you want to support future work on Bob,
 - **Made for agents:** the core language fits on one screen (`bob spec`, about 1,000 tokens), and
   every part comes back with compact checks an agent can read (closed solid, holes, volume, size,
   parts that almost touch), so it can see and fix its own mistakes. Errors give the line, the
-  column and the fix, and `--preview` checks a scene without a full render. Since 0.1.7 an agent
-  reads about 43% fewer tokens learning Bob and checking its work. Works from the shell or as an
+  column and the fix, and `--preview` checks a scene without a full render. Bob 0.1.10 uses 18%
+  fewer tokens than 0.1.9, and about half as many as 0.1.6, for an agent to learn Bob and check
+  its work (cl100k tokens for SKILL.md, `bob spec`, `eval --json` on the 32 test parts and 3 common
+  errors). Works from the shell or as an
   [MCP server](tools/mcp/README.md).
 
 ![Bob against Sculta and Blender](bench/results/figures/summary.png)
@@ -236,7 +238,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop.
 - **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate`, `bisect`, `group` or `pivot`
-  yet. On Sculta's own scripts, docs and tests, 652 of 719 give the same result in Bob (`bench/compat.py`).
+  yet. On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
   Bob reads colours as linear values (as glTF does), while Sculta reads them as sRGB, so a Sculta
   script's colours look paler in Bob; raise each channel to the power 2.2 to match.
