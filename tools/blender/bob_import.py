@@ -100,6 +100,11 @@ def _ev(node, env):
     raise ValueError("unsupported")
 
 
+def _number_hint(value, default):
+    # The hint reader can leave unresolved names as strings.
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else default
+
+
 def _split_top(s, sep):
     out, depth, cur, q = [], 0, [], None
     escaped = False
@@ -419,7 +424,7 @@ def build_material(mat, info, centre, half_h, hints=None, origin=None):
 
     info: {'shader', 'color', 'color2', 'scale', 'metallic', 'roughness', 'alpha',
     'emissive', 'emission', 'transmission', 'ior', 'clearcoat', 'sheen', plus hint keys
-    'bump', 'wear', 'dirt', 'plank', 'aniso', 'edge', 'lit', 'snow', 'round', 'texture',
+    'bump', 'wear', 'dirt', 'plank', 'aniso', 'brush', 'rough_var', 'edge', 'lit', 'snow', 'round', 'texture',
     'rough_tex', 'bump_tex', 'tscale'}; centre/half_h: the part's bounding box centre (object
     space) and half height, which Bob's patterns are relative to."""
     mat.use_nodes = True
@@ -631,6 +636,13 @@ def build_material(mat, info, centre, half_h, hints=None, origin=None):
         sm = g.fbm(g.vmath("MULTIPLY_ADD", p, (25.0,) * 3, (3.1, 7.7, 1.3)), 4, "wear smudges")
         base = g.vmath("SCALE", base, scale=g.math("SUBTRACT", 1.0, g.math("MULTIPLY", sm, 0.12 * wear)))
         rough = g.math("MULTIPLY_ADD", g.smoothstep(0.4, 0.8, sm), wear * 0.25, rough)
+    rough_var = _number_hint(info.get("rough_var"), 0.0)
+    if rough_var > 0:
+        # Rotate the noise lattice as in turn() in render.rt, before photo map overrides.
+        rows = ((0, 0.8, 0.6), (-0.8, 0.36, -0.48), (-0.6, -0.48, 0.64))
+        turned = g.combine(*(g.vmath("DOT_PRODUCT", p, row) for row in rows))
+        sm = g.fbm(g.vmath("SCALE", turned, scale=30.0), 5, "rough_var")
+        rough = g.math("MULTIPLY_ADD", g.smoothstep(0.3, 0.85, sm), 0.3 * rough_var, rough, clamp=True)
     dirt = float(info.get("dirt", 0.0) or 0.0)
     if dirt > 0:
         ao = g.node("ShaderNodeAmbientOcclusion", "dirt (crevices)")
@@ -739,6 +751,9 @@ def build_material(mat, info, centre, half_h, hints=None, origin=None):
         tg.direction_type = "RADIAL"
         tg.axis = "Z"
         g.set(I["Tangent"], tg.outputs[0])
+        if info.get("brush") == "spun":
+            # The radial tangent follows a circle. Spun grooves need roughness across it.
+            I["Anisotropic Rotation"].default_value = 0.25
     I["IOR"].default_value = float(info.get("ior", 1.5))
     tr = float(info.get("transmission", 0.0))
     if tr > 0:
@@ -975,11 +990,6 @@ def _light_hints(lights, hints):
     return result
 
 
-def _light_number(value, default):
-    # The hint reader can leave unresolved names as strings.
-    return value if isinstance(value, (int, float)) and math.isfinite(value) else default
-
-
 def fix_lights(objs, gl, hints):
     lights = (gl.get("extensions", {}).get("KHR_lights_punctual", {}) or {}).get("lights", [])
     by_name = {l.get("name"): l for l in lights}
@@ -998,7 +1008,7 @@ def fix_lights(objs, gl, hints):
         if kind == "area":
             size = hint.get("size", 1.0)
             width, height = size if isinstance(size, tuple) and len(size) == 2 else (size, 0)
-            width, height = _light_number(width, None), _light_number(height, None)
+            width, height = _number_hint(width, None), _number_hint(height, None)
             if width is None or height is None:
                 width, height = 1.0, 0
             L.type = "AREA"
@@ -1010,11 +1020,11 @@ def fix_lights(objs, gl, hints):
             L.energy = inten * 2.0 * math.pi * AREA_POWER_SCALE
         elif L.type == "SUN":
             L.energy = inten
-            angle = _light_number(hint.get("radius"), 0.5 if kind == "sun" else 2.0)
+            angle = _number_hint(hint.get("radius"), 0.5 if kind == "sun" else 2.0)
             L.angle = math.radians(max(0, min(angle, 180)))
         else:
             L.energy = inten * 4.0 * math.pi
-            L.shadow_soft_size = max(0, _light_number(hint.get("radius"), 0.0))
+            L.shadow_soft_size = max(0, _number_hint(hint.get("radius"), 0.0))
             if L.type == "SPOT" and "spot" in src:
                 outer = float(src["spot"].get("outerConeAngle", math.pi / 4))
                 inner = float(src["spot"].get("innerConeAngle", 0.0))
@@ -1256,12 +1266,12 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
         info = material_info(gm)
         hk = hints["mats"].get(base, {}) if hints else {}
         for kk, vv in hk.items():
-            if kk in ("bump", "wear", "dirt", "plank", "aniso", "edge", "lit", "snow", "round", "depth",
+            if kk in ("bump", "wear", "dirt", "plank", "aniso", "brush", "rough_var", "edge", "lit", "snow", "round", "depth",
                       "texture", "rough_tex", "bump_tex", "tscale"):
                 info[kk] = vv
         if hints and "round" not in info and "round" in hints.get("render", {}):
             info["round"] = hints["render"]["round"]
-        if not info.get("shader") and info["transmission"] <= 0 and not any(kk in info for kk in ("bump", "wear", "dirt", "aniso", "edge", "texture", "rough_tex", "bump_tex", "round", "depth")):
+        if not info.get("shader") and info["transmission"] <= 0 and not any(kk in info for kk in ("bump", "wear", "dirt", "aniso", "rough_var", "edge", "texture", "rough_tex", "bump_tex", "round", "depth")):
             continue
         bmin = Vector(map(min, *[Vector(c) for c in ob.bound_box]))
         bmax = Vector(map(max, *[Vector(c) for c in ob.bound_box]))

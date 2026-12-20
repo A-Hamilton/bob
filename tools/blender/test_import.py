@@ -168,6 +168,24 @@ class BlenderExport(unittest.TestCase):
         self.assertTrue(photo.packed_file)
         self.assertEqual(tuple(photo.size), (4, 4))
 
+    def test_brush_direction_and_roughness_variation(self):
+        self.source.write_text("""
+panel = box(4,2,6,at=(5,-3,7)) | mat("steel", aniso=0.9, brush="spun")
+pin = cyl(0.25,2,at=(-2,0,0)) | mat("brass", aniso=0.8, brush="sunburst", rough_var=0.5)
+render(ground=false)
+""", encoding="utf-8")
+        self.convert(self.source, "--bob", self.bob)
+        scene, panel = self.reopen()
+        for ob, rotation in ((panel, 0.25), (scene.objects["pin"], 0.0)):
+            nodes = ob.active_material.node_tree.nodes
+            bsdf = next(n for n in nodes if n.type == "BSDF_PRINCIPLED")
+            self.assertTrue(bsdf.inputs["Tangent"].is_linked)
+            self.assertEqual(bsdf.inputs["Anisotropic Rotation"].default_value, rotation)
+            if ob != panel:
+                rough = bsdf.inputs["Roughness"].links[0].from_node
+                self.assertEqual(rough.operation, "MULTIPLY_ADD")
+                self.assertAlmostEqual(rough.inputs[1].default_value, 0.15)
+
     def test_rectangular_lights(self):
         self.source.write_text(SCRIPT + """
 w = 3; lamp(kind="area", at=[(0,-2,5), (1,-2,5)],

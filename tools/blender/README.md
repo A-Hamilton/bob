@@ -87,7 +87,7 @@ transmission and IOR, emission and its strength), lights, the camera, and per ma
 preset extras (metal edge tint, brushed anisotropy, concrete and alpine bump).
 
 Everything else is read from the `.pipe` source when the add-on knows it: `bump`, `wear`, `dirt`,
-`plank`, `aniso`, `edge`, `lit`, `snow`, `round`, `depth`, area light sizes, point and spot radii,
+`plank`, `aniso`, `brush`, `rough_var`, `edge`, `lit`, `snow`, `round`, `depth`, area light sizes, point and spot radii,
 sun angles, `world()`, `ground()` and `render()` (size, tonemap, exposure). Photo maps also come
 from the `.pipe` when the GLB is older and has no texture extras. With a bare GLB the add-on
 uses 1 m square area lights and omits bump, wear, dirt, world and ground. The hint reader
@@ -126,8 +126,9 @@ packed textures, part origins, light dimensions and power, the import operator a
   uses Bob's default (35% up the part).
 - Physical sky uses Blender's Nishita sky, with brightness scaled by eye; fog, haze and the
   city glow are only approximated, and `lens=` and `bloom=` are not reproduced.
-- Brushed metal uses a radial tangent around z; Bob brushes along y on flat faces, and Blender's
-  anisotropic highlight is grainier.
+- `brush="spun"` and `brush="sunburst"` use perpendicular anisotropy directions around z.
+  Without a brush setting, Blender keeps the radial tangent even on flat faces, where Bob
+  brushes along y. Blender's noise approximates the variation in gloss from `rough_var`.
 - Glass: Bob tints light once on the way in, Blender on the way in and out, so the add-on uses the
   square root of the colour; water's `depth=` becomes a Volume Absorption node (Beer's law, as in
   Bob). Bob has no caustics through glass, Cycles does.
