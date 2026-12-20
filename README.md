@@ -8,7 +8,7 @@
 
 **[Download the latest release](https://github.com/bndrwe/bob/releases/latest)** or [install in one
 line](#how-to-use-it). If you want to support future work on Bob,
-[buy me a coffee](https://buymeacoffee.com/bndrw88).
+[buy me a coffee](https://buymeacoffee.com/bndrw88). Setup and capability questions: [FAQ](docs/FAQ.md).
 
 - **Small:** one static binary of 1,121,888 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 407x faster than Blender (192x on average) and
