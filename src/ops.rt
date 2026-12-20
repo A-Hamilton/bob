@@ -497,6 +497,13 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     // every cut unchecked.
     let mut out = m.clone();
     let r0 = report(&out);
+    // On a long prism rim the BSP can split faces far from each cut and
+    // multiply the work of every later batch. Retry smaller batches first.
+    // Finer profiles cost more to retry on their own. Keep the usual
+    // order on small jobs, and fall back on groups of up to four so a
+    // failed batch doesn't turn into hundreds of individual booleans.
+    let split_batches = r0.watertight && sel == "sharp" && flat_prism
+        && segs <= 2 && cutters.len() >= 192usize.times(segs);
     let mut work: Vec<Vec<usize>> = Vec::new();
     for pass in [false, true] {
         let first = work.len();
@@ -517,20 +524,28 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         for j in &b {
             c.append(&(*cutters.at(*j)).0);
         }
-        let next = boolean(&out, &c, if (*cutters.at((*b.at(0)))).1 { Op::Union } else { Op::Subtract });
-        discard(c);
-        if !r0.watertight || {
-            let r1 = report(&next);
-            r1.watertight && r1.shells == r0.shells && r1.genus == r0.genus
-        } {
-            discard(std::mem::replace(&mut out, next));
+        let op = if (*cutters.at((*b.at(0)))).1 { Op::Union } else { Op::Subtract };
+        let attempt = if split_batches && b.len() > 4 {
+            try_local_boolean(&out, &c, op)
         } else {
-            if b.len() > 1 {
-                let h = b.len() / 2;
-                work.push(b[h..].to_vec());
-                work.push(b[..h].to_vec());
+            Some(boolean(&out, &c, op))
+        };
+        discard(c);
+        if let Some(next) = attempt {
+            if !r0.watertight || {
+                let r1 = report(&next);
+                r1.watertight && r1.shells == r0.shells && r1.genus == r0.genus
+            } {
+                discard(std::mem::replace(&mut out, next));
+                discard(b);
+                continue;
             }
             discard(next);
+        }
+        if b.len() > 1 {
+            let h = b.len() / 2;
+            work.push(b[h..].to_vec());
+            work.push(b[..h].to_vec());
         }
         discard(b);
     }
