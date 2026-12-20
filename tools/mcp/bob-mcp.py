@@ -374,9 +374,28 @@ def png_read(data):
 
 
 def png_shrink(w, h, ch, rows, k):
-    """Box-filters the image down by a whole factor k."""
+    """Box-filters the image down by a whole factor k. RGBA colour is weighted by alpha, as bob
+    writes straight alpha, so transparent edges keep their colour."""
     ow, oh, kk = w // k, h // k, k * k
     out = []
+    if ch == 4:
+        for oy in range(oh):
+            band = rows[oy * k : (oy + 1) * k]
+            line = bytearray(ow * 4)
+            for ox in range(ow):
+                s = [0, 0, 0, 0]
+                for r in band:
+                    for i in range(ox * k * 4, (ox + 1) * k * 4, 4):
+                        a = r[i + 3]
+                        s[0] += r[i] * a
+                        s[1] += r[i + 1] * a
+                        s[2] += r[i + 2] * a
+                        s[3] += a
+                if s[3]:
+                    line[ox * 4 : ox * 4 + 3] = bytes((v + s[3] // 2) // s[3] for v in s[:3])
+                line[ox * 4 + 3] = (s[3] + kk // 2) // kk
+            out.append(bytes(line))
+        return ow, oh, out
     for oy in range(oh):
         col = list(map(sum, zip(*rows[oy * k : (oy + 1) * k])))
         line = bytearray(ow * ch)
