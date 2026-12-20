@@ -12,6 +12,7 @@ import json
 import ntpath
 import os
 import queue
+import re
 import shutil
 import struct
 import subprocess
@@ -310,19 +311,31 @@ def test_windows_paths(d):
         check(False, "win: %% path through a generic bob.cmd is refused")
     except m.ToolError:
         check(True, "win: %% path through a generic bob.cmd is refused")
-    # The bob.cmd that tools/install.ps1 writes: run wsl.exe directly, with the same command.
+    # The bob.cmd that tools/install.ps1 writes (and the older form): run wsl.exe directly.
+    with open(os.path.join(ROOT, "tools", "install.ps1"), encoding="utf-8") as f:
+        ps1 = f.read()
+    m_cmd = re.search(r"(@wsl\.exe [^\r\n']+)", ps1)
+    check(m_cmd is not None, "win: install.ps1 defines a wsl.exe bob.cmd shim")
+    shims = [
+        ("legacy bob.cmd", '@wsl.exe -e sh -c "exec ~/.local/bin/bob \\"$@\\"" bob %*\r\n'),
+    ]
+    if m_cmd:
+        shims.append(("install.ps1 bob.cmd", m_cmd.group(1) + "\r\n"))
     shim = os.path.join(d, "bob.cmd")
-    with open(shim, "w") as f:
-        f.write('@wsl.exe -e sh -c "exec ~/.local/bin/bob \\"$@\\"" bob %*\r\n')
-    old, os.environ["BOB"] = os.environ.get("BOB"), shim
+    old = os.environ.get("BOB")
     try:
-        cmd, mode = m.find_bob()
+        for label, content in shims:
+            with open(shim, "w", encoding="ascii") as f:
+                f.write(content)
+            os.environ["BOB"] = shim
+            cmd, mode = m.find_bob()
+            check(mode == "wsl" and cmd == ["wsl.exe", "-e", "sh", "-c", 'exec ~/.local/bin/bob "$@"', "bob"],
+                  "win: %s is run as wsl.exe directly" % label)
     finally:
-        os.environ["BOB"] = old
-    check(mode == "wsl" and cmd == ["wsl.exe", "-e", "sh", "-c", 'exec ~/.local/bin/bob "$@"', "bob"],
-          "win: installer's bob.cmd is run as wsl.exe directly")
-    with open(os.path.join(ROOT, "tools", "install.ps1")) as f:
-        check("exec ~/.local/bin/bob" in f.read(), "win: install.ps1 still writes the bob.cmd this parses")
+        if old is None:
+            os.environ.pop("BOB", None)
+        else:
+            os.environ["BOB"] = old
 
 
 def main():
