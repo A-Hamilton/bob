@@ -623,6 +623,7 @@ struct Mat {
     cc_a: Real, // clearcoat GGX alpha
     edge: V3,   // metal edge tint, zero = Schlick
     asp: Real,  // anisotropy: alpha along the brush frame's t is a / asp, along b a * asp
+    bt: V3,     // brush: the rough direction t before projection, zero = the default frame
     lam: bool,  // plain Lambert (where a subsurface walk leaves the surface)
 }
 
@@ -789,6 +790,11 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             cc_a: rl(0.0025),
             edge: m.edge,
             asp: if m.aniso <= rl(0.0) { rl(1.0) } else { (1.0 - 0.9 * clamp(m.aniso, rl(0.0), rl(1.0))).sqrt() },
+            // Spun (grooves round the part's vertical axis) or sunburst (grooves out from it).
+            bt: {
+                let r = v3(pw.x - tex.0.x, pw.y - tex.0.y, rl(0.0));
+                if m.brush == 1 { r } else if m.brush == 2 { vf(0.0, 0.0, 1.0).cross(r) } else { V3::zero() }
+            },
             lam: false,
         },
         nn,
@@ -941,17 +947,19 @@ fn fresnel_metal(c: Real, r: Real, g: Real) -> Real {
 /// Brush frame of an anisotropic surface: t, the rough direction, runs around vertical faces
 /// (the grooves run up them) and along x on flat tops and bottoms (grooves along y).
 #[inline(never)]
-fn brush_frame(n: V3) -> (V3, V3) {
+fn brush_frame(n: V3, bt: V3) -> (V3, V3) {
     let c = vf(0.0, 0.0, 1.0).cross(n);
     let t = c.add(vf(0.3, 0.0, 0.0).mul(fmax(1.0 - c.len() * 5.0, rl(0.0))));
+    let bp = bt.sub(n.mul(bt.dot(n)));
+    let t = if bp.len() > rl(1e-9) { bp } else { t };
     let t = t.sub(n.mul(t.dot(n))).norm();
     (t, n.cross(t))
 }
 
 /// Anisotropic GGX: D(h) and Smith G1(v) with alphas a / asp along t and a * asp along b.
 #[inline(never)]
-fn aniso_dg(n: V3, h: V3, v: V3, a: Real, asp: Real) -> (Real, Real) {
-    let (t, b) = brush_frame(n);
+fn aniso_dg(n: V3, h: V3, v: V3, a: Real, asp: Real, bt: V3) -> (Real, Real) {
+    let (t, b) = brush_frame(n, bt);
     let (ax, ay) = (fmin(a / asp, rl(1.0)), a * asp);
     let (hx, hy, hz) = (h.dot(t) / ax, h.dot(b) / ay, n.dot(h));
     let k = hx * hx + hy * hy + hz * hz;
@@ -981,8 +989,8 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
         f = schlick(V3::splat(rl(0.04)), vh).lerp(v3(fresnel_metal(vh, b.x, m.edge.x), fresnel_metal(vh, b.y, m.edge.y), fresnel_metal(vh, b.z, m.edge.z)), m.metallic);
     }
     let (d, g) = if m.asp < rl(1.0) {
-        let (d, go) = aniso_dg(n, h, wo, a, m.asp);
-        (d, go * aniso_dg(n, h, wi, a, m.asp).1)
+        let (d, go) = aniso_dg(n, h, wo, a, m.asp, m.bt);
+        (d, go * aniso_dg(n, h, wi, a, m.asp, m.bt).1)
     } else {
         (ggx_d(nh, a), smith_g1(nl, a) * smith_g1(nv, a))
     };
@@ -1066,7 +1074,7 @@ fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3, lp: (Real, Real, Real)) -> Real {
     let a = m.rough * m.rough;
     let mut p = pd * nl / PI
         + ps * if m.asp < rl(1.0) {
-            let (d, g) = aniso_dg(n, h, wo, a, m.asp);
+            let (d, g) = aniso_dg(n, h, wo, a, m.asp, m.bt);
             d * g / (4.0 * fmax(n.dot(wo), rl(1e-6)))
         } else {
             ggx_pdf(n, wo, h, a)
@@ -1831,7 +1839,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                     Some((p, g, ns, w)) => {
                         beta = beta.hadamard(w).mul(rl(2.0));
                         (sp, sng, n, wo) = (p, g, ns, ns);
-                        m = Mat { base: V3::splat(rl(1.0)), metallic: rl(0.0), rough: rl(1.0), transmission: rl(0.0), ior: m.ior, clearcoat: rl(0.0), sheen: rl(0.0), emit: V3::zero(), alpha: rl(1.0), cc_a: m.cc_a, edge: V3::zero(), asp: rl(1.0), lam: true };
+                        m = Mat { base: V3::splat(rl(1.0)), metallic: rl(0.0), rough: rl(1.0), transmission: rl(0.0), ior: m.ior, clearcoat: rl(0.0), sheen: rl(0.0), emit: V3::zero(), alpha: rl(1.0), cc_a: m.cc_a, edge: V3::zero(), asp: rl(1.0), bt: V3::zero(), lam: true };
                     }
                     None => break,
                 }
@@ -1898,7 +1906,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             let (tb, ax, ay) = if r >= pd + ps {
                 (onb(n), m.cc_a, m.cc_a)
             } else if m.asp < rl(1.0) {
-                (brush_frame(n), fmin(a / m.asp, rl(1.0)), a * m.asp)
+                (brush_frame(n, m.bt), fmin(a / m.asp, rl(1.0)), a * m.asp)
             } else {
                 (onb(n), a, a)
             };
