@@ -30,7 +30,8 @@ line](#how-to-use-it). If you want to support future work on Bob,
 - Many cuts on one big part are fast and leak-free: a 384x192 sphere with 268 overlapping crater
   cuts builds in about 2 s, every part watertight (1.0 did not finish it in 40 minutes).
 - `cut([parts])` and `cut(part, at=[points])` subtract overlapping tools correctly.
-- GLBs are about 24% smaller, and scenes with only a camera and lights export valid GLBs.
+- GLBs are smaller (21.5% for the median example, up to 38%), and scenes with only a camera and
+  lights export valid GLBs.
 - Photo maps travel inside the GLB, so the Blender add-on rebuilds textured materials without the
   `.pipe`; it also reads materials set through helpers like `def oak(m) = mat(m, ...)`.
 - Bevel fixes for thin outlines, small holes and lathe parts, from contributors.
@@ -259,7 +260,7 @@ Sculta's; the three they checked were slow bevels on outlines with holes, fixed 
 0.05 s (Sculta 0.02 s) and bevels its top rim with a hole cut through it in about 0.06 s (Sculta
 0.02 s). In 1.0, a plate with four 64-sided holes and `bevel(all)` builds in 0.05 s, against 184 s
 in 0.1.10, and the bevelled rims are now exact. Bob 1.0's path tracer renders the 24 example scenes
-in 63.2 s instead of 84.7 s before its speedups, with byte-identical images. In 1.0.1, a 384x192 sphere with 268 overlapping crater cuts builds in about 2 s, every part watertight; 1.0 did not finish it in 40 minutes. Its GLBs are also about 24% smaller. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+in 63.2 s instead of 84.7 s before its speedups, with byte-identical images. In 1.0.1, a 384x192 sphere with 268 overlapping crater cuts builds in about 2 s, every part watertight; 1.0 did not finish it in 40 minutes. Its GLBs are smaller too: 21.5% for the median example, up to 38%. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
 To run them: `python3 bench/compare.py` checks and times every part against Sculta,
