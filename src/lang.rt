@@ -3570,11 +3570,51 @@ fn tooth_half_angle(pitch_half: Real, rb: Real, r: Real) -> Real {
     pitch_half - (phi.tan() - phi)
 }
 
+/// Clip each tooth-outline segment against the actual convex bore polygon.
+#[inline(never)]
+fn bore_touches_outline(outline: &Vec<(Real, Real)>, bore: &Vec<(Real, Real)>, root: Real) -> bool {
+    let point = |p: (Real, Real)| v3(p.0 / root, p.1 / root, rl(0.0));
+    let hole: Vec<V3> = bore.iter().map(|p| point(*p)).collect();
+    let (outer_len, hole_len) = (outline.len(), hole.len());
+    if outer_len < 3 || hole_len < 3 {
+        return false;
+    }
+    for (i, p) in outline.iter().enumerate() {
+        let a = point(*p);
+        let b = point(*outline.at(i.plus(1) % outer_len));
+        let (mut enter, mut leave) = (rl(0.0), rl(1.0));
+        for (j, start) in hole.iter().enumerate() {
+            let edge = hole.at(j.plus(1) % hole_len).sub(*start);
+            // The bore is counter-clockwise. Keep the segment between its
+            // entry and exit from the left half-plane of each bore edge.
+            let da = edge.cross(a.sub(*start)).z + rl(1e-12);
+            let db = edge.cross(b.sub(*start)).z + rl(1e-12);
+            if da < rl(0.0) && db < rl(0.0) {
+                enter = rl(1.0);
+                leave = rl(0.0);
+                break;
+            }
+            if da < rl(0.0) {
+                enter = fmax(enter, da / (da - db));
+            } else if db < rl(0.0) {
+                leave = fmin(leave, da / (da - db));
+            }
+            if enter > leave {
+                break;
+            }
+        }
+        if enter <= leave {
+            return true;
+        }
+    }
+    false
+}
+
 /// gear(teeth, module=1, h=1, pressure_angle=20, bore=0): an involute spur gear with standard
 /// full-depth teeth (addendum `module`, dedendum 1.25 `module`) and 0.04 `module` of backlash,
 /// centred on z = 0 with tooth 0 on +x, as in Sculta. Two gears of one module mesh at centre
 /// distance module * (z1 + z2) / 2, the second turned by 180 / z2 degrees when z2 is even.
-/// `bore` cuts a 32-sided round hole of that radius through the middle.
+/// `bore` cuts a 32-sided hole of that radius, which must stay inside the tooth-root outline.
 #[inline(never)]
 fn gear_prim(a: &Args) -> Result<Mesh, String> {
     let z = a.req(0, "teeth")?;
@@ -3661,11 +3701,17 @@ fn gear_prim(a: &Args) -> Result<Mesh, String> {
         }
         k += 1;
     }
-    let g = extrude2d(&pts, -h * 0.5, h * 0.5);
     if bore > rl(0.0) {
-        return Ok(boolean(&g, &extrude2d(&circle(bore, 32), -h, h), Op::Subtract));
+        let hole = circle(bore, 32);
+        // Each outline edge spans at most a tooth pitch. Below this bound
+        // even a round hole cannot touch it; only check near-root bores.
+        if bore >= rf * half_pitch.cos() && bore_touches_outline(&pts, &hole, rf) {
+            return Err(st("gear: bore touches or crosses the tooth-root outline; reduce bore radius"));
+        }
+        let g = extrude2d(&pts, -h * 0.5, h * 0.5);
+        return Ok(boolean(&g, &extrude2d(&hole, -h, h), Op::Subtract));
     }
-    Ok(g)
+    Ok(extrude2d(&pts, -h * 0.5, h * 0.5))
 }
 
 /// As in Sculta, a loop that crosses itself is an error: the surface built from it would
@@ -3848,6 +3894,7 @@ loft([[(x,y,z),...],...],closed=false): skins 3D sections of one point count in 
 sheet(rows=[[(x,y,z),...],...],t=0.02,wrap_u=false): a grid of points thickened t (cloth, leaf); wrap_u (or closed) joins each row's ends
 sweep(profile2d,path3d,scale_end=1|scale=[...],twist=deg,closed=false): profile x along d x Z, y along d x x; scale, twist act at path points: give a dense path
 gear(teeth,module=1,h=1,pressure_angle=20,bore=0): involute spur gear on z=0, tooth 0 on +x; two mesh at module*(z1+z2)/2
+ bore gives a 32-sided hole; it must not touch or cross the tooth-root outline
 thread(r_minor,r_major=1.15*r_minor,pitch=0.3*r_minor,turns=4,segs=28): screw thread from z=0 to pitch*turns
 text3d("TEXT",size=0.5,depth=0.1): block letters A-Z 0-9 - . _ : on z=0
 load("file.obj|.stl",yup=): import an OBJ or STL mesh (alias import; yup turns Y-up into Z-up)
