@@ -154,7 +154,8 @@ More scenes are in [examples/](examples).
   fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
   `part | remesh(voxel_size=0.1)` rebuilds a solid as a quad mesh with Surface Nets.
   Omit the size or pass zero for the bounding box diagonal divided by 28. The longest
-  axis is capped at 128 samples. Details and gaps smaller than a voxel can disappear.
+  axis is capped at 128 samples. Simple open boundaries are closed for sampling by
+  joining each loop to its centre. Details and gaps smaller than a voxel can disappear.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
   its own mistakes and fix them.

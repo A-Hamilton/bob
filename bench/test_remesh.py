@@ -54,6 +54,44 @@ class Remesh(unittest.TestCase):
         self.assertEqual(apart["components"], 2)
         self.assertAlmostEqual(apart["volume"], 2, delta=0.02)
 
+    def test_open_boundaries(self):
+        # A scan from just one end can fill the outside of a tilted opening.
+        # All four side walls share vertices, with top and bottom left out.
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "open.obj"
+            def walls(r, offset):
+                pts = [(x, y, z) for z in (-0.5, 0.5)
+                       for x, y in [(-r, -r), (r, -r), (r, r), (-r, r)]]
+                faces = [[i, (i + 1) % 4, (i + 1) % 4 + 4, i + 4] for i in range(4)]
+                if offset:
+                    for f in faces:
+                        f.reverse()
+                return ("".join(f"v {x} {y} {z}\n" for x, y, z in pts) +
+                        "".join("f " + " ".join(str(i + offset + 1) for i in f) + "\n" for f in faces))
+
+            src = f'load("{path.as_posix()}") | rot(30,45,0) | remesh(0.08)'
+            outer = walls(0.5, 0)
+            path.write_text(outer + "f 4 3 2 1\n")
+            p = self.part(src)
+            self.assertEqual((p["components"], p["genus"]), (1, 0))
+            self.assertAlmostEqual(p["volume"], 1, delta=0.001)
+
+            # The inner loop must keep the through-hole when the ends close.
+            path.write_text(outer + walls(0.25, 8))
+            p = self.part(src)
+            self.assertEqual((p["components"], p["genus"]), (1, 1))
+            self.assertAlmostEqual(p["volume"], 0.75, delta=0.001)
+
+    def test_single_face_cannot_enclose_volume(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "face.obj"
+            path.write_text("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n")
+            src = f'p = load("{path.as_posix()}") | rot(30,45,0) | remesh(0.1)\n'
+            r = subprocess.run([BOB, "eval", "--json", "-"], input=src, capture_output=True,
+                               text=True, timeout=15)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("no closed surface", json.loads(r.stdout)["error"])
+
     def test_cavity_and_handle(self):
         cavity = self.part("box(1) | cut(box(0.5)) | remesh(0.1)")
         self.assertEqual(cavity["components"], 2)
