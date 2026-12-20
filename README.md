@@ -1,6 +1,6 @@
 # Bob
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.12 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.15 MB file, no dependencies.
 
 > **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
 > reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
@@ -8,9 +8,9 @@
 
 **[Download the latest release](https://github.com/bndrwe/bob/releases/latest)** or [install in one
 line](#how-to-use-it). If you want to support future work on Bob,
-[buy me a coffee](https://buymeacoffee.com/bndrw88).
+[buy me a coffee](https://buymeacoffee.com/bndrw88). Setup and capability questions: [FAQ](docs/FAQ.md).
 
-- **Small:** one static binary of 1,121,888 bytes, no dependencies.
+- **Small:** one static binary of 1,150,624 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 407x faster than Blender (192x on average) and
   up to 4.3x faster than Sculta (1.9x on average) ([numbers and limits](#benchmarks)). Bob 1.0's
   path tracer is about 25% faster, with byte-identical images.
@@ -171,7 +171,8 @@ More scenes are in [examples/](examples).
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
 - **Export:** GLB with PBR materials, lights and camera (corners that share a position and normal
-  share one vertex, so files are about a third the size of 0.1.10's), plus STL and OBJ.
+  share one vertex, 16-bit indices when the mesh fits, and photo-texture paths in the material
+  extras), plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
 operations and options Bob has run unchanged, colours included.
@@ -248,7 +249,7 @@ Sculta's; the three they checked were slow bevels on outlines with holes, fixed 
 0.05 s (Sculta 0.02 s) and bevels its top rim with a hole cut through it in about 0.06 s (Sculta
 0.02 s). In 1.0, a plate with four 64-sided holes and `bevel(all)` builds in 0.05 s, against 184 s
 in 0.1.10, and the bevelled rims are now exact. Bob 1.0's path tracer renders the 24 example scenes
-in 63.2 s instead of 84.7 s before its speedups, with byte-identical images. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+in 63.2 s instead of 84.7 s before its speedups, with byte-identical images. In 1.0.1, a 384x192 sphere with 268 overlapping crater cuts builds in about 2 s, every part watertight; 1.0 did not finish it in 40 minutes. Its GLBs are also about 24% smaller. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
 To run them: `python3 bench/compare.py` checks and times every part against Sculta,

@@ -62,6 +62,23 @@ class BlenderOrigins(unittest.TestCase):
         self.assertEqual(tuple(part.location), (0, 0, 0))
 
 
+class MaterialExtras(unittest.TestCase):
+    def test_photo_maps_from_glb_extras(self):
+        info = bob_import.material_info({
+            "name": "oak",
+            "extras": {
+                "bob_texture": "oak.hdr",
+                "bob_rough_tex": "oak_rough.hdr",
+                "bob_bump_tex": "oak_bump.hdr",
+                "bob_tscale": 2.4,
+            },
+        })
+        self.assertEqual(info["texture"], "oak.hdr")
+        self.assertEqual(info["rough_tex"], "oak_rough.hdr")
+        self.assertEqual(info["bump_tex"], "oak_bump.hdr")
+        self.assertEqual(info["tscale"], 2.4)
+
+
 class PipeComments(unittest.TestCase):
     def read(self, text):
         directory = tempfile.TemporaryDirectory()
