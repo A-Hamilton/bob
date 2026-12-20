@@ -36,6 +36,10 @@ def convert(name: str, source: str) -> str:
     elif name == "lang":
         edit("asked.span(", "asked.as_str().span(")
     elif name == "render":
+        # Bob 1.0 uses portable SIMD, still unstable in rustc. Keep stable Rust installs working.
+        edit("use std::simd::cmp::SimdPartialOrd;", "mod lanes;")
+        edit("use std::simd::{f64x2, f64x4, mask64x4, Select};", "use lanes::{f64x2, f64x4, mask64x4};")
+        edit("use std::simd::num::SimdFloat;", "")
         edit("Fn() -> Real + Unconditional + Drop", "Fn() -> Real")
         edit("Vec<V3> + Sync + Unconditional", "Vec<V3> + Sync")
         edit("hd.join()", 'hd.join().expect("render worker panicked")')
