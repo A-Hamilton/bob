@@ -96,6 +96,12 @@ with `bob` on PATH or set `BOB` to the executable path.
 python tools/blender/test_import.py -v
 ```
 
+Without the package, run them inside Blender itself:
+
+```sh
+blender -b --factory-startup --python-exit-code 1 --python tools/blender/test_import.py -- -v
+```
+
 The tests run in disposable scenes, save and reopen real Blender files, and check
 packed textures, part origins, the import operator and failure handling.
 

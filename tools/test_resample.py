@@ -1,10 +1,11 @@
 """Run with python tools/test_resample.py /path/to/bob."""
 import json
+import os
 import subprocess
 import sys
 import unittest
 
-BOB = sys.argv.pop(1) if len(sys.argv) > 1 else "bob"
+BOB = sys.argv.pop(1) if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]) else os.environ.get("BOB", "bob")
 
 
 def evaluate(source):

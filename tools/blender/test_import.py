@@ -90,7 +90,10 @@ class BlenderExport(unittest.TestCase):
         self.output = self.folder / "saved scene.blend"
 
     def convert(self, source, *options, error=None):
-        cmd = [sys.executable, IMPORTER, "--", source, "--save", self.output, *options]
+        # Inside the Blender app sys.executable lacks bpy, so run the importer through Blender itself.
+        run = [bpy.app.binary_path, "-b", "--factory-startup", "--python-exit-code", "1", "--python"] \
+            if bpy.app.binary_path else [sys.executable]
+        cmd = [*run, IMPORTER, "--", source, "--save", self.output, *options]
         result = subprocess.run(cmd, cwd=self.folder, capture_output=True, text=True, timeout=150, check=False)
         if error:
             self.assertNotEqual(result.returncode, 0)
@@ -180,4 +183,5 @@ class BlenderExport(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    # Under `blender -b --python test_import.py -- -v` only the arguments after "--" are ours.
+    unittest.main(argv=[sys.argv[0], *(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:])])
