@@ -138,7 +138,7 @@ def find_bob():
                 text = f.read()
         except OSError:
             text = ""
-        m = re.search(r"wsl(?:\.exe)?\s+-e\s+sh\s+-c\s+\"exec\s+(\S+)\s", text, re.I)
+        m = re.search(r"wsl(?:\.exe)?\s+-e\s+sh\s+-c\s+\"[^\r\n]*?\bexec\s+(\S+)\s", text, re.I)
         if m:
             return ["wsl.exe", "-e", "sh", "-c", 'exec %s "$@"' % m.group(1), "bob"], "wsl"
         return [path], "cmd"
