@@ -326,6 +326,11 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         crate::csg::cleanup(&mut out);
         return out;
     }
+    if sel == "sharp" && !es.is_empty() {
+        if let Some(out) = bevel_revolve(m, w, segs) {
+            return out;
+        }
+    }
     // A straight z prism without holes is rebuilt from its outline, as Sculta does it:
     // rounded corners for the vertical edges, inset rings for the rims, both for all.
     if let Some((pts, z0, z1)) = if es.is_empty() { None } else { z_prism(m) } {
@@ -683,6 +688,107 @@ fn rim_rings(p: &Vec<(Real, Real)>, z0: Real, z1: Real, w: Real, segs: usize, to
     Some(o)
 }
 
+/// A lathe with two poles and smooth sides has one sharp edge per sector
+/// at each sharp turn of its profile. Round those turns once, then revolve
+/// the result, instead of cutting every sector with a separate boolean.
+#[inline(never)]
+fn bevel_revolve(m: &Mesh, w: Real, segs: usize) -> Option<Mesh> {
+    // The first triangle fan gives the sector count. Check the *whole*
+    // mesh below: a deformed lathe can still have exactly the same faces.
+    let mut n = 0usize;
+    for f in &m.faces {
+        if f.len() != 3 || (*f.at(0)) != 0 {
+            break;
+        }
+        n = n.plus(1);
+    }
+    // With at least 12 sectors the side edges turn at most 30 degrees,
+    // so sharp edges can only run around rings.
+    let nv = m.verts.len();
+    if n < 12 || nv < 3 || (nv - 2) % n != 0 || !w.is_finite() || w <= rl(0.0) {
+        return None;
+    }
+    let o = m.verts[0];
+    let axis = m.verts[nv - 1].sub(o);
+    if axis.len() <= rl(1e-12) {
+        return None;
+    }
+    let z = axis.norm();
+    let y = z.cross(m.verts[1].sub(o)).norm();
+    let x = y.cross(z);
+    let frame = Mat { m: [x.x, y.x, z.x, o.x, x.y, y.y, z.y, o.y, x.z, y.z, z.z, o.z] };
+    let mut p = vec![(rl(0.0), rl(0.0))];
+    let mut i = 1usize;
+    while i < nv - 1 {
+        let v = m.verts[i].sub(o);
+        let r = v.dot(x);
+        if r <= rl(1e-12) {
+            return None;
+        }
+        p.push((r, v.dot(z)));
+        i = i.plus(n);
+    }
+    p.push((rl(0.0), axis.len()));
+    // Verify connectivity as well as the position of every vertex.
+    let check = revolve(&p, n, rl(0.0));
+    if check.faces != m.faces || check.verts.len() != nv {
+        return None;
+    }
+    let (lo, hi) = m.bbox();
+    let tol = hi.sub(lo).len() * 1e-10;
+    let mut i = 0;
+    while i < nv {
+        if !(frame.point((*check.verts.at(i))).sub(m.verts[i]).len() <= tol) {
+            return None;
+        }
+        i += 1;
+    }
+    // The face angle and setback are measured at the midpoint of a
+    // ring edge. Project the radius onto the apothem for those two
+    // measurements. The arc itself lies in the original profile plane.
+    let k = (PI / n.f64()).cos();
+    let mut rounded = vec![(*p.at(0))];
+    let mut i = 1usize;
+    while i.plus(1) < p.len() {
+        let (b, u, v, l, r) = corner(&p, i);
+        if l <= rl(1e-12) || r <= rl(1e-12) {
+            return None;
+        }
+        let a = v3(u.0, u.1, rl(0.0));
+        let c = v3(v.0, v.1, rl(0.0));
+        let ua = v3(a.x * k, a.y, rl(0.0));
+        let uc = v3(c.x * k, c.y, rl(0.0));
+        // Sculta rounds ring edges whose adjacent faces turn past 35 degrees.
+        if ua.norm().dot(uc.norm()) < -deg(rl(35.0)).cos() + 1e-9 {
+            rounded.push(b);
+        } else {
+            let da = w / ua.len();
+            let dc = w / uc.len();
+            // Leave crowded corners to the existing width and overlap checks.
+            if da >= 0.45 * l || dc >= 0.45 * r {
+                return None;
+            }
+            for d in bevel_arc(a.mul(da), c.mul(dc), a.dot(c), segs) {
+                let radius = b.0 + d.x;
+                if radius <= rl(1e-12) {
+                    return None;
+                }
+                rounded.push((radius, b.1 + d.y));
+            }
+        }
+        i = i.plus(1);
+    }
+    rounded.push((*p.at(i)));
+    if rounded.len() == p.len() || crosses(&rounded) {
+        return None;
+    }
+    let mut out = revolve(&rounded, n, rl(0.0));
+    out.transform(&frame);
+    out.mat = m.mat.clone();
+    out.smooth = m.smooth;
+    Some(out)
+}
+
 /// Profile points of a bevel around the edge corner at the origin.
 fn bevel_profile(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize) -> Option<(V3, Vec<V3>)> {
     let len = pb.sub(pa).len();
@@ -698,10 +804,13 @@ fn bevel_profile(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize
     if t2.dot(n1) > rl(0.0) {
         t2 = t2.neg();
     }
-    let a = t1.mul(w1);
-    let b = t2.mul(w2);
+    Some((e, bevel_arc(t1.mul(w1), t2.mul(w2), t1.dot(t2), segs)))
+}
+
+/// Rational quadratic through a and b, with the corner at the origin.
+fn bevel_arc(a: V3, b: V3, dot: Real, segs: usize) -> Vec<V3> {
     let mut prof: Vec<V3> = vec![a];
-    let weight = (clamp(t1.dot(t2), rl(-1.0), rl(1.0)).acos() * 0.5).sin();
+    let weight = (clamp(dot, rl(-1.0), rl(1.0)).acos() * 0.5).sin();
     let mut i = 1;
     while i < segs {
         let t = rl(i.f64()) / segs.f64();
@@ -712,7 +821,7 @@ fn bevel_profile(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize
         i += 1;
     }
     prof.push(b);
-    Some((e, prof))
+    prof
 }
 
 /// Half-spaces n.p <= w whose intersection with a convex solid bevels the edge.
