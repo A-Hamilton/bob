@@ -33,12 +33,12 @@ struct Mat {
 
 struct Light {
     float4 pos;       // w type 0 point, 1 spot, 2 area, 3 sun
-    float4 dir;       // w size
+    float4 dir;       // w area width
     float4 tangent;   // w radius
     float4 bitangent; // w cos_max
     float4 color;     // w power
     float4 le;        // w camera
-    float4 cone;      // cos_out, cos_in, unused, unused
+    float4 shape;     // cos_out, cos_in, area height, unused
 };
 
 struct World {

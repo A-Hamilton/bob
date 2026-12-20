@@ -142,7 +142,7 @@ fn light(l: &RLight) -> [F4; 7] {
         xyz(l.b, l.cos_max.to_f32()),
         xyz(l.color, l.power.to_f32()),
         xyz(l.le, if l.camera { 1.0 } else { 0.0 }),
-        [l.cos_out.to_f32(), l.cos_in.to_f32(), 0.0, 0.0],
+        [l.cos_out.to_f32(), l.cos_in.to_f32(), l.size2.to_f32(), 0.0],
     ]
 }
 

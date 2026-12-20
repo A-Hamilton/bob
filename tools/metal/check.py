@@ -30,7 +30,16 @@ camera((0,-3,1), (0,0,0.05), fov=20)
 render(ground=false, denoise=false, bounces=1, bloom=0)
 """
 # Small CPU/Metal comparisons that also run without the example textures.
-MATERIALS = {
+SHADING_CASES = {
+    "rect_area": """
+orb = sphere(0.86, segs=64, rings=32, at=(0,0,0.86)) | mat(color=(0.065,0.32,0.68), roughness=0.18, metallic=0.35)
+base = box(20,20,0.1, at=(0,0,-0.05)) | mat(color=(0.34,0.4,0.47))
+world(color=(0.07,0.09,0.15))
+light("area", at=(-1.5,-1.5,3.5), look=(0,0,0), size=(3,0.5), power=210)
+light("area", at=(2,0.8,1.5), look=(0,0,0.8), size=(0.3,2.5), power=40, color="#ffbf83")
+camera((0,-4.7,2.3), (0,0,0.8), fov=32)
+render(ground=false)
+""",
     "subsurface": """
 item = sphere(1, segs=48, rings=24) | mat(color=(0.6,0.2,0.1), subsurface=1, sss_radius=(0.1,0.05,0.05))
 world(color=(0.2,0.2,0.2))
@@ -157,7 +166,7 @@ def main():
         print("PASS #34 topology, Metal repeat, transparent shadows, animation")
 
         if args.all:
-            for name, source in MATERIALS.items():
+            for name, source in SHADING_CASES.items():
                 scene = tmp / f"{name}.pipe"
                 scene.write_text(source)
                 compare(scene, "137x101", 24)
