@@ -60,6 +60,23 @@ class BlenderOrigins(unittest.TestCase):
         self.assertEqual(tuple(part.location), (0, 0, 0))
 
 
+class PipeComments(unittest.TestCase):
+    def read(self, text):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "scene.pipe"
+        path.write_text(text, encoding="utf-8")
+        return bob_import.read_pipe(path)
+
+    def test_inline_comment_after_string_keeps_hints(self):
+        hints = self.read('panel = box(1, 1, 1) | mat("wood", bump=0.2) # rounded\n')
+        self.assertEqual(hints["mats"]["panel"], {"bump": 0.2, "_preset": "wood"})
+
+    def test_hash_inside_string_is_not_a_comment(self):
+        hints = self.read('panel = box(1, 1, 1) | mat("wood", texture="a#b.png") # note\n')
+        self.assertEqual(hints["mats"]["panel"]["texture"], "a#b.png")
+
+
 class BlenderExport(unittest.TestCase):
     def setUp(self):
         bob = shutil.which(os.environ.get("BOB", "bob"))
