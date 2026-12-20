@@ -11,9 +11,18 @@ usage: check_glb.py FILE.glb [...]
 import json, math, struct, sys
 
 COMP = {5120: (1, 'b'), 5121: (1, 'B'), 5122: (2, 'h'), 5123: (2, 'H'), 5125: (4, 'I'), 5126: (4, 'f')}
+INDEX_COMP = {5121, 5123, 5125}
 NCOMP = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4, 'MAT4': 16}
 KNOWN_EXT = {'KHR_lights_punctual', 'KHR_materials_emissive_strength', 'KHR_materials_transmission',
              'KHR_materials_ior', 'KHR_materials_clearcoat', 'KHR_materials_sheen'}
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def check(path):
@@ -69,10 +78,13 @@ def check(path):
         errs.append('BIN chunk present but no buffer 0 declared')
     if len(bufs) > 1:
         errs.append('expected at most 1 buffer, found %d' % len(bufs))
-    elif bufs and (not isinstance(bufs[0], dict) or bufs[0].get('byteLength', 0) > blen):
-        errs.append('buffer 0 byteLength %s > BIN chunk %d' % (bufs[0].get('byteLength') if isinstance(bufs[0], dict) else None, blen))
-    buf_len = bufs[0].get('byteLength', 0) if bufs and isinstance(bufs[0], dict) else 0
-    used = set(array('extensionsUsed'))
+    elif bufs:
+        b0_len = bufs[0].get('byteLength') if isinstance(bufs[0], dict) else None
+        if not _is_int(b0_len) or b0_len < 0 or b0_len > blen:
+            errs.append('buffer 0 byteLength %s > BIN chunk %d' % (b0_len, blen))
+    b0_len = bufs[0].get('byteLength') if bufs and isinstance(bufs[0], dict) else 0
+    buf_len = b0_len if _is_int(b0_len) and b0_len >= 0 else 0
+    used = {e for e in array('extensionsUsed') if isinstance(e, str)}
     for e in used - KNOWN_EXT:
         notes.append('unknown extension ' + e)
 
@@ -81,9 +93,10 @@ def check(path):
         if not isinstance(v, dict):
             errs.append('bufferView %d is not an object' % i)
             continue
-        if v.get('buffer') != 0 or v.get('byteOffset', 0) + v.get('byteLength', 0) > buf_len:
+        bo, bl = v.get('byteOffset', 0), v.get('byteLength')
+        if not _is_int(v.get('buffer')) or v.get('buffer') != 0 or not _is_int(bo) or not _is_int(bl) or bo < 0 or bl < 1 or bo + bl > buf_len:
             errs.append('bufferView %d out of range' % i)
-        if v.get('byteOffset', 0) % 4:
+        elif bo % 4:
             errs.append('bufferView %d misaligned' % i)
 
     acc = array('accessors')
@@ -94,23 +107,27 @@ def check(path):
             values.append(None)
             continue
         ct, typ = a.get('componentType'), a.get('type')
-        if ct not in COMP or typ not in NCOMP:
+        if not _is_int(ct) or ct not in COMP or typ not in NCOMP:
             errs.append('accessor %d has unknown componentType/type' % i)
             values.append(None)
             continue
         size, fmt = COMP[ct]
         n = NCOMP[typ]
         count = a.get('count', 0)
-        if not isinstance(count, int) or count < 1:
+        if not _is_int(count) or count < 1:
             errs.append('accessor %d count < 1' % i)
+            values.append(None)
+            continue
+        if 'sparse' in a:
+            errs.append('accessor %d: sparse accessors are not supported' % i)
             values.append(None)
             continue
         bv = a.get('bufferView')
         if bv is None:
-            errs.append('accessor %d: %s accessors are not supported' % (i, 'sparse' if 'sparse' in a else 'zero-initialized'))
+            errs.append('accessor %d: zero-initialized accessors are not supported' % i)
             values.append(None)
             continue
-        if not isinstance(bv, int) or not 0 <= bv < len(views):
+        if not _is_int(bv) or not 0 <= bv < len(views):
             errs.append('accessor %d bufferView index out of range' % i)
             values.append(None)
             continue
@@ -118,16 +135,29 @@ def check(path):
         if not isinstance(v, dict):
             values.append(None)
             continue
-        start = v.get('byteOffset', 0) + a.get('byteOffset', 0)
+        vbo, vbl = v.get('byteOffset', 0), v.get('byteLength')
+        abo = a.get('byteOffset', 0)
+        if not _is_int(vbo) or not _is_int(vbl) or vbo < 0 or vbl < 0:
+            values.append(None)
+            continue
+        if not _is_int(abo) or abo < 0:
+            errs.append('accessor %d has invalid byteOffset' % i)
+            values.append(None)
+            continue
+        if abo % size:
+            errs.append('accessor %d byteOffset misaligned' % i)
+            values.append(None)
+            continue
+        start = vbo + abo
         element_size = n * size
         stride = v.get('byteStride', element_size)
-        if 'byteStride' in v and (not isinstance(stride, int)
+        if 'byteStride' in v and (not _is_int(stride)
                                   or not element_size <= stride <= 252 or stride % 4):
             errs.append('accessor %d has invalid byte stride' % i)
             values.append(None)
             continue
         need = (count - 1) * stride + element_size
-        if a.get('byteOffset', 0) + need > v.get('byteLength', 0):
+        if abo + need > vbl:
             errs.append('accessor %d overruns its bufferView' % i)
             values.append(None)
             continue
@@ -146,8 +176,10 @@ def check(path):
         if 'min' in a or 'max' in a:
             if 'min' not in a or 'max' not in a:
                 errs.append('accessor %d has only one of min/max' % i)
-            elif not isinstance(a['min'], list) or not isinstance(a['max'], list) or len(a['min']) != n or len(a['max']) != n:
-                errs.append('accessor %d min/max length != %d' % (i, n))
+            elif (not isinstance(a['min'], list) or not isinstance(a['max'], list)
+                  or len(a['min']) != n or len(a['max']) != n
+                  or not all(_is_num(x) for x in a['min']) or not all(_is_num(x) for x in a['max'])):
+                errs.append('accessor %d min/max invalid' % i)
             else:
                 for c in range(n):
                     col = vals[c::n]
@@ -163,11 +195,14 @@ def check(path):
             continue
         p = m.get('pbrMetallicRoughness') if isinstance(m.get('pbrMetallicRoughness'), dict) else {}
         for k in ('metallicFactor', 'roughnessFactor'):
-            if not 0 <= p.get(k, 1) <= 1:
+            val = p.get(k, 1)
+            if not _is_num(val) or not 0 <= val <= 1:
                 errs.append('material %d %s out of [0,1]' % (i, k))
-        if any(not 0 <= c <= 1 for c in p.get('baseColorFactor', [1, 1, 1, 1])):
+        bcf = p.get('baseColorFactor', [1, 1, 1, 1])
+        if not isinstance(bcf, list) or len(bcf) != 4 or any(not _is_num(c) or not 0 <= c <= 1 for c in bcf):
             errs.append('material %d baseColorFactor out of [0,1]' % i)
-        if any(not 0 <= c <= 1 for c in m.get('emissiveFactor', [0, 0, 0])):
+        ef = m.get('emissiveFactor', [0, 0, 0])
+        if not isinstance(ef, list) or len(ef) != 3 or any(not _is_num(c) or not 0 <= c <= 1 for c in ef):
             errs.append('material %d emissiveFactor out of [0,1]' % i)
         mext = m.get('extensions') if isinstance(m.get('extensions'), dict) else {}
         for e in mext:
@@ -185,7 +220,7 @@ def check(path):
                 continue
             attrs = pr.get('attributes') if isinstance(pr.get('attributes'), dict) else {}
             pos = attrs.get('POSITION')
-            if not isinstance(pos, int) or not 0 <= pos < len(acc) or not isinstance(acc[pos], dict):
+            if not _is_int(pos) or not 0 <= pos < len(acc) or not isinstance(acc[pos], dict):
                 errs.append('mesh %d primitive without a valid POSITION accessor' % i)
                 continue
             if 'min' not in acc[pos] or 'max' not in acc[pos]:
@@ -193,8 +228,10 @@ def check(path):
             nv = acc[pos].get('count', 0)
             if 'NORMAL' in attrs:
                 ni = attrs['NORMAL']
-                if not isinstance(ni, int) or not 0 <= ni < len(acc) or not isinstance(acc[ni], dict):
+                if not _is_int(ni) or not 0 <= ni < len(acc) or not isinstance(acc[ni], dict):
                     errs.append('mesh %d NORMAL accessor out of range' % i)
+                elif acc[ni].get('type') != 'VEC3':
+                    errs.append('mesh %d NORMAL accessor must be VEC3' % i)
                 elif acc[ni].get('count') != nv:
                     errs.append('mesh %d NORMAL count mismatch' % i)
                 elif values[ni]:
@@ -205,15 +242,17 @@ def check(path):
                         errs.append('mesh %d has %d non-unit normals' % (i, bad))
             if 'indices' in pr:
                 ii = pr['indices']
-                if not isinstance(ii, int) or not 0 <= ii < len(acc) or not isinstance(acc[ii], dict):
+                if not _is_int(ii) or not 0 <= ii < len(acc) or not isinstance(acc[ii], dict):
                     errs.append('mesh %d indices accessor out of range' % i)
+                elif acc[ii].get('type') != 'SCALAR' or acc[ii].get('componentType') not in INDEX_COMP:
+                    errs.append('mesh %d indices accessor must be unsigned integer SCALAR' % i)
                 else:
                     iv = values[ii]
-                    if iv and max(iv[1]) >= nv:
+                    if iv and (min(iv[1]) < 0 or max(iv[1]) >= nv):
                         errs.append('mesh %d index out of range' % i)
-                    if acc[ii].get('count', 0) % 3:
+                    if not _is_int(acc[ii].get('count', 0)) or acc[ii].get('count', 0) % 3:
                         errs.append('mesh %d index count not a multiple of 3' % i)
-            if 'material' in pr and (not isinstance(pr['material'], int) or not 0 <= pr['material'] < len(mats)):
+            if 'material' in pr and (not _is_int(pr['material']) or not 0 <= pr['material'] < len(mats)):
                 errs.append('mesh %d material index out of range' % i)
 
     ext = g.get('extensions') if isinstance(g.get('extensions'), dict) else {}
@@ -228,14 +267,17 @@ def check(path):
         lt = l.get('type')
         if lt not in ('directional', 'point', 'spot'):
             errs.append('light %d bad type' % i)
-        if l.get('intensity', 1) < 0:
+        inten = l.get('intensity', 1)
+        if not _is_num(inten):
+            errs.append('light %d invalid intensity' % i)
+        elif inten < 0:
             errs.append('light %d negative intensity' % i)
         if lt == 'spot':
             s = l.get('spot') if isinstance(l.get('spot'), dict) else {}
             inner, outer = s.get('innerConeAngle', 0), s.get('outerConeAngle', math.pi / 4)
-            if not (0 <= inner < outer <= math.pi / 2):
+            if not _is_num(inner) or not _is_num(outer) or not (0 <= inner < outer <= math.pi / 2):
                 errs.append('light %d spot angles %s %s invalid' % (i, inner, outer))
-        notes.append('light %d: %s intensity %.3g' % (i, lt, l.get('intensity', 1)))
+        notes.append('light %d: %s intensity %s' % (i, lt, '%.3g' % inten if _is_num(inten) else inten))
 
     nodes = array('nodes')
     cams = array('cameras')
@@ -243,21 +285,23 @@ def check(path):
         if not isinstance(nd, dict):
             errs.append('node %d is not an object' % i)
             continue
-        if 'mesh' in nd and (not isinstance(nd['mesh'], int) or nd['mesh'] >= len(meshes)):
+        if 'mesh' in nd and (not _is_int(nd['mesh']) or not 0 <= nd['mesh'] < len(meshes)):
             errs.append('node %d mesh out of range' % i)
         rot = nd.get('rotation', [0, 0, 0, 1])
         if 'rotation' in nd:
-            if not isinstance(rot, list) or len(rot) != 4 or abs(math.sqrt(sum(c * c for c in rot)) - 1) > 1e-5:
+            if (not isinstance(rot, list) or len(rot) != 4
+                    or not all(_is_num(c) for c in rot)
+                    or abs(math.sqrt(sum(c * c for c in rot)) - 1) > 1e-5):
                 errs.append('node %d rotation not unit' % i)
                 rot = [0, 0, 0, 1]
         nde = nd.get('extensions') if isinstance(nd.get('extensions'), dict) else {}
         lnode = nde.get('KHR_lights_punctual') if isinstance(nde.get('KHR_lights_punctual'), dict) else {}
         li = lnode.get('light')
-        if li is not None and (not isinstance(li, int) or li >= len(lights)):
+        if li is not None and (not _is_int(li) or not 0 <= li < len(lights)):
             errs.append('node %d light out of range' % i)
         if 'camera' in nd:
             ci = nd['camera']
-            if not isinstance(ci, int) or not 0 <= ci < len(cams):
+            if not _is_int(ci) or not 0 <= ci < len(cams):
                 errs.append('node %d camera out of range' % i)
                 continue
             c = cams[ci]
@@ -265,7 +309,8 @@ def check(path):
                 errs.append('node %d camera is not an object' % i)
                 continue
             pp = c.get('perspective') if isinstance(c.get('perspective'), dict) else {}
-            if not pp.get('yfov', 0) > 0 or not pp.get('znear', 0) > 0:
+            yfov, znear = pp.get('yfov', 0), pp.get('znear', 0)
+            if not _is_num(yfov) or not _is_num(znear) or not yfov > 0 or not znear > 0:
                 errs.append('camera yfov/znear must be > 0')
             x, y, z, w = rot
             # Local +X axis in world space; no roll means it stays horizontal.
@@ -273,16 +318,17 @@ def check(path):
             if abs(rx[1]) > 1e-4:
                 errs.append('camera has roll (right axis y = %.4f)' % rx[1])
             fwd = (-(2 * (x * z + w * y)), -(2 * (y * z - w * x)), -(1 - 2 * (x * x + y * y)))
-            notes.append('camera at %s looking %s' % ([round(t, 3) for t in nd.get('translation', [0, 0, 0])],
-                                                        [round(t, 3) for t in fwd]))
+            tr = nd.get('translation', [0, 0, 0])
+            tr_note = [round(t, 3) for t in tr] if isinstance(tr, list) and all(_is_num(t) for t in tr) else tr
+            notes.append('camera at %s looking %s' % (tr_note, [round(t, 3) for t in fwd]))
     scenes = array('scenes')
     if scenes:
         si = g.get('scene', 0)
-        if not isinstance(si, int) or not 0 <= si < len(scenes):
+        if not _is_int(si) or not 0 <= si < len(scenes):
             errs.append('scene index %s out of range' % si)
         elif isinstance(scenes[si], dict):
             for r in (scenes[si].get('nodes') if isinstance(scenes[si].get('nodes'), list) else []):
-                if not isinstance(r, int) or not 0 <= r < len(nodes):
+                if not _is_int(r) or not 0 <= r < len(nodes):
                     errs.append('scene root %s out of range' % r)
     notes.append('%d nodes, %d meshes, %d materials, %d accessors, %d lights, %d cameras' %
                  (len(nodes), len(meshes), len(mats), len(acc), len(lights), len(cams)))
