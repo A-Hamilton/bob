@@ -1069,7 +1069,7 @@ def bake_maps(objs, size=1024):
         try:
             bpy.ops.object.mode_set(mode="EDIT")
             bpy.ops.mesh.select_all(action="SELECT")
-            bpy.ops.uv.smart_project(angle_limit=66.0, island_margin=0.02)
+            bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.02)
             bpy.ops.object.mode_set(mode="OBJECT")
         except RuntimeError:
             if ob.mode != "OBJECT":
