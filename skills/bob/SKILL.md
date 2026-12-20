@@ -64,6 +64,8 @@ With `light(at=[p1, p2, ...])` each light gets the full `power`, so divide it by
 - A `thread` starts at z=0, not centred: `align_z0(z)` it onto a bolt head, overlapping a little,
   then `add`. Two gears of one module mesh at `module * (z1 + z2) / 2`, the second turned
   `180 / z2` degrees when `z2` is even.
+- Water is a box with `mat("water", shader="ripple", scale=3, bump=8)`, its bottom sunk a little
+  into the basin or floor (faces that coincide render badly); `color=` is the tint after 1 m.
 - `examples/` has a gear train, office chair, guitar, teapot, bicycle, lamp, sneaker and V8 engine.
 
 ## Other tools
