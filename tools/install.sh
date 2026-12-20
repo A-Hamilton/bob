@@ -3,8 +3,12 @@
 #   Linux x86-64: the native binary.
 #   macOS (Intel or Apple Silicon) and other Linux CPUs: the same binary, run through Docker
 #   (Docker Desktop, OrbStack or Colima), because Bob's compiler only targets x86-64 Linux.
+#   Apple Silicon without Docker, or with BOB_NATIVE=1: a native arm64 build compiled from
+#   Bob's source by tools/metal/build.py (experimental, unproved; needs Rust and Xcode's
+#   Command Line Tools). BOB_NATIVE=0 always uses Docker.
 #   Windows: use tools/install.ps1 in PowerShell instead.
 # Usage: curl -fsSL https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.sh | sh
+#   native on Apple Silicon: curl -fsSL .../tools/install.sh | BOB_NATIVE=1 sh
 set -eu
 BIN="${BOB_DIR:-$HOME/.local/bin}"
 URL="${BOB_URL:-https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64}"
@@ -14,13 +18,49 @@ get() { curl -fsSL -o "$1" "$URL" 2>/dev/null || curl -fsSL -o "$1" "$DIST"; }
 SKILL_URL="${BOB_SKILL_URL:-https://raw.githubusercontent.com/bndrwe/bob/main/skills/bob/SKILL.md}"
 SKILL_DIR="${BOB_SKILL_DIR:-$HOME/.claude/skills/bob}"
 MCP_URL="${BOB_MCP_URL:-https://raw.githubusercontent.com/bndrwe/bob/main/tools/mcp/bob-mcp.py}"
+SRC_URL="${BOB_SRC_URL:-https://github.com/bndrwe/bob/archive/refs/heads/main.tar.gz}"
+NATIVE="${BOB_NATIVE:-auto}"
+# The native build's prerequisites: an arm64 Rust toolchain, Xcode's clang, patch, arm64 Python.
+can_native() {
+    command -v rustc >/dev/null 2>&1 && rustc -vV 2>/dev/null | grep -q '^host: aarch64-apple-darwin$' &&
+        xcrun --find clang >/dev/null 2>&1 && command -v patch >/dev/null 2>&1 &&
+        [ "$(python3 -c 'import platform; print(platform.machine())' 2>/dev/null)" = arm64 ]
+}
+# Compiles Bob's current source with tools/metal/build.py. Nothing but the binary is kept.
+native() {
+    SRC=$(mktemp -d)
+    trap 'rm -rf "$SRC"' EXIT
+    echo "Building Bob from source for Apple Silicon (under a minute)..." >&2
+    curl -fsSL "$SRC_URL" | tar -xzf - -C "$SRC" --strip-components 1
+    python3 "$SRC/tools/metal/build.py" >&2
+    cp "$SRC/target/bob-metal" "$BIN/bob.new" && mv -f "$BIN/bob.new" "$BIN/bob"
+    rm -f "$BIN/bob-linux-x86_64"
+}
 mkdir -p "$BIN" "$SKILL_DIR"
 curl -fsSL -o "$SKILL_DIR/SKILL.md" "$SKILL_URL"
+# Where Bob runs: linux (the binary itself), native (built here) or docker.
 case "$(uname -s)-$(uname -m)" in
-Linux-x86_64 | Linux-amd64)
+Linux-x86_64 | Linux-amd64) MODE=linux ;;
+Darwin-arm64)
+    MODE=docker
+    if [ "$NATIVE" = 1 ] || { [ "$NATIVE" = auto ] && ! command -v docker >/dev/null 2>&1; }; then
+        if ! can_native; then
+            echo "Bob needs Docker (Docker Desktop, OrbStack or Colima) or, to build it natively," >&2
+            echo "Rust (https://rustup.rs) and Xcode's Command Line Tools (xcode-select --install)." >&2
+            echo "Install one, then run this again." >&2
+            exit 1
+        fi
+        MODE=native
+    fi
+    ;;
+*) MODE=docker ;;
+esac
+case "$MODE" in
+linux)
     get "$BIN/bob"
     chmod +x "$BIN/bob"
     ;;
+native) native ;;
 *)
     if ! command -v docker >/dev/null 2>&1; then
         echo "On this system Bob runs inside Docker. Install Docker Desktop, OrbStack or Colima, start it, then run this again." >&2
