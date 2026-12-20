@@ -17,8 +17,9 @@ Through MCP the same steps are the tools `spec`, `eval`, `render` (it shows you 
 2. `bob eval --json s.pipe` (milliseconds). Each part reports `watertight`, `volume`, `bbox_min`
    and `bbox_max`, plus `components` when it is not in one piece and `genus` when it has holes
    through it (a mug with a handle has 1). A `warnings` list names likely mistakes: a cut that
-   misses, an add that leaves pieces apart, parts that almost touch, an empty part, a material
-   name that is no preset.
+   misses, an add that leaves pieces apart, an add that drops the tool's material (a part has
+   one: keep differently coloured pieces as separate parts), parts that almost touch, an empty
+   part, a material name that is no preset.
 3. Fix until every part is watertight, in as many pieces as you meant, with no warnings. Check
    sizes, layout and contact from the boxes (a cup stands on a table when its `bbox_min` z equals
    the table's `bbox_max` z): no render needed for that.

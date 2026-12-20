@@ -145,6 +145,76 @@ pub fn shade(m: &Mesh) -> Shaded {
     out
 }
 
+/// The f32 bits of v, as stored, mixed into h.
+#[inline(never)]
+fn mix(h: u64, v: V3) -> u64 {
+    let mut h = h;
+    for x in [v.x, v.y, v.z] {
+        h = (h ^ x.to_f32().to_bits() as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// Whether a and b are stored as the same f32 bits.
+#[inline(never)]
+fn same(a: V3, b: V3) -> bool {
+    a.x.to_f32().to_bits() == b.x.to_f32().to_bits() && a.y.to_f32().to_bits() == b.y.to_f32().to_bits() && a.z.to_f32().to_bits() == b.z.to_f32().to_bits()
+}
+
+/// shade's soup with one vertex for each set of corners whose stored position and normal are
+/// bit-identical, numbered in order of first use: idx expands back to the same corners in order.
+#[inline(never)]
+fn weld(sh: &Shaded) -> Shaded {
+    let n = sh.pos.len();
+    let mut keys: Vec<u64> = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        keys.push(mix(mix(0, (*sh.pos.at(i))), (*sh.nrm.at(i))));
+        i += 1;
+    }
+    // A run of equal keys is in ascending corner order: each corner joins the first earlier one equal to it.
+    let ord = sort_order(&keys);
+    let mut rep = iota(n);
+    let mut s = 0;
+    while s < n {
+        let mut e = s.plus(1);
+        while e < n && (*keys.at((*ord.at(e)))) == (*keys.at((*ord.at(s)))) {
+            e += 1;
+        }
+        let mut j = s.plus(1);
+        while j < e {
+            let c = (*ord.at(j));
+            let mut k = s;
+            while k < j {
+                let d = (*ord.at(k));
+                if (*rep.at(d)) == d && same((*sh.pos.at(d)), (*sh.pos.at(c))) && same((*sh.nrm.at(d)), (*sh.nrm.at(c))) {
+                    (*rep.at_mut(c)) = d;
+                    break;
+                }
+                k += 1;
+            }
+            j += 1;
+        }
+        s = e;
+    }
+    // Corner i is the i-th in shade's soup, and rep[i] <= i: rep becomes the new vertex numbers.
+    let mut out = Shaded { pos: Vec::new(), nrm: Vec::new(), idx: Vec::with_capacity(n) };
+    let mut i = 0;
+    while i < n {
+        let r = (*rep.at(i));
+        (*rep.at_mut(i)) = if r == i {
+            out.pos.push((*sh.pos.at(i)));
+            out.nrm.push((*sh.nrm.at(i)));
+            out.pos.len().minus(1)
+        } else {
+            (*rep.at(r))
+        };
+        out.idx.push((*rep.at(i)).u32());
+        i += 1;
+    }
+    out
+}
+
 // ------------------------------------------------------------------ STL / OBJ
 
 fn push_u32(b: &mut Vec<u8>, v: u32) {
@@ -258,6 +328,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
             f(sh.pos.iter().fold(V3::splat(rl(1e300)), |a, p| a.min(yup(*p)))),
             f(sh.pos.iter().fold(V3::splat(rl(-1e300)), |a, p| a.max(yup(*p)))),
         );
+        let sh = weld(&sh);
         // Positions.
         let off_p = bin.len();
         for p in &sh.pos {
