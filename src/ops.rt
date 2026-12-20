@@ -384,6 +384,12 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     // every cut unchecked.
     let mut out = m.clone();
     let r0 = report(&out);
+    // On a long prism rim the BSP can split faces far from each cut and
+    // multiply the work of every later batch. Retry smaller batches first.
+    // The 192-cutter threshold keeps the usual order on smaller jobs.
+    // Finer profiles can be slower when split down to individual cuts.
+    let split_batches = r0.watertight && sel == "sharp" && segs <= 2 && cutters.len() >= 192
+        && sharp.iter().all(|e| flat(e.2) && flat(e.3));
     let mut work: Vec<Vec<usize>> = Vec::new();
     for pass in [false, true] {
         let first = work.len();
@@ -404,13 +410,22 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         for j in &b {
             c.append(&(*cutters.at(*j)).0);
         }
-        let next = boolean(&out, &c, if (*cutters.at((*b.at(0)))).1 { Op::Union } else { Op::Subtract });
-        if !r0.watertight || {
-            let r1 = report(&next);
-            r1.watertight && r1.shells == r0.shells && r1.genus == r0.genus
-        } {
-            out = next;
-        } else if b.len() > 1 {
+        let op = if (*cutters.at((*b.at(0)))).1 { Op::Union } else { Op::Subtract };
+        let attempt = if split_batches && b.len() > 1 {
+            try_local_boolean(&out, &c, op)
+        } else {
+            Some(boolean(&out, &c, op))
+        };
+        if let Some(next) = attempt {
+            if !r0.watertight || {
+                let r1 = report(&next);
+                r1.watertight && r1.shells == r0.shells && r1.genus == r0.genus
+            } {
+                out = next;
+                continue;
+            }
+        }
+        if b.len() > 1 {
             let h = b.len() / 2;
             work.push(b[h..].to_vec());
             work.push(b[..h].to_vec());
