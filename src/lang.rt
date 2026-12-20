@@ -842,9 +842,18 @@ pub struct RenderSettings {
     pub transparent: bool,
 }
 
+/// Only collected for scene GLBs. Each placement follows the same slot in parts,
+/// including replacement and deletion. Other exporters keep the world-space meshes.
+#[derive(Drop)]
+pub struct GlbInstances {
+    pub sources: Vec<Mesh>,
+    pub placements: Vec<Option<(usize, Mat)>>,
+}
+
 #[derive(Drop)]
 pub struct Scene {
     pub parts: Vec<(String, Mesh)>,
+    pub glb_instances: Option<GlbInstances>,
     pub last: String,
     pub lights: Vec<Light>,
     pub camera: Camera,
@@ -871,6 +880,7 @@ impl Scene {
         gm.roughness = rl(0.6);
         Scene {
             parts: Vec::new(),
+            glb_instances: None,
             used: Vec::new(),
             images: Vec::new(),
             tex: Vec::new(),
@@ -951,18 +961,24 @@ impl Scene {
     }
 
     #[inline(never)]
-    fn set_part(&mut self, name: &str, m: Mesh) {
+    fn set_part(&mut self, name: &str, m: Mesh, placement: Option<(usize, Mat)>) {
         self.used.retain(|u| !is(u, name));
         let mut i = 0;
         while i < self.parts.len() {
             if is(&self.parts[i].0, name) {
                 self.parts[i].1 = m;
+                if let Some(g) = &mut self.glb_instances {
+                    *g.placements.at_mut(i) = placement;
+                }
                 self.last = st(name);
                 return;
             }
             i += 1;
         }
         self.parts.push((st(name), m));
+        if let Some(g) = &mut self.glb_instances {
+            g.placements.push(placement);
+        }
         self.last = st(name);
     }
 
@@ -972,6 +988,9 @@ impl Scene {
         while i < self.parts.len() {
             if is(&self.parts[i].0, name) {
                 self.parts.remove(i);
+                if let Some(g) = &mut self.glb_instances {
+                    g.placements.remove(i);
+                }
                 return;
             }
             i += 1;
@@ -1630,7 +1649,7 @@ impl Interp {
                                     self.scene.warn.push(cat!(Line(line), ": ", &name, " is ", n, " separate pieces: what was added near (", Fixed(c.x, 3), ", ", Fixed(c.y, 3), ", ", Fixed(c.z, 3), ") does not touch the rest"));
                                 }
                             }
-                            self.scene.set_part(&name, mm.clone());
+                            self.scene.set_part(&name, mm.clone(), None);
                         }
                         self.loose = None;
                         self.set_var(&name, mesh_val(mm));
@@ -1646,7 +1665,7 @@ impl Interp {
                         if mm.smooth == rl(0.0) {
                             mm.smooth = self.scene.default_smooth;
                         }
-                        self.scene.set_part("result", mm.clone());
+                        self.scene.set_part("result", mm.clone(), None);
                         self.set_var("result", mesh_val(mm));
                     }
                 }
@@ -1980,7 +1999,7 @@ impl Interp {
             }
             "inst" | "instance" => {
                 // Copies of a part as parts NAME_0, NAME_1, ... (NAME from name= or the part's own name).
-                let p = a.mesh(0, "part")?;
+                let mut p = a.mesh(0, "part")?;
                 let at = match a.get(1, "at").and_then(placements) { Some(x) if !x.is_empty() => x, _ => return Err(bad_at(&a.fname)) };
                 let n = at.len();
                 let each = |v: Option<&Value>, d: V3| -> Option<Vec<V3>> {
@@ -1998,14 +2017,28 @@ impl Interp {
                     _ => return Err(st("inst: rot= and scale= need one value or one for each at= point, scales above 0 (for 3 copies write scale=[(sx, sy, sz)] or [(s, s, s), ...])")),
                 };
                 let base = a.word(99, "name", &a.word(99, "_n", "inst"));
+                if p.smooth == rl(0.0) {
+                    p.smooth = self.scene.default_smooth;
+                }
+                let group = match &self.scene.glb_instances {
+                    Some(g) if n > 1 => Some(g.sources.len()),
+                    _ => None,
+                };
                 let mut i = 0;
                 while i < n {
-                    let mut c = p.transformed(&Mat::translate(*at.at(i)).mul(&Mat::euler_deg(*rot.at(i))).mul(&Mat::scale(*sc.at(i))));
-                    if c.smooth == rl(0.0) {
-                        c.smooth = self.scene.default_smooth;
-                    }
-                    self.scene.set_part(&cat!(base, '_', i), c);
+                    let s = *sc.at(i);
+                    let t = Mat::translate(*at.at(i)).mul(&Mat::euler_deg(*rot.at(i))).mul(&Mat::scale(s));
+                    // Stretching a smooth part can change which edges pass its crease angle.
+                    let placement = if p.smooth > rl(0.0) && (s.x != s.y || s.y != s.z) {
+                        None
+                    } else {
+                        group.map(|id| (id, t))
+                    };
+                    self.scene.set_part(&cat!(base, '_', i), p.transformed(&t), placement);
                     i += 1;
+                }
+                if let (Some(_), Some(g)) = (group, &mut self.scene.glb_instances) {
+                    g.sources.push(p);
                 }
                 Ok(Value::Num(rl(n.f64())))
             }

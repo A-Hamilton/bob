@@ -185,6 +185,10 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 bob eval --scene --out scene.glb scene.pipe
 ```
 
+In a scene GLB, copies from one `inst` call share a mesh and material. Each copy keeps its own
+node name and transform. Bob bakes non-uniformly scaled smooth copies separately because the
+stretch can change which edges are smooth.
+
 Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so other tools get
 their base colour, with the shader's settings stored in the material's `extras`. For Blender,
 the add-on `tools/blender/bob_import.py` rebuilds those shaders as editable node materials and
