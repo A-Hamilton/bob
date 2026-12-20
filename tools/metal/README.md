@@ -1,14 +1,15 @@
 # Bob on Metal (experimental)
 
 Build a native Apple Silicon command that renders Bob scripts with Metal ray tracing.
-The normal installer, Linux binary and Bazel targets stay as they are.
+The Linux binary and Bazel targets stay as they are. On Apple Silicon, `tools/install.sh` runs
+this build and installs the result as `bob` when `BOB_NATIVE=1` is set or Docker is missing.
 
 ## Quick start
 
 Use an Apple Silicon Mac with macOS 13 or later and a GPU that supports Metal ray tracing.
 The build needs Xcode Command Line Tools with a recent macOS SDK, arm64 Python 3.9+
 and a recent stable Rust compiler with its `aarch64-apple-darwin` standard library.
-The build was tested with Rust 1.88 and 1.98 on macOS 27.2.
+The build was tested with Rust 1.88, 1.98 and 1.99 on macOS 27.
 Run these commands from the Bob checkout.
 
 ```sh
@@ -42,7 +43,8 @@ Metal builds a triangle acceleration structure, traces paths, samples direct lig
 glass, subsurface scattering, procedural materials, photo textures and HDR environments. The GPU
 also runs the guided denoiser, bloom, lens effects and tone mapping. Samples are accumulated in
 batches and large frames are split into tiles. Glass and alpha surfaces use transmissive shadow
-rays. Metal uses single precision, so thin surfaces, distant coordinates and grazing reflections
+rays. `render(transparent=true)` frames use the CPU path, since Metal computes no
+alpha coverage. Metal uses single precision, so thin surfaces, distant coordinates and grazing reflections
 can differ from the CPU path. Keep small parts near the origin or use `--cpu` for those scenes.
 The bloom filter's radius scales with height. Above 16,384 rows, use `render(bloom=0)` or
 `--cpu` to avoid an excessively long GPU pass.
