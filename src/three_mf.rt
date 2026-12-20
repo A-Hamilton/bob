@@ -1,0 +1,189 @@
+//! Packages closed, named meshes as deterministic core 3MF for additive workflows.
+
+use crate::at::At;
+use crate::conv::{Strict, ToU32};
+use crate::math::*;
+use crate::mesh::*;
+use crate::text::st;
+use crate::export::{crc, crc_table, deflate};
+
+fn escape(s: &str) -> Result<String, String> {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '\u{0}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' =>
+                return Err(st("3MF: invalid XML character in name")),
+            _ => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+fn short(b: &mut Vec<u8>, v: u16) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+fn word(b: &mut Vec<u8>, v: u32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+
+// ZIP32 with fixed timestamps and raw DEFLATE streams. Package names are
+// internal constants, independent of the part names and filesystem.
+fn package(entries: [(&str, String); 3]) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    let mut directory = Vec::new();
+    let table = crc_table();
+    for (name, source) in entries {
+        let name_bytes = name.len();
+        if name_bytes > u16::MAX as usize {
+            return Err(st("3MF: ZIP entry name too long"));
+        }
+        let offset = data.len().u32();
+        let bytes = source.as_bytes();
+        let compressed = deflate(bytes);
+        let mut header = Vec::new();
+        for v in [20, 0, 8, 0, 33] {
+            short(&mut header, v);
+        }
+        word(&mut header, crc(&table, bytes));
+        word(&mut header, compressed.len().u32());
+        word(&mut header, bytes.len().u32());
+        short(&mut header, name_bytes as u16);
+        short(&mut header, 0);
+        word(&mut data, 0x04034b50);
+        data.extend_from_slice(&header);
+        data.extend_from_slice(name.as_bytes());
+        data.extend_from_slice(&compressed);
+        word(&mut directory, 0x02014b50);
+        short(&mut directory, 20);
+        directory.extend_from_slice(&header);
+        for _ in 0..5 {
+            short(&mut directory, 0);
+        }
+        word(&mut directory, offset);
+        directory.extend_from_slice(name.as_bytes());
+    }
+    let start = data.len().u32();
+    let size = directory.len().u32();
+    data.extend_from_slice(&directory);
+    word(&mut data, 0x06054b50);
+    for v in [0, 0, 3, 3] {
+        short(&mut data, v);
+    }
+    word(&mut data, size);
+    word(&mut data, start);
+    short(&mut data, 0);
+    Ok(data)
+}
+
+fn hex(color: V3) -> String {
+    let mut code = st("#");
+    for c in [color.x, color.y, color.z] {
+        let v = if c <= rl(0.0031308) {
+            c * 12.92
+        } else {
+            c.powf(rl(1.0 / 2.4)) * 1.055 - 0.055
+        };
+        let i = (clamp(v, rl(0.0), rl(1.0)) * 255.0).round().to_usize();
+        let digits = b"0123456789ABCDEF";
+        code.push((*digits.at(i / 16)) as char);
+        code.push((*digits.at(i % 16)) as char);
+    }
+    code
+}
+
+const MODEL_LIMIT: usize = 64 * 1024 * 1024;
+
+pub fn encode(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, String> {
+    if parts.is_empty() {
+        return Err(st("3MF: no parts"));
+    }
+    let mm = crate::lang::millimetres_per_unit(unit).ok_or_else(|| cat!("3MF: unknown unit ", unit))?;
+    let types = st(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>"#,
+    );
+    let rels = st(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="model" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#,
+    );
+    let mut xml = st(
+        r#"<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><basematerials id="1">"#,
+    );
+    let mut objects = String::new();
+    let mut build = String::new();
+    for (i, (name, m)) in parts.iter().enumerate() {
+        let (vertices, triangles) = m.tri_mesh();
+        if triangles.is_empty() || vertices.len() > u32::MAX as usize
+            || !kernel::is_closed(&triangles, vertices.len().u32()) {
+            return Err(cat!("3MF: need a closed mesh for ", name));
+        }
+        let name = escape(name)?;
+        let mat_name = escape(&m.mat.name)?;
+        put!(xml, "<base name=\"", &mat_name, "\" displaycolor=\"", &hex(m.mat.color), "\"/>");
+        put!(
+            objects,
+            "<object id=\"",
+            i.plus(2),
+            "\" type=\"model\" name=\"",
+            &name,
+            "\" pid=\"1\" pindex=\"",
+            i,
+            "\"><mesh><vertices>"
+        );
+        for v in &vertices {
+            let p = v.mul(mm);
+            if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                return Err(cat!("3MF: nonfinite coordinate in ", &name));
+            }
+            put!(objects, "<vertex x=\"", p.x, "\" y=\"", p.y, "\" z=\"", p.z, "\"/>");
+            if objects.len() > MODEL_LIMIT {
+                return Err(st("3MF: model exceeds 64 MiB"));
+            }
+        }
+        put!(objects, "</vertices><triangles>");
+        // Use a local origin so a far translation does not dominate the volume sum.
+        let origin = *vertices.at(0);
+        let mut volume6 = rl(0.0);
+        for [a, b, c] in triangles {
+            let va = vertices.at(a as usize).sub(origin);
+            let vb = vertices.at(b as usize).sub(origin);
+            let vc = vertices.at(c as usize).sub(origin);
+            let normal = vb.sub(va).cross(vc.sub(va));
+            if normal.x == rl(0.0) && normal.y == rl(0.0) && normal.z == rl(0.0) {
+                return Err(cat!("3MF: degenerate triangle in ", &name));
+            }
+            volume6 += va.dot(normal);
+            put!(objects, "<triangle v1=\"", a, "\" v2=\"", b, "\" v3=\"", c, "\"/>");
+            if objects.len() > MODEL_LIMIT {
+                return Err(st("3MF: model exceeds 64 MiB"));
+            }
+        }
+        if !volume6.is_finite() || volume6 <= rl(0.0) {
+            return Err(cat!("3MF: need positive volume for ", &name));
+        }
+        put!(objects, "</triangles></mesh></object>");
+        put!(build, "<item objectid=\"", i.plus(2), "\"/>");
+    }
+    put!(
+        xml,
+        "</basematerials>",
+        objects,
+        "</resources><build>",
+        build,
+        "</build></model>"
+    );
+    if xml.len() > MODEL_LIMIT {
+        return Err(st("3MF: model exceeds 64 MiB"));
+    }
+    package([
+        ("[Content_Types].xml", types),
+        ("_rels/.rels", rels),
+        ("3D/3dmodel.model", xml),
+    ])
+}
