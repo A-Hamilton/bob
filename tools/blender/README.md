@@ -78,14 +78,22 @@ child objects or users outside the import keep their original origins.
 
 The GLB carries meshes, the base PBR values (colour, metallic, roughness, clearcoat, sheen,
 transmission and IOR, emission and its strength), lights, the camera, and per material
-`extras`: `bob_shader`, `bob_color`, `bob_color2`, `bob_scale`. A material's name adds Bob's
-preset extras (metal edge tint, brushed anisotropy, concrete and alpine bump).
+`extras`: `bob_shader`, `bob_color`, `bob_color2`, `bob_scale`, and when the part uses photo
+maps, `bob_texture`, `bob_rough_tex`, `bob_bump_tex` and `bob_tscale`. A material's name adds
+Bob's preset extras (metal edge tint, brushed anisotropy, concrete and alpine bump). Photo maps
+are looked up next to the `.glb` or `.pipe`. Bob stores Radiance `.hdr` maps in linear light.
 
 Everything else is read from the `.pipe` source when the add-on knows it: `bump`, `wear`, `dirt`,
-`plank`, `aniso`, `edge`, `lit`, `snow`, `round`, `depth`, photo textures (`texture`, `rough_tex`,
-`bump_tex`, `tscale`), area light sizes, sun angle, `world()`, `ground()` and `render()` (size,
-tonemap, exposure). From a bare GLB these fall back to Bob's defaults: no bump, no wear or dirt,
-1 m area lights, no world and no ground.
+`plank`, `aniso`, `edge`, `lit`, `snow`, `round`, `depth`, area light sizes, sun angle, `world()`,
+`ground()` and `render()` (size, tonemap, exposure). From a bare GLB these fall back to Bob's
+defaults: no bump, no wear or dirt, 1 m area lights, no world and no ground.
+
+## Bake texture maps
+
+Bob shades procedural patterns and photo maps in world space, with no UVs. Other tools, and
+Blender's own bake, expect image maps. Tick **Bake texture maps** in the import dialog, or pass
+`--bake` (and optionally `--bake-size 1024`), to unwrap each mesh and bake colour, roughness and
+normals to packed images, then replace the node tree with those maps. Baking needs Cycles.
 
 ## Run the importer tests
 

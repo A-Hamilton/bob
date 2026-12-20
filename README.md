@@ -170,8 +170,8 @@ More scenes are in [examples/](examples).
   Windows and [Metal](tools/metal/README.md) for Apple Silicon, render a subset of scenes.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
-- **Export:** GLB with PBR materials, lights and camera (corners that share a position and normal
-  share one vertex, so files are about a third the size of 0.1.10's), plus STL and OBJ.
+- **Export:** GLB with PBR materials, lights and camera (corners that share a position and a
+  snapped normal share one vertex; indices are 16-bit when the mesh fits), plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
 operations and options Bob has run unchanged, colours included.
@@ -212,10 +212,11 @@ node name and transform. Bob bakes a stretched copy separately when the stretch 
 crease angles or how a non-planar quad splits into triangles.
 
 Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so other tools get
-their base colour, with the shader's settings stored in the material's `extras`. For Blender,
-the add-on `tools/blender/bob_import.py` rebuilds those shaders as editable node materials and
-sets up Bob's camera, lights, sky and ground. Install it with Edit > Preferences > Add-ons >
-Install, then use File > Import > Bob scene on a `--scene` GLB or a `.pipe`.
+their base colour, with the shader's settings stored in the material's `extras`. Photo-map paths
+(`texture`, `rough_tex`, `bump_tex`, `tscale`) are stored there too. For Blender, the add-on
+`tools/blender/bob_import.py` rebuilds those shaders as editable node materials, can bake them
+to image maps, and sets up Bob's camera, lights, sky and ground. Install it with Edit >
+Preferences > Add-ons > Install, then use File > Import > Bob scene on a `--scene` GLB or a `.pipe`.
 You can also [save a packed `.blend` file in the background](tools/blender/README.md#save-an-editable-file)
 and set each part's origin to its centre or base.
 

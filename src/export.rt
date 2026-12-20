@@ -161,6 +161,23 @@ fn same(a: V3, b: V3) -> bool {
     a.x.to_f32().to_bits() == b.x.to_f32().to_bits() && a.y.to_f32().to_bits() == b.y.to_f32().to_bits() && a.z.to_f32().to_bits() == b.z.to_f32().to_bits()
 }
 
+/// Snap a shading normal onto a 1e-6 grid and renormalize, so coplanar
+/// triangles whose cross products differ by a few ulps share one normal.
+#[inline(never)]
+fn snap_n(n: V3) -> V3 {
+    let q = rl(1e6);
+    v3((n.x * q).round() / q, (n.y * q).round() / q, (n.z * q).round() / q).norm()
+}
+
+/// Path of photo map `ti` (1-based, 0 = none) from the scene, or "".
+#[inline(never)]
+fn tex_name(scene: Option<&Scene>, ti: u8) -> &str {
+    match scene {
+        Some(sc) if ti > 0 && (ti as usize) <= sc.tex.len() => sc.tex.at((ti as usize).minus(1)).as_str(),
+        _ => "",
+    }
+}
+
 /// shade's soup with one vertex for each set of corners whose stored position and normal are
 /// bit-identical, numbered in order of first use: idx expands back to the same corners in order.
 #[inline(never)]
@@ -400,7 +417,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
             put!(nodes, ",\"mesh\":", index, '}');
             continue;
         }
-        let sh = shade(m);
+        let mut sh = shade(m);
         if sh.idx.is_empty() {
             // glTF forbids empty accessors: an empty part is a bare named node.
             put!(nodes, '}');
@@ -416,6 +433,11 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
             f(sh.pos.iter().fold(V3::splat(rl(1e300)), |a, p| a.min(yup(p.sub(pv))))),
             f(sh.pos.iter().fold(V3::splat(rl(-1e300)), |a, p| a.max(yup(p.sub(pv))))),
         );
+        let mut i = 0;
+        while i < sh.nrm.len() {
+            (*sh.nrm.at_mut(i)) = snap_n((*sh.nrm.at(i)));
+            i += 1;
+        }
         let sh = weld(&sh);
         // Positions.
         let off_p = bin.len();
@@ -435,14 +457,24 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
         }
         let len_n = bin.len().minus(off_n);
         let off_i = bin.len();
-        for i in &sh.idx {
-            push_u32(&mut bin, *i);
+        let short = sh.pos.len() <= 65535;
+        if short {
+            for i in &sh.idx {
+                push_u16(&mut bin, (*i).min(65535) as u16);
+            }
+        } else {
+            for i in &sh.idx {
+                push_u32(&mut bin, *i);
+            }
         }
         let len_i = bin.len().minus(off_i);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
         put!(views, Sep);
         put!(views, "{\"buffer\":0,\"byteOffset\":", off_p, ",\"byteLength\":", len_p, ",\"target\":34962},{\"buffer\":0,\"byteOffset\":", off_n, ",\"byteLength\":", len_n, ",\"target\":34962},{\"buffer\":0,\"byteOffset\":", off_i, ",\"byteLength\":", len_i, ",\"target\":34963}");
         put!(accessors, Sep);
-        put!(accessors, "{\"bufferView\":", n_view, ",\"componentType\":5126,\"count\":", sh.pos.len(), ",\"type\":\"VEC3\",\"min\":[", Jf(lo.x), ',', Jf(lo.y), ',', Jf(lo.z), "],\"max\":[", Jf(hi.x), ',', Jf(hi.y), ',', Jf(hi.z), "]},{\"bufferView\":", n_view.plus(1), ",\"componentType\":5126,\"count\":", sh.nrm.len(), ",\"type\":\"VEC3\"},{\"bufferView\":", n_view.plus(2), ",\"componentType\":5125,\"count\":", sh.idx.len(), ",\"type\":\"SCALAR\"}");
+        put!(accessors, "{\"bufferView\":", n_view, ",\"componentType\":5126,\"count\":", sh.pos.len(), ",\"type\":\"VEC3\",\"min\":[", Jf(lo.x), ',', Jf(lo.y), ',', Jf(lo.z), "],\"max\":[", Jf(hi.x), ',', Jf(hi.y), ',', Jf(hi.z), "]},{\"bufferView\":", n_view.plus(1), ",\"componentType\":5126,\"count\":", sh.nrm.len(), ",\"type\":\"VEC3\"},{\"bufferView\":", n_view.plus(2), ",\"componentType\":", if short { 5123 } else { 5125 }, ",\"count\":", sh.idx.len(), ",\"type\":\"SCALAR\"}");
         let mt = &m.mat;
         let mut ext = String::new();
         if mt.emission_strength != rl(1.0) && mt.emissive.max_comp() > rl(0.0) {
@@ -480,8 +512,30 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
         if !ext.is_empty() {
             put!(materials, ",\"extensions\":{", ext, '}');
         }
-        if !mt.shader.is_empty() {
-            put!(materials, ",\"extras\":{\"bob_shader\":", Quoted(&mt.shader, false), ",\"bob_color\":[", Jf(mt.color.x), ',', Jf(mt.color.y), ',', Jf(mt.color.z), "],\"bob_color2\":[", Jf(mt.color2.x), ',', Jf(mt.color2.y), ',', Jf(mt.color2.z), "],\"bob_scale\":", Jf(mt.shader_scale), '}');
+        let tex = tex_name(scene, *mt.ti.at(0));
+        let rough_tex = tex_name(scene, *mt.ti.at(1));
+        let bump_tex = tex_name(scene, *mt.ti.at(2));
+        if !mt.shader.is_empty() || !tex.is_empty() || !rough_tex.is_empty() || !bump_tex.is_empty() {
+            put!(materials, ",\"extras\":{");
+            if !mt.shader.is_empty() {
+                put!(materials, "\"bob_shader\":", Quoted(&mt.shader, false), ",\"bob_color\":[", Jf(mt.color.x), ',', Jf(mt.color.y), ',', Jf(mt.color.z), "],\"bob_color2\":[", Jf(mt.color2.x), ',', Jf(mt.color2.y), ',', Jf(mt.color2.z), "],\"bob_scale\":", Jf(mt.shader_scale));
+            }
+            if !tex.is_empty() || !rough_tex.is_empty() || !bump_tex.is_empty() {
+                if !mt.shader.is_empty() {
+                    put!(materials, ',');
+                }
+                put!(materials, "\"bob_tscale\":", Jf(mt.tscale));
+                if !tex.is_empty() {
+                    put!(materials, ",\"bob_texture\":", Quoted(tex, false));
+                }
+                if !rough_tex.is_empty() {
+                    put!(materials, ",\"bob_rough_tex\":", Quoted(rough_tex, false));
+                }
+                if !bump_tex.is_empty() {
+                    put!(materials, ",\"bob_bump_tex\":", Quoted(bump_tex, false));
+                }
+            }
+            put!(materials, '}');
         }
         put!(materials, '}');
         put!(meshes, Sep);

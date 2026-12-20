@@ -14,7 +14,7 @@ bl_info = {
     "version": (1, 1, 0),
     "blender": (4, 0, 0),
     "location": "File > Import > Bob scene (.glb/.pipe)",
-    "description": "Import Bob scenes with node materials that match Bob's shaders",
+    "description": "Import Bob scenes with node materials that match Bob's shaders, and optionally bake them to image maps",
     "category": "Import-Export",
 }
 
@@ -635,6 +635,12 @@ def build_material(mat, info, centre, half_h, hints=None, origin=None):
         img = bpy.data.images.load(f, check_existing=True)
         if not colour:
             img.colorspace_settings.is_data = True
+        elif f.lower().endswith(".hdr"):
+            # Bob's Radiance maps are linear light, as tools/totex.py writes them.
+            try:
+                img.colorspace_settings.name = "Linear Rec.709"
+            except TypeError:
+                pass
         n = g.node("ShaderNodeTexImage", key)
         n.image = img
         n.projection = "BOX"
@@ -982,6 +988,121 @@ def fix_lights(objs, gl, hints):
 
 
 # ---------------------------------------------------------------------------
+# Bake rebuilt Bob materials to UV image maps, as Blender would.
+
+
+def _ensure_uv(context, ob):
+    if ob.data.uv_layers:
+        return
+    bpy.ops.object.select_all(action="DESELECT")
+    ob.select_set(True)
+    context.view_layer.objects.active = ob
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    try:
+        bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.02)
+    except TypeError:
+        bpy.ops.uv.smart_project()
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def _bake_to(ob, img, bake_type, pass_filter=None):
+    mat = ob.data.materials[0]
+    nt = mat.node_tree
+    node = nt.nodes.new("ShaderNodeTexImage")
+    node.image = img
+    nt.nodes.active = node
+    kw = {"type": bake_type, "margin": 4, "use_clear": True}
+    if pass_filter is not None:
+        kw["pass_filter"] = pass_filter
+    bpy.ops.object.bake(**kw)
+    nt.nodes.remove(node)
+
+
+def _image_material(name, color, rough, normal, metallic, alpha):
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    uv = nt.nodes.new("ShaderNodeUVMap")
+    tex_c = nt.nodes.new("ShaderNodeTexImage")
+    tex_c.image = color
+    tex_r = nt.nodes.new("ShaderNodeTexImage")
+    tex_r.image = rough
+    tex_r.image.colorspace_settings.is_data = True
+    tex_n = nt.nodes.new("ShaderNodeTexImage")
+    tex_n.image = normal
+    tex_n.image.colorspace_settings.is_data = True
+    nmap = nt.nodes.new("ShaderNodeNormalMap")
+    nt.links.new(uv.outputs[0], tex_c.inputs["Vector"])
+    nt.links.new(uv.outputs[0], tex_r.inputs["Vector"])
+    nt.links.new(uv.outputs[0], tex_n.inputs["Vector"])
+    nt.links.new(tex_c.outputs["Color"], bsdf.inputs["Base Color"])
+    nt.links.new(tex_r.outputs["Color"], bsdf.inputs["Roughness"])
+    nt.links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
+    nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+    nt.links.new(bsdf.outputs[0], out.inputs[0])
+    bsdf.inputs["Metallic"].default_value = metallic
+    if alpha < 1.0:
+        bsdf.inputs["Alpha"].default_value = alpha
+        mat.blend_method = "BLEND"
+    out.location, bsdf.location = (400, 0), (100, 0)
+    mat["bob_baked"] = True
+    return mat
+
+
+def bake_texture_maps(context, meshes, size, report):
+    """UV-unwrap each mesh and bake colour, roughness and normals to packed images."""
+    scene = context.scene
+    prev = scene.render.engine
+    try:
+        scene.render.engine = "CYCLES"
+    except TypeError:
+        report({"WARNING"}, "Bob: baking texture maps needs Cycles")
+        return 0
+    size = max(64, min(int(size or 1024), 4096))
+    n = 0
+    for ob in meshes:
+        if ob.type != "MESH" or not ob.data.materials or not ob.data.materials[0]:
+            continue
+        src = ob.data.materials[0]
+        metallic = 0.0
+        alpha = 1.0
+        if src.use_nodes:
+            bsdf = next((nd for nd in src.node_tree.nodes if nd.type == "BSDF_PRINCIPLED"), None)
+            if bsdf:
+                metallic = float(bsdf.inputs["Metallic"].default_value)
+                alpha = float(bsdf.inputs["Alpha"].default_value)
+        try:
+            _ensure_uv(context, ob)
+            color = bpy.data.images.new(ob.name + "_color", size, size, alpha=False)
+            rough = bpy.data.images.new(ob.name + "_roughness", size, size, alpha=False)
+            normal = bpy.data.images.new(ob.name + "_normal", size, size, alpha=False)
+            bpy.ops.object.select_all(action="DESELECT")
+            ob.select_set(True)
+            context.view_layer.objects.active = ob
+            _bake_to(ob, color, "DIFFUSE", {"COLOR"})
+            _bake_to(ob, rough, "ROUGHNESS")
+            _bake_to(ob, normal, "NORMAL")
+            for img in (color, rough, normal):
+                img.pack()
+            baked = _image_material(src.name + "_baked", color, rough, normal, metallic, alpha)
+            ob.data.materials[0] = baked
+            n += 1
+        except Exception as exc:
+            report({"WARNING"}, "Bob: could not bake %s (%s)" % (ob.name, exc))
+    try:
+        scene.render.engine = prev
+    except TypeError:
+        pass
+    if n:
+        report({"INFO"}, "Bob: baked %d material map set%s" % (n, "s" if n != 1 else ""))
+    return n
+
+
+# ---------------------------------------------------------------------------
 # The import.
 
 
@@ -1045,7 +1166,8 @@ def load_objects(glb):
 
 
 def import_bob(context, filepath, rebuild_materials=True, use_camera=True, import_lights=True,
-               bob_world=True, bob_ground=True, bob_binary="", pipe_hints=True, report=print, pivot="origin"):
+               bob_world=True, bob_ground=True, bob_binary="", pipe_hints=True, report=print, pivot="origin",
+               bake_maps=False, bake_size=1024):
     filepath = os.path.abspath(filepath)
     hints = None
     if filepath.lower().endswith(".pipe"):
@@ -1062,6 +1184,10 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
         if pipe_hints and os.path.isfile(side):
             hints = read_pipe(side)
         gl, objs = load_objects(glb)
+    from_pipe = hints is not None
+    # Photo maps named in the GLB extras or the .pipe are resolved next to the source file.
+    tex_hints = dict(hints or {})
+    tex_hints.setdefault("dir", os.path.dirname(filepath))
     scene = context.scene
     # Removing a Blender object invalidates its Python handle immediately.
     # Keep only live objects for the origin, light and camera passes.
@@ -1122,7 +1248,7 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
         centre = (bmin + bmax) * 0.5
         mat = ob.data.materials[0].copy() if ob.data.materials[0].users > 1 else ob.data.materials[0]
         ob.data.materials[0] = mat
-        build_material(mat, info, centre, (bmax.z - bmin.z) * 0.5, hints, offsets.get(ob.data))
+        build_material(mat, info, centre, (bmax.z - bmin.z) * 0.5, tex_hints, offsets.get(ob.data))
         n_rebuilt += 1
 
     if import_lights:
@@ -1155,7 +1281,10 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
             scene.render.resolution_y = 1080
             scene.render.resolution_x = round(1080 * ar)
 
-    if hints is not None:
+    if bake_maps and rebuild_materials:
+        bake_texture_maps(context, [o for o in objs if o.type == "MESH"], bake_size, report)
+
+    if from_pipe:
         if bob_world:
             setup_world(scene, hints.get("world"), hints)
             if hints.get("world") is None and not hints.get("lights") and import_lights and lo.x < 1e29:
@@ -1187,7 +1316,7 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
         except TypeError:
             pass
         scene.view_settings.exposure = float(r.get("exposure", 0.0))
-    report({"INFO"}, "Bob: %d objects, %d materials rebuilt%s" % (len(objs), n_rebuilt, " (with .pipe hints)" if hints else ""))
+    report({"INFO"}, "Bob: %d objects, %d materials rebuilt%s" % (len(objs), n_rebuilt, " (with .pipe hints)" if from_pipe else ""))
     return objs
 
 
@@ -1265,6 +1394,13 @@ class IMPORT_SCENE_OT_bob(bpy.types.Operator, ImportHelper):
     ])
     rebuild_materials: BoolProperty(name="Rebuild Bob materials", default=True,
                                     description="Rebuild Bob's procedural shaders as node trees")
+    bake_maps: BoolProperty(name="Bake texture maps", default=False,
+                            description="UV-unwrap and bake colour, roughness and normals, as Blender would")
+    bake_size: EnumProperty(name="Bake size", default="1024", items=[
+        ("512", "512", "512 px maps"),
+        ("1024", "1024", "1024 px maps"),
+        ("2048", "2048", "2048 px maps"),
+    ])
     use_camera: BoolProperty(name="Use Bob camera", default=True,
                              description="Make Bob's camera the active scene camera")
     import_lights: BoolProperty(name="Import lights", default=True)
@@ -1283,7 +1419,7 @@ class IMPORT_SCENE_OT_bob(bpy.types.Operator, ImportHelper):
         try:
             import_bob(context, self.filepath, self.rebuild_materials, self.use_camera, self.import_lights,
                        self.bob_world, self.bob_ground, bpy.path.abspath(binary) if binary else "",
-                       self.pipe_hints, self.report, self.pivot)
+                       self.pipe_hints, self.report, self.pivot, self.bake_maps, int(self.bake_size))
         except RuntimeError as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
@@ -1335,6 +1471,8 @@ def main(argv):
     parser.add_argument("--bob", default="", help="Path to Bob for .pipe scripts")
     parser.add_argument("--pivot", choices=("origin", "center", "base"), default="origin")
     parser.add_argument("--save", help="Save a new, packed .blend file in background mode")
+    parser.add_argument("--bake", action="store_true", help="Bake rebuilt materials to UV image maps")
+    parser.add_argument("--bake-size", type=int, default=1024, help="Bake map size in pixels (default 1024)")
     for name in ("materials", "camera", "lights", "world", "ground"):
         parser.add_argument("--no-" + name, action="store_true")
     args = parser.parse_args(argv)
@@ -1350,7 +1488,7 @@ def main(argv):
             raise RuntimeError("Blender could not start an empty scene")
     import_bob(bpy.context, args.scene, not args.no_materials, not args.no_camera, not args.no_lights,
                not args.no_world, not args.no_ground, args.bob, report=lambda lvl, msg: print(msg),
-               pivot=args.pivot)
+               pivot=args.pivot, bake_maps=args.bake, bake_size=args.bake_size)
     if args.save is not None:
         save_scene(output)
 
