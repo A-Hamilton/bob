@@ -202,6 +202,13 @@ def read_pipe(path):
         else:
             stmts.append(line)
     env = {"W": 640, "H": 480, "SPP": 32, "t": 0, "frame": 0, "frames": 1, "fps": 30}
+    # Material helpers such as `def oak(m) = mat(m, "oak", texture=...)`: a part piped into one
+    # takes that mat() call (blender53-vs patch: the shipped importer skipped every def).
+    matdefs = {}
+    for s in stmts:
+        dm = re.match(r"\s*def\s+([A-Za-z_]\w*)\s*\(\s*([A-Za-z_]\w*)\s*\)\s*=\s*mat\(\s*\2\s*,(.*)$", s, re.S)
+        if dm:
+            matdefs[dm.group(1)] = "mat(" + dm.group(3)
     for s in stmts:
         if s.lstrip().startswith("def "):
             continue
@@ -215,6 +222,9 @@ def read_pipe(path):
             except Exception:
                 pass
         for seg in segs:
+            hm = re.match(r"\s*([A-Za-z_]\w*)\s*\(\s*\)\s*$", seg)
+            if hm and hm.group(1) in matdefs:
+                seg = matdefs[hm.group(1)]
             c = _call(seg, env)
             if not c:
                 continue
@@ -976,6 +986,8 @@ def fix_lights(objs, gl, hints):
         suns[-1].data.angle = math.radians(float(w["sun_size"]))
     pts = [o for o in objs if o.type == "LIGHT" and o.name in bpy.data.objects and o.data.type in ("POINT", "SPOT")]
     hp = [h for h in hint_lights if h.get("_kind") in ("point", "spot")]
+    if len(hp) == 1 and len(pts) > 1:   # blender53-vs patch: light(at=[...]) is one statement, several lights
+        hp = hp * len(pts)
     for o, h in zip(pts, hp):
         if "radius" in h:
             o.data.shadow_soft_size = float(h["radius"])
