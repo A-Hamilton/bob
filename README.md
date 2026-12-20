@@ -167,7 +167,8 @@ More scenes are in [examples/](examples).
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
   mapping. `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
   backdrop, while the sky still lights the model. Experimental GPU builds, [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on
-  Windows and [Metal](tools/metal/README.md) for Apple Silicon, render a subset of scenes.
+  Windows, [Metal](tools/metal/README.md) for Apple Silicon and [ROCm/HIP](tools/rocm/README.md) for AMD RDNA 3
+  GPUs on Linux and WSL, render a subset of scenes.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
 - **Export:** GLB with PBR materials, lights and camera (corners that share a position and normal
@@ -259,8 +260,9 @@ Prerequisites are in [bench/README.md](bench/README.md).
 
 - **The release binary renders on the CPU.** A 1280x720 still takes from a few seconds to a
   couple of minutes depending on the scene and machine. Two experimental GPU renderers can be
-  built separately and support a subset of scenes: [Metal on Apple Silicon](tools/metal/README.md)
-  and [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
+  built separately and support a subset of scenes: [Metal on Apple Silicon](tools/metal/README.md),
+  [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md) and
+  [ROCm/HIP on Linux and WSL with an AMD GPU](tools/rocm/README.md).
 - **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL.
   On Apple Silicon, Rosetta emulation gives wrong bevels and hangs on cuts
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
