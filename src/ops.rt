@@ -1175,20 +1175,23 @@ pub fn shell(m: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
     Some(boolean(m, &inner, Op::Subtract))
 }
 
-/// Catmull-Clark subdivision on a closed polygon mesh.
-pub fn subsurf(m: &Mesh, levels: usize) -> Mesh {
+/// Catmull-Clark subdivision on a closed polygon mesh. Edges whose faces meet at more than
+/// `crease` degrees (none if 0) stay sharp, by Sculta's rules.
+pub fn subsurf(m: &Mesh, levels: usize, crease: Real) -> Mesh {
     let mut cur = m.clone();
     let mut l = 0;
     while l < levels {
-        cur = catmull_clark(&cur);
+        cur = catmull_clark(&cur, crease);
         l += 1;
     }
     cur
 }
 
 #[inline(never)]
-fn catmull_clark(m: &Mesh) -> Mesh {
+fn catmull_clark(m: &Mesh, crease: Real) -> Mesh {
     let nv = m.verts.len();
+    // Two faces meeting at more than `crease` have normals whose dot is below ct; -2 never is.
+    let ct = if crease > rl(0.0) { deg(crease).cos() } else { rl(-2.0) };
     // Edge table.
     let mut list: Vec<(u32, u32, usize)> = Vec::new();
     let mut fi = 0;
@@ -1247,7 +1250,8 @@ fn catmull_clark(m: &Mesh) -> Mesh {
         let (f0, f1) = (*efaces.at(e));
         let pa = (*m.verts.at(a as usize));
         let pb = (*m.verts.at(b as usize));
-        if f1 == usize::MAX {
+        if f1 == usize::MAX || crease > rl(0.0) && m.face_normal(m.faces.at(f0)).dot(m.face_normal(m.faces.at(f1))) < ct {
+            (*efaces.at_mut(e)).1 = usize::MAX;
             epts.push(pa.add(pb).mul(rl(0.5)));
         } else {
             epts.push(pa.add(pb).add((*fpts.at(f0))).add((*fpts.at(f1))).mul(rl(0.25)));
@@ -1267,7 +1271,9 @@ fn catmull_clark(m: &Mesh) -> Mesh {
     }
     let mut esum = vec![V3::zero(); nv];
     let mut ecount = vec![0usize; nv];
-    let mut boundary = flags(nv, false);
+    // The sharp edges at each vertex (on the boundary, or creased) and their midpoints.
+    let mut bsum = vec![V3::zero(); nv];
+    let mut boundary = vec![0usize; nv];
     let mut e = 0;
     while e < ekeys.len() {
         let (a, b) = ekeys[e];
@@ -1277,8 +1283,10 @@ fn catmull_clark(m: &Mesh) -> Mesh {
         (*ecount.at_mut(a as usize)) = (*ecount.at_mut(a as usize)).plus(1);
         (*ecount.at_mut(b as usize)) = (*ecount.at_mut(b as usize)).plus(1);
         if (*efaces.at(e)).1 == usize::MAX {
-            (*boundary.at_mut(a as usize)) = true;
-            (*boundary.at_mut(b as usize)) = true;
+            for v in [a, b] {
+                (*boundary.at_mut(v as usize)) = (*boundary.at(v as usize)).plus(1);
+                (*bsum.at_mut(v as usize)) = (*bsum.at(v as usize)).add(mid);
+            }
         }
         e += 1;
     }
@@ -1289,8 +1297,14 @@ fn catmull_clark(m: &Mesh) -> Mesh {
     while i < nv {
         let p = m.verts[i];
         let n = (*fcount.at(i)).f64();
-        if (*fcount.at(i)) == 0 || (*boundary.at(i)) {
+        let k = (*boundary.at(i));
+        let bs = (*bsum.at(i));
+        if (*fcount.at(i)) == 0 || k > 2 || (k > 0 && crease <= rl(0.0)) {
             out.add_vert(p);
+        } else if k == 2 {
+            out.add_vert(bs.mul(rl(0.25)).add(p.mul(rl(0.5))));
+        } else if k == 1 {
+            out.add_vert(bs.add(p).mul(rl(0.5)));
         } else {
             let fa = (*fsum.at(i)).mul(rl(1.0) / n);
             let r = (*esum.at(i)).mul(rl(1.0) / (*ecount.at(i)).f64());
