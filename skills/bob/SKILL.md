@@ -49,6 +49,7 @@ render(size=(1280,720), spp=64)
 
 Light `power` is in watts and falls off with distance: about 10 W for an area light half a metre
 from a small part, 300 W at 2 to 3 metres for a table, and a `world(sun=...)` for outdoors.
+With `light(at=[p1, p2, ...])` each light gets the full `power`, so divide it by the count.
 
 ## Tips
 

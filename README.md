@@ -1,6 +1,6 @@
 # Bob
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.11 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.07 MB file, no dependencies.
 
 > **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
 > reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
@@ -10,7 +10,7 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-- **Small:** one static binary of 1,109,488 bytes, no dependencies.
+- **Small:** one static binary of 1,072,624 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 407x faster than Blender (192x on average) and
   up to 4.3x faster than Sculta (1.9x on average) ([numbers and limits](#benchmarks)).
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
@@ -149,18 +149,21 @@ More scenes are in [examples/](examples).
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
   its own mistakes and fix them.
 - **Materials:** a Principled-style BSDF (metal, roughness, glass, clearcoat, sheen, emission) with
-  energy-conserving rough metals, measured metal edge tints, brushed metal and subsurface
-  scattering for porcelain, marble and wax. Procedural shaders
+  energy-conserving rough metals, measured metal edge tints, brushed metal (straight, spun or
+  sunburst), uneven gloss for smudges and prints (`rough_var=`) and subsurface scattering for
+  porcelain, marble and wax. Procedural shaders
   (wood and floor planks, marble, brick, noise, voronoi, water ripples, wear and dirt, and more)
   and photo textures mapped onto any mesh with no UVs (`tools/totex.py` converts photos).
-- **Light and rendering:** point, spot, area and sun lights, HDRI and physical skies. A path tracer
+- **Light and rendering:** point, spot, round or rectangular area and sun lights, rows of lights
+  from one call (`light(at=[...])`), HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
   mapping. `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
   backdrop, while the sky still lights the model. Experimental GPU builds, [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on
   Windows and [Metal](tools/metal/README.md) for Apple Silicon, render a subset of scenes.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
-- **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
+- **Export:** GLB with PBR materials, lights and camera (corners that share a position and normal
+  share one vertex, so files are about a third the size of 0.1.10's), plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
 operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)).
@@ -245,8 +248,10 @@ Prerequisites are in [bench/README.md](bench/README.md).
   script's colours look paler in Bob; raise each channel to the power 2.2 to match.
 - **Import:** OBJ and STL meshes load with `load("file.obj")` (and `import()`), with
   `yup=true` to rotate Y-up files; GLB/3MF/STEP import is not implemented yet.
-- **Denoising:** Bob's denoiser is simple; for final frames Blender's OIDN denoiser is likely
-  better.
+- **One material per part:** `a | add(b)` keeps `a`'s material and warns that `b`'s was lost;
+  keep differently coloured pieces as separate parts.
+- **Denoising:** Bob's denoiser is simple and can blotch fine surface variation such as
+  `rough_var` and `wear`; for final frames Blender's OIDN denoiser is likely better.
 
 ## Building
 
