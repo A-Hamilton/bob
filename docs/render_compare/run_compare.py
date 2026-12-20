@@ -15,6 +15,7 @@ import json, os, re, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 BOB = os.environ.get('BOB', os.path.join(HERE, '..', '..', 'bazel-bin', 'bob'))
 BLENDER = os.environ.get('BLENDER', 'blender')
+TIMEOUT = float(os.environ.get('COMPARE_TIMEOUT', '600'))
 
 
 def arg(name, default):
@@ -32,7 +33,9 @@ def arg(name, default):
 def run(cmd):
     t = time.perf_counter()
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        sys.exit('%s timed out after %g s (set COMPARE_TIMEOUT to change)' % (cmd[0], TIMEOUT))
     except OSError as e:
         sys.exit('cannot run %s: %s (build bob with: bazel build //:bob, or set BOB)' % (cmd[0], e))
     return time.perf_counter() - t, p.stdout + p.stderr

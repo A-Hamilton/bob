@@ -58,6 +58,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BOB = os.environ.get("BOB", os.path.join(HERE, "..", "bazel-bin", "bob"))
 SCULTA = os.environ.get("SCULTA", "/home/user/ext/sculta/target/release/sculta")
 SCULTA_REPO = os.environ.get("SCULTA_REPO", "/home/user/ext/sculta")
+EVAL_TIMEOUT = float(os.environ.get("BENCH_TIMEOUT", "600"))
 BLENDER = os.environ.get("BLENDER", shutil.which("blender") or "blender")
 TASKS_DIR = os.environ.get("TASKS_DIR", os.path.join(HERE, "tasks"))
 RESULTS = os.path.join(HERE, "results")
@@ -574,7 +575,12 @@ def bench_task(tid, pipe_path, bpy_src, reps, workdir):
     for eng, binary, key in (("bob", BOB, "eval_ms"), ("sculta", SCULTA, "elapsed_ms")):
         ts, info = [], None
         for i in range(reps + 1):
-            p = subprocess.run([binary, "eval", "--full" if eng == "bob" else "--json", pipe_path], capture_output=True, text=True)
+            try:
+                p = subprocess.run([binary, "eval", "--full" if eng == "bob" else "--json", pipe_path],
+                                   capture_output=True, text=True, timeout=EVAL_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                res[f"{eng}_json_error"] = f"timeout after {EVAL_TIMEOUT:g} s"
+                break
             try:
                 d = json.loads(p.stdout)
             except Exception:

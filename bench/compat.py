@@ -106,10 +106,15 @@ def run(binary, src):
             raise ValueError
     except subprocess.TimeoutExpired:
         d = {"ok": False, "error": "timeout"}
+    except OSError as e:
+        os.unlink(path)
+        path = None
+        sys.exit("%s: %s" % (os.path.basename(binary), e))
     except Exception:
         d = {"ok": False, "error": "crash: " + (p.stderr or p.stdout)[-200:]}
     finally:
-        os.unlink(path)
+        if path:
+            os.unlink(path)
     d["secs"] = time.time() - t
     return d
 

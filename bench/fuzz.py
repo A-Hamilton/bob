@@ -335,6 +335,8 @@ def run_engine(binary, path):
                            text=True, timeout=TIMEOUT, preexec_fn=_limit)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "timeout", "crash": True}
+    except OSError as e:
+        sys.exit("%s: %s" % (os.path.basename(binary), e))
     try:
         d = json.loads(p.stdout)
     except Exception:
