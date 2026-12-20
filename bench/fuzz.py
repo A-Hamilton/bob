@@ -346,12 +346,12 @@ def run_engine(binary, path):
     return d
 
 
-def run_script(src, sculta=True):
+def run_script(src, sculta=True, bob=True):
     with tempfile.NamedTemporaryFile("w", suffix=".pipe", delete=False) as f:
         f.write(src)
         path = f.name
     try:
-        b = run_engine(BOB, path)
+        b = run_engine(BOB, path) if bob else None
         s = run_engine(SCULTA, path) if sculta else None
         # Sculta aborts the whole script on an empty boolean result (or other
         # per-line invariant errors); drop that line and retry so the other
@@ -428,6 +428,18 @@ def check(b, s, only=None, loose=()):
                 dv = 0
             if name.split("_")[0] in loose:
                 dv = 0
+            # A boolean of A and B is held to Sculta no closer, in volume, than A and B
+            # themselves agree with it: where the operands differ (a bevel of a non-convex
+            # solid is built differently, e.g. fuzz seed 191), the result differs by about
+            # as much, which can be well over 1% of a small result. (On seed 191 Sculta's
+            # bevel of a mirror-symmetric part is not even symmetric: its halves differ by
+            # 4.4e-4, more than the 2.5e-4 between Bob's and Sculta's intersect.) Genus and
+            # components are still compared exactly.
+            sfx = name[1:]
+            if name[0] in "UID" and sfx in ("", "_t", "_r"):
+                slack = sum(abs(bp[k + sfx]["volume"] - sp[k + sfx]["volume"]) for k in "AB" if k + sfx in bp and k + sfx in sp)
+                if abs(p["volume"] - q["volume"]) <= slack:
+                    dv = 0
             if p["genus"] != q["genus"] or p["components"] != q["components"] or dv > VOL_TOL_SCULTA:
                 fails.append(("sculta", name, f"bob g={p['genus']} c={p['components']} v={p['volume']:.6g} | "
                                               f"sculta g={q['genus']} c={q['components']} v={q['volume']:.6g}"))
@@ -474,7 +486,15 @@ def loose_parts(case):
 
 
 def evaluate(case, only=None):
-    b, s = run_script(render(case))
+    b, s = run_script(render(case), sculta=case["scale"] == 1.0)
+    if case["scale"] != 1.0:
+        # Bob is checked at the case's scale, Sculta at 1 with its volumes scaled to match:
+        # Sculta's bevel has absolute tolerances, so at scale 1e-3 it changes shape (a
+        # bevel(top_rim, 1e-4) on a 5-sided cylinder takes 11% of it, against 1.4% at
+        # scale 1; fuzz seed 141), while the right answer simply scales.
+        _, s = run_script(render(dict(case, scale=1.0)), bob=False)
+        for q in (s.get("parts") or {}).values():
+            q["volume"] *= case["scale"] ** 3
     return check(b, s, only, loose_parts(case))
 
 
