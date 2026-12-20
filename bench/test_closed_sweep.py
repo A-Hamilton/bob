@@ -37,11 +37,49 @@ class ClosedSweep(unittest.TestCase):
                 self.assertIn("closed path of 3 or more distinct points", report["error"])
                 self.assertEqual(target.read_bytes(), b"previous output")
 
+    def test_rejects_closed_path_reversals_before_writing(self):
+        reviewer_path = [(0, 0, 0), (4, 0, 0), (8, 0, 0)]
+        # An off-axis direction with unequal edge lengths exercises scale/normalization.
+        tilted_path = [(7, -3, 11), (9, 0, 17), (17, 12, 41)]
+        for original in (reviewer_path, tilted_path):
+            for factor in (0.001, 1, 1000):
+                positions = [tuple(value * factor for value in pt) for pt in original]
+                for path in (positions, list(reversed(positions)), positions[1:] + positions[:1]):
+                    with self.subTest(path=path), TemporaryDirectory() as directory:
+                        target = Path(directory) / "part.stl"
+                        # Exercise a missing output and a pre-existing output on the same input.
+                        for present in (False, True):
+                            if present:
+                                target.write_bytes(b"previous output")
+                            result = eval_sweep(target, path, True, 0.1 * factor)
+                            self.assertNotEqual(result.returncode, 0)
+                            report = json.loads(result.stdout)
+                            self.assertFalse(report["ok"])
+                            self.assertIn("does not double back", report["error"])
+                            if present:
+                                self.assertEqual(target.read_bytes(), b"previous output")
+                            else:
+                                self.assertFalse(target.exists())
+
+    def test_accepts_a_straight_run_and_resolvable_near_reversal(self):
+        # The fourth point makes a valid loop. A straight middle ring is not a reversal.
+        straight = [(0, 0, 0), (4, 0, 0), (8, 0, 0), (0, 3, 0)]
+        # At this almost doubled-back point the unit-direction sum is ~1e-5,
+        # still above the existing 1e-9 threshold for selecting a tangent.
+        near = [(0, 0, 0), (4, 0, 0), (0, 0.00004, 0), (-1, 3, 0)]
+        for path, radius in ((straight, 0.1), (near, 1e-7)):
+            with self.subTest(path=path), TemporaryDirectory() as directory:
+                target = Path(directory) / "part.stl"
+                result = eval_sweep(target, path, True, radius)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(json.loads(result.stdout)["ok"])
+                self.assertGreater(target.stat().st_size, 84)
+
     def assert_export(self, path, closed, radius, volume, genus):
         with TemporaryDirectory() as directory:
             target = Path(directory) / "part.stl"
             result = eval_sweep(target, path, closed, radius)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             part = json.loads(result.stdout)["parts"]["part"]
             self.assertEqual((part["watertight"], part["components"], part["genus"]), (True, 1, genus))
             self.assertAlmostEqual(part["volume"], volume, delta=volume * 1e-8)
