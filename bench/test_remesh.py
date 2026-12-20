@@ -30,8 +30,12 @@ class Remesh(unittest.TestCase):
         self.assertEqual(self.part("box(1) | remesh(0.25)")["faces"], 6 * 4**2)
 
     def test_tiny_voxels_are_bounded(self):
-        p = self.part("box(1,0.25,0.125) | remesh(0.00001)")
-        self.assertEqual(p["faces"], 2 * (128 * 32 + 32 * 16 + 16 * 128))
+        # Exercise the two-slice vertex buffer with each axis longest.
+        for dims in ("1,0.25,0.125", "0.125,1,0.25", "0.25,0.125,1"):
+            with self.subTest(dims=dims):
+                p = self.part(f"box({dims}) | remesh(0.00001)")
+                self.assertEqual(p["faces"], 2 * (128 * 32 + 32 * 16 + 16 * 128))
+                self.assertAlmostEqual(p["volume"], 1 / 32, delta=1e-6)
 
     @unittest.skipUnless(os.environ.get("SCULTA"), "set SCULTA for the strict STL check")
     def test_rotated_frame_does_not_fold(self):
