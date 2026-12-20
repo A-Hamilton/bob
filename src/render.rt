@@ -45,16 +45,25 @@ struct Node {
 
 /// The two children of an inner node, for traversal: their boxes as lanes (left, right) of
 /// lo.x, hi.x, lo.y, hi.y, lo.z, hi.z, and each child as (start, count) with count > 0 for a
-/// leaf's triangles and (pair, 0) for an inner node's children.
+/// leaf (its first quad and its number of triangles) and (pair, 0) for an inner node's children.
 #[derive(Clone, Copy)]
 struct Pair {
     b: [f64x2; 6],
     kid: [(u32, u32); 2],
 }
 
+/// Up to four triangles of a leaf as lanes: p0, e1 and e2 by component (zero in unused lanes),
+/// and the index of the first.
+#[derive(Clone, Copy)]
+struct Quad {
+    p: [f64x4; 9],
+    base: u32,
+}
+
 #[derive(Drop)]
 struct Bvh {
     pairs: Vec<Pair>,
+    quads: Vec<Quad>,
     root: (u32, u32),
     tris: Vec<Tri>,
     attrs: Vec<TriAttr>,
@@ -84,6 +93,43 @@ fn area_of(lo: V3, hi: V3) -> Real {
         return rl(0.0);
     }
     2.0 * (d.x * d.y + d.y * d.z + d.z * d.x)
+}
+
+/// Component c of p0, e1, e2 (in that order) of four triangles, as lanes.
+#[inline(never)]
+fn lanes(t: &[Tri; 4], c: usize) -> f64x4 {
+    let f = |t: &Tri| (if c < 3 { t.p0 } else if c < 6 { t.e1 } else { t.e2 }).axis(c % 3).get();
+    f64x4::from_array([f(&t[0]), f(&t[1]), f(&t[2]), f(&t[3])])
+}
+
+/// Each leaf's triangles in quads, and the first quad of each node.
+#[inline(never)]
+fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
+    let mut qs: Vec<Quad> = Vec::with_capacity(tris.len() / 2);
+    let mut first = Vec::with_capacity(nodes.len());
+    let z = Tri { p0: V3::zero(), e1: V3::zero(), e2: V3::zero() };
+    for nd in nodes {
+        first.push(qs.len().u32());
+        let mut k = nd.start as usize;
+        let end = k.plus(nd.count as usize);
+        while k < end {
+            let mut t = [z; 4];
+            let mut j = 0;
+            while j < 4 && k.plus(j) < end {
+                t[j] = (*tris.at(k.plus(j)));
+                j += 1;
+            }
+            let mut q = Quad { p: [f64x4::splat(0.0); 9], base: k.u32() };
+            let mut c = 0;
+            while c < 9 {
+                q.p[c] = lanes(&t, c);
+                c += 1;
+            }
+            qs.push(q);
+            k = k.plus(4);
+        }
+    }
+    (qs, first)
 }
 
 impl Bvh {
@@ -261,10 +307,11 @@ impl Bvh {
             }
             i += 1;
         }
+        let (quads, first) = quads(&nodes, &tris);
         // Inner node i has children 2p + 1 and 2p + 2: pair p.
         let kid = |i: usize| -> (u32, u32) {
             let nd = &(*nodes.at(i));
-            if nd.count > 0 { (nd.start, nd.count) } else { (nd.start / 2, 0) }
+            if nd.count > 0 { ((*first.at(i)), nd.count) } else { (nd.start / 2, 0) }
         };
         let mut pairs: Vec<Pair> = Vec::with_capacity(nodes.len() / 2);
         let mut i = 1;
@@ -277,7 +324,7 @@ impl Bvh {
             });
             i = i.plus(2);
         }
-        Bvh { pairs, root: kid(0), tris, attrs }
+        Bvh { pairs, quads, root: kid(0), tris, attrs }
     }
 
     /// Closest hit; with `opaque`, an any-hit query that returns a hit on an
@@ -296,43 +343,53 @@ impl Bvh {
         let (mut cs, mut cc) = self.root;
         loop {
             if cc > 0 {
-                let mut k = cs as usize;
-                let end = k + cc as usize;
-                while k < end {
-                    let t = &(*self.tris.at(k));
-                    let pv = d.cross(t.e2);
-                    let det = t.e1.dot(pv);
-                    if det.abs() > rl(1e-14) {
-                        let id = 1.0 / det;
-                        let tv = o.sub(t.p0);
-                        let u = tv.dot(pv) * id;
-                        if u >= rl(0.0) && u <= rl(1.0) {
-                            let qv = tv.cross(t.e1);
-                            let v = d.dot(qv) * id;
-                            if v >= rl(0.0) && u + v <= rl(1.0) {
-                                let tt = t.e2.dot(qv) * id;
-                                if tt > rl(1e-7) && tt < tbest {
-                                    match shadow {
-                                        None => {
-                                            tbest = tt;
-                                            best = Some(Hit { t: tt, u, v, tri: k });
+                // Four triangles at a time, as lanes; then the hits in order.
+                let (mut g, mut left) = (cs as usize, cc as usize);
+                while left > 0 {
+                    let qd = &(*self.quads.at(g));
+                    let p = &qd.p;
+                    let (dx, dy, dz) = (f64x4::splat(d.x.get()), f64x4::splat(d.y.get()), f64x4::splat(d.z.get()));
+                    let (pvx, pvy, pvz) = (dy * p[8] - dz * p[7], dz * p[6] - dx * p[8], dx * p[7] - dy * p[6]);
+                    let det = p[3] * pvx + p[4] * pvy + p[5] * pvz;
+                    let id = f64x4::splat(1.0) / det;
+                    let (tx, ty, tz) = (f64x4::splat(o.x.get()) - p[0], f64x4::splat(o.y.get()) - p[1], f64x4::splat(o.z.get()) - p[2]);
+                    let u = (tx * pvx + ty * pvy + tz * pvz) * id;
+                    let (qx, qy, qz) = (ty * p[5] - tz * p[4], tz * p[3] - tx * p[5], tx * p[4] - ty * p[3]);
+                    let v = (dx * qx + dy * qy + dz * qz) * id;
+                    let tt = (p[6] * qx + p[7] * qy + p[8] * qz) * id;
+                    let (zero, one) = (f64x4::splat(0.0), f64x4::splat(1.0));
+                    let ok = det.abs().simd_gt(f64x4::splat(1e-14)) & u.simd_ge(zero) & u.simd_le(one) & v.simd_ge(zero) & (u + v).simd_le(one) & tt.simd_gt(f64x4::splat(1e-7)) & tt.simd_lt(f64x4::splat(tbest.get()));
+                    let mut bits = ok.to_bitmask();
+                    if bits != 0 {
+                        let (ua, va, ta) = (u.to_array(), v.to_array(), tt.to_array());
+                        while bits != 0 {
+                            let j = bits.trailing_zeros() as usize;
+                            bits &= bits.wrapping_sub(1);
+                            let (u, v, tt) = (rl(ua[j % 4]), rl(va[j % 4]), rl(ta[j % 4]));
+                            if tt < tbest {
+                                let k = (qd.base as usize).plus(j);
+                                match shadow {
+                                    None => {
+                                        tbest = tt;
+                                        best = Some(Hit { t: tt, u, v, tri: k });
+                                    }
+                                    Some((opaque, mats)) => {
+                                        let mi = (*self.attrs.at(k)).mat as usize;
+                                        if (*opaque.at(mi)) {
+                                            return Some(Hit { t: tt, u, v, tri: k });
                                         }
-                                        Some((opaque, mats)) => {
-                                            let mi = (*self.attrs.at(k)).mat as usize;
-                                            if (*opaque.at(mi)) {
-                                                return Some(Hit { t: tt, u, v, tri: k });
-                                            }
-                                            *tr = tr.hadamard(pass_through(&(*mats.at(mi)), t.e1.cross(t.e2).norm(), d, tt));
-                                            if tr.max_comp() < rl(1e-3) {
-                                                return Some(Hit { t: tt, u, v, tri: k });
-                                            }
+                                        let t = &(*self.tris.at(k));
+                                        *tr = tr.hadamard(pass_through(&(*mats.at(mi)), t.e1.cross(t.e2).norm(), d, tt));
+                                        if tr.max_comp() < rl(1e-3) {
+                                            return Some(Hit { t: tt, u, v, tri: k });
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    k += 1;
+                    left = left.minus(left.min(4));
+                    g = g.plus(1);
                 }
             } else {
                 // Test both children (the slab test of each, as lanes), descend into the
