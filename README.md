@@ -167,8 +167,8 @@ More scenes are in [examples/](examples).
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
 operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)).
-`--strict` is the default; `--no-strict` builds self-crossing extrude/revolve outlines and
-silently discards unnamed parts instead of rejecting them.
+`--strict` is the default; as in Sculta, `--no-strict` builds a self-crossing extrude2d or
+revolve outline, with a warning, instead of rejecting it.
 
 ## Animation
 
