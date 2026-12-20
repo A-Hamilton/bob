@@ -241,6 +241,28 @@ def test_tools(c, d):
     check(r["result"]["isError"] and "at most" in body(r), "render: bob's own error reaches the agent")
 
 
+def test_batch(c, d):
+    sized = "w = 2\nh = 1\nplate = box(w, h, 0.2) | mat(\"steel\")\n"
+    r = c.call("eval", {"script": sized, "sets": [{"w": 1}, {"w": 3, "h": 2}, "w=0"], "out_dir": "var", "cwd": d})
+    lines = body(r).splitlines()
+    reps = [json.loads(x) for x in lines[1:]]
+    check(lines[0].startswith("2/3 ok") and r["result"]["isError"], "batch: one failing variant does not stop the others")
+    check([x["name"] for x in reps] == ["model_0", "model_1", "model_2"] and not reps[2]["ok"], "batch: one line per variant, in order")
+    check([x["parts"]["plate"]["bbox_max"][:2] for x in reps[:2]] == [[0.5, 0.5], [1.5, 1]], "batch: sets replace the variables")
+    one = c.call("eval", {"script": sized.replace("w = 2\nh = 1", "w = 3\nh = 2"), "out": ["one.glb"], "cwd": d})
+    same = open(os.path.join(d, "var", "model_1.glb"), "rb").read() == open(os.path.join(d, "one.glb"), "rb").read()
+    check(not one["result"]["isError"] and same, "batch: a variant's GLB is byte-identical to the single run")
+    r = c.call("eval", {"scripts": {"cup": JOINED, "plate": SCENE}, "out_dir": "many", "ext": ["glb", "stl"], "cwd": d})
+    check(not r["result"]["isError"] and body(r).startswith("2/2 ok")
+          and all(os.path.isfile(os.path.join(d, "many", f)) for f in ("cup.glb", "cup.stl", "plate.glb", "plate.stl")),
+          "batch: several scripts, several formats")
+    check(not [f for f in os.listdir(d) if f.startswith(".bob-batch-")], "batch: leaves no temporary scripts")
+    r = c.call("eval", {"script": sized, "sets": [{"depth": 1}], "cwd": d})
+    check(r["result"]["isError"] and "no top-level" in body(r), "batch: an unknown variable is an error")
+    r = c.call("eval", {"scripts": {"../x": sized}, "cwd": d})
+    check(r["result"]["isError"], "batch: a name with a path is refused")
+
+
 def test_timeout_and_cancel(d):
     if os.name == "nt":
         fake = os.path.join(d, "slowbob.cmd")
@@ -315,6 +337,24 @@ def test_thin_png_shrink(d):
           "png: thin RGBA banner shrinks to 400x1 with alpha preserved")
 
 
+def test_preview_edges():
+    m = load_server()
+    for ch in (3, 4):
+        alpha = b"\xff" if ch == 4 else b""
+        black = bytes(3) + alpha
+        red = bytes([255, 0, 0]) + alpha
+        green = bytes([0, 255, 0]) + alpha
+        rows = [black * 4 + red] * 4 + [green * 5]
+        w, h, preview = m.png_shrink(5, 5, ch, rows, 2)
+        check((w, h) == (2, 2) and preview == [
+            black + bytes([85, 0, 0]) + alpha,
+            bytes([0, 85, 0]) + alpha + bytes([57, 85, 0]) + alpha,
+        ], "png: include bottom and right edges for %d channels" % ch)
+    rows = [bytes(12)] * 2 + [bytes(8) + bytes([255, 0, 0, 255])]
+    check(m.png_shrink(3, 3, 4, rows, 2)[2] == [bytes([255, 0, 0, 28])],
+          "png: weight the last pixel by alpha over the full source area")
+
+
 def test_windows_paths(d):
     m = load_server()
     cwd = r"C:\Users\ann\proj"
@@ -369,10 +409,12 @@ def main():
         c = Client(cwd=d)
         test_protocol(c)
         test_tools(c, d)
+        test_batch(c, d)
         c.close()
         test_timeout_and_cancel(d)
         test_cancel_before_worker_starts()
         test_thin_png_shrink(d)
+        test_preview_edges()
         test_windows_paths(d)
     finally:
         shutil.rmtree(d, ignore_errors=True)

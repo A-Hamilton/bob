@@ -39,6 +39,9 @@ def convert(name: str, source: str) -> str:
         edit("Fn() -> Real + Unconditional + Drop", "Fn() -> Real")
         edit("Vec<V3> + Sync + Unconditional", "Vec<V3> + Sync")
         edit("hd.join()", 'hd.join().expect("render worker panicked")')
+    elif name == "math":
+        # Rattle's Drop bound means "owns a destructor"; Rust's Drop trait does not.
+        edit("pub fn discard<T: Drop>(x: T)", "pub fn discard<T>(x: T)")
     elif name == "real":
         # Rust f64 already admits NaNs and float-to-integer casts saturate.
         edit("use std::num::MaybeNan;", "")

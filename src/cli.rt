@@ -10,7 +10,7 @@ use crate::{export, render};
 use crate::conv::{Strict, ToF64, ToUsize};
 use crate::at::{At, AtMut, StrSpan};
 
-const VERSION: &str = "0.1.10";
+const VERSION: &str = "1.0";
 
 #[derive(Drop)]
 struct Opts {
@@ -27,6 +27,16 @@ struct Opts {
     /// `--json` with every field at full precision, as before compact output.
     full: bool,
     preview: bool,
+    /// Strict validation rejects self-crossing outlines and discarded parts.
+    strict: bool,
+    /// Every script named; more than one, `--out-dir`, `--ext` or `--variant` runs a batch.
+    scripts: Vec<String>,
+    /// `--set name=value`: replaces the value of the script's first top-level `name = ...`.
+    sets: Vec<String>,
+    /// `--variant "a=1;b=2"`: one more run of each script, with these sets.
+    variants: Vec<String>,
+    out_dir: String,
+    exts: Vec<String>,
 }
 
 /// ASCII lowercase of a byte.
@@ -123,7 +133,7 @@ fn usage() -> String {
 }
 
 fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
-    let mut o = Opts { json: false, outs: Vec::new(), renders: Vec::new(), scene: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false };
+    let mut o = Opts { json: false, outs: Vec::new(), renders: Vec::new(), scene: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false, strict: true, scripts: Vec::new(), sets: Vec::new(), variants: Vec::new(), out_dir: String::new(), exts: Vec::new() };
     let mut i = start;
     while i < args.len() {
         let a = args[i].as_str();
@@ -143,7 +153,8 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
             "--preview" => o.preview = true,
             "--quiet" | "-q" => o.quiet = true,
             "--scene" => o.scene = true,
-            "--strict" | "--no-strict" => {}
+            "--strict" => o.strict = true,
+            "--no-strict" => o.strict = false,
             "--out" | "-o" => {
                 let v = next(i)?;
                 if ends_with_ci(&v, ".png") || ends_with_ci(&v, ".gif") || ends_with_ci(&v, ".y4m") {
@@ -153,8 +164,15 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
                 }
                 i += 1;
             }
-            "--render" => {
-                o.renders.push(next(i)?);
+            "--render" | "--set" | "--variant" | "--ext" | "--out-dir" => {
+                let v = next(i)?;
+                match a {
+                    "--render" => o.renders.push(v),
+                    "--set" => o.sets.push(v),
+                    "--variant" => o.variants.push(v),
+                    "--ext" => o.exts.push(v),
+                    _ => o.out_dir = v,
+                }
                 i += 1;
             }
             "--spp" | "--frames" | "--fps" => {
@@ -185,6 +203,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
                     return Err(cat!("unknown option ", a));
                 }
                 o.script = st(a);
+                o.scripts.push(st(a));
             }
         }
         i += 1;
@@ -303,9 +322,17 @@ fn write_file(path: &str, data: &Vec<u8>) -> Result<(), String> {
 /// size and samples.
 #[inline(never)]
 fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize) -> Result<(), String> {
-    *it = Interp::new();
+    it.reset();
+    it.strict = o.strict;
+    if f == 0 && o.scene {
+        it.scene.glb_instances = Some(GlbInstances { groups: 0, placements: Vec::new() });
+    }
     it.time = [rl(f.f64()), rl(n.f64()), rl(fps.f64())];
-    it.run(src)?;
+    let mut prog = parse(src)?;
+    for s in &o.sets {
+        set_var(&mut prog, s)?;
+    }
+    it.run(prog)?;
     let r = &mut it.scene.render;
     if o.spp > 0 {
         r.spp = o.spp;
@@ -322,6 +349,26 @@ fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize)
         r.spp = r.spp.min(8);
     }
     Ok(())
+}
+
+/// Applies `--set name=value` (or several, `a=1;b=2`): each value replaces the expression of the
+/// script's first top-level assignment to that name.
+#[inline(never)]
+fn set_var(prog: &mut Vec<Stmt>, s: &str) -> Result<(), String> {
+    let mut v = parse(s).map_err(|e| cat!("--set ", s, ": ", e))?;
+    v.reverse();
+    loop {
+        let Some(st) = v.pop() else { return Ok(()) };
+        let Stmt::Assign(name, e, _) = st else { return Err(cat!("--set ", s, ": give name=value")) };
+        let mut i = 0;
+        while i < prog.len() && !matches!(prog.at(i), Stmt::Assign(n, _, _) if is(n, &name)) {
+            i += 1;
+        }
+        match prog.get_mut(i) {
+            Some(Stmt::Assign(_, old, _)) => *old = e,
+            _ => return Err(cat!("--set ", name, ": the script has no top-level `", name, " = ...`")),
+        }
+    }
 }
 
 /// `out.png` as `out_0007.png` for frame 7.
@@ -434,7 +481,7 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
 #[inline(never)]
 fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, String> {
     if n > 1 {
-        eval_at(it, src, o, k, n, fps).map_err(|e| cat!("frame ", k, ": ", e))?;
+        eval_loaded(it, src, o, k, n, fps).map_err(|e| cat!("frame ", k, ": ", e))?;
     }
     let sc = &mut it.scene;
     if sc.render.threads == 0 {
@@ -510,18 +557,21 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     Ok(st(&img.stats))
 }
 
+/// Runs the script `src` read from `o.script`. `tag` goes first in its JSON line (a batch names the
+/// script there).
 #[unconfined]
-fn cmd_eval(o: &Opts) -> Result<(), String> {
+#[inline(never)]
+fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), String> {
     let t0 = std::time::Instant::now();
-    let src = read_script(&o.script)?;
+    let src = src.as_ref().map_err(|e| st(e))?;
     let fps0 = if o.fps > 0 { o.fps } else { 30 };
     let mut it = Interp::new();
-    let res = eval_at(&mut it, &src, o, 0, o.frames.max(1), fps0);
+    let res = eval_loaded(&mut it, &src, o, 0, o.frames.max(1), fps0);
     let t_eval = t0.elapsed().as_secs_f64() * 1000.0;
     if let Err(e) = res {
         if o.json {
             let ms = if o.full { cat!(",\"elapsed_ms\":", Jn(rl(t_eval))) } else { String::new() };
-            say(&cat!("{\"ok\":false,\"error\":", Quoted(&e, true), &ms, "}\n"));
+            say(&cat!('{', tag, "\"ok\":false,\"error\":", Quoted(&e, true), &ms, "}\n"));
         } else {
             complain(&e);
         }
@@ -596,7 +646,7 @@ fn cmd_eval(o: &Opts) -> Result<(), String> {
         let head = if o.full { cat!(Jn(rl(total)), ",\"eval_ms\":", Jn(rl(t_eval))) } else { cat!(Fixed(rl(total), 0)) };
         let lights = if o.full || !sc.lights.is_empty() { cat!(",\"lights\":", sc.lights.len()) } else { String::new() };
         let rs = if render_stats.is_empty() && !o.full { String::new() } else { cat!(",\"render\":", Quoted(&render_stats, true)) };
-        say(&cat!("{\"ok\":true,\"elapsed_ms\":", &head, ",\"parts\":{", pj, "}", &lights, &list("warnings", &warns), &list("log", &sc.log), &list("written", &written), &rs, "}\n"));
+        say(&cat!('{', tag, "\"ok\":true,\"elapsed_ms\":", &head, ",\"parts\":{", pj, "}", &lights, &list("warnings", &warns), &list("log", &sc.log), &list("written", &written), &rs, "}\n"));
     } else {
         for w in &warns {
             complain_as("warning: ", w);
@@ -635,7 +685,7 @@ fn line_nums(w: &Vec<&str>) -> Vec<Real> {
 }
 
 /// An `f32` from its bits, widened; a NaN reads as 0.
-fn wide_f32(bits: u32) -> f64 {
+pub fn wide_f32(bits: u32) -> f64 {
     let x = f32::from_bits(bits);
     if x.is_nan() { 0.0 } else { x as f64 }
 }
@@ -731,6 +781,118 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
     Ok(m)
 }
 
+/// Evaluates the script, reading mesh files it asks for into `it.assets` and rerunning until
+/// every requested mesh is loaded.
+#[unconfined]
+#[inline(never)]
+fn eval_loaded(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize) -> Result<(), String> {
+    let mut rounds = 0;
+    let mut res = eval_at(it, src, o, f, n, fps);
+    while !it.missing_assets.is_empty() && rounds < 1000 {
+        let wanted = std::mem::take(&mut it.missing_assets);
+        let mut added = false;
+        for item in wanted {
+            let (path, line) = item;
+            let mut have = false;
+            let mut i = 0;
+            while i < it.assets.len() {
+                if (*it.assets.at(i)).0 == path {
+                    have = true;
+                    break;
+                }
+                i = i.plus(1);
+            }
+            if !have {
+                match load_mesh(&path) {
+                    Ok(m) => {
+                        it.assets.push((path, m));
+                        added = true;
+                    }
+                    Err(e) => return Err(cat!("line ", line, ": ", e)),
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+        rounds = rounds.plus(1);
+        res = eval_at(it, src, o, f, n, fps);
+    }
+    res
+}
+
+/// Runs the script, or a batch: `bob eval a.pipe b.pipe --out-dir DIR` runs each script, and
+/// each `--variant` of it, in turn, writing DIR/<stem>.<ext> (DIR/<stem>_<k>.<ext> for variant
+/// k) and a JSON line each. One failing does not stop the rest; any failing exits 1.
+#[unconfined]
+fn cmd_run(mut o: Opts) -> Result<(), String> {
+    let batch = o.scripts.len() > 1 || !(o.out_dir.is_empty() && o.exts.is_empty() && o.variants.is_empty());
+    if batch && !(o.outs.is_empty() && o.renders.is_empty()) {
+        return Err(st("a batch writes with --out-dir DIR and --ext, not --out"));
+    }
+    if o.exts.is_empty() && !o.out_dir.is_empty() {
+        o.exts.push(st("glb"));
+    }
+    let vs = std::mem::take(&mut o.variants);
+    let (mut scripts, exts) = (std::mem::take(&mut o.scripts), std::mem::take(&mut o.exts));
+    if scripts.is_empty() {
+        scripts.push(st("-"));
+    }
+    let nset = o.sets.len();
+    let mut ok = true;
+    for s in &scripts {
+        // The file name without its folder and extension.
+        let b = s.as_bytes();
+        let (mut lo, mut hi, mut i) = (0, b.len(), 0);
+        while i < b.len() {
+            match *b.at(i) {
+                b'/' => (lo, hi) = (i.plus(1), b.len()),
+                b'.' if i > lo => hi = i,
+                _ => {}
+            }
+            i += 1;
+        }
+        // Read once: a script from standard input serves every variant.
+        let src = read_script(s);
+        let mut k = 0;
+        while k == 0 || k < vs.len() {
+            let mut tag = String::new();
+            if batch {
+                let mut name = st(s.get(lo..hi).unwrap_or("bob"));
+                tag = cat!("\"script\":", Quoted(s, true), ',');
+                o.json = true;
+                o.quiet = false;
+                while o.sets.len() > nset {
+                    o.sets.pop();
+                }
+                if let Some(v) = vs.get(k) {
+                    o.sets.push(st(v));
+                    put!(name, '_', k);
+                    put!(tag, "\"set\":", Quoted(v, true), ',');
+                }
+                o.outs = Vec::new();
+                o.renders = Vec::new();
+                for e in &exts {
+                    let p = if o.out_dir.is_empty() { cat!(name, '.', e) } else { cat!(o.out_dir, '/', name, '.', e) };
+                    if is(e, "png") || is(e, "gif") || is(e, "y4m") { o.renders.push(p) } else { o.outs.push(p) }
+                }
+            }
+            o.script = st(s);
+            if let Err(e) = cmd_eval(&o, &src, &tag) {
+                if !batch {
+                    return Err(e);
+                }
+                ok = false;
+                if !e.is_empty() {
+                    say(&cat!('{', tag, "\"ok\":false,\"error\":", Quoted(&e, true), "}\n"));
+                }
+            }
+            k += 1;
+        }
+    }
+    if ok { Ok(()) } else { Err(String::new()) }
+}
+
 #[unconfined]
 fn real_main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
@@ -739,16 +901,12 @@ fn real_main() -> Result<(), String> {
         return Ok(());
     }
     match args[1].as_str() {
-        "eval" => {
+        "eval" | "render" => {
             let o = parse_opts(&args, 2)?;
-            cmd_eval(&o)
-        }
-        "render" => {
-            let o = parse_opts(&args, 2)?;
-            if o.renders.is_empty() {
+            if is(&args[1], "render") && o.renders.is_empty() && o.exts.is_empty() {
                 return Err(st("render needs --out FILE.png"));
             }
-            cmd_eval(&o)
+            cmd_run(o)
         }
         "spec" => {
             let t = if args.len() > 2 { args[2].as_str() } else { "" };

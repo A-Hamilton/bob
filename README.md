@@ -1,6 +1,6 @@
 # Bob
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.11 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.12 MB file, no dependencies.
 
 > **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
 > reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
@@ -10,9 +10,10 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
-- **Small:** one static binary of 1,109,488 bytes, no dependencies.
+- **Small:** one static binary of 1,121,888 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 407x faster than Blender (192x on average) and
-  up to 4.3x faster than Sculta (1.9x on average) ([numbers and limits](#benchmarks)).
+  up to 4.3x faster than Sculta (1.9x on average) ([numbers and limits](#benchmarks)). Bob 1.0's
+  path tracer is about 25% faster, with byte-identical images.
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
   scattering, photo textures, depth of field and lens effects.
 - **Made for agents:** the core language fits on one screen (`bob spec`, about 1,000 tokens), and
@@ -21,7 +22,8 @@ line](#how-to-use-it). If you want to support future work on Bob,
   column and the fix, and `--preview` checks a scene without a full render. Bob 0.1.10 uses 18%
   fewer tokens than 0.1.9, and about half as many as 0.1.6, for an agent to learn Bob and check
   its work (cl100k tokens for SKILL.md, `bob spec`, `eval --json` on the 32 test parts and 3 common
-  errors). Works from the shell or as an
+  errors). Batch runs build many models or variants in one call; through MCP, 20 variants of one
+  part cost about 70% fewer tokens per model than 20 separate calls. Works from the shell or as an
   [MCP server](tools/mcp/README.md).
 
 ![Bob against Sculta and Blender](bench/results/figures/summary.png)
@@ -97,7 +99,10 @@ most agents run anyway: cloud agents, CI and dev containers run it natively. On 
 runs it through Docker (Docker Desktop, OrbStack or Colima), on Windows through WSL, so `bob`
 works the same everywhere. On Apple Silicon the installer runs it under QEMU inside Docker,
 because Docker's default Rosetta emulation gives wrong results for Bob
-([#34](https://github.com/bndrwe/bob/issues/34)). The installers also save `skills/bob/SKILL.md` as a Claude Code skill;
+([#34](https://github.com/bndrwe/bob/issues/34)). To skip Docker on Apple Silicon, run the installer
+with `BOB_NATIVE=1` (`curl -fsSL .../tools/install.sh | BOB_NATIVE=1 sh`): it builds the
+experimental [Metal](tools/metal/README.md) version from source, which needs Rust and Xcode's
+Command Line Tools and is unproved. Without Docker it does this by default. The installers also save `skills/bob/SKILL.md` as a Claude Code skill;
 for other agents, put it wherever the agent reads its instructions.
 
 To download the binary by hand, take it from the
@@ -141,30 +146,39 @@ More scenes are in [examples/](examples).
 
 - **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes, terrain,
   involute spur gears and screw threads, with sweeps along 3D paths, lofts through cross-sections,
-  thickened sheets and spline and Bezier curves for organic parts, bend, twist, taper, curve and
-  lattice deforms, instanced copies and 3D text. Union, cut and intersect with exact local booleans and a BSP
+  thickened sheets and spline and Bezier curves (with `resample` for even spacing) for organic parts, bend, twist, taper, curve and
+  lattice deforms, instanced copies and 3D text. `join()` merges meshes without a boolean (fast for
+  trees and foliage), and `group("arm/hand", [...], pivot=(x,y,z))` names a hierarchy with joint
+  origins, so a character's arm turns at the shoulder in Blender or three.js. OBJ and STL meshes load with `load()`. Union,
+  cut and intersect with exact local booleans and a BSP
   fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
   `box(1) | bisect((0,0,1), 0.1)` keeps the part below z = 0.1 and caps the cut.
   The offset is measured along the unit normal. Set `clear_inner=true` to keep the other side.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
   its own mistakes and fix them.
-- **Materials:** a Principled-style BSDF (metal, roughness, glass, clearcoat, sheen, emission) with
-  energy-conserving rough metals, measured metal edge tints, brushed metal and subsurface
-  scattering for porcelain, marble and wax. Procedural shaders
+- **Materials:** colours are sRGB, as in CSS: `(0.8, 0.1, 0.1)` or `"#cc2222"`. A Principled-style BSDF (metal, roughness, glass, clearcoat, sheen, emission) with
+  energy-conserving rough metals, measured metal edge tints, brushed metal (straight, spun or
+  sunburst), uneven gloss for smudges and prints (`rough_var=`) and subsurface scattering for
+  porcelain, marble and wax. Water and rough glass conserve energy, let sunlight reach the floor
+  beneath them and show ripples. Procedural shaders
   (wood and floor planks, marble, brick, noise, voronoi, water ripples, wear and dirt, and more)
   and photo textures mapped onto any mesh with no UVs (`tools/totex.py` converts photos).
-- **Light and rendering:** point, spot, area and sun lights, HDRI and physical skies. A path tracer
+- **Light and rendering:** point, spot, round or rectangular area and sun lights, rows of lights
+  from one call (`light(at=[...])`), HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
   mapping. `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
   backdrop, while the sky still lights the model. Experimental GPU builds, [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on
   Windows and [Metal](tools/metal/README.md) for Apple Silicon, render a subset of scenes.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
-- **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
+- **Export:** GLB with PBR materials, lights and camera (corners that share a position and normal
+  share one vertex, so files are about a third the size of 0.1.10's), plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
-operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)).
+operations and options Bob has run unchanged, colours included.
+`--strict` is the default; as in Sculta, `--no-strict` builds a self-crossing extrude2d or
+revolve outline, with a warning, instead of rejecting it.
 
 ## Animation
 
@@ -186,6 +200,18 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 ```sh
 bob eval --scene --out scene.glb scene.pipe
 ```
+
+Many models in one call: list several scripts and an existing output folder, and add `--variant` (or
+`--set`) to change a script's top-level values without editing it. Each run prints one JSON line,
+and one failure does not stop the rest. Through MCP, one `eval` call takes the same list.
+
+```sh
+bob eval --out-dir out --variant w=0.8 --variant 'w=1.6;top="steel"' table.pipe chair.pipe
+```
+
+In a scene GLB, copies from one `inst` call share a mesh and material. Each copy keeps its own
+node name and transform. Bob bakes a stretched copy separately when the stretch could change
+crease angles or how a non-planar quad splits into triangles.
 
 Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so other tools get
 their base colour, with the shader's settings stored in the material's `extras`. For Blender,
@@ -222,7 +248,9 @@ than Sculta on 69% of the models that built, but a few very slow ones made its t
 Sculta's; the three they checked were slow bevels on outlines with holes, fixed in 0.1.6. On a
 400-point outline Bob now bevels in about 0.02 s (Sculta about 0.04 s), runs `bevel(all)` in about
 0.05 s (Sculta 0.02 s) and bevels its top rim with a hole cut through it in about 0.06 s (Sculta
-0.02 s). Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+0.02 s). In 1.0, a plate with four 64-sided holes and `bevel(all)` builds in 0.05 s, against 184 s
+in 0.1.10, and the bevelled rims are now exact. Bob 1.0's path tracer renders the 24 example scenes
+in 63.2 s instead of 84.7 s before its speedups, with byte-identical images. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
 To run them: `python3 bench/compare.py` checks and times every part against Sculta,
@@ -238,14 +266,17 @@ Prerequisites are in [bench/README.md](bench/README.md).
 - **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL.
   On Apple Silicon, Rosetta emulation gives wrong bevels and hangs on cuts
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
-  Docker yourself, turn off "Use Rosetta" in Docker Desktop.
-- **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate`, `group` or `pivot`
-  yet. On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
+  Docker yourself, turn off "Use Rosetta" in Docker Desktop. `BOB_NATIVE=1` installs a native,
+  unproved build instead.
+- **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate` or a separate `pivot`
+  operation yet (`group()` takes `pivot=`). On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
-  Bob reads colours as linear values (as glTF does), while Sculta reads them as sRGB, so a Sculta
-  script's colours look paler in Bob; raise each channel to the power 2.2 to match.
-- **Denoising:** Bob's denoiser is simple; for final frames Blender's OIDN denoiser is likely
-  better.
+- **Import:** OBJ and STL meshes load with `load("file.obj")` (and `import()`), with
+  `yup=true` to rotate Y-up files; GLB/3MF/STEP import is not implemented yet.
+- **One material per part:** `a | add(b)` keeps `a`'s material and warns that `b`'s was lost;
+  keep differently coloured pieces as separate parts.
+- **Denoising:** Bob's denoiser is simple and can blotch fine surface variation such as
+  `rough_var` and `wear`; for final frames Blender's OIDN denoiser is likely better.
 
 ## Building
 

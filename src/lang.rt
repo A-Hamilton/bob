@@ -12,7 +12,7 @@ use crate::text::{bool_word, find, has, is, st, Fixed};
 
 // ------------------------------------------------------------------ lexer
 
-#[derive(Drop, Clone, PartialEq)]
+#[derive(Drop, PartialEq)]
 pub enum Tok {
     Num(Real),
     Str(String),
@@ -20,6 +20,21 @@ pub enum Tok {
     Sym(String),
     Nl,
     Eof,
+}
+
+impl Clone for Tok {
+    /// Out of line: a derived clone is inlined at every use.
+    #[inline(never)]
+    fn clone(&self) -> Tok {
+        match self {
+            Tok::Num(x) => Tok::Num(*x),
+            Tok::Str(s) => Tok::Str(st(s)),
+            Tok::Id(s) => Tok::Id(st(s)),
+            Tok::Sym(s) => Tok::Sym(st(s)),
+            Tok::Nl => Tok::Nl,
+            Tok::Eof => Tok::Eof,
+        }
+    }
 }
 
 #[derive(Drop, Clone)]
@@ -709,7 +724,7 @@ pub fn parse(src: &str) -> Result<Vec<Stmt>, String> {
 
 // ------------------------------------------------------------------ values
 
-#[derive(Drop, Clone, Debug)]
+#[derive(Drop, Debug)]
 pub enum Value {
     Num(Real),
     Str(String),
@@ -717,6 +732,21 @@ pub enum Value {
     Mesh(Box<Mesh>),
     Sym(String),
     None,
+}
+
+impl Clone for Value {
+    /// Out of line: a derived clone is inlined at every use.
+    #[inline(never)]
+    fn clone(&self) -> Value {
+        match self {
+            Value::Num(x) => Value::Num(*x),
+            Value::Str(s) => Value::Str(st(s)),
+            Value::List(xs) => Value::List(xs.clone()),
+            Value::Mesh(m) => Value::Mesh(Box::new((**m).clone())),
+            Value::Sym(s) => Value::Sym(st(s)),
+            Value::None => Value::None,
+        }
+    }
 }
 
 impl Value {
@@ -746,6 +776,8 @@ pub struct Light {
     pub angle: Real,
     pub blend: Real,
     pub size: Real,
+    /// An area light's height when it is a rectangle (width `size` across), else 0.
+    pub size2: Real,
 }
 
 pub const L_POINT: u8 = 0;
@@ -757,7 +789,7 @@ impl Light {
     /// A sun (directional light) shining along `dir`, its disk `radius` degrees across.
     #[inline(never)]
     pub fn sun(dir: V3, color: V3, power: Real, radius: Real) -> Light {
-        Light { kind: st("sun"), pos: V3::zero(), dir, color, power, radius, angle: rl(0.0), blend: rl(0.0), size: rl(0.0) }
+        Light { kind: st("sun"), pos: V3::zero(), dir, color, power, radius, angle: rl(0.0), blend: rl(0.0), size: rl(0.0), size2: rl(0.0) }
     }
 
     /// The kind as an L_ constant: "sun" and "directional" are both L_SUN, unknown kinds L_POINT.
@@ -842,9 +874,27 @@ pub struct RenderSettings {
     pub transparent: bool,
 }
 
+/// Only collected for scene GLBs. Each placement follows the same slot in parts,
+/// including replacement and deletion. Other exporters keep the world-space meshes.
+#[derive(Drop)]
+pub struct GlbInstances {
+    pub groups: usize,
+    pub placements: Vec<Option<GlbPlacement>>,
+}
+
+/// Only live parts retain the source mesh. Reassigning a name or calling del
+/// releases its reference, even if many inst calls reuse the same names.
+#[derive(Drop)]
+pub struct GlbPlacement {
+    pub group: usize,
+    pub source: std::sync::Arc<Mesh>,
+    pub transform: Mat,
+}
+
 #[derive(Drop)]
 pub struct Scene {
     pub parts: Vec<(String, Mesh)>,
+    pub glb_instances: Option<GlbInstances>,
     pub last: String,
     pub lights: Vec<Light>,
     pub camera: Camera,
@@ -855,6 +905,9 @@ pub struct Scene {
     /// Likely mistakes found while running: `line N: ...`, one each.
     pub warn: Vec<String>,
     pub default_smooth: Real,
+    /// GLB nodes from group(): (part, its group path "a/b", zero), or ("", a group path, its
+    /// origin) from `pivot=`.
+    pub tags: Vec<(String, String, V3)>,
     /// Parts read by a later statement (helpers like `hub` in `gear = hub | ...`).
     pub used: Vec<String>,
     /// Pictures the script names, read by the caller before rendering: the textures, in the
@@ -871,6 +924,7 @@ impl Scene {
         gm.roughness = rl(0.6);
         Scene {
             parts: Vec::new(),
+            glb_instances: None,
             used: Vec::new(),
             images: Vec::new(),
             tex: Vec::new(),
@@ -931,6 +985,7 @@ impl Scene {
             log: Vec::new(),
             warn: Vec::new(),
             default_smooth: rl(0.0),
+            tags: Vec::new(),
         }
     }
 
@@ -951,18 +1006,24 @@ impl Scene {
     }
 
     #[inline(never)]
-    fn set_part(&mut self, name: &str, m: Mesh) {
+    fn set_part(&mut self, name: &str, m: Mesh, placement: Option<GlbPlacement>) {
         self.used.retain(|u| !is(u, name));
         let mut i = 0;
         while i < self.parts.len() {
             if is(&self.parts[i].0, name) {
                 self.parts[i].1 = m;
+                if let Some(g) = &mut self.glb_instances {
+                    *g.placements.at_mut(i) = placement;
+                }
                 self.last = st(name);
                 return;
             }
             i += 1;
         }
         self.parts.push((st(name), m));
+        if let Some(g) = &mut self.glb_instances {
+            g.placements.push(placement);
+        }
         self.last = st(name);
     }
 
@@ -972,6 +1033,9 @@ impl Scene {
         while i < self.parts.len() {
             if is(&self.parts[i].0, name) {
                 self.parts.remove(i);
+                if let Some(g) = &mut self.glb_instances {
+                    g.placements.remove(i);
+                }
                 return;
             }
             i += 1;
@@ -1001,8 +1065,16 @@ pub struct Interp {
     loose: Option<V3>,
     /// Where the innermost failed call is, for the error.
     err_at: Option<Pos>,
+    /// Mesh files read by the CLI, keyed by their path.
+    pub assets: Vec<(String, Mesh)>,
+    /// Mesh paths the script asked for that are not loaded yet, with their line.
+    pub missing_assets: Vec<(String, usize)>,
+    /// Whether a self-crossing outline is an error (`--strict`, the default) or a warning.
+    pub strict: bool,
     /// The frame being evaluated, the number of frames and frames a second.
     pub time: [Real; 3],
+    /// Whether the statement has called inst(), which gives a count, not a part.
+    inst: bool,
 }
 
 #[derive(Drop)]
@@ -1118,6 +1190,14 @@ impl Args {
             Some(v) => match to_v3(v) { Some(x) => Ok(x), None => Err(bad_arg(&self.fname, name, "(x, y, z)", "")) },
         }
     }
+    /// A colour argument (see `colour`), in linear light.
+    #[inline(never)]
+    fn col(&self, i: usize, name: &str, dflt: V3) -> Result<V3, String> {
+        match self.get(i, name) {
+            None => Ok(dflt),
+            Some(v) => match colour(v) { Some(x) => Ok(x), None => Err(bad_arg(&self.fname, name, "(r, g, b) or \"#rrggbb\"", "")) },
+        }
+    }
     #[inline(never)]
     fn word(&self, i: usize, name: &str, dflt: &str) -> String {
         match self.get(i, name) {
@@ -1176,6 +1256,32 @@ impl Args {
 #[inline(never)]
 fn not_number(fname: &str, name: &str, v: &Value) -> String {
     bad_arg(fname, name, "a number, got a ", v.kind())
+}
+
+/// Whether part `p` is `w` or one of the copies `w_0`, `w_1`, ... that inst() makes.
+#[inline(never)]
+fn named(p: &str, w: &str) -> bool {
+    let (b, n) = (p.as_bytes(), w.len());
+    let mut i = n.plus(1);
+    while i < b.len() && is_digit(*b.at(i)) {
+        i += 1;
+    }
+    b.get(..n) == Some(w.as_bytes()) && (b.len() == n || (b.len() > n.plus(1) && *b.at(n) == b'_' && i == b.len()))
+}
+
+/// Appends the meshes in `v`, lists included, to `r` (the first one is copied, look and all).
+#[inline(never)]
+fn gather(v: &Value, r: &mut Mesh) {
+    match v {
+        Value::Mesh(m) if r.verts.is_empty() => *r = (**m).clone(),
+        Value::Mesh(m) => r.append(m),
+        Value::List(xs) => {
+            for x in xs {
+                gather(x, r);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `F: argument 'NAME' must be WHAT`, then `tail`.
@@ -1272,6 +1378,41 @@ fn to_v3(v: &Value) -> Option<V3> {
         Value::Num(n) => Some(V3::splat(*n)),
         _ => None,
     }
+}
+
+/// sRGB to linear light, the exact curve, per channel.
+#[inline(never)]
+fn lin(c: V3) -> V3 {
+    let f = |x: Real| if x <= rl(0.04045) { x / 12.92 } else { ((x + 0.055) / 1.055).powf(rl(2.4)) };
+    v3(f(c.x), f(c.y), f(c.z))
+}
+
+/// The value of a hex digit.
+#[inline(never)]
+fn hexd(c: u8) -> Option<usize> {
+    let h = c | 32;
+    if h >= b'0' && h <= b'9' {
+        Some((h - b'0') as usize)
+    } else if h >= b'a' && h <= b'f' {
+        Some((h - b'a') as usize + 10)
+    } else {
+        None
+    }
+}
+
+/// A colour as a script gives it, sRGB as in CSS: (r, g, b) from 0 to 1 or "#rrggbb"; linear.
+#[inline(never)]
+fn colour(v: &Value) -> Option<V3> {
+    if let Value::Str(s) = v {
+        let b = s.as_bytes();
+        if b.len() != 7 || b[0] != b'#' {
+            return None;
+        }
+        let (r0, r1, g0, g1, u0, u1) = (hexd(b[1])?, hexd(b[2])?, hexd(b[3])?, hexd(b[4])?, hexd(b[5])?, hexd(b[6])?);
+        let h = |x: usize, y: usize| rl(x.f64()) * 16.0 + rl(y.f64());
+        return Some(lin(v3(h(r0, r1), h(g0, g1), h(u0, u1)).mul(rl(1.0 / 255.0))));
+    }
+    to_v3(v).map(lin)
 }
 
 /// A mesh, or a list of nothing but meshes.
@@ -1433,6 +1574,7 @@ fn nums(v: Option<&Value>, dflt: Real) -> Option<Vec<Real>> {
 
 /// A list of placements: either one (x, y, z) or a list of them.
 #[inline(never)]
+#[inline(never)]
 fn placements(v: &Value) -> Option<Vec<V3>> {
     if let Some(p) = to_v3(v) {
         if let Value::List(xs) = v {
@@ -1540,7 +1682,15 @@ pub fn axis_index(s: &str) -> usize {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, time: [rl(0.0), rl(1.0), rl(30.0)] }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], inst: false }
+    }
+
+    /// Reset per-frame evaluation state while retaining loaded mesh assets.
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        let assets = std::mem::take(&mut self.assets);
+        *self = Interp::new();
+        self.assets = assets;
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -1600,10 +1750,10 @@ impl Interp {
         }
     }
 
-    pub fn run(&mut self, src: &str) -> Result<(), String> {
+    /// Runs a parsed script (see `parse`).
+    pub fn run(&mut self, mut prog: Vec<Stmt>) -> Result<(), String> {
         // Taken from the end of a reversed list, which keeps the code for a partly used
         // iterator of statements out.
-        let mut prog = parse(src)?;
         prog.reverse();
         while let Some(st) = prog.pop() {
             match st {
@@ -1612,9 +1762,10 @@ impl Interp {
                 }
                 Stmt::Assign(name, e, line) => {
                     self.line = line;
+                    self.inst = false;
                     let v = self.stmt_value(&e, line, true)?;
                     let v = match v {
-                        Value::List(_) if is_meshes(&v) => mesh_val(to_mesh(&v).unwrap()),
+                        Value::List(_) if is_meshes(&v) && !name.starts_with('_') => mesh_val(to_mesh(&v).unwrap()),
                         other => other,
                     };
                     if let Value::Mesh(m) = &v {
@@ -1630,7 +1781,7 @@ impl Interp {
                                     self.scene.warn.push(cat!(Line(line), ": ", &name, " is ", n, " separate pieces: what was added near (", Fixed(c.x, 3), ", ", Fixed(c.y, 3), ", ", Fixed(c.z, 3), ") does not touch the rest"));
                                 }
                             }
-                            self.scene.set_part(&name, mm.clone());
+                            self.scene.set_part(&name, mm.clone(), None);
                         }
                         self.loose = None;
                         self.set_var(&name, mesh_val(mm));
@@ -1640,13 +1791,14 @@ impl Interp {
                 }
                 Stmt::Expr(e, line) => {
                     self.line = line;
+                    self.inst = false;
                     let v = self.stmt_value(&e, line, false)?;
                     if is_meshes(&v) && self.scene.parts.is_empty() {
                         let mut mm = to_mesh(&v).unwrap();
                         if mm.smooth == rl(0.0) {
                             mm.smooth = self.scene.default_smooth;
                         }
-                        self.scene.set_part("result", mm.clone());
+                        self.scene.set_part("result", mm.clone(), None);
                         self.set_var("result", mesh_val(mm));
                     }
                 }
@@ -1822,6 +1974,10 @@ impl Interp {
                 }
                 let av = self.eval(a)?;
                 let bv = self.eval(b)?;
+                // A helper's list of meshes meets a mesh as their union.
+                if matches!((&av, &bv), (Value::List(_), Value::Mesh(_)) | (Value::Mesh(_), Value::List(_))) && is_meshes(&av) && is_meshes(&bv) {
+                    return binop(*op, mesh_val(to_mesh(&av).unwrap()), mesh_val(to_mesh(&bv).unwrap()));
+                }
                 binop(*op, av, bv)
             }
             Expr::Call(name, args, kwargs, at) => {
@@ -1907,7 +2063,8 @@ impl Interp {
             return Ok(v);
         }
         // Primitives.
-        if let Some(m) = primitive(name, &a)? {
+        let line = self.line;
+        if let Some(m) = primitive(name, &a, &mut self.assets, &mut self.missing_assets, line, self.strict, &mut self.scene.warn)? {
             return Ok(mesh_val(place(m, &a)?));
         }
         // Operations on meshes (first argument).
@@ -1915,6 +2072,9 @@ impl Interp {
     }
 
     fn op(&mut self, name: &str, a: &Args) -> Result<Value, String> {
+        if self.inst && matches!(a.pos.first(), Some(Value::Num(_))) {
+            return Err(cat!(name, ": inst() makes the parts and gives their count; apply ", name, " to the part inside: inst(part | ", name, "(...), at=...)"));
+        }
         if let Some(m) = self.part_op(name, &a)? {
             return Ok(mesh_val(m));
         }
@@ -1926,6 +2086,14 @@ impl Interp {
                 let base = a.mesh(0, "base")?;
                 let tool = self.tool(&a)?;
                 let r = boolean(&base, &tool, Op::Union);
+                // A part has one material: say when the tool's is dropped.
+                let (tm, rm) = (&tool.mat.name, &r.mat.name);
+                if !is(tm, "default") && !is(tm, rm) {
+                    let w = cat!(Line(self.line), ": add: mat \"", tm, "\" lost, the union keeps \"", rm, '"');
+                    if !self.scene.warn.iter().any(|x| is(x, &w)) {
+                        self.scene.warn.push(w);
+                    }
+                }
                 // A one-piece tool that missed the part is a common slip: say which and where. A
                 // tool in several pieces (at= a list) is a scatter, left alone. A later add that
                 // joins pieces clears it.
@@ -1967,7 +2135,7 @@ impl Interp {
                     return Ok(Value::None);
                 }
                 let mut m = a.mesh(0, "part")?;
-                m.smooth = rl(0.0);
+                m.smooth = rl(-1.0);
                 Ok(mesh_val(m))
             }
             "units" | "unit" => {
@@ -1978,9 +2146,46 @@ impl Interp {
                 self.scene.units = u;
                 Ok(Value::None)
             }
+            "group" => {
+                // group("a/b", ["part", ...], pivot=(x,y,z)): a name also takes inst's name_0, name_1, ...
+                let g = a.word(0, "path", "");
+                let n = self.scene.tags.len();
+                if let Some(Value::List(xs)) = a.get(1, "parts") {
+                    for x in xs {
+                        let w = match x { Value::Str(w) => w.as_str(), _ => "" };
+                        let mut i = 0;
+                        while i < self.scene.parts.len() {
+                            let pn = st(&self.scene.parts[i].0);
+                            if named(&pn, w) {
+                                self.scene.tags.push((pn, st(&g), V3::zero()));
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                if g.is_empty() || self.scene.tags.len() == n {
+                    return Err(st("group: needs a path and a list of parts made earlier, in quotes: group(\"house/door\", [\"door\"], pivot=(x,y,z))"));
+                }
+                if a.get(2, "pivot").is_some() {
+                    self.scene.tags.push((String::new(), g, a.vec3(2, "pivot", V3::zero())?));
+                }
+                Ok(Value::None)
+            }
+            "join" => {
+                // Meshes kept as they are, without a boolean (the first one's look).
+                let mut r = Mesh::new();
+                for v in &a.pos {
+                    gather(v, &mut r);
+                }
+                a.npos.set(a.pos.len());
+                if r.verts.is_empty() {
+                    return Err(st("join: takes parts or lists of parts"));
+                }
+                Ok(mesh_val(r))
+            }
             "inst" | "instance" => {
                 // Copies of a part as parts NAME_0, NAME_1, ... (NAME from name= or the part's own name).
-                let p = a.mesh(0, "part")?;
+                let mut p = a.mesh(0, "part")?;
                 let at = match a.get(1, "at").and_then(placements) { Some(x) if !x.is_empty() => x, _ => return Err(bad_at(&a.fname)) };
                 let n = at.len();
                 let each = |v: Option<&Value>, d: V3| -> Option<Vec<V3>> {
@@ -1998,15 +2203,34 @@ impl Interp {
                     _ => return Err(st("inst: rot= and scale= need one value or one for each at= point, scales above 0 (for 3 copies write scale=[(sx, sy, sz)] or [(s, s, s), ...])")),
                 };
                 let base = a.word(99, "name", &a.word(99, "_n", "inst"));
+                if p.smooth == rl(0.0) {
+                    p.smooth = self.scene.default_smooth;
+                }
+                let group = match &mut self.scene.glb_instances {
+                    Some(g) if n > 1 => {
+                        let id = g.groups;
+                        g.groups = id.plus(1);
+                        Some(id)
+                    }
+                    _ => None,
+                };
+                // Stretch can change both smooth creases and the shorter diagonal of
+                // a warped quad. Those copies must be shaded in world space.
+                let stretch = |s: V3| s.x != s.y || s.y != s.z;
+                let bake = group.is_some() && sc.iter().any(|s| stretch(*s))
+                    && (p.smooth > rl(0.0) || p.faces.iter().any(|f| warped_quad(&p, f) != 0));
+                let source = std::sync::Arc::new(p);
                 let mut i = 0;
                 while i < n {
-                    let mut c = p.transformed(&Mat::translate(*at.at(i)).mul(&Mat::euler_deg(*rot.at(i))).mul(&Mat::scale(*sc.at(i))));
-                    if c.smooth == rl(0.0) {
-                        c.smooth = self.scene.default_smooth;
-                    }
-                    self.scene.set_part(&cat!(base, '_', i), c);
+                    let s = *sc.at(i);
+                    let t = Mat::translate(*at.at(i)).mul(&Mat::euler_deg(*rot.at(i))).mul(&Mat::scale(s));
+                    let placement = if bake && stretch(s) { None } else {
+                        group.map(|id| GlbPlacement { group: id, source: source.clone(), transform: t })
+                    };
+                    self.scene.set_part(&cat!(base, '_', i), source.transformed(&t), placement);
                     i += 1;
                 }
+                self.inst = true;
                 Ok(Value::Num(rl(n.f64())))
             }
             "del" | "remove" => {
@@ -2058,31 +2282,32 @@ impl Interp {
             // --------------------------------------------- lighting & rendering
             "light" | "lamp" => {
                 let kind = a.word(0, "kind", "point");
-                let l = Light {
-                    kind: st(&kind),
-                    pos: a.vec3(99, "at", vf(3.0, -3.0, 5.0))?,
-                    dir: a.vec3(99, "dir", vf(-0.3, 0.4, -1.0))?.norm(),
-                    color: a.vec3(99, "color", vf(1.0, 1.0, 1.0))?,
-                    power: a.num(99, "power", if is(&kind, "sun") { rl(3.0) } else { rl(800.0) })?,
-                    radius: a.num(99, "radius", if is(&kind, "sun") { rl(0.5) } else { rl(0.1) })?,
-                    angle: a.num(99, "angle", rl(45.0))?,
-                    blend: a.num(99, "blend", rl(0.15))?,
-                    size: a.num(99, "size", rl(1.0))?,
+                // size=(w, h): a rectangle w across and h up; at=[points]: one light at each.
+                let (sz, sz2) = match a.kw("size") {
+                    Some(Value::List(xs)) if xs.len() == 2 => match (&xs[0], &xs[1]) {
+                        (Value::Num(w), Value::Num(h)) => (*w, *h),
+                        _ => return Err(st("light: size= is a number or (w, h)")),
+                    },
+                    _ => (a.num(99, "size", rl(1.0))?, rl(0.0)),
                 };
-                let mut l = l;
-                if let Some(t) = a.kw("look") {
-                    if let Some(tv) = to_v3(t) {
-                        l.dir = tv.sub(l.pos).norm();
-                    }
-                }
+                let ats = match a.kw("at") {
+                    Some(v) => match placements(v) { Some(x) if !x.is_empty() => x, _ => return Err(bad_at(&a.fname)) },
+                    None => vec![vf(3.0, -3.0, 5.0)],
+                };
+                let (dir, color, radius, angle, blend) = (a.vec3(99, "dir", vf(-0.3, 0.4, -1.0))?.norm(), a.col(99, "color", vf(1.0, 1.0, 1.0))?, a.num(99, "radius", if is(&kind, "sun") { rl(0.5) } else { rl(0.1) })?, a.num(99, "angle", rl(45.0))?, a.num(99, "blend", rl(0.15))?);
+                let mut power = a.num(99, "power", if is(&kind, "sun") { rl(3.0) } else { rl(800.0) })?;
                 if let Some(Value::Num(s)) = a.kw("strength") {
-                    l.power = *s;
+                    power = *s;
                 }
-                self.scene.lights.push(l);
+                let look = a.kw("look").and_then(to_v3);
+                for pos in ats {
+                    let dir = match look { Some(tv) => tv.sub(pos).norm(), None => dir };
+                    self.scene.lights.push(Light { kind: st(&kind), pos, dir, color, power, radius, angle, blend, size: sz, size2: sz2 });
+                }
                 Ok(Value::None)
             }
             "sun" => {
-                let mut l = Light::sun(a.vec3(0, "dir", vf(-0.4, 0.5, -0.75))?.norm(), a.vec3(99, "color", vf(1.0, 0.96, 0.9))?, a.num(99, "strength", rl(3.0))?, a.num(99, "angle", rl(0.5))?);
+                let mut l = Light::sun(a.vec3(0, "dir", vf(-0.4, 0.5, -0.75))?.norm(), a.col(99, "color", vf(1.0, 0.96, 0.9))?, a.num(99, "strength", rl(3.0))?, a.num(99, "angle", rl(0.5))?);
                 if let Some(Value::Num(p)) = a.kw("power") {
                     l.power = *p;
                 }
@@ -2104,20 +2329,20 @@ impl Interp {
                 let w = &mut self.scene.world;
                 w.sky = false;
                 if let Some(c) = a.kw("color") {
-                    let c = to_v3(c).unwrap_or(w.top);
+                    let c = colour(c).unwrap_or(w.top);
                     w.top = c;
                     w.horizon = c;
                     w.bottom = c;
                 }
-                w.top = a.vec3(99, "top", w.top)?;
-                w.horizon = a.vec3(99, "horizon", w.horizon)?;
-                w.bottom = a.vec3(99, "bottom", w.bottom)?;
+                w.top = a.col(99, "top", w.top)?;
+                w.horizon = a.col(99, "horizon", w.horizon)?;
+                w.bottom = a.col(99, "bottom", w.bottom)?;
                 w.strength = a.num(99, "strength", w.strength)?;
                 w.fog = a.num(99, "fog", w.fog)?;
-                w.fog_color = a.vec3(99, "fog_color", w.fog_color)?;
+                w.fog_color = a.col(99, "fog_color", w.fog_color)?;
                 w.fog_height = a.num(99, "fog_height", w.fog_height)?;
                 w.physical = a.num(99, "physical", w.physical)?;
-                w.glow = a.vec3(99, "glow", w.glow)?;
+                w.glow = a.col(99, "glow", w.glow)?;
                 w.glow_height = a.num(99, "glow_height", w.glow_height)?;
                 if w.physical > rl(0.0) && w.sun_strength == rl(0.0) {
                     w.sun_strength = rl(3.0);
@@ -2131,7 +2356,7 @@ impl Interp {
                     }
                 }
                 w.sun_strength = a.num(99, "sun_strength", w.sun_strength)?;
-                w.sun_color = a.vec3(99, "sun_color", w.sun_color)?;
+                w.sun_color = a.col(99, "sun_color", w.sun_color)?;
                 w.sun_size = a.num(99, "sun_size", w.sun_size)?;
                 if let Some(Value::Str(f)) = a.kw("hdri") {
                     w.hdri = f.clone();
@@ -2278,7 +2503,15 @@ impl Interp {
                 ops::radial(&m, n, r, ax)
             }
             6 | 7 => {
-                let sel = a.word(1, "edges", "all");
+                let f = if k == 7 { "fillet" } else { "bevel" };
+                let sel = match a.get(1, "edges") {
+                    None => st("all"),
+                    Some(Value::Str(s)) | Some(Value::Sym(s)) => st(s),
+                    Some(_) => return Err(cat!(f, ": the edges come first, then the width: ", f, "(all, 0.1)")),
+                };
+                if !matches!(sel.as_str(), "vertical" | "horizontal" | "top_rim" | "top" | "bottom_rim" | "bottom" | "outer_rim" | "rims" | "rim" | "sharp" | "all" | "convex" | "concave") {
+                    return Err(cat!(f, ": unknown edge selector '", sel, "' (vertical horizontal top_rim bottom_rim outer_rim rim sharp convex concave all)"));
+                }
                 let w = a.num(2, "w", rl(0.1))?;
                 let segs = count_of(a, 3, "segs", if k == 7 { rl(4.0) } else { rl(1.0) }, 1.0, 64.0)?;
                 ops::bevel(&m, &sel, w, segs)
@@ -2342,7 +2575,7 @@ impl Interp {
                     Some(Value::List(_)) => a.vec3(1, "r", m.mat.color)?,
                     _ => v3(a.num(1, "r", rl(0.8))?, a.num(2, "g", rl(0.8))?, a.num(3, "b", rl(0.8))?),
                 };
-                m.mat.color = c;
+                m.mat.color = lin(c);
                 // As in Sculta, a fourth number is the alpha.
                 m.mat.alpha = a.num(4, "alpha", m.mat.alpha)?;
                 m
@@ -2350,7 +2583,7 @@ impl Interp {
             17 => {
                 m.mat.set_shader(&a.word(1, "kind", ""));
                 if let Some(v) = a.kw("color2") {
-                    m.mat.color2 = to_v3(v).unwrap_or(m.mat.color2);
+                    m.mat.color2 = colour(v).unwrap_or(m.mat.color2);
                 }
                 if let Some(Value::Num(s)) = a.kw("scale") {
                     m.mat.shader_scale = *s;
@@ -2476,7 +2709,7 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         preset(m, &sh);
     }
     if let Some(c) = a.kw("color") {
-        let c3 = match to_v3(c) { Some(x) => x, None => return Err(st("mat: color must be (r,g,b)")) };
+        let c3 = match colour(c) { Some(x) => x, None => return Err(st("mat: color must be (r,g,b) or \"#rrggbb\"")) };
         // A patterned preset recoloured keeps its contrast: the second colour follows the first
         // (dark walnut grain stays darker than the wood, not the preset's light brown).
         let k = m.sk;
@@ -2508,7 +2741,7 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
     m.emission_strength = a.num(99, "emission_strength", m.emission_strength)?;
     // Sculta's double_sided is accepted and has no effect: Bob's parts are closed solids.
     let _ = a.kw("double_sided");
-    m.emissive = a.vec3(99, "emissive", m.emissive)?;
+    m.emissive = a.col(99, "emissive", m.emissive)?;
     if let Some(Value::Num(s)) = a.kw("emission") {
         m.emission_strength = *s;
         if m.emissive.max_comp() == rl(0.0) {
@@ -2522,21 +2755,26 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
             _ => "",
         });
     }
-    m.color2 = a.vec3(99, "color2", m.color2)?;
+    m.color2 = a.col(99, "color2", m.color2)?;
     m.shader_scale = a.num(99, "scale", m.shader_scale)?;
     m.bump = a.num(99, "bump", m.bump)?;
     m.snow = a.num(99, "snow", m.snow)?;
     m.lit = a.num(99, "lit", m.lit)?;
     m.fx = v3(a.num(99, "round", m.fx.x)?, a.num(99, "wear", m.fx.y)?, a.num(99, "dirt", m.fx.z)?);
     m.aniso = a.num(99, "aniso", m.aniso)?;
+    m.rough_var = a.num(99, "rough_var", m.rough_var)?;
+    let b = a.word(99, "brush", "");
+    if !b.is_empty() {
+        m.brush = if is(&b, "spun") { 1 } else if is(&b, "sunburst") { 2 } else { 0 };
+    }
     m.snow = a.num(99, "plank", m.snow)?;
-    m.edge = a.vec3(99, "edge", m.edge)?;
+    m.edge = a.col(99, "edge", m.edge)?;
     m.sss = a.num(99, "subsurface", m.sss)?;
     m.sss_radius = match a.kw("sss_radius") {
         Some(Value::Num(r)) => V3::splat(*r),
         _ => a.vec3(99, "sss_radius", m.sss_radius)?,
     };
-    m.sss_color = a.vec3(99, "sss_color", m.sss_color)?;
+    m.sss_color = a.col(99, "sss_color", m.sss_color)?;
     // A photo replaces the procedural pattern, untinted unless color= is given.
     let ti = [tex_arg(a, "texture", tex, m.ti[0]), tex_arg(a, "rough_tex", tex, m.ti[1]), tex_arg(a, "bump_tex", tex, m.ti[2])];
     if ti != m.ti {
@@ -2627,8 +2865,9 @@ fn preset(m: &mut Material, name: &str) -> bool {
         m.clearcoat = rl(0.6);
         m.color = vf(0.93, 0.92, 0.9);
         m.color2 = vf(0.35, 0.36, 0.4);
-        m.sss = rl(1.0);
-        m.sss_radius = vf(0.005, 0.0045, 0.004);
+        // Light goes a millimetre or so in: cast shadows stay crisp, only their edges soften.
+        m.sss = rl(0.6);
+        m.sss_radius = vf(0.0015, 0.0013, 0.0011);
     } else if has(&n, "concrete") || has(&n, "stone") {
         m.set_shader_kind(SH_NOISE);
         m.roughness = rl(0.85);
@@ -2995,6 +3234,23 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
             }
             return Ok(Some(Value::List(out)));
         }
+        "resample" => {
+            let p = match a.get(0, "pts").and_then(to_pts3) {
+                Some(points) if points.len() >= 2 => points,
+                _ => return Err(st("resample: needs 2 or more points")),
+            };
+            let n = count_of(a, 1, "segs", rl(24.0), 1.0, 65536.0)?;
+            let smooth = a.num(99, "smooth", rl(0.0))?;
+            if !smooth.is_finite() || smooth < rl(0.0) || smooth > rl(1.0) {
+                return Err(st("resample: smooth must be between 0 and 1"));
+            }
+            let path = if smooth > rl(0.0) { smooth_path(&p, smooth) } else { p };
+            let mut out = Vec::with_capacity(n.plus(1));
+            for q in sample_path(&path, n, a.boolean(99, "cubic", true)) {
+                out.push(v3val(q));
+            }
+            return Ok(Some(Value::List(out)));
+        }
         "spline" => {
             let v = a.get(0, "pts");
             let p = match v.and_then(to_pts3) { Some(x) => x, None => return Err(st("spline: points must be [(x,y), ...] or [(x,y,z), ...]")) };
@@ -3080,7 +3336,7 @@ fn segs_of(a: &Args, i: usize, dflt: Real) -> Result<usize, String> {
     count_of(a, i, "segs", dflt, 3.0, 4096.0)
 }
 
-fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
+fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool, warn: &mut Vec<String>) -> Result<Option<Mesh>, String> {
     let m = match name {
         "box" | "cube" => {
             let sx = a.num(0, "sx", rl(1.0))?;
@@ -3148,7 +3404,7 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
         "revolve" | "lathe" => {
             let prof = match a.get(0, "profile").and_then(to_pts2) { Some(x) => x, None => return Err(st("revolve: profile must be [(r, z), ...]")) };
             let segs = segs_of(a, 1, rl(32.0))?;
-            revolve(&rev_profile(&prof)?, segs, rl(0.0))
+            revolve(&rev_profile(&prof, strict, warn, line)?, segs, rl(0.0))
         }
         "extrude2d" | "prism" => {
             let pts = match a.get(0, "pts").and_then(to_pts2) { Some(x) => x, None => return Err(st("extrude2d: points must be [(x, y), ...]")) };
@@ -3157,12 +3413,12 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             if z0 == z1 {
                 return Err(st("extrude2d: z0 and z1 must differ"));
             }
-            no_crossing("extrude2d", "outline", &pts)?;
+            no_crossing("extrude2d", "outline", &pts, strict, warn, line)?;
             let mut m = extrude2d(&pts, z0, z1);
             if let Some(Value::List(holes)) = a.kw("holes") {
                 for h in holes {
                     let hp = match to_pts2(h) { Some(x) => x, None => return Err(st("extrude2d: bad hole")) };
-                    no_crossing("extrude2d", "hole", &hp)?;
+                    no_crossing("extrude2d", "hole", &hp, strict, warn, line)?;
                     let d = (z1 - z0).abs();
                     let hm = extrude2d(&hp, fmin(z0, z1) - d, fmax(z0, z1) + d);
                     m = boolean(&m, &hm, Op::Subtract);
@@ -3242,7 +3498,7 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             let t = a.word(0, "text", "");
             let h = a.num(1, "size", a.num(99, "h", rl(0.5))?)?;
             let d = a.num(2, "depth", a.num(99, "d", a.num(99, "t", rl(0.1))?)?)?;
-            if t.bytes().all(|c| c == b' ') || t.len() > 64 || !(h > rl(1e-5) && d > rl(1e-5)) || t.bytes().any(|c| c != b' ' && glyph(c) == 99) {
+            if t.is_empty() || t.len() > 64 || !(h > rl(1e-5) && d > rl(1e-5)) || t.bytes().any(|c| c != b' ' && glyph(c) == 99) {
                 return Err(st("text3d: needs 1 to 64 characters of A-Z, 0-9, space and - . _ : and size and depth above 0"));
             }
             text3d(&t, h, d)
@@ -3254,6 +3510,45 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
         }
         "gear" => gear_prim(a)?,
         "thread" | "helix" => thread_prim(a)?,
+        "load" | "import" => {
+            let pv = match a.kw("path") {
+                Some(v) => Some(v),
+                None => match a.kw("file") {
+                    Some(v) => Some(v),
+                    None => a.get(0, "path"),
+                },
+            };
+            let path = match pv {
+                Some(Value::Str(s)) => st(s),
+                Some(Value::Sym(s)) => st(s),
+                _ => return Err(st("load: missing path string")),
+            };
+            let up = a.boolean(99, "yup", false);
+            let mut i = 0;
+            let mut found: Option<Mesh> = None;
+            while i < assets.len() {
+                if (*assets.at(i)).0 == path {
+                    found = Some((*assets.at(i)).1.clone());
+                    break;
+                }
+                i = i.plus(1);
+            }
+            match found {
+                Some(mut m) => {
+                    if up {
+                        for v in m.verts.iter_mut() {
+                            let p = *v;
+                            *v = v3(p.x, -p.z, p.y);
+                        }
+                    }
+                    m
+                }
+                None => {
+                    missing.push((path, line));
+                    Mesh::new()
+                }
+            }
+        }
         _ => return Ok(None),
     };
     Ok(Some(m))
@@ -3398,15 +3693,22 @@ fn gear_prim(a: &Args) -> Result<Mesh, String> {
 /// As in Sculta, a loop that crosses itself is an error: the surface built from it would
 /// pass through itself.
 #[inline(never)]
-fn no_crossing(f: &str, what: &str, l: &Vec<(Real, Real)>) -> Result<(), String> {
-    if ops::crosses(l) { Err(cat!(f, ": the ", what, " crosses itself, so the surface would pass through itself")) } else { Ok(()) }
+/// With --no-strict it is built, with a warning.
+fn no_crossing(f: &str, what: &str, l: &Vec<(Real, Real)>, strict: bool, warn: &mut Vec<String>, line: usize) -> Result<(), String> {
+    if ops::crosses(l) {
+        if strict {
+            return Err(cat!(f, ": the ", what, " crosses itself, so the surface would pass through itself"));
+        }
+        warn.push(cat!(Line(line), ": ", f, ": the ", what, " crosses itself, so the surface passes through itself (built: --no-strict)"));
+    }
+    Ok(())
 }
 
 /// The same for a revolve profile, cleaned as Sculta does: repeated points go, and a last
 /// point within 1e-7 of the first closes a ring, checked as it is. An open profile is
 /// checked with its ends joined to the axis.
 #[inline(never)]
-fn rev_profile(prof: &Vec<(Real, Real)>) -> Result<Vec<(Real, Real)>, String> {
+fn rev_profile(prof: &Vec<(Real, Real)>, strict: bool, warn: &mut Vec<String>, line: usize) -> Result<Vec<(Real, Real)>, String> {
     let mut p: Vec<(Real, Real)> = Vec::new();
     for q in prof {
         if p.last().map_or(true, |l: &(Real, Real)| (l.0 - q.0).abs() + (l.1 - q.1).abs() >= rl(1e-9)) {
@@ -3431,7 +3733,7 @@ fn rev_profile(prof: &Vec<(Real, Real)>) -> Result<Vec<(Real, Real)>, String> {
             l.insert(0, (rl(0.0), f.1));
         }
     }
-    no_crossing("revolve", "profile", &l)?;
+    no_crossing("revolve", "profile", &l, strict, warn, line)?;
     Ok(p)
 }
 
@@ -3516,9 +3818,9 @@ Args go by position or name. Shapes are centred on the origin; all take at=(x,y,
 Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) array(n,step) radial(n,r=,axis=)
  bisect(normal=(0,0,1),offset=0,clear_inner=false) keeps the side opposite the normal; offset is signed distance
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
- bevel(vertical|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
+ bevel(vertical|horizontal|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
  shell(t,open_top=true) solidify(t) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
- More: gear thread text3d loft sheet bezier deform inst (sculta); terrain (scene); volume bbox section clearance print (cli)
+ More: gear thread text3d loft sheet bezier deform inst group join (sculta); terrain (scene); volume bbox section clearance print (cli)
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=) (more: materials), presets:
  steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon
  light("area"|"point"|"spot"|"sun",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32) (more: scene)
@@ -3538,16 +3840,18 @@ Example (a table, product shot):
 
 @materials
 mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=, clearcoat=, sheen=, emissive=(r,g,b), emission=strength, alpha=)
+ Colours (color=, color2=, emissive=, light and world colours) are sRGB as in CSS: (r,g,b) from 0 to 1, or a hex string, #rrggbb in quotes.
  A name containing a preset uses it (dark_steel is steel); others are plain. color(r,g,b,a) sets only the colour.
  shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple, color2=, scale=, bump= (ripple: water streaks, bump=8)
+ mat("water"): ior 1.33, color= is what 1 m of it lets through (depth=m); add shader="ripple", scale=3, bump=8 for waves; sink it into its basin so no faces coincide
  texture="f.hdr", rough_tex=, bump_tex=, tscale=tile m: photo maps boxed on in world space (tools/totex.py makes them); color= tints
  round=m: edges shade as if rounded by m (render(round=) for all)
- wear=0..1 smudges; dirt=0..1 grime in crevices; aniso=0..1 brushed metal; edge=(r,g,b) metal grazing tint; plank=m wood boards m wide
+ wear=0..1 smudges; dirt=0..1 grime in crevices; aniso=0..1 brushed metal, brush=spun|sunburst grooves round|out from the vertical axis; rough_var=0..1 uneven gloss; edge=(r,g,b) metal grazing tint; plank=m wood boards m wide
  subsurface=0..1, sss_radius=m|(r,g,b), sss_color=: light scatters inside (wax, skin; ceramic and marble have it)
  mat("windows", scale=bays/m, lit=0.5): lit office floors (glass color2, slabs color); lit=1 on another shader makes its light parts glow
  mat("alpine", snow=z): grass (color), rock (color2) on steep faces, snow above z
 @scene
-light(kind, at=, dir=|look=, color=, power=W, radius=, angle=deg, blend=, size=) sun(dir, strength=); camera(at, look, fov=40, aperture=, focus=, ortho=false)
+light(kind, at=|[points], dir=|look=, color=, power=W, radius=, angle=deg, blend=, size=m|(w,h) area w across, h up) sun(dir, strength=); camera(at, look, fov=40, aperture=, focus=, ortho=false)
  a sun shines along dir=, power=3; other lights fall off with distance (about 10 W at 0.5 m)
 world(top=, horizon=, bottom=, color=, strength=, sun=(x,y,z), sun_strength=, sun_color=, sun_size=deg, fog=density, fog_color=, fog_height=m, glow=(r,g,b), glow_height=0.12)
  sun= points toward the sun (low z: sunset); glow= is city light near the horizon
@@ -3569,16 +3873,25 @@ sweep(profile2d,path3d,scale_end=1|scale=[...],twist=deg,closed=false): profile 
 gear(teeth,module=1,h=1,pressure_angle=20,bore=0): involute spur gear on z=0, tooth 0 on +x; two mesh at module*(z1+z2)/2
 thread(r_minor,r_major=1.15*r_minor,pitch=0.3*r_minor,turns=4,segs=28): screw thread from z=0 to pitch*turns
 text3d("TEXT",size=0.5,depth=0.1): block letters A-Z 0-9 - . _ : on z=0
+load("file.obj|.stl",yup=): import an OBJ or STL mesh (alias import; yup turns Y-up into Z-up)
+resample(pts,segs=24,cubic=true,smooth=0): an open path as segs+1 points, evenly spaced by point index; smooth (0 to 1) relaxes corners first
 bezier(pts,segs=24) spline(pts,n=8,closed=false): smooth 2D/3D curves for paths and profiles
 inst(part,at=[...],rot=,scale=,name=): copies as parts name_0 name_1 ... (name: the part's)
+group("a/b",["part",...],pivot=(x,y,z)): GLB parent nodes a > b over the parts (a name takes its inst copies); pivot= is the node origin (hinge, joint)
+join(part,[parts],...): one part of meshes as they are, no boolean: fast for many overlapping pieces (branches)
 tube(...,segs=12) arc_tube(...,segs=24): ring segments
-deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[(x,y,z),...],axis=z) deform(lattice,corners=[8 pts in (x,y,z) bit order]); subdivs= refines (not lattice)
+deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[(x,y,z),...],axis=z) deform(lattice,corners=[8 absolute pts in (x,y,z) bit order]); subdivs= refines (not lattice)
 solidify(t,offset=-1,open_top=false) subsurf(levels,crease=0); bevel(vertical) rounds a prism's inner corners too
 Sculta names work too: cube cylinder uvsphere tube_cyl lathe prism ngon helix text translate rotate chamfer hollow subdivide union subtract difference material instance remove unit rad lamp sky settings, radius= segments= width=...
 @cli
-bob eval [--json|--full] [--out f.glb|.stl|.obj]... [--render f.png|.gif|.y4m] [--preview] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [script|-]
-bob render --out f.png|.gif|.y4m [options] script   bob inspect f.stl|f.obj   bob spec [topic]   bob version
+bob eval [--json|--full] [--strict|--no-strict] [--out f.glb|.stl|.obj]... [--render f.png|.gif|.y4m] [--preview] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [--set name=value]... [script|-]
+bob eval [options] [--out-dir DIR] [--ext glb|stl|obj|png]... [--variant "a=1;b=2"]... a.pipe b.pipe ...   bob render --out f.png|.gif|.y4m [options] script   bob inspect f.stl|f.obj   bob spec [topic]   bob version
  --json: {"ok","elapsed_ms","parts":{name:{faces,watertight,volume,bbox_min,bbox_max}}} to 4 digits; a part adds components if not 1, genus if not 0,
   material if set, boundary_edges, non_manifold_edges, open_at if leaky; then lights, warnings, log, written, render if any. Error: {"ok":false,"error":"line L col C: ..."}
  volume(p) and bbox(p) return numbers; section(part,z), clearance(a,b), print(...) write to "log"
- --full: every field (verts tris surface_area eval_ms), exact. --out writes the last part, --scene all (GLB keeps lights, camera). --preview: 400 px, 8 spp"#;
+ --full: every field (verts tris surface_area eval_ms), exact. --out writes the last part, --scene all (GLB keeps lights, camera). --preview: 400 px, 8 spp
+ --no-strict builds a self-crossing extrude2d/revolve outline with a warning instead of an error
+ --set w=2 (or "w=2;top=\"steel\""): the value, any expression, replaces the script's first top-level w = ...; an unknown name is an error
+ Batch: several scripts, --out-dir, --ext or --variant run each script (and each variant: the --variant sets on top of --set) in one process,
+  writing DIR/<stem>.<ext> (DIR/<stem>_<k>.<ext> for variant k; DIR must exist; --ext defaults to glb) and one --json line each with
+  "script" (and "set") first, in order. A failing one does not stop the rest; any failing exits 1. Outputs match single runs byte for byte"#;

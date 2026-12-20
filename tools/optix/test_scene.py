@@ -1,6 +1,8 @@
 """Scene reader tests. Requires Python, NumPy and Bob, no GPU or OptiX SDK."""
 
+import json
 import os
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -53,6 +55,55 @@ pin = cyl(.1, 1, at=(2,3,4)) | mat("steel")
             volume = (a * np.cross(b - a, c - a)).sum() / 6
             self.assertAlmostEqual(volume / part["volume"], 1, places=5)
 
+    def test_instance_geometry(self):
+        scene = self.sample("""
+_part = box(1,2,3,at=(1,0,0)) | mat("steel")
+inst(_part, at=[(2,3,4),(-2,6,1)], rot=[(0,0,0),(25,30,45)], scale=[(1,1,1),(2,1,3)])
+""")
+        self.assertEqual(scene["mesh_names"], ["part_0", "part_1"])
+        self.assertEqual([m["name"] for m in scene["materials"]], ["steel", "steel"])
+        for mid, name in enumerate(scene["mesh_names"]):
+            mask = scene["ids"] == mid
+            pts = scene["vertices"].reshape(-1, 3, 3)[mask]
+            normals = scene["normals"].reshape(-1, 3, 3)[mask]
+            part = scene["parts"][name]
+            self.assertEqual(len(pts), part["tris"])
+            np.testing.assert_allclose(pts.min(axis=(0, 1)), part["bbox_min"], atol=2e-6)
+            np.testing.assert_allclose(pts.max(axis=(0, 1)), part["bbox_max"], atol=2e-6)
+            a, b, c = pts.transpose(1, 0, 2)
+            face = np.cross(b - a, c - a)
+            face /= np.linalg.norm(face, axis=1, keepdims=True)
+            np.testing.assert_allclose(normals[:, 0], face, atol=2e-6)
+
+    def test_shared_triangle(self):
+        # A sloped face distinguishes the normal matrix from the position matrix.
+        binary = struct.pack("<18f3I", 0,0,0, 1,0,0, 0,1,1, *([0,-0.70710678,0.70710678] * 3), 0,1,2)
+        matrix = [2,0,0,0, 0,3,0,0, 0,0,4,0, 1,2,3,1]
+        doc = {
+            "nodes": [{"mesh": 0, "name": "one"}, {"mesh": 0, "name": "two", "matrix": matrix}],
+            "meshes": [{"name": "one", "primitives": [
+                {"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 0}
+            ]}],
+            "materials": [{}],
+            "buffers": [{"byteLength": len(binary)}],
+            "scenes": [{"nodes": [0, 1]}], "scene": 0, "asset": {"version": "2.0"},
+            "bufferViews": [{"buffer": 0, "byteOffset": i*36, "byteLength": n}
+                            for i, n in enumerate((36, 36, 12))],
+            "accessors": [{"count": 3, "bufferView": i, "componentType": 5126 if i < 2 else 5125,
+                           "type": "VEC3" if i < 2 else "SCALAR"} for i in range(3)],
+        }
+        data = json.dumps(doc).encode()
+        data += b" " * (-len(data) % 4)
+        header = struct.pack("<4s3I4s", b"glTF", 2, 28 + len(data) + len(binary), len(data), b"JSON")
+        raw = header + data + struct.pack("<I4s", len(binary), b"BIN\0") + binary
+        scene = {}
+        bob_scene._geometry(raw, scene, {"two": 0.125}, [])
+        self.assertEqual(scene["mesh_names"], ["one", "two"])
+        self.assertEqual([m["round"] for m in scene["materials"]], [0, 0.125])
+        np.testing.assert_array_equal(scene["ids"], [0, 1])
+        np.testing.assert_allclose(scene["vertices"][3:], [[1,-3,2], [3,-3,2], [1,-7,5]])
+        np.testing.assert_allclose(scene["normals"][3:], [[0,-0.6,-0.8]] * 3)
+
     def test_dynamic_settings(self):
         scene = self.sample("""
 # camera((99,99,99), (0,0,0))
@@ -79,7 +130,9 @@ print("not a probe # lamp()")
             scene["render"], {"size": [300, 120], "ground": True, "spp": 72, "tonemap": "agx"}
         )
         self.assertEqual(scene["world"]["top"], [1, 1, 1])
-        self.assertEqual(scene["world"]["bottom"], [0.2, 0.3, 0.4])
+        # Script colours are sRGB; the scene holds them in linear light.
+        for got, srgb in zip(scene["world"]["bottom"], (0.2, 0.3, 0.4)):
+            self.assertAlmostEqual(got, ((srgb + 0.055) / 1.055) ** 2.4)
 
     def test_fallback(self):
         # Simulate a script without the extensible log probes.

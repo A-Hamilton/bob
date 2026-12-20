@@ -321,6 +321,33 @@ def check(path):
             tr = nd.get('translation', [0, 0, 0])
             tr_note = [round(t, 3) for t in tr] if isinstance(tr, list) and all(_is_num(t) for t in tr) else tr
             notes.append('camera at %s looking %s' % (tr_note, [round(t, 3) for t in fwd]))
+    # group() nodes: children in range, one parent each, no cycles, translations finite.
+    parent = {}
+    for i, nd in enumerate(nodes):
+        if not isinstance(nd, dict):
+            continue
+        tr = nd.get('translation', [0, 0, 0])
+        if not isinstance(tr, list) or len(tr) != 3 or not all(_is_num(t) for t in tr):
+            errs.append('node %d translation invalid' % i)
+        kids = nd.get('children', [])
+        if not isinstance(kids, list) or ('children' in nd and not kids):
+            errs.append('node %d children must be a non-empty list' % i)
+            continue
+        for k in kids:
+            if not _is_int(k) or not 0 <= k < len(nodes) or k == i:
+                errs.append('node %d child %s out of range' % (i, k))
+            elif k in parent:
+                errs.append('node %d has two parents (%d and %d)' % (k, parent[k], i))
+            else:
+                parent[k] = i
+    for i in parent:
+        seen, j = {i}, parent[i]
+        while j in parent and j not in seen:
+            seen.add(j)
+            j = parent[j]
+        if j in seen:
+            errs.append('node %d is in a cycle of children' % i)
+            break
     scenes = array('scenes')
     if scenes:
         si = g.get('scene', 0)
@@ -330,6 +357,8 @@ def check(path):
             for r in (scenes[si].get('nodes') if isinstance(scenes[si].get('nodes'), list) else []):
                 if not _is_int(r) or not 0 <= r < len(nodes):
                     errs.append('scene root %s out of range' % r)
+                elif r in parent:
+                    errs.append('scene root %d is also a child of node %d' % (r, parent[r]))
     notes.append('%d nodes, %d meshes, %d materials, %d accessors, %d lights, %d cameras' %
                  (len(nodes), len(meshes), len(mats), len(acc), len(lights), len(cams)))
     return errs, notes

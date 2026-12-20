@@ -1,5 +1,6 @@
 """Command selection for the optional Windows bob.exe build."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -9,9 +10,16 @@ def _wsl_arg(arg):
     """Bob runs in the default distro with the same working directory."""
     if arg.startswith(("-", "/")):
         return arg
-    if Path(arg).is_absolute():
+    path = Path(arg)
+    # A root-relative path (\Temp\out.stl) uses the current drive, and a
+    # drive-relative path (C:out.stl) uses the current directory on that drive.
+    # Both depend on the Windows process, not on WSL, so resolve them first.
+    if (path.drive or path.root) and not path.is_absolute():
+        arg = os.path.abspath(arg)
+        path = Path(arg)
+    if path.is_absolute():
         result = subprocess.run(
-            ["wsl.exe", "--exec", "wslpath", "-a", "-u", Path(arg).as_posix()],
+            ["wsl.exe", "--exec", "wslpath", "-a", "-u", path.as_posix()],
             check=False,
             capture_output=True,
             encoding="utf-8",

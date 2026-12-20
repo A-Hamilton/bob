@@ -38,6 +38,8 @@ enum { Trace, Prepare, Filter, Resolve, BloomStart, BloomPass, Finish, PipelineC
     NSString *source;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> kernels[PipelineCount];
+    id<MTLBuffer> vertices;
+    id<MTLAccelerationStructure> geometry;
 }
 @end
 @implementation BobPipelines
@@ -102,8 +104,8 @@ static int complete(id<MTLCommandBuffer> cmd, Error err) {
     return 0;
 }
 
-static id<MTLAccelerationStructure> buildScene(id<MTLCommandQueue> queue, id<MTLBuffer> vertices,
-                                                NSUInteger triangles, Timings *timings, Error err) {
+static id<MTLAccelerationStructure> buildScene(id<MTLCommandBuffer> cmd, id<MTLBuffer> vertices,
+                                                NSUInteger triangles, Error err) {
     @autoreleasepool {
         MTLAccelerationStructureTriangleGeometryDescriptor *geometry =
             [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
@@ -114,7 +116,7 @@ static id<MTLAccelerationStructure> buildScene(id<MTLCommandQueue> queue, id<MTL
         geometry.opaque = YES; // Glass and cutouts are handled by the path tracer.
         MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
         desc.geometryDescriptors = @[geometry];
-        id<MTLDevice> device = queue.device;
+        id<MTLDevice> device = cmd.device;
         MTLAccelerationStructureSizes sizes = [device accelerationStructureSizesWithDescriptor:desc];
         id<MTLAccelerationStructure> scene = [device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
         id<MTLBuffer> scratch = [device newBufferWithLength:MAX(sizes.buildScratchBufferSize, 16u)
@@ -123,7 +125,6 @@ static id<MTLAccelerationStructure> buildScene(id<MTLCommandQueue> queue, id<MTL
             fail(err, @"Cannot allocate the Metal ray tracing acceleration structure");
             return nil;
         }
-        id<MTLCommandBuffer> cmd = [queue commandBuffer];
         cmd.label = @"build acceleration structure";
         id<MTLAccelerationStructureCommandEncoder> enc = [cmd accelerationStructureCommandEncoder];
         if (!enc) {
@@ -133,20 +134,23 @@ static id<MTLAccelerationStructure> buildScene(id<MTLCommandQueue> queue, id<MTL
         [enc buildAccelerationStructure:scene descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
         [enc endEncoding];
         [cmd commit];
-        if (complete(cmd, err)) return nil;
-        timings->build_ms = (cmd.GPUEndTime - cmd.GPUStartTime) * 1000;
         return scene;
     }
 }
+
+enum { Window = 3 };
 
 typedef struct {
     id<MTLBuffer> input[9];
     id<MTLAccelerationStructure> scene;
     id<MTLBuffer> pixels;
     uint32_t width, height, samples, bounces;
+    id<MTLCommandBuffer> pending[Window];
+    size_t submitted;
+    double traceStart;
 } Frame;
 
-static int trace(BobPipelines *p, const Frame *f, Timings *timings, Error err) {
+static int trace(BobPipelines *p, Frame *f, Error err) {
     // Limit both samples and pixel area per submission for the GPU watchdog.
     // The first sample batch overwrites every pixel; subsequent batches add.
     const uint32_t budget = MAX(4096u, (2u << 20) * 6 / MAX(6u, f->bounces));
@@ -154,20 +158,14 @@ static int trace(BobPipelines *p, const Frame *f, Timings *timings, Error err) {
     const uint32_t tileW = MIN(f->width, 4096u);
     const uint32_t tileH = MIN(f->height, budget / (batch * tileW));
     const MTLSize group = MTLSizeMake(8, 8, 1);
-    // Keep at most three command buffers live, allowing Metal to overlap
-    // CPU encoding with GPU execution. All writes are on one ordered queue.
-    enum { Window = 3 };
-    id<MTLCommandBuffer> pending[Window] = {};
-    size_t submitted = 0;
-    double start = 0;
     for (uint32_t s = 0; s < f->samples; s += batch) {
         for (uint32_t y = 0; y < f->height; y += tileH) {
             for (uint32_t x = 0; x < f->width; x += tileW) {
                 @autoreleasepool {
-                    size_t slot = submitted % Window;
-                    if (pending[slot]) {
-                        if (complete(pending[slot], err)) return 1;
-                        if (!start) start = pending[slot].GPUStartTime;
+                    size_t slot = f->submitted % Window;
+                    if (f->pending[slot]) {
+                        if (complete(f->pending[slot], err)) return 1;
+                        if (!f->traceStart) f->traceStart = f->pending[slot].GPUStartTime;
                     }
                     id<MTLCommandBuffer> cmd = [p->queue commandBuffer];
                     cmd.label = @"path tracing";
@@ -183,17 +181,11 @@ static int trace(BobPipelines *p, const Frame *f, Timings *timings, Error err) {
                     [enc dispatchThreads:grid threadsPerThreadgroup:group];
                     [enc endEncoding];
                     [cmd commit];
-                    pending[slot] = cmd;
-                    ++submitted;
+                    f->pending[slot] = cmd;
+                    ++f->submitted;
                 }
             }
         }
-    }
-    for (size_t i = submitted > Window ? submitted - Window : 0; i < submitted; ++i) {
-        id<MTLCommandBuffer> cmd = pending[i % Window];
-        if (complete(cmd, err)) return 1;
-        if (!start) start = cmd.GPUStartTime;
-        timings->trace_ms = (cmd.GPUEndTime - start) * 1000;
     }
     return 0;
 }
@@ -259,7 +251,16 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings, BOOL d
     [enc setBuffer:out offset:0 atIndex:3];
     [enc dispatchThreads:grid threadsPerThreadgroup:group];
     [enc endEncoding];
+    // Post-processing shares the ordered queue with tracing, so the last sample batches
+    // are checked after it is committed.
     [cmd commit];
+    double start = f->traceStart;
+    for (size_t i = f->submitted > Window ? f->submitted - Window : 0; i < f->submitted; ++i) {
+        id<MTLCommandBuffer> batch = f->pending[i % Window];
+        if (complete(batch, err)) return 1;
+        if (!start) start = batch.GPUStartTime;
+        timings->trace_ms = (batch.GPUEndTime - start) * 1000;
+    }
     if (complete(cmd, err)) return 1;
     timings->finish_ms = (cmd.GPUEndTime - cmd.GPUStartTime) * 1000;
     memcpy(rgba, out.contents, count * 4);
@@ -291,10 +292,26 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
         if (!p) return 1;
         id<MTLDevice> device = p->queue.device;
         snprintf(timings->name, sizeof(timings->name), "%s", device.name.UTF8String);
+        id<MTLCommandBuffer> build = nil;
         for (int i = 0; i < 9; ++i) {
             Blob blob = buffers[i];
             if (blob.length > device.maxBufferLength || (blob.length && !blob.bytes))
                 return fail(err, [NSString stringWithFormat:@"Invalid Metal input buffer %d", i]);
+            if (i == 1) {
+                // Camera, materials and lights do not enter the build. Equal sizes are not
+                // enough: compare the bytes to catch moved or reordered vertices.
+                @synchronized (p) {
+                    if (p->geometry && p->vertices.length == blob.length && blob.length == triangles * 48 &&
+                        memcmp(p->vertices.contents, blob.bytes, blob.length) == 0) {
+                        f.input[i] = p->vertices;
+                        f.scene = p->geometry;
+                    } else {
+                        p->vertices = nil;
+                        p->geometry = nil;
+                    }
+                }
+                if (f.scene) continue;
+            }
             if (blob.length) {
                 f.input[i] = [device newBufferWithBytes:blob.bytes length:blob.length options:MTLResourceStorageModeShared];
             } else {
@@ -303,14 +320,29 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
                 f.input[i] = [device newBufferWithBytes:zeros length:sizeof(zeros) options:MTLResourceStorageModeShared];
             }
             if (!f.input[i]) return fail(err, [NSString stringWithFormat:@"Cannot allocate Metal buffer %d", i]);
+            if (i == 1) {
+                // The GPU builds the acceleration structure while the CPU uploads normals,
+                // materials and textures.
+                build = [p->queue commandBuffer];
+                f.scene = buildScene(build, f.input[i], triangles, err);
+                if (!f.scene) return 1;
+            }
         }
-        f.scene = buildScene(p->queue, f.input[1], triangles, timings, err);
-        if (!f.scene) return 1;
         if (count * 48 > device.maxBufferLength)
             return fail(err, @"Requested image exceeds the Metal device buffer limit");
         f.pixels = [device newBufferWithLength:count * 48 options:MTLResourceStorageModePrivate];
         if (!f.pixels) return fail(err, @"Cannot allocate the Metal path accumulation buffer");
-        if (trace(p, &f, timings, err)) return 1;
+        if (build) {
+            if (complete(build, err)) return 1;
+            timings->build_ms = (build.GPUEndTime - build.GPUStartTime) * 1000;
+            if (triangles && buffers[1].length == triangles * 48) {
+                @synchronized (p) {
+                    p->vertices = f.input[1];
+                    p->geometry = f.scene;
+                }
+            }
+        }
+        if (trace(p, &f, err)) return 1;
         return finish(p, &f, settings, denoise != 0, rgba, timings, err);
     }
 }
