@@ -1,6 +1,6 @@
 # FAQ
 
-Short answers for Bob 1.0. The language is `bob spec` (`bob spec all` for every topic). Setup
+Short answers for Bob 1.0.1. The language is `bob spec` (`bob spec all` for every topic). Setup
 lives in the [README](../README.md) and the [MCP notes](../tools/mcp/README.md).
 
 ## How do I install Bob and connect it to Claude, Codex, Cursor, or an MCP client?
@@ -101,7 +101,7 @@ The release program is a 64-bit Linux binary. Its compiler targets x86-64 Linux.
 
 ## What are the system requirements?
 
-- One static Linux x86-64 binary, 1,121,888 bytes, no shared libraries and no extra data files.
+- One static Linux x86-64 binary, 1,150,624 bytes, no shared libraries and no extra data files.
 - Modeling is light. On Bob's published benchmark set (Bob 0.1.7, 4-core machine) peak memory
   was 1.90 MB on average, and 1.2–4.7 MB per part.
 - The release renderer is a CPU path tracer. It uses every core by default (`render(threads=)`
