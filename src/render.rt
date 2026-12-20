@@ -95,6 +95,25 @@ fn area_of(lo: V3, hi: V3) -> Real {
     2.0 * (d.x * d.y + d.y * d.z + d.z * d.x)
 }
 
+/// The ray (o, d) against the triangles of a quad, as lanes: a bit for each that it meets before
+/// tbest (Moller-Trumbore), and u, v and t of each.
+#[inline(never)]
+fn meet(qd: &Quad, o: V3, d: V3, tbest: Real) -> (u64, [f64; 4], [f64; 4], [f64; 4]) {
+    let p = &qd.p;
+    let (dx, dy, dz) = (f64x4::splat(d.x.get()), f64x4::splat(d.y.get()), f64x4::splat(d.z.get()));
+    let (pvx, pvy, pvz) = (dy * p[8] - dz * p[7], dz * p[6] - dx * p[8], dx * p[7] - dy * p[6]);
+    let det = p[3] * pvx + p[4] * pvy + p[5] * pvz;
+    let id = f64x4::splat(1.0) / det;
+    let (tx, ty, tz) = (f64x4::splat(o.x.get()) - p[0], f64x4::splat(o.y.get()) - p[1], f64x4::splat(o.z.get()) - p[2]);
+    let u = (tx * pvx + ty * pvy + tz * pvz) * id;
+    let (qx, qy, qz) = (ty * p[5] - tz * p[4], tz * p[3] - tx * p[5], tx * p[4] - ty * p[3]);
+    let v = (dx * qx + dy * qy + dz * qz) * id;
+    let tt = (p[6] * qx + p[7] * qy + p[8] * qz) * id;
+    let (zero, one) = (f64x4::splat(0.0), f64x4::splat(1.0));
+    let ok = det.abs().simd_gt(f64x4::splat(1e-14)) & u.simd_ge(zero) & u.simd_le(one) & v.simd_ge(zero) & (u + v).simd_le(one) & tt.simd_gt(f64x4::splat(1e-7)) & tt.simd_lt(f64x4::splat(tbest.get()));
+    (ok.to_bitmask(), u.to_array(), v.to_array(), tt.to_array())
+}
+
 /// Component c of p0, e1, e2 (in that order) of four triangles, as lanes.
 #[inline(never)]
 fn lanes(t: &[Tri; 4], c: usize) -> f64x4 {
@@ -347,21 +366,10 @@ impl Bvh {
                 let (mut g, mut left) = (cs as usize, cc as usize);
                 while left > 0 {
                     let qd = &(*self.quads.at(g));
-                    let p = &qd.p;
-                    let (dx, dy, dz) = (f64x4::splat(d.x.get()), f64x4::splat(d.y.get()), f64x4::splat(d.z.get()));
-                    let (pvx, pvy, pvz) = (dy * p[8] - dz * p[7], dz * p[6] - dx * p[8], dx * p[7] - dy * p[6]);
-                    let det = p[3] * pvx + p[4] * pvy + p[5] * pvz;
-                    let id = f64x4::splat(1.0) / det;
-                    let (tx, ty, tz) = (f64x4::splat(o.x.get()) - p[0], f64x4::splat(o.y.get()) - p[1], f64x4::splat(o.z.get()) - p[2]);
-                    let u = (tx * pvx + ty * pvy + tz * pvz) * id;
-                    let (qx, qy, qz) = (ty * p[5] - tz * p[4], tz * p[3] - tx * p[5], tx * p[4] - ty * p[3]);
-                    let v = (dx * qx + dy * qy + dz * qz) * id;
-                    let tt = (p[6] * qx + p[7] * qy + p[8] * qz) * id;
-                    let (zero, one) = (f64x4::splat(0.0), f64x4::splat(1.0));
-                    let ok = det.abs().simd_gt(f64x4::splat(1e-14)) & u.simd_ge(zero) & u.simd_le(one) & v.simd_ge(zero) & (u + v).simd_le(one) & tt.simd_gt(f64x4::splat(1e-7)) & tt.simd_lt(f64x4::splat(tbest.get()));
-                    let mut bits = ok.to_bitmask();
+                    let (ok, u, v, tt) = meet(qd, o, d, tbest);
+                    let mut bits = ok;
                     if bits != 0 {
-                        let (ua, va, ta) = (u.to_array(), v.to_array(), tt.to_array());
+                        let (ua, va, ta) = (u, v, tt);
                         while bits != 0 {
                             let j = bits.trailing_zeros() as usize;
                             bits &= bits.wrapping_sub(1);
