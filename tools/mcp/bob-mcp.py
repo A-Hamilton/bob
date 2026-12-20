@@ -53,7 +53,7 @@ TOOLS = [
     },
     {
         "name": "eval",
-        "description": "Run a script; returns each part's checks (watertight, components, genus, volume, bbox) "
+        "description": "Run a script; returns each part's checks (watertight, volume, bbox; components if not 1, genus if not 0) "
         "and warnings as JSON. out: files to export (.glb .stl .obj), the last part or all with scene=true.",
         "inputSchema": {
             "type": "object",

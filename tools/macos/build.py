@@ -35,8 +35,9 @@ def check(binary):
         try:
             part = json.loads(data)["parts"]["p"]
             watertight = part["watertight"]
-            components = part["components"]
-            holes = part["genus"]
+            # Compact JSON leaves out one component and genus 0.
+            components = part.get("components", 1)
+            holes = part.get("genus", 0)
             if type(watertight) is not bool or type(components) is not int or type(holes) is not int:
                 raise TypeError("Invalid topology field type")
         except (ValueError, KeyError, TypeError):
