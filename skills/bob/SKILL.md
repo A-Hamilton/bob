@@ -89,7 +89,7 @@ With `light(at=[p1, p2, ...])` each light gets the full `power`, so divide it by
   a repeated piece once at the origin, bottom on z=0, and place it with `inst` (copies `name_0`,
   `name_1`, ...). `group("level/walls", ["wall", "door"])` builds the node tree (a name takes its
   inst copies); `pivot=(x,y,z)` puts the group's origin on a hinge or joint. Low poly: `segs=6..10`,
-  `icosphere(r, 1)`, `flat()`. Colours are linear: 0.05 to 0.4 reads saturated, 0.8 pale.
+  `icosphere(r, 1)`, `flat()`. Colours are sRGB, as in CSS or hex.
 - Trees: limbs are `tube(path, [r0, r1], segs=8)` on `resample(spline([a, mid, b], 4), 6)`. A
   recursive `def limbs(p, ..., d) = [tube(...)] + [m for c in kids(...) for m in limbs(..., d - 1)]
   if d > 0 else []` grows them; `join(limbs(...))` keeps them as one part without booleans (fast,
