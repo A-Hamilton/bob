@@ -763,13 +763,17 @@ def setup_world(scene, w, hints):
         return "hdri"
     if float(w.get("physical", 0.0) or 0.0) > 0:
         sky = g.node("ShaderNodeTexSky", "physical sky")
-        sky.sky_type = "NISHITA"
+        # Blender 5 keeps the Nishita model as SINGLE_SCATTERING.
+        types = {i.identifier for i in sky.bl_rna.properties["sky_type"].enum_items}
+        sky.sky_type = "NISHITA" if "NISHITA" in types else "SINGLE_SCATTERING"
         sd = Vector(_rgb(w.get("sun"), (0.4, -0.5, 0.75))).normalized()
         sky.sun_elevation = math.asin(max(-1.0, min(1.0, sd.z)))
         sky.sun_rotation = math.atan2(sd.y, sd.x) - math.pi / 2
         sky.sun_disc = False
         sky.air_density = 1.0
-        sky.dust_density = float(w.get("physical", 2.0)) / 2.0
+        # Blender 5 calls Nishita's dust aerosol.
+        setattr(sky, "dust_density" if hasattr(sky, "dust_density") else "aerosol_density",
+                float(w.get("physical", 2.0)) / 2.0)
         g.set(bg.inputs["Color"], sky.outputs["Color"])
         # Nishita is in real units (sun ~ 1e5 lux); Bob's sky sits near 1.
         bg.inputs["Strength"].default_value = strength * 0.3
