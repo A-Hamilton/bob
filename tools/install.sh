@@ -5,7 +5,8 @@
 #   (Docker Desktop, OrbStack or Colima), because Bob's compiler only targets x86-64 Linux.
 #   Apple Silicon without Docker, or with BOB_NATIVE=1: a native arm64 build compiled from
 #   Bob's source by tools/metal/build.py (experimental, unproved; needs Rust and Xcode's
-#   Command Line Tools). BOB_NATIVE=0 always uses Docker.
+#   Command Line Tools), falling back to Docker if it cannot be built. BOB_NATIVE=0 always
+#   uses Docker.
 #   Windows: use tools/install.ps1 in PowerShell instead.
 # Usage: curl -fsSL https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.sh | sh
 #   native on Apple Silicon: curl -fsSL .../tools/install.sh | BOB_NATIVE=1 sh
@@ -26,16 +27,19 @@ can_native() {
         xcrun --find clang >/dev/null 2>&1 && command -v patch >/dev/null 2>&1 &&
         [ "$(python3 -c 'import platform; print(platform.machine())' 2>/dev/null)" = arm64 ]
 }
-# Compiles Bob's current source with tools/metal/build.py. Nothing but the binary is kept.
+# Compiles Bob's current source with tools/metal/build.py. Nothing but the binary is kept,
+# and the bob already installed stays unless the new build runs. Fails without exiting.
 native() {
-    SRC=$(mktemp -d)
+    SRC=$(mktemp -d) || return 1
     trap 'rm -rf "$SRC"' EXIT
     echo "Building Bob from source for Apple Silicon (under a minute)..." >&2
-    curl -fsSL "$SRC_URL" | tar -xzf - -C "$SRC" --strip-components 1
-    python3 "$SRC/tools/metal/build.py" >&2
-    cp "$SRC/target/bob-metal" "$BIN/bob.new" && mv -f "$BIN/bob.new" "$BIN/bob"
-    rm -f "$BIN/bob-linux-x86_64"
+    curl -fsSL "$SRC_URL" | tar -xzf - -C "$SRC" --strip-components 1 &&
+        python3 "$SRC/tools/metal/build.py" >&2 &&
+        "$SRC/target/bob-metal" version >/dev/null &&
+        cp "$SRC/target/bob-metal" "$BIN/bob.new" && mv -f "$BIN/bob.new" "$BIN/bob" &&
+        rm -f "$BIN/bob-linux-x86_64"
 }
+has_docker() { command -v docker >/dev/null 2>&1; }
 mkdir -p "$BIN" "$SKILL_DIR"
 curl -fsSL -o "$SKILL_DIR/SKILL.md" "$SKILL_URL"
 # Where Bob runs: linux (the binary itself), native (built here) or docker.
@@ -43,26 +47,37 @@ case "$(uname -s)-$(uname -m)" in
 Linux-x86_64 | Linux-amd64) MODE=linux ;;
 Darwin-arm64)
     MODE=docker
-    if [ "$NATIVE" = 1 ] || { [ "$NATIVE" = auto ] && ! command -v docker >/dev/null 2>&1; }; then
-        if ! can_native; then
+    if [ "$NATIVE" = 1 ] || { [ "$NATIVE" = auto ] && ! has_docker; }; then
+        if can_native; then
+            MODE=native
+        elif has_docker; then
+            echo "The native build needs Rust and Xcode's Command Line Tools; using Docker instead." >&2
+        else
             echo "Bob needs Docker (Docker Desktop, OrbStack or Colima) or, to build it natively," >&2
             echo "Rust (https://rustup.rs) and Xcode's Command Line Tools (xcode-select --install)." >&2
             echo "Install one, then run this again." >&2
             exit 1
         fi
-        MODE=native
     fi
     ;;
 *) MODE=docker ;;
 esac
+if [ "$MODE" = native ] && ! native; then
+    if ! has_docker; then
+        echo "The native build failed. Install Docker (Docker Desktop, OrbStack or Colima), then run this again." >&2
+        exit 1
+    fi
+    echo "The native build failed; using Docker instead." >&2
+    MODE=docker
+fi
 case "$MODE" in
 linux)
     get "$BIN/bob"
     chmod +x "$BIN/bob"
     ;;
-native) native ;;
+native) ;;
 *)
-    if ! command -v docker >/dev/null 2>&1; then
+    if ! has_docker; then
         echo "On this system Bob runs inside Docker. Install Docker Desktop, OrbStack or Colima, start it, then run this again." >&2
         exit 1
     fi
