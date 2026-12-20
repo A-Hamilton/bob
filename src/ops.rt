@@ -369,6 +369,11 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
             if cut.is_empty() { None } else { rim_rings(&cut, z0, z1, w, 1, true, true, &cap) }
         } else if top || bot {
             rim_rings(&pts, z0, z1, w, segs, top, bot, &Vec::new())
+        } else if sel == "sharp" && m.verts.len() == pts.len().times(2)
+            && m.faces.len() == pts.len().plus(2) && es.iter().all(|e| e.0.z == e.1.z) {
+            // Only the two complete rims are sharp. Individual cuts can leave
+            // slivers that flip when STL rounds their vertices to f32.
+            sharp_rim_width(m, &pts, z0, z1, w).and_then(|d| rim_rings(&pts, z0, z1, d, segs, true, true, &Vec::new()))
         } else {
             None
         };
@@ -641,6 +646,45 @@ fn holed_rims(m: &Mesh, w: Real, segs: usize, top: bool, bot: bool) -> Option<Me
     let (outer, holes, z0, z1) = z_foot(m)?;
     let o = rim_rings(&outer, z0, z1, w, segs, top, bot, &Vec::new())?;
     Some(boolean(&o, &holes, Op::Subtract))
+}
+
+/// The two caps can have different ear diagonals. As each corner moves along
+/// its miter, keep at least 5% of every original triangle's signed area.
+#[inline(never)]
+fn sharp_rim_width(m: &Mesh, pts: &Vec<(Real, Real)>, z0: Real, z1: Real, mut w: Real) -> Option<Real> {
+    let (vs, ts) = m.tri_mesh();
+    let mut dirs = Vec::with_capacity(vs.len());
+    for v in &vs {
+        if v.z != z0 && v.z != z1 { return None; }
+        let i = pts.iter().position(|p| p.0 == v.x && p.1 == v.y)?;
+        let (_, a, b, _, _) = corner(pts, i);
+        let den = 1.0 - a.0 * b.0 - a.1 * b.1;
+        dirs.push(v3((a.1 - b.1) / den, (b.0 - a.0) / den, rl(0.0)));
+    }
+    for t in ts {
+        let (i, j, k) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        let p = vs.at(j).sub(*vs.at(i));
+        let q = vs.at(k).sub(*vs.at(i));
+        if p.z != rl(0.0) || q.z != rl(0.0) { continue; }
+        let u = dirs.at(j).sub(*dirs.at(i));
+        let v = dirs.at(k).sub(*dirs.at(i));
+        // Area ratio at inset x is 1 + b*x + a*x*x. Take the first positive
+        // root even if the triangle would turn back before the requested inset.
+        let area = p.cross(q).z;
+        if area == rl(0.0) { return None; }
+        let a = u.cross(v).z / area;
+        let b = (p.cross(v).z + u.cross(q).z) / area;
+        let disc = b * b - 4.0 * 0.95 * a;
+        if disc >= rl(0.0) {
+            let d = disc.sqrt();
+            if b > rl(0.0) && a < rl(0.0) {
+                w = fmin(w, (b + d) / (-2.0 * a));
+            } else if d > b {
+                w = fmin(w, 2.0 * 0.95 / (d - b));
+            }
+        }
+    }
+    Some(w)
 }
 
 /// Corner i of a ring: the point, unit vectors to the previous and next points, and
