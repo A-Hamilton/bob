@@ -333,10 +333,11 @@ impl Mesh {
     pub fn tri_mesh(&self) -> (Vec<V3>, Vec<[u32; 3]>) {
         let mut verts = self.verts.clone();
         let mut out = Vec::new();
-        let mut fixed: Vec<u64> = Vec::new();
-        let mut have_fixed = false;
-        let mut used: Vec<u64> = Vec::new();
+        let ws = splits(self);
+        let mut fi = 0;
         for f in &self.faces {
+            let w = *ws.at(fi);
+            fi += 1;
             if f.len() < 3 {
                 continue;
             }
@@ -344,13 +345,7 @@ impl Mesh {
                 out.push([f[0], f[1], f[2]]);
                 continue;
             }
-            let w = warped_quad(self, f);
             if w != 0 {
-                if !have_fixed {
-                    have_fixed = true;
-                    fixed = fixed_edges(self);
-                }
-                let w = choose_diagonal(f, w, &fixed, &mut used);
                 let (a, b) = quad_halves(f, w);
                 out.push(a);
                 out.push(b);
@@ -451,79 +446,91 @@ fn quad_halves(f: &Vec<u32>, w: usize) -> ([u32; 3], [u32; 3]) {
     ([c(0), c(1), c(2)], [c(0), c(2), c(3)])
 }
 
-/// An unordered edge key for two vertex indices.
-#[inline(never)]
-fn diag_key(a: u32, b: u32) -> u64 {
+/// The diagonal of quad f that split w takes, as an edge key.
+fn diag_key(f: &Vec<u32>, w: usize) -> u64 {
+    let a = *f.at(w.minus(1));
+    let b = *f.at(w.plus(1));
     if a < b { pkey(a, b) } else { pkey(b, a) }
 }
 
-/// Face edges and fan diagonals produced by faces other than warped quads.
+/// Each face's warped_quad split. A warped quad takes its other diagonal where the one it
+/// would take is already a diagonal of another face (a convex face's fan, or an earlier
+/// warped quad), as around a repeated point of a loft ring, so that edge does not carry
+/// four triangles.
 #[inline(never)]
-fn fixed_edges(m: &Mesh) -> Vec<u64> {
-    let mut fixed: Vec<u64> = Vec::new();
-    for g in &m.faces {
-        let gl = g.len();
-        if gl < 3 {
-            continue;
+fn splits(m: &Mesh) -> Vec<usize> {
+    let mut ws = Vec::with_capacity(m.faces.len());
+    let mut ks = Vec::new();
+    for f in &m.faces {
+        let w = warped_quad(m, f);
+        if w != 0 {
+            ks.push(diag_key(f, w));
         }
-        let mut j = 0;
-        while j < gl {
-            fixed.push(diag_key((*g.at(j)), (*g.at(j.plus(1) % gl))));
-            j = j.plus(1);
+        ws.push(w);
+    }
+    if ks.is_empty() {
+        return ws;
+    }
+    sort_keys(&mut ks);
+    // Diagonals two warped quads would share (few, usually none), and the fans' diagonals.
+    let mut dup: Vec<u64> = Vec::new();
+    let mut i = 1;
+    while i < ks.len() {
+        if *ks.at(i) == *ks.at(i - 1) && dup.last() != Some(ks.at(i)) {
+            dup.push(*ks.at(i));
         }
-        if gl >= 4 && warped_quad(m, g) == 0 {
-            let (convex, collinear) = convexity(m, g);
-            if convex && !collinear {
-                let mut i = 2;
-                while i.plus(1) < gl {
-                    fixed.push(diag_key((*g.at(0)), (*g.at(i))));
-                    i = i.plus(1);
-                }
+        i += 1;
+    }
+    let mut fan: Vec<u64> = Vec::new();
+    i = 0;
+    for f in &m.faces {
+        if f.len() > 3 && *ws.at(i) == 0 && convexity(m, f) == (true, false) {
+            let mut j = 2;
+            while j.plus(1) < f.len() {
+                fan.push(pkey((*f.at(0)).min(*f.at(j)), (*f.at(0)).max(*f.at(j))));
+                j += 1;
             }
         }
+        i += 1;
     }
-    sort_keys(&mut fixed);
-    fixed
-}
-
-/// Picks a warped quad's split that does not collide with a fixed edge or an earlier split.
-#[inline(never)]
-fn choose_diagonal(f: &Vec<u32>, w: usize, fixed: &Vec<u64>, used: &mut Vec<u64>) -> usize {
-    let mut w = w;
-    let mut k = if w == 1 { diag_key((*f.at(0)), (*f.at(2))) } else { diag_key((*f.at(1)), (*f.at(3))) };
-    if fixed.binary_search(&k).is_ok() || used.binary_search(&k).is_ok() {
-        w = if w == 1 { 2 } else { 1 };
-        k = if w == 1 { diag_key((*f.at(0)), (*f.at(2))) } else { diag_key((*f.at(1)), (*f.at(3))) };
+    sort_keys(&mut fan);
+    let mut seen: Vec<u64> = Vec::new();
+    i = 0;
+    while i < ws.len() {
+        let w = *ws.at(i);
+        if w != 0 {
+            let k = diag_key(m.faces.at(i), w);
+            if fan.binary_search(&k).is_ok() || seen.contains(&k) {
+                *ws.at_mut(i) = 3 - w;
+            } else if dup.contains(&k) {
+                seen.push(k);
+            }
+        }
+        i += 1;
     }
-    let pos = match used.binary_search(&k) {
-        Ok(i) => i,
-        Err(i) => i,
-    };
-    used.insert(pos, k);
-    w
+    ws
 }
 
 /// m with every warped quad replaced by the two triangles tri_mesh makes.
 #[inline(never)]
 pub fn split_warped(m: &Mesh) -> Mesh {
+    let ws = splits(m);
     let mut out = m.clone();
-    let mut fixed: Vec<u64> = Vec::new();
-    let mut have_fixed = false;
-    let mut used: Vec<u64> = Vec::new();
+    let mut i = 0;
     for f in &m.faces {
-        let w = warped_quad(m, f);
+        let w = *ws.at(i);
+        i += 1;
         if w != 0 {
-            if !have_fixed {
-                have_fixed = true;
-                fixed = fixed_edges(m);
-            }
-            let w = choose_diagonal(f, w, &fixed, &mut used);
             let (a, b) = quad_halves(f, w);
             out.faces.push(a.to_vec());
             out.faces.push(b.to_vec());
         }
     }
-    out.faces.retain(|f| warped_quad(m, f) == 0);
+    i = 0;
+    out.faces.retain(|_| {
+        i += 1;
+        i > ws.len() || *ws.at(i - 1) == 0
+    });
     out
 }
 
