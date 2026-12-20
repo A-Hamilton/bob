@@ -45,7 +45,7 @@ $bob = (Resolve-Path tools/optix/build/install/bob.exe).Path
 & $bob version
 ```
 
-Keep `bob.exe`, all seven PTX files and `runtime/` together. Run the Windows
+Keep `bob.exe`, all eight PTX files and `runtime/` together. Run the Windows
 build from a folder accessible to WSL. `version` reports the core evaluator's
 version. The `native` field of a GPU job's JSON report identifies the executable.
 

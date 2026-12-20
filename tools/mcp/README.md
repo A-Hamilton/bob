@@ -49,7 +49,7 @@ On macOS it also adds the usual Docker folders (`/usr/local/bin`, `/opt/homebrew
 | Tool | Arguments | Returns |
 | --- | --- | --- |
 | `spec` | optional `topic` (`materials`, `scene`, `anim`, `sculta`, `cli`, `all`) | the language reference (`bob spec`) |
-| `eval` | `script`, optional `out` (list of `.glb`/`.stl`/`.obj`), `scene`, `cwd` | the compact JSON report for every part, with any warnings (such as parts that almost touch) |
+| `eval` | `script`, optional `out` (list of `.glb`/`.stl`/`.obj`), `scene`, `cwd`; for a batch `scripts`, `sets`, `out_dir`, `ext` (below) | the compact JSON report for every part, with any warnings (such as parts that almost touch) |
 | `render` | `script`, `out` (`.png`/`.gif`/`.y4m`), optional `preview`, `size` (`WxH`), `spp`, `frames`, `show`, `cwd` | the written paths, the part report and, for PNG, the picture itself |
 | `inspect` | `path` (`.stl`/`.obj`), optional `cwd` | the checks for an existing mesh |
 
@@ -61,6 +61,22 @@ On macOS it also adds the usual Docker folders (`/usr/local/bin`, `/opt/homebrew
   `preview: true` renders 400 pixels wide at 8 samples, to check a scene's composition quickly.
   For animations it shows the first frame.
 - `eval` without `scene` exports only the last part, as `bob eval --out` does.
+
+## Batches: many models in one call
+
+An agent pays tokens for every call, so `eval` also builds many models at once, in one `bob` run:
+
+- `sets`: variants of `script`, as a list of `{"variable": value}` objects (or `"w=1;h=2"`
+  strings). Each value replaces the script's top-level `variable = ...` (`bob eval --set`): a
+  number, a string (a Bob string, such as a material name), a boolean or a list (a tuple).
+- `scripts`: several scripts, `{"name": script}`. With `sets` too, every script gets every variant.
+- `out_dir` writes `out_dir/<name>.<ext>`, or `out_dir/<name>_<k>.<ext>` for variant k (from 0);
+  `ext` is a list of `glb` (the default), `stl`, `obj`, `png`. A lone `script` is named `model`.
+
+The result is one line `N/M ok; files: ...`, then one compact JSON line per model with its `name`.
+A failing model does not stop the others; the call is marked as an error if any failed. Building
+20 size and colour variants of a table this way costs about 63 tokens a model, against about 207
+in 20 calls; the 32 scripts of `bench/tasks` cost 122 a model against 230.
 
 ## Paths
 
@@ -79,7 +95,7 @@ On macOS, files outside your home folder and `cwd` are not visible to the Docker
 | --- | --- |
 | `BOB` | `bob` on `PATH`, then `~/.local/bin/bob` (`bob.cmd` on Windows) |
 | `BOB_MCP_DIR` | the server's starting folder, or `~/bob-mcp` |
-| `BOB_MCP_TIMEOUT` | 120 s for `eval` and `inspect`, 900 s for `render` |
+| `BOB_MCP_TIMEOUT` | 120 s for `eval` and `inspect` (a batch: 30 s a model, at least 120), 900 s for `render` |
 
 A run that passes the time limit, or that the client cancels, is stopped. While Bob runs, the server
 sends a progress notification every 5 seconds to clients that ask for them, which keeps clients
@@ -99,5 +115,6 @@ python3 tools/mcp/test_mcp.py      # -v prints every message
 ```
 
 It starts the server, lists the tools and calls each one with real scripts (a syntax error, the
-near-miss warning, exports, renders, a timeout, a cancel), and checks the Windows path handling.
+near-miss warning, exports, renders, batches, a timeout, a cancel), and checks the Windows path
+handling.
 It uses `$BOB`, or `bob` on `PATH`, or `dist/bob-linux-x86_64`. `bench/tests.sh` runs it too.

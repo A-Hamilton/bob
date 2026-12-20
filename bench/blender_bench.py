@@ -257,7 +257,7 @@ REF_NOTES = {
     "arched_bridge": "ref arch 48 segments, .pipe 64",
     "pedestal_bowl": "ref inner profile (0.30, 0.70) and 48 segs; .pipe (0.27, 0.70) and 64 segs",
     "chess_pawn": "ref is one revolved profile with a 14-step head arc; .pipe unions a 96-seg revolve with a 32x16 sphere",
-    "subdiv_mug": "ref handle is a different ellipse that reaches the cup and the cavity starts at 0.14 with height 1.4; .pipe handle (arc_tube ends at x=0.62) stops 0.016 short of the cup wall (r=0.6), so Bob and Sculta give 2 shells; Sculta's ref handle is attached",
+    "subdiv_mug": "ref handle is a different ellipse (rz=0.35, 16x12 tube) on a 32-segment cup; the .pipe handle (rz=0.27, ends sunk 0.05 into the wall at x=0.55) spans the prompt's z 0.35..1.05 and reaches x=1.05",
     "beveled_enclosure": "ref hollows with a separately beveled inner box (corner offset 0.08); .pipe uses shell(0.15)",
     "table_frame": "",
     # Notes on the new tasks, from inspecting the separated shells of every engine's output.

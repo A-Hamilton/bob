@@ -23,6 +23,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -54,16 +55,21 @@ TOOLS = [
     {
         "name": "eval",
         "description": "Run a script; returns each part's checks (watertight, volume, bbox; components if not 1, genus if not 0) "
-        "and warnings as JSON. out: files to export (.glb .stl .obj), the last part or all with scene=true.",
+        "and warnings as JSON. out: files to export (.glb .stl .obj), the last part or all with scene=true. "
+        "Batch, one call for many models: scripts {name: script} and/or sets [{var: value}, ...] (variants of "
+        "script, each replacing the script's top-level var = ...); writes out_dir/<name>[_k].<ext>, one JSON line each.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "script": SCRIPT,
                 "out": {"type": "array", "items": {"type": "string"}},
                 "scene": {"type": "boolean"},
+                "scripts": {"type": "object", "additionalProperties": {"type": "string"}},
+                "sets": {"type": "array", "items": {"type": ["object", "string"]}},
+                "out_dir": {"type": "string"},
+                "ext": {"type": "array", "items": {"type": "string"}, "description": "default [\"glb\"]"},
                 "cwd": CWD,
             },
-            "required": ["script"],
         },
     },
     {
@@ -378,16 +384,21 @@ def png_shrink(w, h, ch, rows, k):
     RGBA colour is weighted by alpha, as bob writes straight alpha, so transparent edges keep
     their colour."""
     kx, ky = min(k, w), min(k, h)
-    ow, oh, area = w // kx, h // ky, kx * ky
+    ow, oh = w // kx, h // ky
+    # Fold partial boxes into the last column and row without changing preview dimensions.
+    last_x = (ow - 1) * kx
     out = []
-    if ch == 4:
-        for oy in range(oh):
-            band = rows[oy * ky : (oy + 1) * ky]
-            line = bytearray(ow * 4)
+    for oy in range(oh):
+        band = rows[oy * ky : h if oy == oh - 1 else (oy + 1) * ky]
+        line = bytearray(ow * ch)
+        if ch == 4:
             for ox in range(ow):
+                left = ox * kx
+                right = w if ox == ow - 1 else left + kx
+                area = (right - left) * len(band)
                 s = [0, 0, 0, 0]
                 for r in band:
-                    for i in range(ox * kx * 4, (ox + 1) * kx * 4, 4):
+                    for i in range(left * 4, right * 4, 4):
                         a = r[i + 3]
                         s[0] += r[i] * a
                         s[1] += r[i + 1] * a
@@ -396,14 +407,15 @@ def png_shrink(w, h, ch, rows, k):
                 if s[3]:
                     line[ox * 4 : ox * 4 + 3] = bytes((v + s[3] // 2) // s[3] for v in s[:3])
                 line[ox * 4 + 3] = (s[3] + area // 2) // area
-            out.append(bytes(line))
-        return ow, oh, out
-    for oy in range(oh):
-        col = list(map(sum, zip(*rows[oy * ky : (oy + 1) * ky])))
-        line = bytearray(ow * ch)
-        for c in range(ch):
-            parts = [col[j * ch + c :: kx * ch][:ow] for j in range(kx)]
-            line[c::ch] = bytes((s + area // 2) // area for s in map(sum, zip(*parts)))
+        else:
+            col = list(map(sum, zip(*band)))
+            area = kx * len(band)
+            last_area = (w - last_x) * len(band)
+            for c in range(ch):
+                parts = [col[j * ch + c : last_x * ch : kx * ch] for j in range(kx)]
+                line[c : (ow - 1) * ch : ch] = bytes((s + area // 2) // area for s in map(sum, zip(*parts)))
+                tail = sum(col[last_x * ch + c :: ch])
+                line[(ow - 1) * ch + c] = (tail + last_area // 2) // last_area
         out.append(bytes(line))
     return ow, oh, out
 
@@ -531,7 +543,102 @@ def default_dir_or_home():
     return d if os.path.isdir(d) else os.path.expanduser("~")
 
 
+def bob_value(v):
+    """A JSON value as a Bob expression: a string is a Bob string, a list a tuple."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v)
+    if isinstance(v, list):
+        return "(" + ", ".join(bob_value(x) for x in v) + ("," if len(v) == 1 else "") + ")"
+    raise ToolError("set values are numbers, strings, booleans or lists")
+
+
+def variant(d):
+    """{"w": 1.2, "top": "steel"} as w=1.2;top="steel" (a string is passed on as it is)."""
+    if isinstance(d, str):
+        return d
+    if not isinstance(d, dict) or not d:
+        raise ToolError("each item of sets is an object such as {\"w\": 1.2} or a string w=1.2;h=2")
+    for k in d:
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            raise ToolError("%r is not a variable name" % k)
+    return ";".join("%s=%s" % (k, bob_value(v)) for k, v in d.items())
+
+
+def tool_batch(args, job):
+    """Many models in one bob run: scripts {name: script}, each with every variant in sets."""
+    scripts = args.get("scripts")
+    if scripts is None:
+        scripts = {"model": get_str(args, "script", True)}
+    elif args.get("script") is not None:
+        raise ToolError("give script or scripts, not both")
+    if not isinstance(scripts, dict) or not scripts or not all(isinstance(v, str) for v in scripts.values()):
+        raise ToolError("scripts must be an object {name: script}")
+    for n in scripts:
+        if not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$", n):
+            raise ToolError("%r: a name is letters, digits, _ . -" % n)
+    sets = args.get("sets") or []
+    if not isinstance(sets, list):
+        raise ToolError("sets must be a list")
+    cwd = work_dir(args)
+    _, mode = find_bob()
+    argv = ["eval"]
+    for v in sets:
+        argv += ["--variant", variant(v)]
+    out_dir = get_str(args, "out_dir")
+    exts = args.get("ext") or ["glb"]
+    if isinstance(exts, str):
+        exts = [exts]
+    if out_dir:
+        arg, full = bob_path(out_dir, cwd, mode)
+        try:
+            os.makedirs(full, exist_ok=True)
+        except OSError as e:
+            raise ToolError("cannot create %s: %s" % (full, e))
+        argv += ["--out-dir", arg]
+        for e in exts:
+            if not isinstance(e, str) or e.lower().lstrip(".") not in ("glb", "stl", "obj", "png"):
+                raise ToolError("ext is glb, stl, obj or png")
+            argv += ["--ext", e.lower().lstrip(".")]
+    if args.get("scene"):
+        argv.append("--scene")
+    # The scripts go in a folder inside cwd, so that bob reaches them in Docker and WSL too.
+    tmp = tempfile.mkdtemp(prefix=".bob-batch-", dir=cwd)
+    try:
+        for name, src in scripts.items():
+            with open(os.path.join(tmp, name + ".pipe"), "w", encoding="utf-8") as f:
+                f.write(src)
+            argv.append(bob_path(os.path.join(tmp, name + ".pipe"), cwd, mode)[0])
+        n = len(scripts) * max(1, len(sets))
+        code, out, err = run_bob(argv, cwd, None, timeout_for(max(120, 30 * n)), job)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    lines, good = [], 0
+    for line in out.splitlines():
+        try:
+            rep = json.loads(line)
+        except ValueError:
+            continue
+        name = os.path.splitext(os.path.basename(rep.pop("script", "")))[0]
+        if sets:  # bob runs each script's variants in order: name_0, name_1, ...
+            name = "%s_%d" % (name, len(lines) % len(sets))
+        for key in ("elapsed_ms", "written", "set"):
+            rep.pop(key, None)
+        good += rep.get("ok") is True
+        lines.append(dict({"name": name}, **rep))
+    head = "%d/%d ok" % (good, n)
+    if out_dir:
+        head += "; files: %s/<name>.%s" % (os.path.normpath(os.path.join(cwd, out_dir)), "|".join(exts))
+    body = [head] + ([err.strip()] if err.strip() else []) + [json.dumps(x, separators=(",", ":")) for x in lines]
+    return [text("\n".join(body))], good < n
+
+
 def tool_eval(args, job):
+    if args.get("scripts") is not None or args.get("sets") is not None or args.get("out_dir") is not None:
+        return tool_batch(args, job)
     script = get_str(args, "script", True)
     cwd = work_dir(args)
     _, mode = find_bob()

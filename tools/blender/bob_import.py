@@ -143,6 +143,46 @@ def _call(seg, env):
     return m.group(1), args, kw
 
 
+def _strip_comment(line):
+    """Drop a # comment, but keep # characters inside quoted strings."""
+    quote = None
+    escaped = False
+    for i, c in enumerate(line):
+        if quote:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c == "#":
+            return line[:i].rstrip()
+    return line.rstrip()
+
+
+COLOUR_KEYS = ("color", "color2", "emissive", "edge", "sss_color", "top", "horizon", "bottom", "fog_color", "glow", "sun_color")
+
+
+def _lin(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _lin_kw(kw):
+    """Script colours are sRGB (like CSS, or "#rrggbb"); Blender's node colours are linear."""
+    out = dict(kw)
+    for k in COLOUR_KEYS:
+        v = out.get(k)
+        if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v):
+            v = tuple(int(v[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            v = (v, v, v)
+        if isinstance(v, (tuple, list)) and len(v) >= 3 and all(isinstance(x, (int, float)) for x in v[:3]):
+            out[k] = tuple(_lin(float(x)) for x in v[:3]) + tuple(v[3:])
+    return out
+
+
 def read_pipe(path):
     """Hints from a .pipe source: {'mats': {part: kw}, 'world': kw, 'ground': kw|None,
     'render': kw, 'lights': [kw], 'dir': folder}."""
@@ -154,7 +194,7 @@ def read_pipe(path):
         return hints
     stmts = []
     for line in text.splitlines():
-        line = line.split("#", 1)[0].rstrip() if '"' not in line.split("#", 1)[0] else line.rstrip()
+        line = _strip_comment(line)
         if not line.strip():
             continue
         if line.lstrip().startswith("|") and stmts:
@@ -179,6 +219,7 @@ def read_pipe(path):
             if not c:
                 continue
             fn, args, kw = c
+            kw = _lin_kw(kw)
             if fn == "mat" and name:
                 d = dict(kw)
                 if args and isinstance(args[0], str):
@@ -763,13 +804,17 @@ def setup_world(scene, w, hints):
         return "hdri"
     if float(w.get("physical", 0.0) or 0.0) > 0:
         sky = g.node("ShaderNodeTexSky", "physical sky")
-        sky.sky_type = "NISHITA"
+        # Blender 5 keeps the Nishita model as SINGLE_SCATTERING.
+        types = {i.identifier for i in sky.bl_rna.properties["sky_type"].enum_items}
+        sky.sky_type = "NISHITA" if "NISHITA" in types else "SINGLE_SCATTERING"
         sd = Vector(_rgb(w.get("sun"), (0.4, -0.5, 0.75))).normalized()
         sky.sun_elevation = math.asin(max(-1.0, min(1.0, sd.z)))
         sky.sun_rotation = math.atan2(sd.y, sd.x) - math.pi / 2
         sky.sun_disc = False
         sky.air_density = 1.0
-        sky.dust_density = float(w.get("physical", 2.0)) / 2.0
+        # Blender 5 calls Nishita's dust aerosol.
+        setattr(sky, "dust_density" if hasattr(sky, "dust_density") else "aerosol_density",
+                float(w.get("physical", 2.0)) / 2.0)
         g.set(bg.inputs["Color"], sky.outputs["Color"])
         # Nishita is in real units (sun ~ 1e5 lux); Bob's sky sits near 1.
         bg.inputs["Strength"].default_value = strength * 0.3
