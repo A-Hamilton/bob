@@ -125,12 +125,12 @@ fn material(m: &Material, tex: (V3, Real)) -> RawMat {
             f4(m.clearcoat, m.sheen, m.aniso, m.depth),
             [m.sk as f32, m.bump.to_f32(), m.snow.to_f32(), m.tscale.to_f32()],
             xyz(m.fx, m.sss.to_f32()),
-            xyz(m.edge, 0.0),
+            xyz(m.edge, m.rough_var.to_f32()),
             xyz(tex.0, tex.1.to_f32()),
             xyz(m.sss_radius, 0.0),
             xyz(m.sss_color, 0.0),
         ],
-        images: [m.ti[0] as u32, m.ti[1] as u32, m.ti[2] as u32, 0],
+        images: [m.ti[0] as u32, m.ti[1] as u32, m.ti[2] as u32, m.brush as u32],
     }
 }
 

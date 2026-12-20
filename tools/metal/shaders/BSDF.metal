@@ -54,11 +54,13 @@ inline float3 fresnel_metal(float c, float3 reflectivity, float3 g) {
     return 0.5f * rs * (1.0f + (t3 - t4) / max(t3 + t4, 1e-30f));
 }
 
-inline void brush_frame(float3 n, thread float3 &t, thread float3 &b) {
+inline void brush_frame(float3 n, float2 bt, thread float3 &t, thread float3 &b) {
     float3 c = float3(-n.y, n.x, 0.0f);
     c.x += 0.3f * max(1.0f - length(c) * 5.0f, 0.0f);
+    float3 projected = float3(bt, 0.0f) - n * dot(bt, n.xy);
+    if (dot(projected, projected) > 1e-18f) c = projected;
     c -= n * dot(c, n);
-    if (dot(c, c) < 1e-16f) {
+    if (dot(c, c) < 1e-18f) {
         onb(n, t, b);
         return;
     }
@@ -68,10 +70,10 @@ inline void brush_frame(float3 n, thread float3 &t, thread float3 &b) {
 
 // D(h), G1(v) for a brushed surface. The two roughnesses are measured
 // across and along the grooves respectively.
-inline float2 aniso_dg(float3 n, float3 h, float3 v, float a, float asp) {
+inline float2 aniso_dg(float3 n, float3 h, float3 v, float a, thread const Mat &m) {
     float3 t, b;
-    brush_frame(n, t, b);
-    float ax = min(a / asp, 1.0f), ay = a * asp;
+    brush_frame(n, m.bt, t, b);
+    float ax = min(a / m.asp, 1.0f), ay = a * m.asp;
     float3 hh = float3(dot(h, t) / ax, dot(h, b) / ay, dot(n, h));
     float k = dot(hh, hh);
     float3 vv = float3(dot(v, t) * ax, dot(v, b) * ay, max(dot(n, v), 0.0f));
@@ -95,8 +97,8 @@ inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi) {
 
     float dg;
     if (m.asp < 1.0f) {
-        float2 dg0 = aniso_dg(n, h, wo, a, m.asp);
-        dg = dg0.x * dg0.y * aniso_dg(n, h, wi, a, m.asp).y;
+        float2 dg0 = aniso_dg(n, h, wo, a, m);
+        dg = dg0.x * dg0.y * aniso_dg(n, h, wi, a, m).y;
     } else {
         dg = ggx_d(n, h, a) * smith_g1(nl, a) * smith_g1(nv, a);
     }
@@ -144,7 +146,7 @@ inline float pdf_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi, flo
     float nv = max(dot(n, wo), 1e-6f);
     float dg;
     if (m.asp < 1.0f) {
-        float2 pair = aniso_dg(n, h, wo, a, m.asp);
+        float2 pair = aniso_dg(n, h, wo, a, m);
         dg = pair.x * pair.y;
     } else {
         dg = ggx_d(n, h, a) * smith_g1(nv, a);
@@ -181,7 +183,7 @@ inline float3 sample_specular(thread const Mat &m, float3 n, float3 wo, bool coa
     float ax = coat ? m.cc_a : m.rough * m.rough;
     float ay = ax;
     if (!coat && m.asp < 1.0f) {
-        brush_frame(n, t, b);
+        brush_frame(n, m.bt, t, b);
         ax = min(ax / m.asp, 1.0f);
         ay *= m.asp;
     } else {

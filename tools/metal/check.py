@@ -31,6 +31,15 @@ render(ground=false, denoise=false, bounces=1, bloom=0)
 """
 # Small CPU/Metal comparisons that also run without the example textures.
 SHADING_CASES = {
+    "brushed": """
+a = cyl(0.04,0.006,segs=96,at=(-0.044,0,0)) | mat("steel", aniso=0.9, brush="spun", roughness=0.25)
+b = cyl(0.04,0.006,segs=96,at=(0.044,0,0))
+  | mat("brass", aniso=0.9, brush="sunburst", roughness=0.2, rough_var=0.7, wear=0.3)
+camera((0,-0.14,0.17), (0,0,0), fov=35)
+light("area", at=(0,0.10,0.13), look=(0,0,0), size=0.048, power=0.35)
+world(color=(0.2,0.2,0.24))
+ground(color=(0.28,0.29,0.33), roughness=0.6)
+""",
     "rect_area": """
 orb = sphere(0.86, segs=64, rings=32, at=(0,0,0.86)) | mat(color=(0.065,0.32,0.68), roughness=0.18, metallic=0.35)
 base = box(20,20,0.1, at=(0,0,-0.05)) | mat(color=(0.34,0.4,0.47))

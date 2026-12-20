@@ -14,11 +14,11 @@ struct RawMat {
     float4 finish;      // clearcoat, sheen, aniso, depth
     float4 pattern;     // sk as float, bump, snow, tscale
     float4 fx;          // round, wear, dirt, sss
-    float4 edge;        // xyz edge tint
+    float4 edge;        // xyz edge tint, w rough_var
     float4 tex;         // xyz bbox centre, w half-height
     float4 sssRadius;
     float4 sssColor;
-    uint4 images;       // 1-based colour, roughness, bump; zero = none
+    uint4 images;       // xyz 1-based colour, roughness, bump (0 = none), w brush
 };
 
 struct Mat {
@@ -28,6 +28,7 @@ struct Mat {
     float alpha, cc_a;
     float3 edge;
     float asp;
+    float2 bt;          // horizontal rough direction before projection, zero for default
     bool lam;
 };
 
