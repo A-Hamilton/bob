@@ -137,10 +137,10 @@ More scenes are in [examples/](examples).
 
 ## What it does
 
-- **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes, terrain and
-  involute spur gears, with sweeps along 3D paths, lofts through cross-sections, thickened sheets
-  and spline and Bezier curves for organic parts, bend, twist, taper, curve and lattice deforms,
-  instanced copies and 3D text. Union, cut and intersect with exact local booleans and a BSP
+- **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes, terrain,
+  involute spur gears and screw threads, with sweeps along 3D paths, lofts through cross-sections,
+  thickened sheets and spline and Bezier curves for organic parts, bend, twist, taper, curve and
+  lattice deforms, instanced copies and 3D text. Union, cut and intersect with exact local booleans and a BSP
   fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
@@ -159,8 +159,7 @@ More scenes are in [examples/](examples).
 - **Export:** GLB with PBR materials, lights and camera, plus STL and OBJ.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
-operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)). Bob does not have Sculta's `thread` yet,
-so some larger Sculta scenes don't run (see [Limits](#limits)).
+operations and options Bob has run unchanged, though colours differ (see [Limits](#limits)).
 
 ## Animation
 
@@ -236,8 +235,8 @@ Prerequisites are in [bench/README.md](bench/README.md).
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop. The Windows installer has not yet been
   tried on a real PC.
-- **Not all of Sculta:** no `thread` or `nurbs` yet. On
-  Sculta's own scripts, docs and tests, 630 of 719 give the same result in Bob (`bench/compat.py`).
+- **Not all of Sculta:** no `nurbs` yet. On
+  Sculta's own scripts, docs and tests, 636 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
   Bob reads colours as linear values (as glTF does), while Sculta reads them as sRGB, so a Sculta
   script's colours look paler in Bob; raise each channel to the power 2.2 to match.
