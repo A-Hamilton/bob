@@ -40,6 +40,9 @@ if ! python3 bench/fuzz.py check --expect pass bench/cases/*.pipe; then status=1
 echo "== MCP server (tools/mcp)"
 if ! python3 tools/mcp/test_mcp.py | grep -v '^ok '; then status=1; fi
 
+echo "== batch runs and --set (bench/test_batch.py)"
+if ! python3 bench/test_batch.py | grep -v '^ok '; then status=1; fi
+
 echo "== transparent render (RGBA, corner alpha 0, centre alpha 255)"
 tdir=$(mktemp -d)
 printf 'b = box(1, 1, 1)\nrender(size=(64, 36), spp=4, transparent=true)\n' > "$tdir/t.pipe"
