@@ -144,6 +144,8 @@ More scenes are in [examples/](examples).
   thickened sheets and spline and Bezier curves for organic parts, bend, twist, taper, curve and
   lattice deforms, instanced copies and 3D text. Union, cut and intersect with exact local booleans and a BSP
   fallback. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
+  `box(1) | bisect((0,0,1), 0.1)` keeps the part below z = 0.1 and caps the cut.
+  The offset is measured along the unit normal. Set `clear_inner=true` to keep the other side.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
   genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
   its own mistakes and fix them.
@@ -237,7 +239,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
   On Apple Silicon, Rosetta emulation gives wrong bevels and hangs on cuts
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop.
-- **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate`, `bisect`, `group` or `pivot`
+- **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate`, `group` or `pivot`
   yet. On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
   Bob reads colours as linear values (as glTF does), while Sculta reads them as sRGB, so a Sculta
