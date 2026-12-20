@@ -125,6 +125,37 @@ def main():
         print("PASS #34 topology, Metal repeat, transparent shadows, animation")
 
         if args.all:
+            # 前两帧只改变材质和相机，第三帧移动顶点，最后一帧复用新几何。
+            sequence = tmp / "sequence.png"
+            single = tmp / "single.png"
+            script = """
+item = box(0.7, at=(0.4*(k//2),0,0)) | mat(color=(0.2*k,0.4,0.7))
+camera((0.1*k,-3,1),(0,0,0),fov=40)
+render(size=(96,64), spp=4, frames=4, fps=12)
+"""
+            result, _ = invoke("eval", "--gpu", "--render", sequence, "-",
+                               script="k = frame + frames - 4 + fps - 12\n" + script)
+            paths = [tmp / f"sequence_{k:04d}.png" for k in range(4)]
+            check(result["written"] == list(map(str, paths)), "out-of-order frame list")
+            check("as=0.000ms" in result["render"].split(), "unchanged geometry rebuilt")
+            for k, path in enumerate(paths):
+                invoke("render", "--gpu", "--frames", "1", "--out", single, "-",
+                       script=f"k = {k}\n" + script)
+                check(path.read_bytes() == single.read_bytes(), f"frame {k} differs from independent render")
+            check(len({path.read_bytes() for path in paths}) == 4, "stale frame data")
+            # 下游失败时唤醒上游，优先返回最早出错的帧。
+            for path, source, error, count in [
+                ("bad.png", "k = missing() if frame == 2 else frame\n" + script, "frame 2:", 2),
+                ("missing/out.png", "k = missing() if frame == 1 else frame\n" + script, "writing", 0),
+                ("limit.png", "render(bloom=1, frames=4, size=(8,16385))\n", "Metal bloom", 0),
+            ]:
+                failed = subprocess.run([binary, "render", "--gpu", "--out", tmp / path, "-"],
+                                        input=source, text=True, capture_output=True, timeout=30)
+                check(failed.returncode == 1 and error in failed.stderr, f"{path}: {failed.stderr}")
+                prefix = (tmp / path).with_suffix("")
+                check(sorted(prefix.parent.glob(prefix.name + "_*.png")) ==
+                      [Path(f"{prefix}_{k:04d}.png") for k in range(count)], f"{path}: wrong output frames")
+            print("PASS ordered frames, geometry reuse, moving vertices and pipeline errors")
             # Very tall images can pass the area check despite an unbounded blur radius.
             bad = tmp / "invalid.png"
             proc = subprocess.run([binary, "render", "--size", "8x16385", "--out", bad, "-"],
@@ -134,11 +165,15 @@ def main():
             # No triangles, multiple accumulation batches, and a partial final tile.
             sky = tmp / "sky.pipe"
             sky.write_text('world(color=(0.2,0.3,0.6))\nrender(ground=false)\n')
-            compare(sky, "93x55", 71)
+            compare(sky, "93x55", 257)
             compare(Path("examples/camera_lens.pipe"), "4121x31", 4)
-            tasks = json.loads(Path("bench/results/blender.json").read_text())["tasks"]
+            report = json.loads(Path("bench/results/blender.json").read_text())
+            tasks = report["tasks"]
             for t in tasks:
                 name, ref = t["task"], t["bob_self"]
+                if name == "subdiv_blob" and report["machine"]["bob_version"] == "bob 0.1.7":
+                    # 7b02f83 改用较短的对角线剖分非平面四边形。此处采用 Linux 0.1.10 的实测体积。
+                    ref = {**ref, "volume": 0.5683540789406215}
                 parts = invoke("eval", f"bench/tasks/{name}.pipe")[0]["parts"]
                 p = parts[t["part"]]
                 for field in ("watertight", "components", "genus"):

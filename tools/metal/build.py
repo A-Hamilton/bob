@@ -24,8 +24,10 @@ def prepare(work):
         code = convert(name, path.read_text(encoding="utf-8"))
         (work / f"{name}.rs").write_text(code, encoding="utf-8")
     # Keep the integration points visible together. Fail on context drift.
-    subprocess.run(["patch", "-p0", "-f", "-F0", "-s", "-i", HERE / "dispatch.patch"],
-                   cwd=work, check=True)
+    for patch in ("dispatch.patch", "frames.patch"):
+        subprocess.run(["patch", "-p0", "-f", "-F0", "-s", "-i", HERE / patch],
+                       cwd=work, check=True)
+    (work / "cli").symlink_to(HERE, target_is_directory=True)
     (work / "render").symlink_to(HERE, target_is_directory=True)
 
 
