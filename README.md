@@ -26,6 +26,15 @@ line](#how-to-use-it). If you want to support future work on Bob,
   part cost about 70% fewer tokens per model than 20 separate calls. Works from the shell or as an
   [MCP server](tools/mcp/README.md).
 
+**New in 1.0.1**
+- Many cuts on one big part are fast and leak-free: a 384x192 sphere with 268 overlapping crater
+  cuts builds in about 2 s, every part watertight (1.0 did not finish it in 40 minutes).
+- `cut([parts])` and `cut(part, at=[points])` subtract overlapping tools correctly.
+- GLBs are about 24% smaller, and scenes with only a camera and lights export valid GLBs.
+- Photo maps travel inside the GLB, so the Blender add-on rebuilds textured materials without the
+  `.pipe`; it also reads materials set through helpers like `def oak(m) = mat(m, ...)`.
+- Bevel fixes for thin outlines, small holes and lathe parts, from contributors.
+
 ![Bob against Sculta and Blender](bench/results/figures/summary.png)
 
 ## How to use it
@@ -213,7 +222,8 @@ node name and transform. Bob bakes a stretched copy separately when the stretch 
 crease angles or how a non-planar quad splits into triangles.
 
 Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so other tools get
-their base colour, with the shader's settings stored in the material's `extras`. For Blender,
+their base colour, with the shader's settings stored in the material's `extras`. Photo maps
+(`texture=`, `rough_tex=`, `bump_tex=`) are stored there too, by the path the script gave. For Blender,
 the add-on `tools/blender/bob_import.py` rebuilds those shaders as editable node materials and
 sets up Bob's camera, lights, sky and ground. Install it with Edit > Preferences > Add-ons >
 Install, then use File > Import > Bob scene on a `--scene` GLB or a `.pipe`.
