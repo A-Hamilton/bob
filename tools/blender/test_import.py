@@ -7,7 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import bob_import
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bob_import  # noqa: E402
 import bpy
 from mathutils import Vector
 
