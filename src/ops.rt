@@ -195,7 +195,23 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     let (lo, hi) = m.bbox();
     // Use the same scale as select_edges when matching neighbouring endpoints.
     let tol = 1e-5 * hi.sub(lo).len();
-    let es = chain(select_edges(m, sel), tol);
+    let segs = if segs < 1 { 1 } else { segs };
+    let es = select_edges(m, sel);
+    let foot = if es.is_empty() { None } else { z_foot(m) };
+    if sel == "sharp" && !es.is_empty() {
+        let r = match &foot {
+            // A smooth outline with single faces for caps: only the two complete rims are sharp.
+            Some((pts, _, z0, z1)) if m.verts.len() == pts.len().times(2) && m.faces.len() == pts.len().plus(2)
+                && es.iter().all(|e| e.0.z == e.1.z) && !is_convex_solid(m) =>
+                sharp_rim_width(m, pts, *z0, *z1, w).and_then(|d| rim_rings(pts, *z0, *z1, d, segs, true, true, &Vec::new())),
+            _ => None,
+        };
+        if let Some(mut o) = r.or_else(|| bevel_split(m, w, segs, tol * 1e-4)) {
+            o.look_of(m);
+            return o;
+        }
+    }
+    let es = chain(es, tol);
     // Like Sculta, no edge is cut wider than half of any other sharp edge leaving its
     // ends; a wider chamfer would run past the neighbouring edge and eat the part.
     // Sculta keeps that rule for the vertical edges and rims of a z prism (every sharp
@@ -207,42 +223,19 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     let flat = |n: V3| n.z.abs() * (1.0 - n.z.abs()) < rl(1e-6);
     let flat_prism = sharp.iter().all(|e| flat(e.2) && flat(e.3));
     // The z selectors (vertical, horizontal, top, bottom, outer and the rims) start with these letters.
-    let mut prism = matches!(sel.bytes().next(), Some(b'v' | b'h' | b't' | b'b' | b'o' | b'r')) && flat_prism;
-    let (mut top, mut bot) = match sel {
+    let prism = matches!(sel.bytes().next(), Some(b'v' | b'h' | b't' | b'b' | b'o' | b'r')) && flat_prism;
+    let (top, bot) = match sel {
         "top_rim" | "top" => (true, false),
         "bottom_rim" | "bottom" => (false, true),
         "outer_rim" | "rims" | "rim" | "all" => (true, true),
         "horizontal" => (prism, prism),
         _ => (false, false),
     };
-    // sharp on a smooth-sided convex z prism (a cylinder) selects only its cap rims.
-    let mut rims_only = false;
-    if sel == "sharp" && flat_prism && !es.is_empty() && is_convex_solid(m) {
-        let mut only = true;
-        let mut t_any = false;
-        let mut b_any = false;
-        for (pa, pb, _, _) in &es {
-            let t = (pa.z - hi.z).abs() <= tol && (pb.z - hi.z).abs() <= tol;
-            let b = (pa.z - lo.z).abs() <= tol && (pb.z - lo.z).abs() <= tol;
-            if !t && !b {
-                only = false;
-                break;
-            }
-            t_any = t_any || t;
-            b_any = b_any || b;
-        }
-        if only {
-            prism = true;
-            top = t_any;
-            bot = b_any;
-            rims_only = true;
-        }
-    }
     // Rims of a z prism are held, as Sculta holds them, to the height (0.45 of it for both,
     // 0.9 for one) and to keeping a tenth of each cap edge, not to half of the next edge:
     // a 32-sided cylinder takes a chamfer wider than half of a side.
-    let rim = prism && (sel != "all" || rims_only) && (top || bot);
-    let convex = rims_only || (!es.is_empty() && is_convex_solid(m));
+    let rim = prism && sel != "all" && (top || bot);
+    let convex = !es.is_empty() && is_convex_solid(m);
     // Convex clipping needs a scale-relative plane test too: a short
     // neighbour can otherwise appear to lie in both faces. Keep the
     // existing margin for the cutters on nearly coplanar surfaces.
@@ -290,7 +283,6 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     if convex {
         // Convex solid: the beveled shape is the solid clipped by one plane per
         // profile chord; no booleans needed.
-        let segs = if segs < 1 { 1 } else { segs };
         let mut polys: Vec<Vec<V3>> = m.faces.iter().map(|f| f.iter().map(|i| (*m.verts.at(*i as usize))).collect()).collect();
         let mut k = 0;
         for (pa, pb, n1, n2) in &es {
@@ -351,25 +343,16 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         let mut out = Mesh::new();
         out.look_of(m);
         for p in polys {
-            let mut f = Vec::with_capacity(p.len());
-            for v in &p {
-                f.push(out.add_vert(*v));
-            }
+            add_face(&mut out, &p);
             discard(p);
-            out.faces.push(f);
         }
         crate::csg::cleanup(&mut out);
         return out;
     }
-    if sel == "sharp" && !es.is_empty() {
-        if let Some(out) = bevel_revolve(m, w, segs) {
-            return out;
-        }
-    }
-    // A straight z prism without holes is rebuilt from its outline, as Sculta does it:
-    // rounded corners for the vertical edges, inset rings for the rims, both for all.
-    if let Some((pts, z0, z1)) = if es.is_empty() { None } else { z_prism(m) } {
-        let segs = if segs < 1 { 1 } else { segs };
+    // A straight z prism is rebuilt from its outline, as Sculta does it: rounded corners for
+    // the vertical edges, inset rings for the rims, both for all. With holes, only its rims,
+    // and the holes are then cut straight through.
+    if let Some((pts, holes, z0, z1)) = foot.filter(|f| sel != "sharp" && (f.1.faces.is_empty() || ((top || bot) && sel != "all"))) {
         // all: the vertical edges rounded first, then both rims of the rounded outline.
         // all (as chamfers): the walls follow the outline with its corners cut, and the caps
         // the outline set in, each cap point repeated for its corner's points on the wall.
@@ -386,11 +369,6 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
             if cut.is_empty() { None } else { rim_rings(&cut, z0, z1, w, 1, true, true, &cap) }
         } else if top || bot {
             rim_rings(&pts, z0, z1, w, segs, top, bot, &Vec::new())
-        } else if sel == "sharp" && m.verts.len() == pts.len().times(2)
-            && m.faces.len() == pts.len().plus(2) && es.iter().all(|e| e.0.z == e.1.z) {
-            // Only the two complete rims are sharp. Individual cuts can leave
-            // slivers that flip when STL rounds their vertices to f32.
-            sharp_rim_width(m, &pts, z0, z1, w).and_then(|d| rim_rings(&pts, z0, z1, d, segs, true, true, &Vec::new()))
         } else {
             None
         };
@@ -398,15 +376,13 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
             if sel == "all" {
                 weld(&mut o, w * 1e-9);
             }
+            if !holes.faces.is_empty() {
+                o = boolean(&o, &holes, Op::Subtract);
+            }
             o.look_of(m);
             return o;
         }
     }
-    if let Some(mut o) = if !es.is_empty() && (top || bot) && sel != "all" { holed_rims(m, w, if segs < 1 { 1 } else { segs }, top, bot) } else { None } {
-        o.look_of(m);
-        return o;
-    }
-    let segs = if segs < 1 { 1 } else { segs };
     let tris = tri_list(m);
     let n = es.len();
     // A concave edge has solid just beside it on face 1's outside; like Sculta, it is
@@ -514,13 +490,6 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     // every cut unchecked.
     let mut out = m.clone();
     let r0 = report(&out);
-    // On a long prism rim the BSP can split faces far from each cut and
-    // multiply the work of every later batch. Retry smaller batches first.
-    // Finer profiles cost more to retry on their own. Keep the usual
-    // order on small jobs, and fall back on groups of up to four so a
-    // failed batch doesn't turn into hundreds of individual booleans.
-    let split_batches = r0.watertight && sel == "sharp" && flat_prism
-        && segs <= 2 && cutters.len() >= 192usize.times(segs);
     let mut work: Vec<Vec<usize>> = Vec::new();
     for pass in [false, true] {
         let first = work.len();
@@ -542,23 +511,17 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
             c.append(&(*cutters.at(*j)).0);
         }
         let op = if (*cutters.at((*b.at(0)))).1 { Op::Union } else { Op::Subtract };
-        let attempt = if split_batches && b.len() > 4 {
-            try_local_boolean(&out, &c, op)
-        } else {
-            Some(boolean(&out, &c, op))
-        };
+        let next = boolean(&out, &c, op);
         discard(c);
-        if let Some(next) = attempt {
-            if !r0.watertight || {
-                let r1 = report(&next);
-                r1.watertight && r1.shells == r0.shells && r1.genus == r0.genus
-            } {
-                discard(std::mem::replace(&mut out, next));
-                discard(b);
-                continue;
-            }
-            discard(next);
+        if !r0.watertight || {
+            let r1 = report(&next);
+            r1.watertight && r1.shells == r0.shells && r1.genus == r0.genus
+        } {
+            discard(std::mem::replace(&mut out, next));
+            discard(b);
+            continue;
         }
+        discard(next);
         if b.len() > 1 {
             let h = b.len() / 2;
             work.push(b[h..].to_vec());
@@ -576,89 +539,34 @@ fn near(a: V3, b: V3, s: Real) -> bool {
     d.dot(d) <= s * s
 }
 
-/// The outline (counter-clockwise) and z range of a solid that is a straight z prism
-/// with its top cap one face.
-#[inline(never)]
-fn z_prism(m: &Mesh) -> Option<(Vec<(Real, Real)>, Real, Real)> {
-    let (lo, hi) = m.bbox();
-    let zt = (hi.z - lo.z) * 1e-4;
-    let mut ring: Vec<(Real, Real)> = Vec::new();
-    for f in &m.faces {
-        let n = m.face_normal(f);
-        let (mut up, mut down, mut wall) = (true, true, true);
-        for i in f {
-            let z = (*m.verts.at(*i as usize)).z;
-            up = up && (z - hi.z).abs() < zt;
-            down = down && (z - lo.z).abs() < zt;
-            wall = wall && (up || down || (z - hi.z).abs() < zt || (z - lo.z).abs() < zt);
-        }
-        if up && n.z > rl(0.99) && ring.is_empty() {
-            for i in f {
-                let p = (*m.verts.at(*i as usize));
-                ring.push((p.x, p.y));
-            }
-        } else if !(down && n.z < rl(-0.99)) && !(wall && n.z.abs() < rl(0.02)) {
-            return None;
-        }
-    }
-    let mut i = 0;
-    while i < ring.len() {
-        if !(fmin(corner(&ring, i).3, rl(1e300)) > zt * 1e-6) {
-            return None;
-        }
-        i = i.plus(1);
-    }
-    if ring.len() > 2 && zt > rl(1e-12) && !crosses(&ring) { Some((ring, lo.z, hi.z)) } else { None }
-}
-
 /// The outline (counter-clockwise), the holes as prisms reaching past both caps, and the z
-/// range of a straight z prism whose caps may be many faces, from the top edges of its walls.
+/// range of a straight z prism.
 #[inline(never)]
 fn z_foot(m: &Mesh) -> Option<(Vec<(Real, Real)>, Mesh, Real, Real)> {
+    let (e, norm) = flat_sides(m)?;
     let (lo, hi) = m.bbox();
     let zt = (hi.z - lo.z) * 1e-4;
-    let nv = m.verts.len();
-    let mut nx: Vec<usize> = vec![usize::MAX; nv];
-    for f in &m.faces {
-        let nz = m.face_normal(f).z;
-        let k = f.len();
-        let (mut up, mut down, mut wall) = (true, true, true);
-        let mut j = 0;
-        while j < k {
-            let (a, b) = ((*f.at(j)) as usize, (*f.at(j.plus(1) % k)) as usize);
-            let (za, zb) = ((*m.verts.at(a)).z, (*m.verts.at(b)).z);
-            let (t, d) = ((za - hi.z).abs() < zt, (za - lo.z).abs() < zt);
-            up = up && t;
-            down = down && d;
-            wall = wall && (t || d);
-            if nz.abs() < rl(0.02) && t && (zb - hi.z).abs() < zt {
-                if (*nx.at(b)) != usize::MAX {
-                    return None;
-                }
-                (*nx.at_mut(b)) = a;
-            }
-            j = j.plus(1);
-        }
-        if !(up && nz > rl(0.99)) && !(down && nz < rl(-0.99)) && !(wall && nz.abs() < rl(0.02)) {
-            return None;
-        }
-    }
     let mut outer: Vec<(Real, Real)> = Vec::new();
     let mut holes = Mesh::new();
     let mut ok = zt > rl(1e-12);
+    let mut seen = flags(e.len(), false);
     let mut i = 0;
-    while i < nv {
+    while i < e.len() {
         let mut l: Vec<(Real, Real)> = Vec::new();
-        let mut v = i;
-        while v < nv && (*nx.at(v)) != usize::MAX {
-            let p = (*m.verts.at(v));
-            l.push((p.x, p.y));
-            let n = (*nx.at(v));
-            (*nx.at_mut(v)) = usize::MAX;
-            v = n;
+        let mut h = i;
+        while e.at(h).0 != usize::MAX && !(*seen.at(h)) {
+            (*seen.at_mut(h)) = true;
+            let p = (*m.verts.at(e.at(h).0));
+            let nz = norm.at(e.at(h).2).z;
+            let up = (p.z - hi.z).abs() < zt;
+            ok = ok && (up || (p.z - lo.z).abs() < zt) && (nz.abs() < rl(0.02) || (nz.abs() > rl(0.99) && up == (nz > rl(0.0))));
+            if nz > rl(0.99) {
+                l.push((p.x, p.y));
+            }
+            h = e.at(h).1;
         }
         if !l.is_empty() {
-            ok = ok && v == i && l.len() > 2 && !crosses(&l);
+            ok = ok && l.len() > 2 && !crosses(&l);
             if area2(&l) > rl(0.0) {
                 ok = ok && outer.is_empty();
                 outer = l;
@@ -669,15 +577,6 @@ fn z_foot(m: &Mesh) -> Option<(Vec<(Real, Real)>, Mesh, Real, Real)> {
         i = i.plus(1);
     }
     if ok && !outer.is_empty() { Some((outer, holes, lo.z, hi.z)) } else { None }
-}
-
-/// Top and/or bottom rims of a z prism with holes (or caps of many faces), as Sculta does
-/// them: the prism of the outline alone beveled, with the holes then cut straight through.
-#[inline(never)]
-fn holed_rims(m: &Mesh, w: Real, segs: usize, top: bool, bot: bool) -> Option<Mesh> {
-    let (outer, holes, z0, z1) = z_foot(m)?;
-    let o = rim_rings(&outer, z0, z1, w, segs, top, bot, &Vec::new())?;
-    Some(boolean(&o, &holes, Op::Subtract))
 }
 
 /// The two caps can have different ear diagonals. As each corner moves along
@@ -933,107 +832,6 @@ fn rim_rings(p: &Vec<(Real, Real)>, z0: Real, z1: Real, w: Real, segs: usize, to
     Some(o)
 }
 
-/// A lathe with two poles and smooth sides has one sharp edge per sector
-/// at each sharp turn of its profile. Round those turns once, then revolve
-/// the result, instead of cutting every sector with a separate boolean.
-#[inline(never)]
-fn bevel_revolve(m: &Mesh, w: Real, segs: usize) -> Option<Mesh> {
-    // The first triangle fan gives the sector count. Check the *whole*
-    // mesh below: a deformed lathe can still have exactly the same faces.
-    let mut n = 0usize;
-    for f in &m.faces {
-        if f.len() != 3 || (*f.at(0)) != 0 {
-            break;
-        }
-        n = n.plus(1);
-    }
-    // With at least 12 sectors the side edges turn at most 30 degrees,
-    // so sharp edges can only run around rings.
-    let nv = m.verts.len();
-    if n < 12 || nv < 3 || (nv - 2) % n != 0 || !w.is_finite() || w <= rl(0.0) {
-        return None;
-    }
-    let o = m.verts[0];
-    let axis = m.verts[nv - 1].sub(o);
-    if axis.len() <= rl(1e-12) {
-        return None;
-    }
-    let z = axis.norm();
-    let y = z.cross(m.verts[1].sub(o)).norm();
-    let x = y.cross(z);
-    let frame = Mat { m: [x.x, y.x, z.x, o.x, x.y, y.y, z.y, o.y, x.z, y.z, z.z, o.z] };
-    let mut p = vec![(rl(0.0), rl(0.0))];
-    let mut i = 1usize;
-    while i < nv - 1 {
-        let v = m.verts[i].sub(o);
-        let r = v.dot(x);
-        if r <= rl(1e-12) {
-            return None;
-        }
-        p.push((r, v.dot(z)));
-        i = i.plus(n);
-    }
-    p.push((rl(0.0), axis.len()));
-    // Verify connectivity as well as the position of every vertex.
-    let check = revolve(&p, n, rl(0.0));
-    if check.faces != m.faces || check.verts.len() != nv {
-        return None;
-    }
-    let (lo, hi) = m.bbox();
-    let tol = hi.sub(lo).len() * 1e-10;
-    let mut i = 0;
-    while i < nv {
-        if !(frame.point((*check.verts.at(i))).sub(m.verts[i]).len() <= tol) {
-            return None;
-        }
-        i += 1;
-    }
-    // The face angle and setback are measured at the midpoint of a
-    // ring edge. Project the radius onto the apothem for those two
-    // measurements. The arc itself lies in the original profile plane.
-    let k = (PI / n.f64()).cos();
-    let mut rounded = vec![(*p.at(0))];
-    let mut i = 1usize;
-    while i.plus(1) < p.len() {
-        let (b, u, v, l, r) = corner(&p, i);
-        if l <= rl(1e-12) || r <= rl(1e-12) {
-            return None;
-        }
-        let a = v3(u.0, u.1, rl(0.0));
-        let c = v3(v.0, v.1, rl(0.0));
-        let ua = v3(a.x * k, a.y, rl(0.0));
-        let uc = v3(c.x * k, c.y, rl(0.0));
-        // Sculta rounds ring edges whose adjacent faces turn past 35 degrees.
-        if ua.norm().dot(uc.norm()) < -deg(rl(35.0)).cos() + 1e-9 {
-            rounded.push(b);
-        } else {
-            let da = w / ua.len();
-            let dc = w / uc.len();
-            // Leave crowded corners to the existing width and overlap checks.
-            if da >= 0.45 * l || dc >= 0.45 * r {
-                return None;
-            }
-            for d in bevel_arc(a.mul(da), c.mul(dc), a.dot(c), segs) {
-                let radius = b.0 + d.x;
-                if radius <= rl(1e-12) {
-                    return None;
-                }
-                rounded.push((radius, b.1 + d.y));
-            }
-        }
-        i = i.plus(1);
-    }
-    rounded.push((*p.at(i)));
-    if rounded.len() == p.len() || crosses(&rounded) {
-        return None;
-    }
-    let mut out = revolve(&rounded, n, rl(0.0));
-    out.transform(&frame);
-    out.mat = m.mat.clone();
-    out.smooth = m.smooth;
-    Some(out)
-}
-
 /// Profile points of a bevel around the edge corner at the origin.
 fn bevel_profile(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize) -> Option<(V3, Vec<V3>)> {
     let len = pb.sub(pa).len();
@@ -1189,6 +987,435 @@ fn cutter_profile(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usiz
         prof.push(a.add(n1.mul(h)));
     }
     Some((e, prof))
+}
+
+/// A half-edge along the outline of a flat side: its start, the next one along the outline,
+/// its side, and the same edge on the side beside it. Start and side are usize::MAX if unused.
+#[derive(Drop)]
+struct Rim(usize, usize, usize, usize);
+
+/// The next half-edge that leaves the start of h, turning over h.
+#[inline(never)]
+fn around(e: &Vec<Rim>, h: usize) -> usize {
+    e.at(e.at(h).3).1
+}
+
+/// The edge from the start to the end of h.
+#[inline(never)]
+fn along(m: &Mesh, e: &Vec<Rim>, h: usize) -> V3 {
+    m.verts.at(e.at(e.at(h).1).0).sub((*m.verts.at(e.at(h).0)))
+}
+
+/// The next edge between two sides after h, along the outline of the side of h.
+#[inline(never)]
+fn next_rim(e: &Vec<Rim>, h: usize) -> usize {
+    let mut k = e.at(h).1;
+    while e.at(k).2 == e.at(e.at(k).3).2 {
+        k = around(e, k);
+    }
+    k
+}
+
+/// Whether the start of h is a point along a straight edge between two sides.
+#[inline(never)]
+fn straight(m: &Mesh, e: &Vec<Rim>, h: usize) -> bool {
+    let c = next_rim(e, e.at(h).3);
+    c != h && next_rim(e, e.at(c).3) == h && along(m, e, h).norm().dot(along(m, e, c).norm()) < rl(1e-12 - 1.0)
+}
+
+/// n zero vectors.
+#[inline(never)]
+fn zeros(n: usize) -> Vec<V3> {
+    let mut v = Vec::with_capacity(n);
+    while v.len() < n {
+        v.push(V3::zero());
+    }
+    v
+}
+
+/// The outlines of the flat sides of a closed solid, and the sides' normals. A point along a
+/// straight edge between two sides is left out.
+#[inline(never)]
+fn flat_sides(m: &Mesh) -> Option<(Vec<Rim>, Vec<V3>)> {
+    let mut e: Vec<Rim> = Vec::new();
+    let mut keys: Vec<u64> = Vec::new();
+    let mut fi = 0;
+    while fi < m.faces.len() {
+        let f = m.faces.at(fi);
+        let b = e.len();
+        let mut j = 0;
+        while j < f.len() {
+            let k = if j.plus(1) < f.len() { j.plus(1) } else { 0 };
+            let (p, q) = ((*f.at(j)), (*f.at(k)));
+            e.push(Rim(p as usize, b.plus(k), fi, 0));
+            keys.push(if p < q { pkey(p, q) } else { pkey(q, p) });
+            j = j.plus(1);
+        }
+        fi = fi.plus(1);
+    }
+    let nh = e.len();
+    let ord = sort_order(&keys);
+    let mut side: Vec<usize> = iota(fi);
+    let mut norm = zeros(fi);
+    let mut ok = nh % 2 == 0;
+    let mut i = 0;
+    while i < nh && ok {
+        // Every edge is between two faces that run along it opposite ways.
+        let (a, b) = ((*ord.at(i)), (*ord.at(i ^ 1)));
+        ok = (*keys.at(a)) == (*keys.at(b)) && e.at(a).0 != e.at(b).0 && (i < 2 || (*keys.at((*ord.at(i.minus(2))))) != (*keys.at(a)));
+        e.at_mut(a).3 = b;
+        let (f, g) = (e.at(a).2, e.at(b).2);
+        if i & 1 == 0 && m.face_normal(m.faces.at(f)).dot(m.face_normal(m.faces.at(g))) > rl(1.0 - 1e-9) {
+            let r = uf_find(&mut side, f);
+            (*side.at_mut(r)) = uf_find(&mut side, g);
+        }
+        i = i.plus(1);
+    }
+    // Each side's normal from the areas of its faces.
+    let mut h = 0;
+    while h < nh && ok {
+        let s = uf_find(&mut side, e.at(h).2);
+        e.at_mut(h).2 = s;
+        let p = m.verts.at(e.at(h).0).sub((*m.verts.at(0)));
+        (*norm.at_mut(s)) = norm.at(s).add(p.cross(along(m, &e, h)));
+        h = h.plus(1);
+    }
+    let mut out: Vec<Rim> = Vec::with_capacity(nh);
+    while out.len() < nh && ok {
+        let h = out.len();
+        let mut r = Rim(usize::MAX, 0, usize::MAX, 0);
+        if e.at(h).2 != e.at(e.at(h).3).2 && !straight(m, &e, h) {
+            let mut j = h;
+            r = Rim(e.at(h).0, next_rim(&e, h), e.at(h).2, 0);
+            while straight(m, &e, r.1) {
+                j = r.1;
+                r.1 = next_rim(&e, j);
+            }
+            r.3 = e.at(j).3;
+        }
+        out.push(r);
+    }
+    for n in norm.iter_mut() {
+        *n = n.norm();
+    }
+    discard(side);
+    discard(ord);
+    discard(keys);
+    discard(e);
+    if ok { Some((out, norm)) } else { None }
+}
+
+/// Makes a face of the last n points of o.
+#[inline(never)]
+fn close(o: &mut Mesh, n: usize) {
+    let mut l = iota32(n.u32());
+    for i in l.iter_mut() {
+        *i = (*i).plus(o.verts.len().minus(n).u32());
+    }
+    o.faces.push(l);
+}
+
+/// Bevels every sharp edge at once by moving corners, as Sculta does: around each corner of
+/// a sharp edge, the sides between one sharp edge and the next share one new corner, set in
+/// from both edges by w (or by less, where a neighbouring corner is near); a strip of segs
+/// quads joins the two sides of each sharp edge, and a patch the corners where three or more
+/// meet. Where that folds a side over or faces pass through each other, the corners there
+/// are set in by half as much, or not at all in the end. None if m is not closed or that
+/// does not help.
+#[inline(never)]
+fn bevel_split(m: &Mesh, w: Real, segs: usize, eps: Real) -> Option<Mesh> {
+    let (e, norm) = flat_sides(m)?;
+    let nh = e.len();
+    // Edges that turn by 30 degrees or more, as select_edges takes them.
+    let mut sharp = flags(nh, false);
+    // x: the share of w for each corner of a sharp edge, 0 for the others.
+    let mut part = zeros(m.verts.len());
+    // Where each half-edge starts now, and the mean normal of the sides sharing that corner.
+    let mut pos: Vec<(V3, V3)> = Vec::with_capacity(nh);
+    let mut h = 0;
+    while h < nh {
+        let r = e.at(h);
+        pos.push((V3::zero(), V3::zero()));
+        if r.0 != usize::MAX {
+            pos.at_mut(h).0 = (*m.verts.at(r.0));
+            if norm.at(r.2).dot((*norm.at(e.at(r.3).2))) < rl(0.866025402784) {
+                (*sharp.at_mut(h)) = true;
+                part.at_mut(r.0).x = rl(1.0);
+            }
+        }
+        h = h.plus(1);
+    }
+    let mut out: Option<Mesh> = None;
+    for _ in 0..20 {
+        let mut h = 0;
+        while h < nh {
+            if (*sharp.at(h)) {
+                let c = next_sharp(&e, &sharp, h);
+                let p = corner_in(m, &e, &norm, &part, h, c, w);
+                let mut k = h;
+                loop {
+                    k = around(&e, k);
+                    (*pos.at_mut(k)) = p;
+                    if k == c { break; }
+                }
+            }
+            h = h.plus(1);
+        }
+        // Points of the bad triangles, and the ends of edges that turned round.
+        let mut bad: Vec<V3> = Vec::new();
+        let mut o = Mesh::new();
+        let mut h = 0;
+        while h < nh {
+            let r = e.at(h);
+            if r.0 != usize::MAX {
+                let d = along(m, &e, h);
+                let (p, q) = (pos.at(h).0, pos.at(r.1).0);
+                if q.sub(p).dot(d) < d.dot(d) * 0.05 {
+                    bad.push(p);
+                    bad.push(q);
+                }
+            }
+            if (*sharp.at(h)) {
+                let mut n = 1;
+                let mut k = next_sharp(&e, &sharp, h);
+                while k > h {
+                    n = n.plus(1);
+                    k = next_sharp(&e, &sharp, k);
+                }
+                let mut s = 0;
+                while s < segs {
+                    if h < r.3 {
+                        patch_at(&mut o, &e, &sharp, &pos, segs, h, s, 0);
+                        patch_at(&mut o, &e, &sharp, &pos, segs, h, s.plus(1), 0);
+                        patch_at(&mut o, &e, &sharp, &pos, segs, r.3, segs.minus(s).minus(1), 0);
+                        patch_at(&mut o, &e, &sharp, &pos, segs, r.3, segs.minus(s), 0);
+                        close(&mut o, 4);
+                    }
+                    // Rows of the patch between three corners, from the first of its edges.
+                    let mut u = 0;
+                    while k == h && n == 3 && s.plus(u) < segs {
+                        patch_at(&mut o, &e, &sharp, &pos, segs, h, s.plus(1), u);
+                        patch_at(&mut o, &e, &sharp, &pos, segs, h, s, u);
+                        patch_at(&mut o, &e, &sharp, &pos, segs, h, s, u.plus(1));
+                        let mut c = 3;
+                        if s.plus(u).plus(1) < segs {
+                            patch_at(&mut o, &e, &sharp, &pos, segs, h, s.plus(1), u.plus(1));
+                            c = 4;
+                        }
+                        close(&mut o, c);
+                        u = u.plus(1);
+                    }
+                    s = s.plus(1);
+                }
+                if k == h && n > 3 {
+                    // One face between more than three.
+                    let mut s = 0;
+                    while s < n.times(segs) {
+                        patch_at(&mut o, &e, &sharp, &pos, segs, k, s.modulo(segs), 0);
+                        s = s.plus(1);
+                        if s.modulo(segs) == 0 { k = next_sharp(&e, &sharp, k); }
+                    }
+                    close(&mut o, s);
+                    if let Some(f) = o.faces.last_mut() { f.reverse(); }
+                }
+            }
+            h = h.plus(1);
+        }
+        if bad.is_empty() {
+            add_sides(&e, &norm, &pos, &mut o, &mut bad);
+            let ts = tri_list(&o);
+            for i in crossings(&ts, eps) {
+                let (a, b, c) = (*ts.at(i));
+                bad.push(a);
+                bad.push(b);
+                bad.push(c);
+            }
+            discard(ts);
+        }
+        if bad.is_empty() {
+            cleanup(&mut o);
+            let (r, q) = (report(m), report(&o));
+            if q.watertight && q.shells == r.shells && q.genus == r.genus { out = Some(o); }
+            break;
+        }
+        discard(o);
+        let mut hit = flags(part.len(), false);
+        for p in &bad {
+            // The corner that is nearest now.
+            let mut at = usize::MAX;
+            let mut l = rl(1e300);
+            let mut h = 0;
+            while h < nh {
+                let d = pos.at(h).0.sub(*p).len2();
+                if d < l && e.at(h).0 != usize::MAX {
+                    at = h;
+                    l = d;
+                }
+                h = h.plus(1);
+            }
+            let v = e.at(at).0;
+            if !(*hit.at(v)) {
+                (*hit.at_mut(v)) = true;
+                let x = part.at(v).x;
+                part.at_mut(v).x = if x > rl(0.1) { x * 0.5 } else { rl(0.0) };
+            }
+        }
+        discard(hit);
+        discard(bad);
+    }
+    discard(sharp);
+    discard(part);
+    discard(pos);
+    discard(norm);
+    discard(e);
+    out
+}
+
+/// The next sharp edge round the start of h after h.
+#[inline(never)]
+fn next_sharp(e: &Vec<Rim>, sharp: &Vec<bool>, h: usize) -> usize {
+    let mut c = around(e, h);
+    while !(*sharp.at(c)) {
+        c = around(e, c);
+    }
+    c
+}
+
+/// Adds a face of its own corners.
+#[inline(never)]
+fn add_face(o: &mut Mesh, f: &[V3]) {
+    for p in f {
+        o.add_vert(*p);
+    }
+    close(o, f.len());
+}
+
+/// The new corner between sharp edge h and the next one round, c: in from both by w to the
+/// miter on a flat side, else along the crease of the sides beside them; and the normal there.
+#[inline(never)]
+fn corner_in(m: &Mesh, e: &Vec<Rim>, norm: &Vec<V3>, part: &Vec<V3>, h: usize, c: usize, w: Real) -> (V3, V3) {
+    let v = e.at(h).0;
+    let (n1, n2) = ((*norm.at(e.at(around(e, h)).2)), (*norm.at(e.at(c).2)));
+    let mut n = n1;
+    let mut flat = true;
+    let mut k = around(e, h);
+    while k != c {
+        k = around(e, k);
+        let q = (*norm.at(e.at(k).2));
+        n = n.add(q);
+        flat = flat && q.dot(n1) > rl(0.995);
+    }
+    n = n.norm();
+    if h == c {
+        // Only one sharp edge ends here: its bevel tapers to nothing.
+        return ((*m.verts.at(v)), n);
+    }
+    let (u1, u2) = (along(m, e, h).norm(), along(m, e, c).norm());
+    let (s1, s2) = if flat { (n, n) } else { (n1, n2) };
+    let (a, b) = (u1.cross(s1).norm(), s2.cross(u2).norm());
+    let q = a.add(b);
+    let (d, l) = if flat {
+        let den = 1.0 + a.dot(b);
+        if den > rl(0.15) { (q, rl(1.0) / den) } else { (q.norm(), rl(1.0)) }
+    } else {
+        let k = n1.cross(n2).norm();
+        (if k.dot(q) < rl(0.0) { k.neg() } else { k }, rl(2.0) / fmax(k.cross(u1).len() + k.cross(u2).len(), rl(0.8)))
+    };
+    let d = d.mul(fmin(l, 2.5 / d.len()));
+    let mut t = w;
+    let mut k = h;
+    loop {
+        // No more than 0.45 of the way to a corner that moves too, 0.85 to one that does not.
+        let u = along(m, e, k);
+        let q = d.dot(u);
+        if q > u.len() * 1e-6 {
+            t = fmin(t, u.dot(u) / q * if part.at(e.at(e.at(k).3).0).x > rl(0.0) { rl(0.45) } else { rl(0.85) });
+        }
+        if k == c { break; }
+        k = around(e, k);
+    }
+    (m.verts.at(v).add(d.mul(t * part.at(v).x)), n)
+}
+
+/// The middle control point, times its weight, and the weight of the arc from a to b, each
+/// a point and the normal of the plane the arc is tangent to there.
+#[inline(never)]
+fn arc(a: &(V3, V3), b: &(V3, V3)) -> (V3, Real) {
+    let g = a.1.dot(b.1);
+    let den = 1.0 - g * g;
+    let q = a.0.add(b.0).mul(rl(0.5));
+    if den > rl(0.05) {
+        let d = a.0.sub(q);
+        let (r, s) = (d.dot(a.1), -d.dot(b.1));
+        let k = ((g + 1.0) * 0.5).sqrt();
+        (q.add(a.1.mul((r - g * s) / den)).add(b.1.mul((s - g * r) / den)).mul(k), k)
+    } else {
+        (q, rl(1.0))
+    }
+}
+
+/// Adds point s, u of the patch at the start of h.
+#[inline(never)]
+fn patch_at(o: &mut Mesh, e: &Vec<Rim>, sharp: &Vec<bool>, pos: &Vec<(V3, V3)>, segs: usize, h: usize, s: usize, u: usize) {
+    let k = next_sharp(e, sharp, h);
+    let l = next_sharp(e, sharp, k);
+    let t = segs.minus(s).minus(u);
+    o.add_vert(blend(pos.at(h), pos.at(k), pos.at(l), v3(rl(t.f64()), rl(s.f64()), rl(u.f64()))));
+}
+
+/// Point x of the patch between three corners, x their weights: arcs between each two.
+#[inline(never)]
+fn blend(a: &(V3, V3), b: &(V3, V3), c: &(V3, V3), x: V3) -> V3 {
+    let (p, q, r) = (arc(a, b), arc(b, c), arc(c, a));
+    let (i, j, k) = (2.0 * x.x * x.y, 2.0 * x.y * x.z, 2.0 * x.z * x.x);
+    let s = p.0.mul(i).add(q.0.mul(j)).add(r.0.mul(k)).add(a.0.mul(x.x * x.x)).add(b.0.mul(x.y * x.y)).add(c.0.mul(x.z * x.z));
+    s.mul(1.0 / (p.1 * i + q.1 * j + r.1 * k + x.dot(x)))
+}
+
+/// Adds the flat sides to the strips and patches in o. The corners of one that cannot be cut
+/// into faces, as where its outlines cross, go in bad.
+#[inline(never)]
+fn add_sides(e: &Vec<Rim>, norm: &Vec<V3>, pos: &Vec<(V3, V3)>, o: &mut Mesh, bad: &mut Vec<V3>) {
+    let mut starts = lists(norm.len());
+    let mut seen = flags(e.len(), false);
+    let mut h = 0;
+    while h < e.len() {
+        let mut k = h;
+        while e.at(k).0 != usize::MAX && !(*seen.at(k)) {
+            if k == h {
+                starts.at_mut(e.at(h).2).push(h.u32());
+            }
+            (*seen.at_mut(k)) = true;
+            k = e.at(k).1;
+        }
+        h = h.plus(1);
+    }
+    discard(seen);
+    let mut i = 0;
+    while i < starts.len() {
+        let mut loops: Vec<Vec<V3>> = Vec::new();
+        let first = bad.len();
+        for s in starts.at(i) {
+            let mut k = *s as usize;
+            let mut l = Vec::new();
+            loop {
+                l.push(pos.at(k).0);
+                bad.push(pos.at(k).0);
+                k = e.at(k).1;
+                if k == *s as usize { break; }
+            }
+            loops.push(l);
+        }
+        if let Some(fs) = triangulate_loops(loops, (*norm.at(i)), rl(0.0)) {
+            for f in &fs {
+                add_face(o, f);
+            }
+            discard(fs);
+            bad.truncate(first);
+        }
+        i = i.plus(1);
+    }
+    discard(starts);
 }
 
 /// Offsets every vertex inward by t along its face planes.
