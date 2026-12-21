@@ -491,7 +491,7 @@ def loose_parts(case):
 
 def evaluate(case, only=None):
     b, s = run_script(render(case), sculta=case["scale"] == 1.0)
-    if case["scale"] != 1.0:
+    if case["scale"] != 1.0 and HAVE_SCULTA:
         # Bob is checked at the case's scale, Sculta at 1 with its volumes scaled to match:
         # Sculta's bevel has absolute tolerances, so at scale 1e-3 it changes shape (a
         # bevel(top_rim, 1e-4) on a 5-sided cylinder takes 11% of it, against 1.4% at
