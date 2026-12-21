@@ -19,16 +19,6 @@ cutout = box(4,2,0.4) | cut(cyl(0.5,0.6,segs=64))
 plate = box(4,2,0.4) | bevel(vertical,0.3,segs=6) | cut(cyl(0.5,0.6,segs=64))
   | cut(cyl(0.25,0.6,segs=48), at=[(1.4,0.5,0),(-1.4,0.5,0),(1.4,-0.5,0),(-1.4,-0.5,0)])
 """
-# The sun reaches the left half after 64 transparent intersections. The roof blocks the right.
-LAYERS = """
-base = box(10,10,0.1) | mat("plastic")
-layers = [box(4,4,0.01,at=(0,0,2+i*0.03)) for i in range(32)] | mat(alpha=0)
-roof = box(2,4,0.1,at=(1,0,5))
-world(color=(0,0,0))
-sun((0,0,-1), strength=3)
-camera((0,-3,1), (0,0,0.05), fov=20)
-render(ground=false, denoise=false, bounces=1, bloom=0)
-"""
 # Every covered sample emits the same color, even at the silhouette.
 TRANSPARENT = """
 orb = sphere(0.77, segs=48, rings=24) | mat(emissive=(0.8,0.4,0.2), emission=1)
@@ -87,15 +77,16 @@ world(physical=1,sun=(0.5,0.2,1))
 camera((0,-4,0.5),(0,0,0),fov=40)
 """,
 }
-
-
-def missing_assets(scene):
-    # The *_real examples build paths like _T + "grass_bump.hdr".
-    text = scene.read_text()
-    prefixes = dict(re.findall(r'(?m)^\s*(\w+)\s*=\s*"([^"\n]*/)"', text))
-    refs = re.findall(r'(?:(\w+)\s*\+\s*)?"([^"\n]+\.hdr)"', text)
-    paths = {prefixes.get(var, "") + name for var, name in refs}
-    return sorted(path for path in paths if not Path(path).is_file())
+# The sun reaches the left half after 64 transparent intersections. The roof blocks the right.
+LAYERS = """
+base = box(10,10,0.1) | mat("plastic")
+layers = [box(4,4,0.01,at=(0,0,2+i*0.03)) for i in range(32)] | mat(alpha=0)
+roof = box(2,4,0.1,at=(1,0,5))
+world(color=(0,0,0))
+sun((0,0,-1), strength=3)
+camera((0,-3,1), (0,0,0.05), fov=20)
+render(ground=false, denoise=false, bounces=1, bloom=0)
+"""
 
 
 def check(ok, message):
@@ -103,7 +94,8 @@ def check(ok, message):
         raise SystemExit(f"FAIL: {message}")
 
 
-def read_pixels(path, size, expected=3):
+def rgb(path, size, *, alpha=False):
+    expected = 4 if alpha else 3
     w, h, channels, _, rows = png_read(path.read_bytes())
     pixels = b"".join(rows)
     check(f"{w}x{h}" == size and channels == expected and len(pixels) == w*h*channels, f"invalid image {path}")
@@ -119,6 +111,15 @@ def metrics(a, b):
         squared += d*d
     db = 10 * math.log10(255**2 * len(a) / squared) if squared else math.inf
     return absolute / len(a), db
+
+
+def missing_assets(scene):
+    # The *_real examples build paths like _T + "grass_bump.hdr".
+    text = scene.read_text()
+    prefixes = dict(re.findall(r'(?m)^\s*(\w+)\s*=\s*"([^"\n]*/)"', text))
+    refs = re.findall(r'(?:(\w+)\s*\+\s*)?"([^"\n]+\.hdr)"', text)
+    paths = {prefixes.get(var, "") + name for var, name in refs}
+    return sorted(path for path in paths if not Path(path).is_file())
 
 
 def main():
@@ -160,11 +161,11 @@ def main():
                 elapsed = render(scene, mode, size, spp)
                 if i:
                     times[mode].append(elapsed)
-        gpu = read_pixels(tmp / "gpu.png", size)
+        gpu = rgb(tmp / "gpu.png", size)
         if repeat:  # Denoising must not depend on uninitialised guide buffers.
             render(scene, "gpu", size, spp, use_default=True)
-            check(gpu == read_pixels(tmp / "gpu.png", size), f"{scene}: Metal repeat differs")
-        mae, db = metrics(read_pixels(tmp / "cpu.png", size), gpu)
+            check(gpu == rgb(tmp / "gpu.png", size), f"{scene}: Metal repeat differs")
+        mae, db = metrics(rgb(tmp / "cpu.png", size), gpu)
         line = f"{scene.stem:24} MAE {mae:.4g}  PSNR {db:.2f} dB"
         if benchmark:
             cpu, metal = median(times["cpu"]), median(times["gpu"])
@@ -180,19 +181,14 @@ def main():
             p = parts[name]
             check(p["watertight"] and p["components"] == 1 and p["genus"] == genus, f"#34 {name}: {p}")
         compare(SPHERES, "480x270", 16, repeat=True)
-        layers = tmp / "layers.pipe"
-        layers.write_text(LAYERS)
-        render(layers, "gpu", "64x64", 4)
-        row = read_pixels(tmp / "gpu.png", "64x64")[32*64*3:33*64*3]
-        check(min(row[12*3:20*3]) > 120 and max(row[44*3:52*3]) < 10, "shadow after 64 crossings")
         # 82 spp crosses the 64-sample batch boundary. Denoising must preserve coverage.
         clear = tmp / "transparent.pipe"
         for denoise in ("false", "true"):
             clear.write_text(TRANSPARENT + f"render(denoise={denoise})\n")
             render(clear, "cpu", "109x73", 82)
             render(clear, "gpu", "109x73", 82, use_default=denoise == "true")
-            cpu = read_pixels(tmp / "cpu.png", "109x73", 4)
-            gpu = read_pixels(tmp / "gpu.png", "109x73", 4)
+            cpu = rgb(tmp / "cpu.png", "109x73", alpha=True)
+            gpu = rgb(tmp / "gpu.png", "109x73", alpha=True)
             alpha = gpu[3::4]
             center = len(alpha) // 2
             solid = gpu[4*center:4*center+3]
@@ -201,10 +197,15 @@ def main():
             check(all(gpu[4*i:4*i+3] == solid for i, a in enumerate(alpha) if a), "premultiplied edges")
             check(metrics(cpu, gpu)[0] < 0.1, "transparent color mismatch")
         print("PASS straight alpha, sample batches and unfiltered coverage")
+        layers = tmp / "layers.pipe"
+        layers.write_text(LAYERS)
+        render(layers, "gpu", "64x64", 4)
+        row = rgb(tmp / "gpu.png", "64x64")[32*64*3:33*64*3]
+        check(min(row[12*3:20*3]) > 120 and max(row[44*3:52*3]) < 10, "shadow after 64 crossings")
         render("examples/animation.pipe", "gpu", "137x83", 4, frames=3)
         frames = sorted(tmp.glob("gpu*.png"))
         check(frames == [tmp / f"gpu_{i:04d}.png" for i in range(3)], "wrong frame names")
-        check(len({read_pixels(f, "137x83") for f in frames}) == 3, "animation did not move")
+        check(len({rgb(f, "137x83") for f in frames}) == 3, "animation did not move")
         print("PASS #34 topology, Metal repeat, transparent shadows, animation")
 
         if args.all:
@@ -216,8 +217,8 @@ render(transparent=true, bounces=0, denoise=false)
 """)
             for mode in ("cpu", "gpu"):
                 render(clear, mode, "4121x13", 16)
-            check(read_pixels(tmp / "cpu.png", "4121x13", 4)[3::4] ==
-                  read_pixels(tmp / "gpu.png", "4121x13", 4)[3::4], "tiled cutout coverage")
+            check(rgb(tmp / "cpu.png", "4121x13", alpha=True)[3::4] ==
+                  rgb(tmp / "gpu.png", "4121x13", alpha=True)[3::4], "tiled cutout coverage")
             for name, source in SHADING_CASES.items():
                 scene = tmp / f"{name}.pipe"
                 scene.write_text(source)
