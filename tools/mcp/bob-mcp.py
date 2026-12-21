@@ -768,22 +768,60 @@ def server_meta():
     return {"io.modelcontextprotocol/serverInfo": {"name": "bob", "version": SERVER_VERSION}}
 
 
-def result(rid, res):
+class Reply:
+    """Where a request's response goes: out at once, or into its batch's array."""
+
+    def __init__(self, batch=None):
+        self.batch = batch
+
+    def send(self, msg):
+        if self.batch is None:
+            send(msg)
+        else:
+            self.batch.done(msg)
+
+    def close(self):
+        """The request will never answer (it was cancelled): let its batch finish."""
+        if self.batch is not None:
+            self.batch.done(None)
+
+
+class Batch:
+    """A JSON-RPC batch request: its answers go out together, as one array."""
+
+    def __init__(self, n):
+        self.left = n
+        self.msgs = []
+        self.lock = threading.Lock()
+
+    def done(self, msg):
+        with self.lock:
+            if msg is not None:
+                self.msgs.append(msg)
+            self.left -= 1
+            if self.left == 0 and self.msgs:
+                send(self.msgs)
+
+
+SINGLE = Reply()
+
+
+def result(rid, res, reply=SINGLE):
     res.setdefault("resultType", "complete")
     res.setdefault("_meta", {}).update(server_meta())
-    send({"jsonrpc": "2.0", "id": rid, "result": res})
+    reply.send({"jsonrpc": "2.0", "id": rid, "result": res})
 
 
-def error(rid, code, message, data=None):
+def error(rid, code, message, data=None, reply=SINGLE):
     e = {"code": code, "message": message}
     if data is not None:
         e["data"] = data
-    send({"jsonrpc": "2.0", "id": rid, "error": e})
+    reply.send({"jsonrpc": "2.0", "id": rid, "error": e})
 
 
 class Job:
-    def __init__(self, rid, token):
-        self.rid, self.token = rid, token
+    def __init__(self, rid, token, reply=SINGLE):
+        self.rid, self.token, self.reply = rid, token, reply
         self.cancelled, self.proc = False, None
         self.count, self.last = 0, time.monotonic()
 
@@ -807,13 +845,13 @@ def call_tool(job, params):
     args = params.get("arguments") or {}
     try:
         if job.cancelled:
-            return
+            raise Cancelled()
         if not isinstance(args, dict):
             raise ToolError("arguments must be an object")
         content, failed = HANDLERS[name](args, job)
         res = {"content": content, "isError": failed}
     except Cancelled:
-        return
+        job.cancelled = True
     except ToolError as e:
         res = {"content": [text(str(e))], "isError": True}
     except Exception as e:  # a bug here should still reach the agent as a readable result
@@ -823,16 +861,18 @@ def call_tool(job, params):
         with _jobs_lock:
             _jobs.pop(rid, None)
     if not job.cancelled:
-        result(rid, res)
+        result(rid, res, job.reply)
+    else:
+        job.reply.close()
 
 
 def capabilities():
     return {"tools": {"listChanged": False}}
 
 
-def handle(msg):
+def handle(msg, reply=SINGLE):
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
-        error(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid Request")
+        error(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid Request", reply=reply)
         return
     method = msg.get("method")
     rid = msg.get("id")
@@ -840,7 +880,7 @@ def handle(msg):
     if not isinstance(method, str):
         if "id" in msg and ("result" in msg or "error" in msg):
             return  # a response to nothing we sent; ignore
-        error(rid, -32600, "Invalid Request")
+        error(rid, -32600, "Invalid Request", reply=reply)
         return
     if "id" not in msg:  # notification
         if method == "notifications/cancelled":
@@ -850,12 +890,12 @@ def handle(msg):
                 job.cancelled = True
         return
     if not isinstance(params, dict):
-        error(rid, -32602, "params must be an object")
+        error(rid, -32602, "params must be an object", reply=reply)
         return
     meta = params.get("_meta") or {}
     version = meta.get("io.modelcontextprotocol/protocolVersion") if isinstance(meta, dict) else None
     if version is not None and version not in SUPPORTED:
-        error(rid, -32022, "Unsupported protocol version", {"supported": SUPPORTED, "requested": version})
+        error(rid, -32022, "Unsupported protocol version", {"supported": SUPPORTED, "requested": version}, reply=reply)
         return
     if method == "initialize":
         asked = params.get("protocolVersion")
@@ -867,6 +907,7 @@ def handle(msg):
                 "serverInfo": {"name": "bob", "title": "Bob", "version": SERVER_VERSION},
                 "instructions": INSTRUCTIONS,
             },
+            reply,
         )
     elif method == "server/discover":
         result(
@@ -878,18 +919,19 @@ def handle(msg):
                 "ttlMs": 3600000,
                 "cacheScope": "public",
             },
+            reply,
         )
     elif method == "ping":
-        result(rid, {})
+        result(rid, {}, reply)
     elif method == "tools/list":
-        result(rid, {"tools": TOOLS, "ttlMs": 3600000, "cacheScope": "public"})
+        result(rid, {"tools": TOOLS, "ttlMs": 3600000, "cacheScope": "public"}, reply)
     elif method == "tools/call":
         name = params.get("name")
         if not isinstance(name, str) or name not in HANDLERS:
-            error(rid, -32602, "Unknown tool: %s" % (name,))
+            error(rid, -32602, "Unknown tool: %s" % (name,), reply=reply)
             return
         token = meta.get("progressToken") if isinstance(meta, dict) else None
-        job = Job(rid, token)
+        job = Job(rid, token, reply)
         with _jobs_lock:
             _jobs[rid] = job
         try:
@@ -897,12 +939,21 @@ def handle(msg):
         except RuntimeError:
             with _jobs_lock:
                 _jobs.pop(rid, None)
-            error(rid, -32603, "Unable to start tool worker")
+            error(rid, -32603, "Unable to start tool worker", reply=reply)
     elif method in ("resources/list", "prompts/list"):
         key = method.split("/")[0]
-        result(rid, {key: [], "ttlMs": 3600000, "cacheScope": "public"})
+        result(rid, {key: [], "ttlMs": 3600000, "cacheScope": "public"}, reply)
     else:
-        error(rid, -32601, "Method not found: %s" % method)
+        error(rid, -32601, "Method not found: %s" % method, reply=reply)
+
+
+def replies_to(m):
+    """Whether a message gets a response: not a notification, and not a response."""
+    if not isinstance(m, dict) or m.get("jsonrpc") != "2.0":
+        return True
+    if not isinstance(m.get("method"), str):
+        return not ("id" in m and ("result" in m or "error" in m))
+    return "id" in m
 
 
 def main():
@@ -920,13 +971,19 @@ def main():
         except (ValueError, UnicodeDecodeError):
             error(None, -32700, "Parse error")
             continue
+        if isinstance(msg, list) and not msg:
+            error(None, -32600, "Invalid Request")  # an empty batch
+            continue
+        # A batch is answered with one array, so each request's reply is collected.
+        batch = Batch(sum(1 for m in msg if replies_to(m))) if isinstance(msg, list) else None
         for m in msg if isinstance(msg, list) else [msg]:
+            reply = Reply(batch) if batch else SINGLE
             try:
-                handle(m)
+                handle(m, reply)
             except Exception as e:
                 log("error handling message: %r" % (e,))
-                if isinstance(m, dict) and "id" in m and m.get("method"):
-                    error(m.get("id"), -32603, "Internal error")
+                if replies_to(m):
+                    error(m.get("id") if isinstance(m, dict) else None, -32603, "Internal error", reply=reply)
     # stdin closed: stop any bob still running, then exit.
     with _jobs_lock:
         jobs = list(_jobs.values())
