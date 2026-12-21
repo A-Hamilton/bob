@@ -36,8 +36,18 @@ world(color=(0.08,1,1))
 camera((0,-4,0), (0,0,0), fov=36)
 render(transparent=true, bounces=0, bloom=1, lens=1)
 """
+# A ray hits the emitter inside the glass, so an exit cannot cancel the entry factor.
+GLASS_ENTRY = """
+glass = box(6,6,1) | mat("glass", roughness={roughness}, ior=1.5)
+panel = box(6,6,0.1,at=(0,0,-0.05)) | mat(emissive=(0.8,0.4,0.2), emission=1)
+world(color=(0,0,0))
+camera((0,0,6), (0,0,0), fov=32)
+render(ground=false, denoise=false, bounces=1, bloom=0)
+"""
 # Small CPU/Metal comparisons that also run without the example textures.
 SHADING_CASES = {
+    "split_entry": GLASS_ENTRY.format(roughness=0.01),
+    "rough_entry": GLASS_ENTRY.format(roughness=0.3),
     "brushed": """
 a = cyl(0.04,0.006,segs=96,at=(-0.044,0,0)) | mat("steel", aniso=0.9, brush="spun", roughness=0.25)
 b = cyl(0.04,0.006,segs=96,at=(0.044,0,0))

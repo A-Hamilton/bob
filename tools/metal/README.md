@@ -83,8 +83,9 @@ The quick check exercises the geometry cases from [#34](https://github.com/Bndrw
 a repeated denoised render, shadows behind transparent objects, straight alpha across
 sample batches and a three-frame animation.
 `--all` checks rectangular area lights, brushed metal, subsurface scattering, rippled water
-and rough glass without external assets. It also checks cutout coverage across tiles.
-It also compares the parts in `bench/tasks` with Bob's recorded topology and volume, then
+and rough glass without external assets. An emitter inside glass tests refraction through
+a single smooth or rough interface. The suite checks cutout alpha across tile boundaries,
+compares the parts in `bench/tasks` with Bob's recorded topology and volume, then
 compares CPU and Metal output on the examples. It lists any scenes skipped for missing assets.
 To include those scenes, install Pillow and NumPy and run these commands first.
 
