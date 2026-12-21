@@ -1495,6 +1495,16 @@ pub struct Image {
 }
 
 #[derive(Drop)]
+pub struct Visibility {
+    pub w: usize,
+    pub h: usize,
+    /// Pixels whose centre ray sees each part of the scene, in scene part order.
+    pub pixels: Vec<usize>,
+    /// `[left, top, right, bottom]` with half-open bounds, or none when nothing is seen.
+    pub bbox: Vec<Option<[usize; 4]>>,
+}
+
+#[derive(Drop)]
 struct Ctx<'a> {
     bvh: &'a Bvh,
     mats: &'a Vec<Material>,
@@ -2392,6 +2402,135 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
     let a = if rs.transparent { cov.iter().map(|v| (*v * 255.0 + 0.5).to_usize_in().min(255) as u8).collect() } else { Vec::new() };
     Image { w, h, rgb, a, stats }
+}
+
+/// Visible pixels and screen bounds for each scene part at the render camera and size, casting
+/// one ray through every pixel centre: the first mesh hit counts, glass included, with no lens,
+/// shading or transmission. An enabled ground plane can hide a part but is not a part.
+#[inline(never)]
+pub fn visibility(sc: &Scene) -> Visibility {
+    let rs = &sc.render;
+    let w = if rs.width < 8 { 8 } else { rs.width };
+    let h = if rs.height < 8 { 8 } else { rs.height };
+    let n = sc.parts.len();
+    // Render only the parts a render shows; if none are shown, all are.
+    let mut show = vec![false; n];
+    let mut any = false;
+    let mut i = 0;
+    while i < n {
+        if sc.shown(&sc.parts[i].0) {
+            show[i] = true;
+            any = true;
+        }
+        i += 1;
+    }
+    if !any {
+        i = 0;
+        while i < n {
+            show[i] = true;
+            i += 1;
+        }
+    }
+    let mut tris: Vec<Tri> = Vec::new();
+    let mut attrs: Vec<TriAttr> = Vec::new();
+    let mut lo = V3::splat(rl(1e300));
+    let mut hi = V3::splat(rl(-1e300));
+    i = 0;
+    while i < n {
+        if show[i] {
+            let m = &sc.parts[i].1;
+            let sh = shade(m);
+            let mut k = 0;
+            while k.plus(2) < sh.idx.len() {
+                let a = (*sh.idx.at(k)) as usize;
+                let b = (*sh.idx.at(k.plus(1))) as usize;
+                let cc = (*sh.idx.at(k.plus(2))) as usize;
+                let p0 = (*sh.pos.at(a));
+                lo = lo.min(p0).min((*sh.pos.at(b))).min((*sh.pos.at(cc)));
+                hi = hi.max(p0).max((*sh.pos.at(b))).max((*sh.pos.at(cc)));
+                tris.push(Tri { p0, e1: (*sh.pos.at(b)).sub(p0), e2: (*sh.pos.at(cc)).sub(p0) });
+                attrs.push(TriAttr { n0: V3::zero(), n1: V3::zero(), n2: V3::zero(), mat: i.u32_in(), edge: u32::MAX });
+                k = k.plus(3);
+            }
+        }
+        i += 1;
+    }
+    if tris.is_empty() {
+        lo = V3::splat(rl(-1.0));
+        hi = V3::splat(rl(1.0));
+    }
+    let bvh = Bvh::build(tris, attrs);
+    let cam = frame_camera(sc, lo, hi, rl(w.f64_in()) / h.f64_in());
+    let ground_z = if rs.ground && !rs.transparent { Some(lo.z) } else { None };
+    let mut pixels: Vec<usize> = vec![0; n];
+    let mut minx: Vec<usize> = vec![usize::MAX; n];
+    let mut miny: Vec<usize> = vec![usize::MAX; n];
+    let mut maxx: Vec<usize> = vec![0; n];
+    let mut maxy: Vec<usize> = vec![0; n];
+    let mut dummy = V3::zero();
+    let mut st: Stack = [(0, 0, rl(0.0)); 64];
+    let mut y = 0;
+    while y < h {
+        let py = 1.0 - (y.f64_in() + 0.5) / h.f64_in() * 2.0;
+        let mut x = 0;
+        while x < w {
+            let px = (x.f64_in() + 0.5) / w.f64_in() * 2.0 - 1.0;
+            let (o, d) = if cam.ortho {
+                let o = cam
+                    .pos
+                    .add(cam.right.mul(px * cam.ortho_h * (rl(w.f64_in()) / h.f64_in())))
+                    .add(cam.up.mul(py * cam.ortho_h));
+                (o, cam.fwd)
+            } else {
+                let dir = cam
+                    .fwd
+                    .add(cam.right.mul(px * cam.tan_half * (rl(w.f64_in()) / h.f64_in())))
+                    .add(cam.up.mul(py * cam.tan_half))
+                    .norm_in();
+                (cam.pos, dir)
+            };
+            if let Some(hit) = bvh.traverse(o, d, rl(1e30), None, &mut dummy, &mut st) {
+                let mut seen = true;
+                if let Some(gz) = ground_z {
+                    if d.z.abs() > rl(1e-12) {
+                        let tg = (gz - o.z) / d.z;
+                        if tg > rl(1e-7) && tg < hit.t * rl(1.0 + 1e-7) {
+                            seen = false;
+                        }
+                    }
+                }
+                if seen {
+                    let si = (*bvh.attrs.at(hit.tri)).mat as usize;
+                    if si < n {
+                        pixels[si] += 1;
+                        if x < minx[si] {
+                            minx[si] = x;
+                        }
+                        if y < miny[si] {
+                            miny[si] = y;
+                        }
+                        if x.plus(1) > maxx[si] {
+                            maxx[si] = x.plus(1);
+                        }
+                        if y.plus(1) > maxy[si] {
+                            maxy[si] = y.plus(1);
+                        }
+                    }
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    let mut bbox: Vec<Option<[usize; 4]>> = vec![None; n];
+    i = 0;
+    while i < n {
+        if pixels[i] > 0 {
+            bbox[i] = Some([minx[i], miny[i], maxx[i], maxy[i]]);
+        }
+        i += 1;
+    }
+    Visibility { w, h, pixels, bbox }
 }
 
 /// Row y of the image tone mapped with curve `tm` at exposure `exp`: 255 x the sRGB value plus
