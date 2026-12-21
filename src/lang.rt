@@ -3469,31 +3469,57 @@ fn unit_arg(name: &str, x: Real) -> Result<Real, String> {
     Ok(clamp(x, rl(-1.0), rl(1.0)))
 }
 
-fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
-    let f1 = |a: &Args| -> Result<Real, String> { a.req(0, "x") };
-    let r = match name {
+/// The functions of one number.
+#[inline(never)]
+fn fn_of_x(name: &str, x: Real) -> Result<Real, String> {
+    Ok(match name {
         "sqrt" => {
-            let x = f1(a)?;
             if x < rl(0.0) {
                 return Err(st("sqrt of a negative number"));
             }
             x.sqrt()
         }
-        "sin" => f1(a)?.sin(),
-        "cos" => f1(a)?.cos(),
-        "tan" => f1(a)?.tan(),
-        "asin" => unit_arg("asin", f1(a)?)?.asin(),
-        "acos" => unit_arg("acos", f1(a)?)?.acos(),
-        "atan" => f1(a)?.atan(),
+        "sin" => x.sin(),
+        "cos" => x.cos(),
+        "tan" => x.tan(),
+        "asin" | "acos" => {
+            let x = unit_arg(name, x)?;
+            if is(name, "asin") { x.asin() } else { x.acos() }
+        }
+        "atan" => x.atan(),
+        "abs" => x.abs(),
+        "floor" => x.floor(),
+        "ceil" => x.ceil(),
+        "round" => x.round(),
+        "radians" | "rad" => deg(x),
+        "degrees" | "deg" => x * 180.0 / PI,
+        "exp" => x.exp(),
+        "log" => x.ln(),
+        "int" => x.trunc(),
+        "ease" => {
+            let x = clamp(x, rl(0.0), rl(1.0));
+            x * x * (rl(3.0) - x * 2.0)
+        }
+        _ => x,
+    })
+}
+
+/// A list of points as a value.
+#[inline(never)]
+fn pts_val(ps: &Vec<V3>) -> Value {
+    let mut out = Vec::with_capacity(ps.len());
+    for p in ps {
+        out.push(v3val(*p));
+    }
+    Value::List(out)
+}
+
+fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
+    if has_pair(" sqrt sin cos tan asin acos atan abs floor ceil round radians rad degrees deg exp log int float ease ", name, "") {
+        return fn_of_x(name, a.req(0, "x")?).map(|x| Some(Value::Num(x)));
+    }
+    let r = match name {
         "atan2" => a.req(0, "y")?.atan2(a.req(1, "x")?),
-        "abs" => f1(a)?.abs(),
-        "floor" => f1(a)?.floor(),
-        "ceil" => f1(a)?.ceil(),
-        "round" => f1(a)?.round(),
-        "radians" | "rad" => deg(f1(a)?),
-        "degrees" | "deg" => f1(a)? * 180.0 / PI,
-        "exp" => f1(a)?.exp(),
-        "log" => f1(a)?.ln(),
         "pow" => a.req(0, "x")?.powf(a.req(1, "y")?),
         // Sculta's rand(i, seed=0): a number in [0, 1) fixed by two whole numbers, from the same
         // SplitMix64 mix of their bits, so it gives Sculta's numbers.
@@ -3510,43 +3536,22 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
             };
             rl((mix((i + 0.0).get().to_bits() ^ mix((sd + 0.0).get().to_bits())) >> 11).f64_in()) * (rl(1.0) / 9007199254740992.0)
         }
-        "int" => f1(a)?.trunc(),
-        "float" => f1(a)?,
         "lerp" => {
             let x = a.req(0, "a")?;
             x + (a.req(1, "b")? - x) * a.req(2, "x")?
         }
-        "ease" => {
-            let x = clamp(f1(a)?, rl(0.0), rl(1.0));
-            x * x * (rl(3.0) - x * 2.0)
-        }
-        "clamp" => clamp(f1(a)?, a.req(1, "lo")?, a.req(2, "hi")?),
+        "clamp" => clamp(a.req(0, "x")?, a.req(1, "lo")?, a.req(2, "hi")?),
         "min" | "max" => {
-            let mut xs: Vec<Real> = Vec::new();
-            let items: Vec<Value> = if a.pos.len() == 1 {
-                match &a.pos[0] {
-                    Value::List(v) => v.clone(),
-                    v => vec![v.clone()],
-                }
-            } else {
-                a.pos.clone()
-            };
-            for v in items {
-                match v {
-                    Value::Num(n) => xs.push(n),
-                    _ => return Err(cat!(name, " needs numbers")),
-                }
+            let xs: &[Value] = match a.pos.as_slice() { [Value::List(v)] => v.as_slice(), all => all };
+            let mut best = None;
+            for v in xs {
+                let Value::Num(x) = v else { return Err(cat!(name, " needs numbers")) };
+                best = match best {
+                    Some(b) if !(if is(name, "min") { *x < b } else { *x > b }) => Some(b),
+                    _ => Some(*x),
+                };
             }
-            if xs.is_empty() {
-                return Err(cat!(name, " of nothing"));
-            }
-            let mut best = xs[0];
-            for x in xs {
-                if (is(name, "min") && x < best) || (is(name, "max") && x > best) {
-                    best = x;
-                }
-            }
-            best
+            match best { Some(x) => x, None => return Err(cat!(name, " of nothing")) }
         }
         "len" => match a.pos.get(0) {
             Some(Value::List(v)) => Real::of_usize(v.len()),
@@ -3610,29 +3615,23 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
                 return Err(st("resample: smooth must be between 0 and 1"));
             }
             let path = if smooth > rl(0.0) { smooth_path(&p, smooth) } else { p };
-            let mut out = Vec::with_capacity(n.plus(1));
-            for q in sample_path(&path, n, a.boolean(99, "cubic", true)) {
-                out.push(v3val(q));
-            }
-            return Ok(Some(Value::List(out)));
+            return Ok(Some(pts_val(&sample_path(&path, n, a.boolean(99, "cubic", true)))));
         }
         "spline" => {
             let v = a.get(0, "pts");
             let p = match v.and_then(to_pts3) { Some(x) => x, None => return Err(st("spline: points must be [(x,y), ...] or [(x,y,z), ...]")) };
             let n = count_of(a, 1, "n", rl(8.0), 1.0, 256.0)?;
-            let mut out = Vec::new();
-            for q in spline(&p, n, a.boolean(99, "closed", false)) {
-                out.push(v3val(q));
-            }
-            return Ok(Some(Value::List(out)));
+            return Ok(Some(pts_val(&spline(&p, n, a.boolean(99, "closed", false)))));
         }
         "bezier" => {
             let c = match a.get(0, "points").and_then(to_pts3) { Some(x) if x.len() > 1 => x, _ => return Err(st("bezier: needs 2 or more control points")) };
             let n = count_of(a, 1, "segs", rl(24.0), 4.0, 128.0)?;
             let mut out = Vec::new();
+            let mut w: Vec<V3> = Vec::new();
             let mut i = 0;
             while i <= n {
-                let mut w = c.clone();
+                w.clear();
+                w.extend_from_slice(&c);
                 let mut k = w.len();
                 while k > 1 {
                     let mut j = 0;
@@ -3642,10 +3641,10 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
                     }
                     k -= 1;
                 }
-                out.push(v3val(*w.at(0)));
+                out.push(*w.at(0));
                 i = i.plus(1);
             }
-            return Ok(Some(Value::List(out)));
+            return Ok(Some(pts_val(&out)));
         }
         "str" => return Ok(Some(Value::Str(show(a.pos.get(0).unwrap_or(&Value::None))))),
         "zip" => {
