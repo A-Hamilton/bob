@@ -196,7 +196,9 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 
 - **Blender, three.js, Unity, Unreal, Godot:** use GLB. It carries meshes, PBR materials, lights
   and the camera. In Blender: File > Import > glTF.
-- **3D printing and slicers:** use STL.
+- **3D printing and slicers:** use STL. Run `bob inspect --json part.stl` to read
+  the exported mesh's bounds, volume and watertightness as JSON (OBJ works too).
+  This checks the mesh, not printability or physical units.
 - **Everything else:** OBJ.
 
 `--out` saves only the last part of a script, since earlier parts are usually build steps. Add
