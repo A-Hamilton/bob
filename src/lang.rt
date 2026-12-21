@@ -8,6 +8,7 @@ use crate::csg::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::ops;
+use crate::rig::{self, Bone, Rig};
 use crate::text::{bool_word, find, has, is, lower, st, Fixed};
 
 // ------------------------------------------------------------------ lexer
@@ -731,6 +732,7 @@ pub enum Value {
     List(Vec<Value>),
     Mesh(Box<Mesh>),
     Sym(String),
+    Rig(Box<Rig>),
     None,
 }
 
@@ -744,6 +746,7 @@ impl Clone for Value {
             Value::List(xs) => Value::List(xs.clone()),
             Value::Mesh(m) => Value::Mesh(Box::new((**m).clone())),
             Value::Sym(s) => Value::Sym(st(s)),
+            Value::Rig(r) => Value::Rig(r.clone()),
             Value::None => Value::None,
         }
     }
@@ -758,6 +761,7 @@ impl Value {
             Value::List(_) => "list",
             Value::Mesh(_) => "mesh",
             Value::Sym(_) => "name",
+            Value::Rig(_) => "skeleton",
             Value::None => "none",
         }
     }
@@ -1080,6 +1084,8 @@ pub struct Interp {
     pub strict: bool,
     /// The frame being evaluated, the number of frames and frames a second.
     pub time: [Real; 3],
+    /// Weights that bind() worked out, by what they were for: kept from frame to frame.
+    pub binds: Vec<std::sync::Arc<rig::Bind>>,
     /// Whether the statement has called inst(), which gives a count, not a part.
     inst: bool,
 }
@@ -1620,7 +1626,7 @@ fn truthy(v: &Value) -> bool {
         Value::Num(n) => *n != rl(0.0),
         Value::Str(s) => !s.is_empty(),
         Value::List(l) => !l.is_empty(),
-        Value::Mesh(_) => true,
+        Value::Mesh(_) | Value::Rig(_) => true,
         Value::Sym(s) => !is_false(s),
         Value::None => false,
     }
@@ -1709,15 +1715,17 @@ pub fn axis_index(s: &str) -> usize {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], inst: false }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), inst: false }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
     #[inline(never)]
     pub fn reset(&mut self) {
         let assets = std::mem::take(&mut self.assets);
+        let binds = std::mem::take(&mut self.binds);
         *self = Interp::new();
         self.assets = assets;
+        self.binds = binds;
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -2094,8 +2102,144 @@ impl Interp {
         if let Some(m) = primitive(name, &a, &mut self.assets, &mut self.missing_assets, line, self.strict, &mut self.scene.warn)? {
             return Ok(mesh_val(place(m, &a)?));
         }
+        if let Some(v) = self.rig_op(name, a)? {
+            return Ok(v);
+        }
         // Operations on meshes (first argument).
         self.op(name, a)
+    }
+
+    /// Skeletons: skeleton, pose, reach, bone and bind. An unknown name gives None.
+    #[inline(never)]
+    fn rig_op(&mut self, name: &str, a: &Args) -> Result<Option<Value>, String> {
+        let k = match name {
+            "skeleton" => 0,
+            "pose" => 1,
+            "reach" => 2,
+            "bone" => 3,
+            "bind" => return self.bind(a).map(Some),
+            _ => return Ok(None),
+        };
+        let mut v = if k == 0 { new_rig() } else { a.get(0, "rig").unwrap_or(&Value::None).clone() };
+        let r = match &mut v {
+            Value::Rig(r) => r,
+            _ => return Err(bad_arg(name, "rig", "a skeleton: p = pose(rig, ...), then part | bind(p)", "")),
+        };
+        if k == 0 {
+            self.skeleton(r, a)?;
+        } else if k == 1 {
+            for (w, v) in &a.kw {
+                if !has_pair(" rig turns ", w, "") {
+                    set_bone(r, name, w, v)?;
+                }
+            }
+            for x in items(a.get(1, "turns").unwrap_or(&Value::None)) {
+                match items(x) {
+                    [w, t] => set_bone(r, name, word(w), t)?,
+                    _ => return Err(bad_arg(name, "turns", "[(\"bone\", degrees), ...]", "")),
+                }
+            }
+            a.used.set(!0);
+        } else {
+            let i = bone_at(r, name, word(a.get(1, "bone").unwrap_or(&Value::None)))?;
+            if k == 3 {
+                return Ok(Some(v3val(r.posed(i, a.num(2, "along", rl(0.0))?))));
+            }
+            let far = V3::splat(rl(1e300));
+            let given = |p: V3| if p.x == far.x { None } else { Some(p) };
+            let to = a.vec3(2, "to", far)?;
+            let d = r.reach(i, to, given(a.vec3(3, "bend", far)?), given(a.vec3(4, "turn", far)?).map(rig::Quat::euler));
+            if !matches!(d, Some(d) if d.is_finite()) || to == far {
+                return Err(cat!("reach: takes a pose, a bone with two above it (foot_l has shin_l and thigh_l) and a point, not '", r.name(i), '\''));
+            }
+            if let Some(d) = d {
+                if d > rl(1e-6) {
+                    self.scene.warn.push(cat!(Line(self.line), ": reach: ", r.name(i), " is ", Fixed(d, 3), " short of its target"));
+                }
+            }
+        }
+        if let Some(i) = r.settle() {
+            return Err(cat!("skeleton: bone '", r.name(i), "' has no length: its head and tail must differ"));
+        }
+        Ok(Some(v))
+    }
+
+    /// skeleton(bones, size=1, add=[...], NAME=(x, y, z)): fills `r`.
+    #[inline(never)]
+    fn skeleton(&mut self, r: &mut Rig, a: &Args) -> Result<(), String> {
+        let size = a.num(1, "size", rl(1.0))?;
+        for i in [0, 2] {
+            let mut v = a.get(i, if i == 0 { "bones" } else { "add" }).unwrap_or(&Value::None).clone();
+            let s = rig::preset(word(&v));
+            if !s.is_empty() {
+                v = self.eval_text(s)?;
+            }
+            for x in items(&v) {
+                grow(r, items(x), size, false)?;
+                grow(r, items(x), size, true)?;
+            }
+        }
+        for (w, v) in &a.kw {
+            if !has_pair(" bones size add ", w, "") {
+                set_bone(r, &a.fname, w, v)?;
+            }
+        }
+        a.used.set(!0);
+        if r.bones.is_empty() || r.bones.len() > rig::MOST {
+            return Err(cat!("skeleton: takes biped, bird, quadruped or 1 to ", rig::MOST, " bones [(name, head, tail, parent), ...]"));
+        }
+        Ok(())
+    }
+
+    /// The value of an expression that comes with Bob.
+    #[inline(never)]
+    fn eval_text(&mut self, s: &str) -> Result<Value, String> {
+        match parse(s)?.first() {
+            Some(Stmt::Expr(e, _)) => self.eval(e),
+            _ => Ok(Value::None),
+        }
+    }
+
+    /// part | bind(pose, bones=): the part bent with the skeleton, or with those bones only.
+    #[inline(never)]
+    fn bind(&mut self, a: &Args) -> Result<Value, String> {
+        let mut out = mesh_val(a.mesh(0, "part")?);
+        let mut v = a.get(1, "rig").unwrap_or(&Value::None).clone();
+        let (m, r) = match (&mut out, &mut v) {
+            (Value::Mesh(m), Value::Rig(r)) if !m.faces.is_empty() => (m, r),
+            _ => return Err(st("bind: needs a part that is not empty and a skeleton: part | bind(pose(rig, ...))")),
+        };
+        if let Some(only) = a.get(2, "bones") {
+            for b in r.bones.iter_mut() {
+                b.on = false;
+            }
+            for w in if items(only).is_empty() { std::slice::from_ref(only) } else { items(only) } {
+                let i = bone_at(r, "bind", word(w))?;
+                r.get_mut(i).on = true;
+            }
+        }
+        // Weights depend on the rest shape alone: the next frame takes them from here.
+        let mut key = rig::mark(&m.verts, 0);
+        for b in &r.bones {
+            key = rig::mix(rig::mix(rig::mix(key, b.head), b.tail), V3::splat(rl(b.up.min(255).f64()) + if b.on { 0.5 } else { 0.0 }));
+        }
+        for f in &m.faces {
+            for i in f {
+                key = (key ^ *i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+            key = key ^ (key >> 29);
+        }
+        let known = self.binds.iter().position(|x| x.key == key);
+        let rest = match known {
+            Some(i) => self.binds.at(i).rest.clone(),
+            None => rig::weights(m, r),
+        };
+        let b = rig::bend(m, key, rest, (**r).clone());
+        if known.is_none() {
+            self.binds.truncate(63);
+            self.binds.push(b);
+        }
+        Ok(out)
     }
 
     fn op(&mut self, name: &str, a: &mut Args) -> Result<Value, String> {
@@ -2758,6 +2902,91 @@ impl Interp {
     }
 }
 
+/// The bone called `w`.
+#[inline(never)]
+fn bone_at(r: &Rig, fname: &str, w: &str) -> Result<usize, String> {
+    match r.find(w, false) {
+        Some(i) => Ok(i),
+        None => Err(cat!(fname, ": no bone '", w, '\'', closest(w, &r.names, "; did you mean '", "'?"), " (bones:", r.names, ')')),
+    }
+}
+
+/// A skeleton without bones.
+#[inline(never)]
+fn new_rig() -> Value {
+    Value::Rig(Box::new(Rig { names: String::new(), bones: Vec::new() }))
+}
+
+/// The items of a list, none of another value.
+#[inline(never)]
+fn items(v: &Value) -> &[Value] {
+    match v { Value::List(xs) => xs.as_slice(), _ => &[] }
+}
+
+/// The text of a string or a bare word, none of another value.
+#[inline(never)]
+fn word(v: &Value) -> &str {
+    match v { Value::Str(s) | Value::Sym(s) => s.as_str(), _ => "" }
+}
+
+/// Adds the bone (name, head, tail, parent) to a skeleton or, with `other`, the `x_r` across from an
+/// `x_l`, which a bone listed later may replace. A head that is no point is the parent's tail.
+#[inline(never)]
+fn grow(r: &mut Rig, x: &[Value], size: Real, other: bool) -> Result<(), String> {
+    let (n, u) = (x.first().map_or("", word), x.get(3).map_or("", word));
+    if other && !n.ends_with("_l") {
+        return Ok(());
+    }
+    let at = |v: Option<&Value>| -> Option<V3> {
+        match v {
+            Some(Value::List(_)) => to_v3(v?).map(|p| v3(if other { -p.x } else { p.x }, p.y, p.z).mul(size)),
+            _ => None,
+        }
+    };
+    let up = if u.is_empty() { Some(rig::ROOT) } else { r.find(u, other).or_else(|| r.find(u, false)) };
+    let old = r.find(n, other);
+    if let (Some(up), Some(tail), false) = (up, at(x.get(2)), n.is_empty() || n.contains(' ') || is(n, "move") || (old.is_some() && !n.ends_with("_r"))) {
+        if let Some(head) = at(x.get(1)).or_else(|| r.bones.get(up).map(|b| b.tail)) {
+            if old.is_none() {
+                put!(r.names, ' ', n.span(0, n.len().minus(other as usize)), if other { "r" } else { "" });
+            }
+            r.set(old.unwrap_or(rig::ROOT), head, tail, up);
+            return Ok(());
+        }
+    }
+    Err(cat!("skeleton: bone '", n, "' is not (name, head, tail, parent) with a name of its own, two points and a parent listed before it"))
+}
+
+/// One NAME=VALUE of pose(): a turn, degrees toward the front or about (x, y, z); move= shifts the
+/// skeleton. Of skeleton(): the joint is at VALUE, and on the other side for an `_l` bone.
+#[inline(never)]
+fn set_bone(r: &mut Rig, fname: &str, w: &str, v: &Value) -> Result<(), String> {
+    let fit = is(fname, "skeleton");
+    let p = to_v3(v).unwrap_or(V3::splat(rl(f64::INFINITY)));
+    if !p.len().is_finite() {
+        return Err(bad_arg(fname, w, if fit { "the place of the joint (x, y, z)" } else { "degrees: one number or (rx, ry, rz)" }, ""));
+    }
+    if !fit && is(w, "move") {
+        for b in r.bones.iter_mut() {
+            if b.up == rig::ROOT {
+                b.mv = b.mv.add(p);
+            }
+        }
+        return Ok(());
+    }
+    let i = bone_at(r, fname, w)?;
+    if fit {
+        if let Some(j) = r.find(w, true) {
+            r.put(j, v3(-p.x, p.y, p.z));
+        }
+        r.put(i, p);
+    } else {
+        let b = r.get_mut(i);
+        b.q = b.q.mul(if let Value::Num(d) = v { rig::Quat::about(b.hinge(), *d) } else { rig::Quat::euler(p) });
+    }
+    Ok(())
+}
+
 fn v3val(p: V3) -> Value {
     Value::List(vec![Value::Num(p.x), Value::Num(p.y), Value::Num(p.z)])
 }
@@ -2768,6 +2997,16 @@ pub fn show(v: &Value) -> String {
         Value::Str(s) => st(s),
         Value::Sym(s) => st(s),
         Value::None => st("none"),
+        Value::Rig(r) => {
+            // Each joint where the pose puts it, and the bone's parent.
+            let mut s = String::new();
+            for i in 0..r.bones.len() {
+                let b = r.get(i);
+                let p = r.posed(i, rl(0.0));
+                put!(s, "\n ", r.name(i), " (", Fixed(p.x, 3), ", ", Fixed(p.y, 3), ", ", Fixed(p.z, 3), ") ", if b.up == rig::ROOT { "" } else { r.name(b.up) });
+            }
+            s
+        }
         Value::Mesh(m) => cat!("<mesh V=", m.verts.len(), " F=", m.faces.len(), '>'),
         Value::List(xs) => {
             let mut s = st("[");

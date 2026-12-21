@@ -583,6 +583,46 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     Ok(st(&img.stats))
 }
 
+/// The skeletons of the bound ones of `parts` through the clip: every frame, and the one after the
+/// last, which closes a loop. The script runs again for each frame.
+#[unconfined]
+#[inline(never)]
+fn film(it: &Interp, parts: &Vec<(&str, &Mesh)>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<Vec<export::Take>, String> {
+    let mut takes: Vec<export::Take> = Vec::new();
+    for (name, m) in parts {
+        if let Some(b) = &m.mat.rig {
+            if b.mark == crate::rig::mark(&m.verts, 0) {
+                takes.push(export::Take { name: st(name), poses: vec![b.rig.clone()] });
+            } else {
+                complain_as("warning: ", &cat!(name, ": changed after bind(), so the GLB has it as a still; bind last"));
+            }
+        }
+    }
+    if takes.is_empty() || n < 2 {
+        return Ok(takes);
+    }
+    let mut more = Interp::new();
+    more.assets = it.assets.clone();
+    more.binds = it.binds.clone();
+    let mut k = 1;
+    while k <= n {
+        let r = eval_loaded(&mut more, src, o, k, n, fps);
+        if k < n {
+            r.map_err(|e| cat!("frame ", k, ": ", e))?;
+        }
+        for t in takes.iter_mut() {
+            let now = more.scene.part(&t.name).and_then(|m| m.mat.rig.as_ref());
+            let p = match now {
+                Some(b) if is(&b.rig.names, &t.poses.at(0).names) => b.rig.clone(),
+                _ => t.poses.at(t.poses.len().minus(1)).clone(),
+            };
+            t.poses.push(p);
+        }
+        k += 1;
+    }
+    Ok(takes)
+}
+
 /// Runs the script `src` read from `o.script`. `tag` goes first in its JSON line (a batch names the
 /// script there).
 #[unconfined]
@@ -621,8 +661,9 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         }
     }
     let mut written: Vec<String> = Vec::new();
+    let mut takes: Vec<export::Take> = Vec::new();
     for path in &o.outs {
-        let refs: Vec<(&str, &Mesh)> = chosen.iter().map(|(n, m)| (n.as_str(), m)).collect();
+        let mut refs: Vec<(&str, &Mesh)> = chosen.iter().map(|(n, m)| (n.as_str(), m)).collect();
         let fmt = if !o.format.is_empty() {
             o.format.as_str()
         } else if is_stl(path) {
@@ -639,7 +680,14 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         } else if is(fmt, "obj") {
             export::obj(&refs)
         } else {
-            export::glb(&refs, Some(sc))
+            // A part bound to a skeleton brings the others that are, eyes and clothes, in its GLB.
+            if !o.scene && refs.iter().any(|p| p.1.mat.rig.is_some()) {
+                refs = sc.parts.iter().filter(|p| p.1.mat.rig.is_some() && sc.shown(&p.0)).map(|p| (p.0.as_str(), &p.1)).collect();
+            }
+            if takes.is_empty() {
+                takes = film(&it, &refs, src, o, n, fps)?;
+            }
+            export::glb(&refs, Some(sc), &takes, fps)
         };
         write_file(path, &data)?;
         written.push(st(path));
