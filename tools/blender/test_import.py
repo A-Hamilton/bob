@@ -95,6 +95,18 @@ class PipeComments(unittest.TestCase):
         hints = self.read('panel = box(1, 1, 1) | mat("wood", texture="a#b.png") # note\n')
         self.assertEqual(hints["mats"]["panel"]["texture"], "a#b.png")
 
+    def test_unclosed_quote_does_not_hide_later_hints(self):
+        hints = self.read("""
+light("area", at=(0, 0, 4),
+      size=(3, 1))
+bad = mat("unfinished)
+light("point", radius=0.3); render(ground=false)
+""")
+        self.assertEqual(len(hints["lights"]), 2)
+        self.assertEqual(hints["lights"][0]["size"], (3, 1))
+        self.assertEqual(hints["lights"][1]["radius"], 0.3)
+        self.assertFalse(hints["render"]["ground"])
+
 
 class BlenderExport(unittest.TestCase):
     def setUp(self):

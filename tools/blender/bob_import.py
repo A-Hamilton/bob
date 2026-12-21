@@ -129,7 +129,13 @@ def _split_top(s, sep):
             cur = []
         else:
             cur.append(c)
-    out.append("".join(cur))
+    tail = "".join(cur)
+    if "\n" in sep and (q or depth):
+        # Keep completed multiline calls. A malformed tail should not hide later hints.
+        for line in tail.splitlines():
+            out.extend(_split_top(line, ";"))
+    else:
+        out.append(tail)
     return out
 
 
