@@ -34,11 +34,15 @@ struct Emitter {
 }
 
 /// One node of the single-precision BVH built here and traversed in kernels/Intersect.hip.
-/// meta is (first, 0, count, 0) for a leaf and (left, right, 0, 0) for an inner node.
+/// Inner nodes hold both child boxes inline: c0 for the left child (meta.x) and c1 for the
+/// right child (meta.y), so one load tests both. Leaves (meta.z > 0) hold triangles
+/// [meta.x, meta.x + meta.z) in the order array; their c0 box is their own bounds.
 #[repr(C)]
 struct BvhNode {
-    lo: F4,
-    hi: F4,
+    c0lo: F4,
+    c0hi: F4,
+    c1lo: F4,
+    c1hi: F4,
     meta: U4,
 }
 
@@ -60,7 +64,7 @@ const _: () = {
     assert!(std::mem::size_of::<Config>() == 256);
     assert!(std::mem::size_of::<RawMat>() == 192);
     assert!(std::mem::size_of::<Emitter>() == 16);
-    assert!(std::mem::size_of::<BvhNode>() == 48);
+    assert!(std::mem::size_of::<BvhNode>() == 80);
 };
 
 extern "C" {
@@ -144,8 +148,22 @@ pub(super) fn check_bounds(lo: V3, hi: V3) -> Result<(), String> {
     Ok(())
 }
 
-/// Median-split binary BVH over the single-precision triangle positions sent to the GPU.
+/// Binned-SAH binary BVH (8 bins) over the single-precision triangles sent to the GPU.
 /// The returned order array permutes triangle indices; leaves point into it.
+const BVH_LEAF: usize = 4;
+const BVH_BINS: usize = 8;
+
+fn area_half(lo: &[f32; 3], hi: &[f32; 3]) -> f32 {
+    let dx = hi[0] - lo[0];
+    let dy = hi[1] - lo[1];
+    let dz = hi[2] - lo[2];
+    if dx < 0.0 || dy < 0.0 || dz < 0.0 {
+        0.0
+    } else {
+        dx * dy + dy * dz + dz * dx
+    }
+}
+
 fn build_bvh(tris: &[Tri]) -> (Vec<BvhNode>, Vec<u32>) {
     let n = tris.len();
     if n == 0 {
@@ -184,7 +202,8 @@ fn build_bvh(tris: &[Tri]) -> (Vec<BvhNode>, Vec<u32>) {
         cent: &[[f32; 3]],
         bmin: &[[f32; 3]],
         bmax: &[[f32; 3]],
-    ) -> u32 {
+    ) -> (u32, F4, F4) {
+        let n = ord.len();
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
         let mut clo = [f32::INFINITY; 3];
@@ -199,15 +218,19 @@ fn build_bvh(tris: &[Tri]) -> (Vec<BvhNode>, Vec<u32>) {
             }
         }
         let id = nodes.len() as u32;
-        if ord.len() <= 4 {
+        if n <= BVH_LEAF {
             let first = order.len() as u32;
             order.extend_from_slice(ord);
+            let nlo = [lo[0], lo[1], lo[2], 0.0];
+            let nhi = [hi[0], hi[1], hi[2], 0.0];
             nodes.push(BvhNode {
-                lo: [lo[0], lo[1], lo[2], 0.0],
-                hi: [hi[0], hi[1], hi[2], 0.0],
-                meta: [first, 0, ord.len() as u32, 0],
+                c0lo: nlo,
+                c0hi: nhi,
+                c1lo: [0.0; 4],
+                c1hi: [0.0; 4],
+                meta: [first, 0, n as u32, 0],
             });
-            return id;
+            return (id, nlo, nhi);
         }
         let mut axis = 0;
         let mut ext = -1.0f32;
@@ -218,22 +241,89 @@ fn build_bvh(tris: &[Tri]) -> (Vec<BvhNode>, Vec<u32>) {
                 axis = k;
             }
         }
-        ord.sort_unstable_by(|&a, &b| {
-            cent[a as usize][axis]
-                .partial_cmp(&cent[b as usize][axis])
+        let mut mid = n / 2;
+        let by_centroid = |a: &u32, b: &u32| {
+            cent[*a as usize][axis]
+                .partial_cmp(&cent[*b as usize][axis])
                 .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let mid = ord.len() / 2;
+        };
+        if ext > 0.0 && ext.is_finite() {
+            let inv = BVH_BINS as f32 / ext;
+            let mut cnt = [0u32; BVH_BINS];
+            let mut blo = [[f32::INFINITY; 3]; BVH_BINS];
+            let mut bhi = [[f32::NEG_INFINITY; 3]; BVH_BINS];
+            for &i in ord.iter() {
+                let i = i as usize;
+                let b = (((cent[i][axis] - clo[axis]) * inv) as usize).min(BVH_BINS - 1);
+                cnt[b] += 1;
+                for k in 0..3 {
+                    blo[b][k] = blo[b][k].min(bmin[i][k]);
+                    bhi[b][k] = bhi[b][k].max(bmax[i][k]);
+                }
+            }
+            // Cost of each split: area(left) * count(left) + area(right) * count(right).
+            let mut lcost = [0.0f32; BVH_BINS];
+            let mut lcnt = [0u32; BVH_BINS];
+            let (mut alo, mut ahi, mut c) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3], 0u32);
+            for b in 0..BVH_BINS {
+                c += cnt[b];
+                for k in 0..3 {
+                    alo[k] = alo[k].min(blo[b][k]);
+                    ahi[k] = ahi[k].max(bhi[b][k]);
+                }
+                lcnt[b] = c;
+                lcost[b] = area_half(&alo, &ahi) * c as f32;
+            }
+            alo = [f32::INFINITY; 3];
+            ahi = [f32::NEG_INFINITY; 3];
+            c = 0;
+            let mut best = f32::INFINITY;
+            let mut split = 0usize;
+            for b in (1..BVH_BINS).rev() {
+                c += cnt[b];
+                for k in 0..3 {
+                    alo[k] = alo[k].min(blo[b][k]);
+                    ahi[k] = ahi[k].max(bhi[b][k]);
+                }
+                let rc = lcnt[b - 1];
+                if c == 0 || rc == 0 {
+                    continue;
+                }
+                let cost = lcost[b - 1] + area_half(&alo, &ahi) * c as f32;
+                if cost < best {
+                    best = cost;
+                    split = b;
+                }
+            }
+            if split > 0 && best.is_finite() {
+                mid = lcnt[split - 1] as usize;
+                ord.sort_unstable_by_key(|&i| {
+                    let f = (cent[i as usize][axis] - clo[axis]) * inv;
+                    (f as usize).min(BVH_BINS - 1)
+                });
+            } else {
+                ord.sort_unstable_by(by_centroid);
+            }
+        } else {
+            ord.sort_unstable_by(by_centroid);
+        }
+        if mid == 0 || mid >= n {
+            mid = n / 2;
+        }
         let (left_slice, right_slice) = ord.split_at_mut(mid);
-        nodes.push(BvhNode { lo: [0.0; 4], hi: [0.0; 4], meta: [0; 4] });
-        let left = build(left_slice, nodes, order, cent, bmin, bmax);
-        let right = build(right_slice, nodes, order, cent, bmin, bmax);
+        nodes.push(BvhNode { c0lo: [0.0; 4], c0hi: [0.0; 4], c1lo: [0.0; 4], c1hi: [0.0; 4], meta: [0; 4] });
+        let (left, llo, lhi) = build(left_slice, nodes, order, cent, bmin, bmax);
+        let (right, rlo, rhi) = build(right_slice, nodes, order, cent, bmin, bmax);
+        let nlo = [lo[0], lo[1], lo[2], 0.0];
+        let nhi = [hi[0], hi[1], hi[2], 0.0];
         nodes[id as usize] = BvhNode {
-            lo: [lo[0], lo[1], lo[2], 0.0],
-            hi: [hi[0], hi[1], hi[2], 0.0],
+            c0lo: llo,
+            c0hi: lhi,
+            c1lo: rlo,
+            c1hi: rhi,
             meta: [left, right, 0, 0],
         };
-        id
+        (id, nlo, nhi)
     }
 
     build(&mut ord, &mut nodes, &mut order, &cent, &bmin, &bmax);
@@ -261,21 +351,30 @@ pub(super) fn render(
     if n > u32::MAX as usize / 3 || ctx.edges.len() > u32::MAX as usize {
         return Err("ROCm triangle or edge index exceeds 32 bits".to_owned());
     }
+    let (nodes, order) = build_bvh(&bvh.tris);
+    // Vertices and shading attributes are stored in BVH leaf order, so a leaf reads
+    // contiguous triangles and attributes; triangle indices from here on are leaf slots.
+    let mut slot_of = vec![0u32; n];
+    for (slot, &orig) in order.iter().enumerate() {
+        slot_of[orig as usize] = slot as u32;
+    }
     let mut vertices = Vec::with_capacity(n * 3);
-    // Per triangle p0, e1 and e2, so the kernels skip recomputing edges from vertices.
-    for t in &bvh.tris {
+    for &orig in &order {
+        let t = &bvh.tris[orig as usize];
         for p in [t.p0, t.e1, t.e2] {
             let v = xyz(p, 0.0);
-            if !v.iter().all(|x| x.is_finite()) {
+            if !v[..3].iter().all(|x| x.is_finite()) {
                 return Err("ROCm requires finite single-precision coordinates".to_owned());
             }
             vertices.push(v);
         }
     }
-    let attrs: Vec<_> = bvh
-        .attrs
+    let attrs: Vec<_> = order
         .iter()
-        .map(|a| [xyz(a.n0, f32::from_bits(a.mat)), xyz(a.n1, f32::from_bits(a.edge)), xyz(a.n2, 0.0)])
+        .map(|&orig| {
+            let a = &bvh.attrs[orig as usize];
+            [xyz(a.n0, f32::from_bits(a.mat)), xyz(a.n1, f32::from_bits(a.edge)), xyz(a.n2, 0.0)]
+        })
         .collect();
     let edges: Vec<_> = ctx.edges.iter().map(|&v| xyz(v, 0.0)).collect();
     let materials: Vec<_> = ctx.mats.iter().zip(ctx.tex).map(|(m, &t)| material(m, t)).collect();
@@ -284,9 +383,13 @@ pub(super) fn render(
         .emit_tri
         .iter()
         .enumerate()
-        .map(|(i, &tri)| Emitter { tri, cdf: ctx.emit_cdf[i].to_f32(), lum: ctx.emit_lum[i].to_f32(), pad: 0.0 })
+        .map(|(i, &tri)| Emitter {
+            tri: slot_of[tri as usize],
+            cdf: ctx.emit_cdf[i].to_f32(),
+            lum: ctx.emit_lum[i].to_f32(),
+            pad: 0.0,
+        })
         .collect();
-    let (nodes, order) = build_bvh(&bvh.tris);
     let mut images = Vec::new();
     let mut pixels = Vec::new();
     let mut hdri = [0; 4];
@@ -341,13 +444,12 @@ pub(super) fn render(
         blob(&images),
         blob(&pixels),
         blob(&nodes),
-        blob(&order),
     ];
     let settings = [exposure as f32, rs.tonemap as f32, bloom.0.min(1.0) as f32, rs.lens.to_f32()];
     let mut rgba = vec![0u8; w * h * 4];
     let mut timing = Timings { build_ms: 0.0, trace_ms: 0.0, finish_ms: 0.0, name: [0; 128] };
     let mut err = [0; 16384];
-    // SAFETY: all eleven buffers are live and contain only contiguous initialized
+    // SAFETY: all ten buffers are live and contain only contiguous initialized
     // scalar data. The HIP bridge copies the inputs, waits for completion and returns
     // exactly width * height RGBA pixels before any of these values can be dropped.
     let status = unsafe {

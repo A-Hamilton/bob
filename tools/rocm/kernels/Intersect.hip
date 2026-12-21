@@ -19,7 +19,6 @@ struct Scene {
     const ImageInfo* info;
     const float4* pixels;
     const BvhNode* nodes;
-    const u32* order;
 };
 
 struct Hit {
@@ -31,7 +30,7 @@ struct Hit {
 
 struct TriHit {
     float t;
-    u32 tri;
+    u32 tri; // leaf slot in the BVH-ordered vertex and attribute arrays
     float u, v;
 };
 
@@ -56,24 +55,24 @@ BOB_DEV float safe_inv(float d) {
     return fabsf(d) < 1e-20f ? copysignf(1e20f, d) : 1.0f / d;
 }
 
-BOB_DEV bool ray_box(const BvhNode& node, F3 o, F3 inv, float tmin, float tmax, float& entry) {
-    float t0 = (node.lo.x - o.x) * inv.x;
-    float t1 = (node.hi.x - o.x) * inv.x;
+BOB_DEV bool ray_box(float4 lo, float4 hi, F3 o, F3 inv, float tmin, float tmax, float& entry) {
+    float t0 = (lo.x - o.x) * inv.x;
+    float t1 = (hi.x - o.x) * inv.x;
     float tn = fminf(t0, t1), tf = fmaxf(t0, t1);
-    t0 = (node.lo.y - o.y) * inv.y;
-    t1 = (node.hi.y - o.y) * inv.y;
+    t0 = (lo.y - o.y) * inv.y;
+    t1 = (hi.y - o.y) * inv.y;
     tn = fmaxf(tn, fminf(t0, t1));
     tf = fminf(tf, fmaxf(t0, t1));
-    t0 = (node.lo.z - o.z) * inv.z;
-    t1 = (node.hi.z - o.z) * inv.z;
+    t0 = (lo.z - o.z) * inv.z;
+    t1 = (hi.z - o.z) * inv.z;
     tn = fmaxf(tn, fminf(t0, t1));
     tf = fminf(tf, fmaxf(t0, t1));
     entry = fmaxf(tn, tmin);
     return entry <= tmax && tf >= entry;
 }
 
-BOB_DEV bool hit_tri(const Scene& sc, u32 tri, F3 o, F3 d, float tmin, float tmax, TriHit& h) {
-    const float4* vt = sc.vertices + 3u * tri;
+BOB_DEV bool hit_tri(const Scene& sc, u32 slot, F3 o, F3 d, float tmin, float tmax, TriHit& h) {
+    const float4* vt = sc.vertices + 3u * slot;
     F3 p0 = xyz(vt[0]);
     F3 e1 = xyz(vt[1]);
     F3 e2 = xyz(vt[2]);
@@ -90,7 +89,7 @@ BOB_DEV bool hit_tri(const Scene& sc, u32 tri, F3 o, F3 d, float tmin, float tma
     float t = dot(e2, qv) * inv;
     if (!(t > tmin && t < tmax)) return false;
     h.t = t;
-    h.tri = tri;
+    h.tri = slot;
     h.u = u;
     h.v = w;
     return true;
@@ -101,14 +100,38 @@ BOB_DEV bool closest_hit(const Scene& sc, F3 o, F3 d, float tmin, float tmax, Tr
     F3 inv(safe_inv(d.x), safe_inv(d.y), safe_inv(d.z));
     u32 snodes[BOB_STACK];
     float sdist[BOB_STACK];
-    float entry;
-    if (!ray_box(sc.nodes[0], o, inv, tmin, tmax, entry)) return false;
-    snodes[0] = 0u;
-    sdist[0] = entry;
-    int sp = 1;
     float best = tmax;
     bool found = false;
     TriHit hit;
+    const BvhNode& root = sc.nodes[0];
+    if (root.meta.z > 0u) {
+        for (u32 k = 0; k < root.meta.z; ++k) {
+            if (hit_tri(sc, root.meta.x + k, o, d, tmin, best, hit)) {
+                best = hit.t;
+                out = hit;
+                found = true;
+            }
+        }
+        return found;
+    }
+    int sp = 0;
+    float tl, tr;
+    bool hl = ray_box(root.c0lo, root.c0hi, o, inv, tmin, best, tl);
+    bool hr = ray_box(root.c1lo, root.c1hi, o, inv, tmin, best, tr);
+    if (hl && hr) {
+        if (tl <= tr) {
+            snodes[0] = root.meta.y; sdist[0] = tr;
+            snodes[1] = root.meta.x; sdist[1] = tl;
+        } else {
+            snodes[0] = root.meta.x; sdist[0] = tl;
+            snodes[1] = root.meta.y; sdist[1] = tr;
+        }
+        sp = 2;
+    } else if (hl) {
+        snodes[0] = root.meta.x; sdist[0] = tl; sp = 1;
+    } else if (hr) {
+        snodes[0] = root.meta.y; sdist[0] = tr; sp = 1;
+    }
     while (sp > 0) {
         --sp;
         if (sdist[sp] >= best) continue;
@@ -117,33 +140,31 @@ BOB_DEV bool closest_hit(const Scene& sc, F3 o, F3 d, float tmin, float tmax, Tr
         if (count > 0u) {
             u32 first = node.meta.x;
             for (u32 k = 0; k < count; ++k) {
-                u32 tri = sc.order[first + k];
-                if (hit_tri(sc, tri, o, d, tmin, best, hit)) {
+                if (hit_tri(sc, first + k, o, d, tmin, best, hit)) {
                     best = hit.t;
                     out = hit;
                     found = true;
                 }
             }
         } else {
-            u32 left = node.meta.x, right = node.meta.y;
-            float tl, tr;
-            bool hl = ray_box(sc.nodes[left], o, inv, tmin, best, tl);
-            bool hr = ray_box(sc.nodes[right], o, inv, tmin, best, tr);
             // Push the farther child first so the nearer one is popped first.
-            if (hl && hr) {
+            float cl, cr;
+            bool hcl = ray_box(node.c0lo, node.c0hi, o, inv, tmin, best, cl);
+            bool hcr = ray_box(node.c1lo, node.c1hi, o, inv, tmin, best, cr);
+            if (hcl && hcr) {
                 if (sp < BOB_STACK - 2) {
-                    if (tl <= tr) {
-                        snodes[sp] = right; sdist[sp] = tr; ++sp;
-                        snodes[sp] = left; sdist[sp] = tl; ++sp;
+                    if (cl <= cr) {
+                        snodes[sp] = node.meta.y; sdist[sp] = cr; ++sp;
+                        snodes[sp] = node.meta.x; sdist[sp] = cl; ++sp;
                     } else {
-                        snodes[sp] = left; sdist[sp] = tl; ++sp;
-                        snodes[sp] = right; sdist[sp] = tr; ++sp;
+                        snodes[sp] = node.meta.x; sdist[sp] = cl; ++sp;
+                        snodes[sp] = node.meta.y; sdist[sp] = cr; ++sp;
                     }
                 }
-            } else if (hl) {
-                if (sp < BOB_STACK) { snodes[sp] = left; sdist[sp] = tl; ++sp; }
-            } else if (hr) {
-                if (sp < BOB_STACK) { snodes[sp] = right; sdist[sp] = tr; ++sp; }
+            } else if (hcl) {
+                if (sp < BOB_STACK) { snodes[sp] = node.meta.x; sdist[sp] = cl; ++sp; }
+            } else if (hcr) {
+                if (sp < BOB_STACK) { snodes[sp] = node.meta.y; sdist[sp] = cr; ++sp; }
             }
         }
     }
@@ -156,12 +177,18 @@ BOB_DEV bool any_hit(const Scene& sc, F3 o, F3 d, float tmin, float tmax) {
     F3 inv(safe_inv(d.x), safe_inv(d.y), safe_inv(d.z));
     u32 snodes[BOB_STACK];
     float sdist[BOB_STACK];
-    float entry;
-    if (!ray_box(sc.nodes[0], o, inv, tmin, tmax, entry)) return false;
-    snodes[0] = 0u;
-    sdist[0] = entry;
-    int sp = 1;
+    int sp = 0;
     TriHit hit;
+    const BvhNode& root = sc.nodes[0];
+    if (root.meta.z > 0u) {
+        for (u32 k = 0; k < root.meta.z; ++k) {
+            if (hit_tri(sc, root.meta.x + k, o, d, tmin, tmax, hit)) return true;
+        }
+        return false;
+    }
+    float tl, tr;
+    if (ray_box(root.c0lo, root.c0hi, o, inv, tmin, tmax, tl)) { snodes[sp] = root.meta.x; sdist[sp] = tl; ++sp; }
+    if (ray_box(root.c1lo, root.c1hi, o, inv, tmin, tmax, tr)) { snodes[sp] = root.meta.y; sdist[sp] = tr; ++sp; }
     while (sp > 0) {
         --sp;
         if (sdist[sp] >= tmax) continue;
@@ -170,16 +197,15 @@ BOB_DEV bool any_hit(const Scene& sc, F3 o, F3 d, float tmin, float tmax) {
         if (count > 0u) {
             u32 first = node.meta.x;
             for (u32 k = 0; k < count; ++k) {
-                if (hit_tri(sc, sc.order[first + k], o, d, tmin, tmax, hit)) return true;
+                if (hit_tri(sc, first + k, o, d, tmin, tmax, hit)) return true;
             }
         } else {
-            u32 left = node.meta.x, right = node.meta.y;
-            float tl, tr;
-            if (ray_box(sc.nodes[left], o, inv, tmin, tmax, tl) && sp < BOB_STACK) {
-                snodes[sp] = left; sdist[sp] = tl; ++sp;
+            float cl, cr;
+            if (ray_box(node.c0lo, node.c0hi, o, inv, tmin, tmax, cl) && sp < BOB_STACK) {
+                snodes[sp] = node.meta.x; sdist[sp] = cl; ++sp;
             }
-            if (ray_box(sc.nodes[right], o, inv, tmin, tmax, tr) && sp < BOB_STACK) {
-                snodes[sp] = right; sdist[sp] = tr; ++sp;
+            if (ray_box(node.c1lo, node.c1hi, o, inv, tmin, tmax, cr) && sp < BOB_STACK) {
+                snodes[sp] = node.meta.y; sdist[sp] = cr; ++sp;
             }
         }
     }

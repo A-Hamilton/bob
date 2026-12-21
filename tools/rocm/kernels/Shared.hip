@@ -161,8 +161,10 @@ struct Config {
 };
 
 struct ImageInfo { u32 width, height, offset, reserved; };
-struct Emitter { u32 tri; float cdf; float lum; float pad; };
+struct Emitter { u32 tri; float cdf; float lum; float pad; }; // tri = leaf slot of the emissive triangle
 struct Output { float4 color; float4 albedo; float4 normal; }; // color.w = luminance second moment
 struct Attr { float4 n0, n1, n2; }; // n0.w = bitcast material index, n1.w = bitcast edge index
 struct LightSample { F3 wi; float dist; F3 radiance; float pdf; }; // dist <= 0 if invalid, radiance pre-divided by pdf
-struct BvhNode { float4 lo; float4 hi; uint4 meta; }; // meta: leaf = (first, 0, count, 0), inner = (left, right, 0, 0)
+// Inner nodes hold both child boxes inline (c0 = left, c1 = right); leaves (meta.z > 0) hold
+// triangles [meta.x, meta.x + meta.z) and keep their own bounds in c0.
+struct BvhNode { float4 c0lo, c0hi, c1lo, c1hi; uint4 meta; };

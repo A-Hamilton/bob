@@ -152,16 +152,21 @@ def patch_render(source: str) -> str:
     return source
 
 
-def rocm_arch() -> str:
-    arch = os.environ.get("BOB_ROCM_ARCH")
-    if arch:
-        return arch
+def rocm_arches() -> list[str]:
+    raw = os.environ.get("BOB_ROCM_ARCH", "")
+    if raw.strip():
+        arches = [a for a in re.split(r"[,\s]+", raw.strip()) if a]
+        if arches:
+            return arches
+    arches: list[str] = []
     if shutil.which("rocminfo"):
         out = subprocess.run(["rocminfo"], capture_output=True, text=True, timeout=60).stdout
-        match = re.search(r"amdgcn-amd-amdhsa--(gfx[0-9a-z]+)", out)
-        if match:
-            return match.group(1)
-    raise ValueError("Cannot detect the ROCm GPU architecture. Set BOB_ROCM_ARCH, e.g. gfx1100.")
+        for token in re.findall(r"amdgcn-amd-amdhsa--([a-z0-9-]+)", out):
+            if token.startswith("gfx") and "generic" not in token and token not in arches:
+                arches.append(token)
+    if not arches:
+        raise ValueError('Cannot detect the ROCm GPU architecture. Set BOB_ROCM_ARCH, e.g. gfx1100 or "gfx1100 gfx1200".')
+    return arches
 
 
 def prepare(work: Path) -> None:
@@ -189,11 +194,12 @@ def main() -> None:
         if not shutil.which(tool):
             sys.exit(f"Missing {tool}. See tools/rocm/README.md for prerequisites.")
     OUT.parent.mkdir(exist_ok=True)
-    arch = rocm_arch()
+    arches = rocm_arches()
     with tempfile.TemporaryDirectory(prefix="rocm-", dir=OUT.parent) as tmp:
         work = Path(tmp)
         prepare(work)
-        subprocess.run(["hipcc", "-O3", "-fPIC", "-std=c++17", f"--offload-arch={arch}",
+        subprocess.run(["hipcc", "-O3", "-fPIC", "-std=c++17",
+                        *[f"--offload-arch={a}" for a in arches],
                         "-c", str(HERE / "bridge.hip"), "-o", str(work / "bridge.o")],
                        cwd=work, check=True)
         env = {**os.environ, "RUSTC_BOOTSTRAP": "1"}
@@ -202,7 +208,7 @@ def main() -> None:
                         "-L", "native=/opt/rocm/lib", "-l", "dylib=amdhip64",
                         "main.rs", "-o", "bob-rocm"], cwd=work, check=True, env=env)
         (work / "bob-rocm").replace(OUT)
-    print(f"Built {OUT} ({arch})")
+    print(f"Built {OUT} ({', '.join(arches)})")
 
 
 if __name__ == "__main__":

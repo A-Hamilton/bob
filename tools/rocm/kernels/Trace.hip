@@ -136,7 +136,7 @@ struct Branch {
 
 // Keep the path loop out of the sample loop, as on Metal: keeping the two
 // separate made repeated runs of the same scene more repeatable.
-__device__ __attribute__((noinline)) F3 trace_path(const Scene& sc, F3 o, F3 d,
+BOB_DEV F3 trace_path(const Scene& sc, F3 o, F3 d,
                          Rng& rng, F3& albedo, F3& normal) {
     const Config& cfg = *sc.cfg;
     F3 L(0.0f), beta(1.0f), tint(1.0f), extinction(0.0f);
@@ -336,7 +336,6 @@ extern "C" __global__ void trace_pixels(
     const ImageInfo* info,
     const float4* pixels,
     const BvhNode* nodes,
-    const u32* order,
     Output* outputs,
     uint4 job,
     uint4 tile)
@@ -347,7 +346,7 @@ extern "C" __global__ void trace_pixels(
     u32 px = lx + job.z, py = ly + job.w;
     if (px >= cfg->frame.x || py >= cfg->frame.y) return;
     u32 id = py * cfg->frame.x + px;
-    Scene sc = {cfg, vertices, attrs, edges, materials, lights, emitters, info, pixels, nodes, order};
+    Scene sc = {cfg, vertices, attrs, edges, materials, lights, emitters, info, pixels, nodes};
     Output sum;
     if (job.x != 0u) {
         sum = outputs[id];

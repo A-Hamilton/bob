@@ -28,11 +28,11 @@ static_assert(sizeof(Output) == 48, "Output layout");
 static_assert(sizeof(Attr) == 48, "Attr layout");
 static_assert(sizeof(Light) == 112, "Light layout");
 static_assert(sizeof(ImageInfo) == 16, "ImageInfo layout");
-static_assert(sizeof(BvhNode) == 48, "BvhNode layout");
+static_assert(sizeof(BvhNode) == 80, "BvhNode layout");
 
 enum {
     BufCfg, BufVertices, BufAttrs, BufEdges, BufMaterials, BufLights,
-    BufEmitters, BufImages, BufPixels, BufNodes, BufOrder, BufCount
+    BufEmitters, BufImages, BufPixels, BufNodes, BufCount
 };
 
 static int fail(char *error, size_t cap, const char *message) {
@@ -178,8 +178,7 @@ extern "C" int bob_render(const Blob *buffers, const float *settings, uint32_t d
                     (const float4 *)dev[BufEdges], (const RawMat *)dev[BufMaterials],
                     (const Light *)dev[BufLights], (const Emitter *)dev[BufEmitters],
                     (const ImageInfo *)dev[BufImages], (const float4 *)dev[BufPixels],
-                    (const BvhNode *)dev[BufNodes], (const uint32_t *)dev[BufOrder],
-                    (Output *)d_pix, job, tile);
+                    (const BvhNode *)dev[BufNodes], (Output *)d_pix, job, tile);
             }
         }
     }
