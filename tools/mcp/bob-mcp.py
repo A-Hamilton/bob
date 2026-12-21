@@ -41,12 +41,12 @@ IMAGE_BYTES = 700_000  # largest PNG sent back as-is (base64 grows it by a third
 SHOW_WIDTH = 512  # default width of the picture sent back: images cost many tokens
 INSTRUCTIONS = (
     "Bob builds solid parts and renders scenes from short scripts. Read spec once. eval checks "
-    "every part (fix parts not watertight or in more pieces than meant, and act on warnings); "
-    "render with preview=true to check the look. Relative paths are resolved against cwd."
+    "every part: fix leaks, stray pieces and warnings. render with preview=true to check the look. "
+    "Relative paths are in cwd."
 )
 
-CWD = {"type": "string", "description": "Working directory for relative paths"}
-SCRIPT = {"type": "string", "description": "Bob script"}
+CWD = {"type": "string"}
+SCRIPT = {"type": "string"}
 TOOLS = [
     {
         "name": "spec",
@@ -56,10 +56,10 @@ TOOLS = [
     },
     {
         "name": "eval",
-        "description": "Run a script; returns each part's checks (watertight, volume, bbox; components if not 1, genus if not 0; "
-        "like copies as one entry, name_0..9, with the box of all) and warnings as JSON. out: files to export (.glb .stl .obj .3mf), the last part or all with scene=true. "
-        "Batch, one call for many models: scripts {name: script} and/or sets [{var: value}, ...] (variants of "
-        "script, each replacing the script's top-level var = ...); writes out_dir/<name>[_k].<ext>, one JSON line each.",
+        "description": "Run a script: warnings, then a line per part (F faces, WT=ok watertight or NO, pieces if not 1, g genus if not 0, "
+        "vol, bbox; like copies as one, name_0..9). out: files to write (.glb .stl .obj .3mf), the last part or all with scene=true. "
+        "Many models in one call: scripts {name: script} and/or sets [{var: value}, ...] (variants, replacing the script's "
+        "top-level var = ...); writes out_dir/<name>[_k].<ext>, a JSON line each.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -76,8 +76,8 @@ TOOLS = [
     },
     {
         "name": "render",
-        "description": "Render a script to out (.png .gif .y4m) and show the PNG. preview=true: small and fast. "
-        "show: width of the picture sent back (default 512, 0 for none). frames>1 animates.",
+        "description": "Render a script to out (.png .gif .y4m) and show the PNG. preview: small and fast. "
+        "show: width sent back (default 512, 0 for none). frames>1 animates.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -95,7 +95,7 @@ TOOLS = [
     },
     {
         "name": "live_preview",
-        "description": "Show path (.pipe) live in 3D in the user's browser, updated on every save; returns the link. "
+        "description": "Link to a live 3D view of path (.pipe) for the user, updated on every save. "
         "script: write it to path first. lan: also a phone link.",
         "inputSchema": {
             "type": "object",
@@ -516,8 +516,9 @@ def fold_copies(parts):
     return out
 
 
-def report(code, stdout, stderr, drop=()):
-    """Bob's JSON report with its stderr (errors) in front; isError when it failed."""
+def report(code, stdout, stderr, drop=(), brief=False):
+    """Bob's JSON report with its stderr (errors) in front; isError when it failed. brief: of the
+    parts, only those that leak (eval gives the rest)."""
     ok = code == 0
     try:
         rep = json.loads(stdout)
@@ -527,6 +528,10 @@ def report(code, stdout, stderr, drop=()):
                 rep.pop(k, None)
             if isinstance(rep.get("parts"), dict):
                 rep["parts"] = fold_copies(rep["parts"])
+                if brief:
+                    rep["parts"] = {k: v for k, v in rep["parts"].items() if not v.get("watertight")}
+                    if not rep["parts"]:
+                        del rep["parts"]
         stdout = json.dumps(rep, separators=(",", ":"))
     except ValueError:
         pass
@@ -706,7 +711,7 @@ def tool_eval(args, job):
     script = get_str(args, "script", True)
     cwd = work_dir(args)
     _, mode = find_bob()
-    argv = ["eval", "--json"]
+    argv = ["eval"]
     outs = args.get("out") or []
     if isinstance(outs, str):
         outs = [outs]
@@ -718,7 +723,10 @@ def tool_eval(args, job):
         argv.append("--scene")
     argv.append("-")
     code, out, err = run_bob(argv, cwd, script.encode("utf-8"), timeout_for(120), job)
-    msg, failed = report(code, out, err, ("written", "elapsed_ms"))
+    # The text report says the same as the JSON in about half the size; its first line has the time
+    # and its last ones the files, which are named below as the host sees them.
+    lines = [l for l in out.splitlines() if not l.startswith(("OK [", "wrote "))]
+    msg, failed = "\n".join([l for l in [err.strip()] + lines if l]) or "(no output, exit code %d)" % code, code != 0
     if outs and not failed:
         msg += "\nwrote: " + ", ".join(os.path.normpath(os.path.join(cwd, o)) for o in outs)
     return [text(msg)], failed
@@ -755,7 +763,7 @@ def tool_render(args, job):
     show = SHOW_WIDTH if show is None else show
     argv.append("-")
     code, stdout, err = run_bob(argv, cwd, script.encode("utf-8"), timeout_for(900), job)
-    msg, failed = report(code, stdout, err, ("written", "elapsed_ms", "render"))
+    msg, failed = report(code, stdout, err, ("written", "elapsed_ms", "render"), True)
     content = []
     if not failed:
         try:

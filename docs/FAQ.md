@@ -172,12 +172,15 @@ unless you rebuild the shaders with the Blender add-on.
 Every `bob eval` already checks each part. The text line looks like:
 
 ```
-- plate: V=136 F=196 WT=ok NM=0 B=0 g=1 vol=2.886 bbox=[-2.00,-1.00,-0.20]..[2.00,1.00,0.20]
+- plate: F=196 WT=ok g=1 vol=2.886 bbox=[-2,-1,-0.2]..[2,1,0.2]
 ```
 
 - `WT=ok` means watertight (closed). `WT=NO` means a leak.
-- `NM` is non-manifold edges, `B` is boundary (open) edges.
-- `g` is genus: holes through the solid (a mug handle is 1).
+- A leaky part adds `NM` (non-manifold edges), `B` (boundary, open edges) and `open_at`, a point on the
+  first of them.
+- `pieces` is there when a part is not in one piece, and `g` (genus) when it has holes through it (a mug
+  handle is 1).
+- Three or more numbered copies that differ only in place are one line: `leaf_0..93`.
 - `vol` and `bbox` are volume and size.
 
 `--json` always includes `watertight`, `volume` and the bounding box. A leaky part also gets

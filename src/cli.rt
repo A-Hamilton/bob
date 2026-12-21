@@ -328,6 +328,72 @@ fn part_json(name: &str, m: &Mesh, full: bool) -> (String, String) {
     (json, text)
 }
 
+/// A part in the text report.
+#[derive(Drop)]
+struct Line {
+    name: String,
+    /// The length of the name's stem and its number, for a name like leaf_12.
+    num: Option<(usize, usize)>,
+    checks: String,
+    lo: V3,
+    hi: V3,
+}
+
+#[inline(never)]
+fn line_of(name: &str, m: &Mesh) -> Line {
+    let r = report(m);
+    let (lo, hi) = m.bbox();
+    let mut checks = cat!(": F=", r.faces, " WT=", if r.watertight { "ok" } else { "NO" });
+    if r.shells != 1 {
+        put!(checks, " pieces=", r.shells);
+    }
+    if r.genus != 0 {
+        put!(checks, " g=", r.genus);
+    }
+    if !r.watertight {
+        put!(checks, " NM=", r.nonmanifold_edges, " B=", r.boundary_edges, " open_at=", jv(r.open_at, false));
+    }
+    put!(checks, " vol=", G(r.volume, false), " bbox=");
+    let mut k = name.len();
+    while k > 0 && (*name.as_bytes().at(k - 1)).is_ascii_digit() {
+        k -= 1;
+    }
+    let mut num = None;
+    if k > 1 && k < name.len() && (*name.as_bytes().at(k - 1)) == b'_' {
+        num = parse_usize(name.span(k, name.len())).map(|n| (k, n));
+    }
+    Line { name: st(name), num, checks, lo, hi }
+}
+
+/// The parts, a line each; a run of 3 or more numbered copies that differ only in place is one
+/// line, leaf_0..93, with the box of all.
+#[inline(never)]
+fn say_parts(ls: &Vec<Line>) {
+    let mut i = 0;
+    while i < ls.len() {
+        let a = ls.at(i);
+        let (mut lo, mut hi, mut n) = (a.lo, a.hi, 1usize);
+        if let Some((k, first)) = a.num {
+            while i.plus(n) < ls.len() {
+                let b = ls.at(i.plus(n));
+                if b.num != Some((k, first.plus(n))) || !is(b.name.span(0, k), a.name.span(0, k)) || !is(&b.checks, &a.checks) {
+                    break;
+                }
+                lo = lo.min(b.lo);
+                hi = hi.max(b.hi);
+                n = n.plus(1);
+            }
+            if n >= 3 {
+                say_s(cat!("- ", &a.name, "..", first.plus(n).minus(1), &a.checks, jv(lo, false), "..", jv(hi, false), '\n'));
+                i = i.plus(n);
+                continue;
+            }
+        }
+        say_s(cat!("- ", &a.name, &a.checks, jv(a.lo, false), "..", jv(a.hi, false), '\n'));
+        i = i.plus(1);
+    }
+}
+
 /// Writes a file, or adds to its end (a video, a frame at a time).
 #[unconfined]
 fn put_file(path: &str, data: &Vec<u8>, add: bool) -> Result<(), String> {
@@ -665,13 +731,14 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         warns.push(st("GLB export omits clearcoat_tex (CPU render only)"));
     }
     let mut pj = String::new();
-    let mut pt = String::new();
+    let mut lines: Vec<Line> = Vec::new();
     for (n, m) in &sc.parts {
-        let (j, t) = part_json(n, m, o.full);
-        put!(pj, Sep);
-        put!(pj, j);
-        put!(pt, &t);
-        put!(pt, '\n');
+        if o.json {
+            put!(pj, Sep);
+            put!(pj, part_json(n, m, o.full).0);
+        } else {
+            lines.push(line_of(n, m));
+        }
     }
     if o.json {
         let list = |key: &str, xs: &Vec<String>| -> String {
@@ -712,7 +779,8 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         for w in &warns {
             complain_as("warning: ", w);
         }
-        say_s(cat!("OK [", Fixed(rl(total), 2), "ms] parts=", sc.parts.len(), '\n', pt));
+        say_s(cat!("OK [", Fixed(rl(total), 2), "ms] parts=", sc.parts.len(), '\n'));
+        say_parts(&lines);
         for l in &sc.log {
             say_s(cat!(l, '\n'));
         }
@@ -1031,7 +1099,7 @@ fn real_main() -> Result<(), String> {
             say_s(cat!(usage(), '\n'));
             Ok(())
         }
-        other => Err(cat!("unknown command '", other, "'\n", usage())),
+        other => Err(cat!("unknown command '", other, "' (eval render inspect spec version; --help)")),
     }
 }
 
