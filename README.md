@@ -70,12 +70,8 @@ The agent reads that, attaches the handle, and runs it again:
 
 One solid part with one hole through it (`g=1`, the handle loop). Then Bob renders the scene.
 
-**4. Get your files.** Pictures as PNG, animations as GIF or video, and models as GLB, STL or OBJ
-for Blender, a 3D printer, a game engine or a web page. Export named, separate print parts not fused
-into one mesh with `bob eval --scene --out model.3mf script.pipe`. This writes millimetres using
-`units("mm")` (or the default metres), with the original Z-up placement and base display colours.
-It does not assign printer materials, repair self-intersections, place parts on a bed, or slice
-the model.
+**4. Get your files.** Pictures as PNG, animations as GIF or video, and models as GLB, STL, OBJ
+or 3MF for Blender, a 3D printer, a game engine or a web page.
 
 **5. Change it by asking.** "Make the mug blue and the handle thicker." The agent edits the script
 and Bob rebuilds it, usually in well under a second. To edit by hand, open the GLB in Blender; Bob's add-on
@@ -202,8 +198,10 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
   and the camera. In Blender: File > Import > glTF. The GLB has no UVs (Bob boxes textures on in
   world space); for an engine that needs them, `python3 tools/glb_uv.py in.glb out.glb` adds them
   with the same box projection.
-- **3D printing and slicers:** use STL. `bob inspect --json part.stl` reports the exported mesh's
-  bounds, volume and watertightness (OBJ works too).
+- **3D printing and slicers:** use 3MF or STL. `bob eval --scene --out model.3mf part.pipe` keeps each
+  part's name and colour and writes millimetres, so set `units("mm")` (the default is metres). Every
+  part must be watertight. It holds no printer settings or bed layout. `bob inspect --json part.stl`
+  reports an STL's bounds, volume and watertightness (OBJ works too).
 - **Everything else:** OBJ.
 
 For a small, reproducible STL-to-slicer check, see the [3D printing handoff](docs/3d-printing.md).
