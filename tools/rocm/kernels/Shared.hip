@@ -8,6 +8,12 @@ typedef long long i64;
 #define BOB_PI 3.14159265358979323846f
 #define BOB_DEV __device__ __forceinline__
 
+// Workgroup shape of the trace kernel; the traversal stack in LDS is laid out for BOB_BLOCK lanes.
+#define BOB_BX 8
+#define BOB_BY 8
+#define BOB_BLOCK (BOB_BX * BOB_BY)
+#define BOB_STACK 32
+
 struct F2 {
     float x, y;
     __host__ __device__ F2() : x(0.0f), y(0.0f) {}

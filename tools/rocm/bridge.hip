@@ -152,8 +152,8 @@ extern "C" int bob_render(const Blob *buffers, const float *settings, uint32_t d
     if (e == hipSuccess) e = hipEventCreate(&ev2);
     if (e != hipSuccess) { snprintf(msg, sizeof msg, "HIP event creation: %s", hipGetErrorString(e)); goto cleanup; }
 
-    block = dim3(8, 8);
-    full_grid = dim3((width + 7) / 8, (height + 7) / 8);
+    block = dim3(BOB_BX, BOB_BY);
+    full_grid = dim3((width + BOB_BX - 1) / BOB_BX, (height + BOB_BY - 1) / BOB_BY);
     d_cfg = (const Config *)dev[BufCfg];
     d_outputs = (const Output *)d_pix;
 
@@ -170,7 +170,7 @@ extern "C" int bob_render(const Blob *buffers, const float *settings, uint32_t d
             for (uint32_t x = 0; x < width; x += tileW) {
                 const uint32_t tw = min_u32(tileW, width - x);
                 const uint32_t th = min_u32(tileH, height - y);
-                const dim3 grid((tw + 7) / 8, (th + 7) / 8);
+                const dim3 grid((tw + BOB_BX - 1) / BOB_BX, (th + BOB_BY - 1) / BOB_BY);
                 const uint4 job = make_uint4(s, min_u32(batch, samples - s), x, y);
                 const uint4 tile = make_uint4(tw, th, 0, 0);
                 trace_pixels<<<grid, block, 0, 0>>>(

@@ -262,8 +262,9 @@ pub(super) fn render(
         return Err("ROCm triangle or edge index exceeds 32 bits".to_owned());
     }
     let mut vertices = Vec::with_capacity(n * 3);
+    // Per triangle p0, e1 and e2, so the kernels skip recomputing edges from vertices.
     for t in &bvh.tris {
-        for p in [t.p0, t.p0.add(t.e1), t.p0.add(t.e2)] {
+        for p in [t.p0, t.e1, t.e2] {
             let v = xyz(p, 0.0);
             if !v.iter().all(|x| x.is_finite()) {
                 return Err("ROCm requires finite single-precision coordinates".to_owned());

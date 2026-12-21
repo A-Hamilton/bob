@@ -1,4 +1,5 @@
 // Software BVH traversal over the single-precision triangles uploaded by gpu.rs.
+// Triangles are stored as (p0, e1, e2) so ray tests need no vector subtractions.
 // The infinite ground stays analytic so that huge planes do not diminish
 // precision in small scenes.
 #pragma once
@@ -9,7 +10,7 @@
 
 struct Scene {
     const Config* cfg;
-    const float4* vertices;
+    const float4* vertices; // per triangle: p0, e1, e2
     const Attr* attrs;
     const float4* edges;
     const RawMat* materials;
@@ -46,25 +47,36 @@ BOB_DEV float floor_distance(const Config& cfg, F3 o, F3 d, float maxT) {
 
 BOB_DEV F3 geometric_normal(const Scene& sc, u32 tri) {
     const float4* v = sc.vertices + 3u * tri;
-    return unit(cross(xyz(v[1]) - xyz(v[0]), xyz(v[2]) - xyz(v[0])));
+    return unit(cross(xyz(v[1]), xyz(v[2])));
 }
 
-BOB_DEV bool slab(float o, float d, float lo, float hi, float& tmin, float& tmax) {
-    if (fabsf(d) < 1e-30f) return o >= lo && o <= hi;
-    float inv = 1.0f / d;
-    float t0 = (lo - o) * inv;
-    float t1 = (hi - o) * inv;
-    if (t0 > t1) { float s = t0; t0 = t1; t1 = s; }
-    tmin = fmaxf(tmin, t0);
-    tmax = fminf(tmax, t1);
-    return tmin <= tmax;
+// Finite inverse direction: zero components become a huge finite value instead of infinity,
+// so rays exactly on a slab boundary do not produce NaNs.
+BOB_DEV float safe_inv(float d) {
+    return fabsf(d) < 1e-20f ? copysignf(1e20f, d) : 1.0f / d;
+}
+
+BOB_DEV bool ray_box(const BvhNode& node, F3 o, F3 inv, float tmin, float tmax, float& entry) {
+    float t0 = (node.lo.x - o.x) * inv.x;
+    float t1 = (node.hi.x - o.x) * inv.x;
+    float tn = fminf(t0, t1), tf = fmaxf(t0, t1);
+    t0 = (node.lo.y - o.y) * inv.y;
+    t1 = (node.hi.y - o.y) * inv.y;
+    tn = fmaxf(tn, fminf(t0, t1));
+    tf = fminf(tf, fmaxf(t0, t1));
+    t0 = (node.lo.z - o.z) * inv.z;
+    t1 = (node.hi.z - o.z) * inv.z;
+    tn = fmaxf(tn, fminf(t0, t1));
+    tf = fminf(tf, fmaxf(t0, t1));
+    entry = fmaxf(tn, tmin);
+    return entry <= tmax && tf >= entry;
 }
 
 BOB_DEV bool hit_tri(const Scene& sc, u32 tri, F3 o, F3 d, float tmin, float tmax, TriHit& h) {
     const float4* vt = sc.vertices + 3u * tri;
     F3 p0 = xyz(vt[0]);
-    F3 e1 = xyz(vt[1]) - p0;
-    F3 e2 = xyz(vt[2]) - p0;
+    F3 e1 = xyz(vt[1]);
+    F3 e2 = xyz(vt[2]);
     F3 pv = cross(d, e2);
     float det = dot(e1, pv);
     if (fabsf(det) < 1e-14f) return false;
@@ -86,18 +98,21 @@ BOB_DEV bool hit_tri(const Scene& sc, u32 tri, F3 o, F3 d, float tmin, float tma
 
 BOB_DEV bool closest_hit(const Scene& sc, F3 o, F3 d, float tmin, float tmax, TriHit& out) {
     if (sc.cfg->counts.w == 0u) return false;
-    u32 stack[64];
-    int sp = 0;
-    stack[sp++] = 0u;
+    F3 inv(safe_inv(d.x), safe_inv(d.y), safe_inv(d.z));
+    u32 snodes[BOB_STACK];
+    float sdist[BOB_STACK];
+    float entry;
+    if (!ray_box(sc.nodes[0], o, inv, tmin, tmax, entry)) return false;
+    snodes[0] = 0u;
+    sdist[0] = entry;
+    int sp = 1;
     float best = tmax;
     bool found = false;
     TriHit hit;
     while (sp > 0) {
-        const BvhNode& node = sc.nodes[stack[--sp]];
-        float nlo = tmin, nhi = best;
-        if (!slab(o.x, d.x, node.lo.x, node.hi.x, nlo, nhi)) continue;
-        if (!slab(o.y, d.y, node.lo.y, node.hi.y, nlo, nhi)) continue;
-        if (!slab(o.z, d.z, node.lo.z, node.hi.z, nlo, nhi)) continue;
+        --sp;
+        if (sdist[sp] >= best) continue;
+        const BvhNode& node = sc.nodes[snodes[sp]];
         u32 count = node.meta.z;
         if (count > 0u) {
             u32 first = node.meta.x;
@@ -109,12 +124,66 @@ BOB_DEV bool closest_hit(const Scene& sc, F3 o, F3 d, float tmin, float tmax, Tr
                     found = true;
                 }
             }
-        } else if (sp <= 62) {
-            stack[sp++] = node.meta.x;
-            stack[sp++] = node.meta.y;
+        } else {
+            u32 left = node.meta.x, right = node.meta.y;
+            float tl, tr;
+            bool hl = ray_box(sc.nodes[left], o, inv, tmin, best, tl);
+            bool hr = ray_box(sc.nodes[right], o, inv, tmin, best, tr);
+            // Push the farther child first so the nearer one is popped first.
+            if (hl && hr) {
+                if (sp < BOB_STACK - 2) {
+                    if (tl <= tr) {
+                        snodes[sp] = right; sdist[sp] = tr; ++sp;
+                        snodes[sp] = left; sdist[sp] = tl; ++sp;
+                    } else {
+                        snodes[sp] = left; sdist[sp] = tl; ++sp;
+                        snodes[sp] = right; sdist[sp] = tr; ++sp;
+                    }
+                }
+            } else if (hl) {
+                if (sp < BOB_STACK) { snodes[sp] = left; sdist[sp] = tl; ++sp; }
+            } else if (hr) {
+                if (sp < BOB_STACK) { snodes[sp] = right; sdist[sp] = tr; ++sp; }
+            }
         }
     }
     return found;
+}
+
+// Any triangle within (tmin, tmax): stops at the first hit, for opaque shadow rays.
+BOB_DEV bool any_hit(const Scene& sc, F3 o, F3 d, float tmin, float tmax) {
+    if (sc.cfg->counts.w == 0u) return false;
+    F3 inv(safe_inv(d.x), safe_inv(d.y), safe_inv(d.z));
+    u32 snodes[BOB_STACK];
+    float sdist[BOB_STACK];
+    float entry;
+    if (!ray_box(sc.nodes[0], o, inv, tmin, tmax, entry)) return false;
+    snodes[0] = 0u;
+    sdist[0] = entry;
+    int sp = 1;
+    TriHit hit;
+    while (sp > 0) {
+        --sp;
+        if (sdist[sp] >= tmax) continue;
+        const BvhNode& node = sc.nodes[snodes[sp]];
+        u32 count = node.meta.z;
+        if (count > 0u) {
+            u32 first = node.meta.x;
+            for (u32 k = 0; k < count; ++k) {
+                if (hit_tri(sc, sc.order[first + k], o, d, tmin, tmax, hit)) return true;
+            }
+        } else {
+            u32 left = node.meta.x, right = node.meta.y;
+            float tl, tr;
+            if (ray_box(sc.nodes[left], o, inv, tmin, tmax, tl) && sp < BOB_STACK) {
+                snodes[sp] = left; sdist[sp] = tl; ++sp;
+            }
+            if (ray_box(sc.nodes[right], o, inv, tmin, tmax, tr) && sp < BOB_STACK) {
+                snodes[sp] = right; sdist[sp] = tr; ++sp;
+            }
+        }
+    }
+    return false;
 }
 
 BOB_DEV bool surface(const Scene& sc, F3 o, F3 d, float maxT, Hit& s) {
@@ -132,8 +201,7 @@ BOB_DEV bool surface(const Scene& sc, F3 o, F3 d, float maxT, Hit& s) {
         if (edge != 0xffffffffu) {
             float radius = sc.materials[s.mat].fx.x;
             const float4* v = sc.vertices + 3u * tri;
-            F3 p0 = xyz(v[0]);
-            F3 e1 = xyz(v[1]) - p0, e2 = xyz(v[2]) - p0;
+            F3 e1 = xyz(v[1]), e2 = xyz(v[2]);
             float sides[3] = {length(e2 - e1), length(e2), length(e1)};
             float bs[3] = {w, h.u, h.v};
             float crl = length(cross(e1, e2));
@@ -171,7 +239,9 @@ BOB_DEV F3 visibility(const Scene& sc, F3 o, F3 d, float maxT) {
         if (gm.color.w >= 1.0f && (gm.pbr.z <= 0.0f || gm.pbr.x >= 1.0f)) return F3(0.0f);
     }
     if (sc.cfg->counts.w == 0u) return F3(1.0f);
-    bool opaque = sc.cfg->options.z != 0u;
+    if (sc.cfg->options.z != 0u) {
+        return any_hit(sc, o, d, 1e-7f, maxT) ? F3(0.0f) : F3(1.0f);
+    }
     F3 tr(1.0f);
     float lo = 1e-7f;
     // Every query advances beyond the last hit. A ray can meet at most
@@ -179,7 +249,6 @@ BOB_DEV F3 visibility(const Scene& sc, F3 o, F3 d, float maxT) {
     for (u32 i = 0; i < sc.cfg->counts.w && lo < maxT; ++i) {
         TriHit h;
         if (!closest_hit(sc, o, d, lo, maxT, h)) return tr;
-        if (opaque) return F3(0.0f);
         u32 tri = h.tri;
         const RawMat& m = sc.materials[__float_as_uint(sc.attrs[tri].n0.w)];
         float alpha = saturate(m.color.w);

@@ -28,7 +28,8 @@ BOB_DEV LightSample emissive_sample(const Scene& sc, F3 p, Rng& rng) {
     const float4* v = sc.vertices + e.tri * 3u;
     float u = sqrtf(rng.f());
     float r = rng.f();
-    F3 q = mix(xyz(v[0]), mix(xyz(v[1]), xyz(v[2]), r), u);
+    F3 p0 = xyz(v[0]);
+    F3 q = p0 + xyz(v[1]) * (u * (1.0f - r)) + xyz(v[2]) * (u * r);
     F3 dv = q - p;
     float dsq = dot(dv, dv);
     if (dsq < 1e-12f) { LightSample bad = {}; bad.dist = 0.0f; bad.pdf = 0.0f; return bad; }
@@ -230,10 +231,10 @@ __device__ __attribute__((noinline)) F3 trace_path(const Scene& sc, F3 o, F3 d,
             seg = 0.0f;
             F3 wo = -d;
             if (m.transmission > 0.0f && rng.f() < m.transmission * (1.0f - m.metallic)) {
-                F3 h = s.n;
+                F3 h = n;
                 if (m.rough > 0.03f) {
                     F2 u = rng.pair();
-                    h = ggx_sample_h(s.n, m.rough * m.rough, u.x, u.y);
+                    h = ggx_sample_h(n, m.rough * m.rough, u.x, u.y);
                 }
                 float eta = s.front ? m.ior : 1.0f / m.ior;
                 float ci = dot(wo, h);
@@ -262,6 +263,9 @@ __device__ __attribute__((noinline)) F3 trace_path(const Scene& sc, F3 o, F3 d,
                     d = reflected;
                 } else {
                     if (dot(transmitted, s.ng) >= 0.0f) break;
+                    // Radiance scales by (n_i / n_t)^2 across the surface (a floor under water
+                    // looks darker by about 1 / 1.33^2; the exit interface gives it back).
+                    beta *= 1.0f / (eta * eta);
                     extinction = F3(0.0f);
                     if (s.front) {
                         if (raw.finish.w > 0.0f) extinction = -vlog(vmax(xyz(raw.color), 1e-4f)) / raw.finish.w;
