@@ -6,9 +6,9 @@ description: Model 3D parts and scenes with Bob, a headless modeler and path tra
 # Modeling with Bob
 
 Run `bob spec` first: the grammar, shapes, operations, materials, lights, pitfalls and an example.
-Read `bob spec materials`, `scene`, `anim`, `sculta` (gears, threads, text, lofts, deforms,
-copies) or `cli` only when you need them. Through MCP the same steps are the tools `spec`, `eval`,
-`render` (it shows you the PNG) and `inspect`.
+Read `bob spec materials`, `scene`, `anim`, `rig` (skeletons, poses, characters that move),
+`sculta` (gears, threads, text, lofts, deforms, copies) or `cli` only when you need them. Through
+MCP the same steps are the tools `spec`, `eval`, `render` (it shows you the PNG) and `inspect`.
 
 ## The loop
 
@@ -21,8 +21,9 @@ copies) or `cli` only when you need them. Through MCP the same steps are the too
    sizes and contact from the boxes (a cup stands on a table when their z values meet): no render
    needed. An error gives the line and column: fix exactly that.
 4. Look once: `bob eval -q --preview --render s.png s.pipe` (400 px, 8 samples).
-5. Final: `bob eval -q --render s.png --out s.glb s.pipe`. `--out` writes the last part; add
-   `--scene` for every part, with the lights and camera. `-q` prints only errors.
+5. Final: `bob eval -q --render s.png --out s.glb s.pipe`. `--out` writes the last part
+   (all the parts bound to a skeleton, if there are any); add `--scene` for every part, with the
+   lights and camera. `-q` prints only errors.
 
 A part has one material: keep differently coloured pieces as separate parts.
 
