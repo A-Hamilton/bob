@@ -1,0 +1,296 @@
+// Mesh simplification by edge collapse, cheapest first, with the quadric error
+// of Garland and Heckbert (SIGGRAPH 1997).
+
+use crate::at::cold::{At, AtMut};
+use crate::conv::{Strict, ToF64, ToU32};
+use crate::csg::drop_unused;
+use crate::math::*;
+use crate::mesh::*;
+use crate::real::{rl, Real};
+use crate::text::st;
+
+/// Weighted squared distance to planes n.p + d = 0: the sums of xx xy xz yy yz zz of n n',
+/// of n d, of d d, and of the weights.
+type Quadric = [Real; 11];
+
+#[inline(never)]
+fn add(q: &mut Quadric, r: &Quadric) {
+    let mut i = 0;
+    while i < 11 {
+        q[i] += r[i];
+        i += 1;
+    }
+}
+
+/// `v.push(x)` out of line.
+#[inline(never)]
+fn put(v: &mut Vec<u32>, x: u32) {
+    v.push(x);
+}
+
+#[inline(never)]
+fn put_key(v: &mut Vec<u64>, x: u64) {
+    v.push(x);
+}
+
+/// Half the gradient at p, and the value there.
+#[inline(never)]
+fn eval(q: &Quadric, p: V3) -> (V3, Real) {
+    let b = v3(q[6], q[7], q[8]);
+    let g = v3(
+        q[0] * p.x + q[1] * p.y + q[2] * p.z,
+        q[1] * p.x + q[3] * p.y + q[4] * p.z,
+        q[2] * p.x + q[4] * p.y + q[5] * p.z,
+    ).add(b);
+    (g, fmax(g.add(b).dot(p) + q[9], rl(0.0)))
+}
+
+/// The corners of a triangle that is gone.
+const NONE: u32 = 0xffff_ffff;
+
+#[derive(Drop)]
+struct Work {
+    /// The corners, their quadrics about `mid`, and the triangles at each; some may be gone.
+    ps: Vec<V3>,
+    qs: Vec<Quadric>,
+    fans: Vec<Vec<u32>>,
+    ts: Vec<[u32; 3]>,
+    mid: V3,
+    size: Real,
+}
+
+#[inline(never)]
+fn has(t: &[u32; 3], v: u32) -> bool {
+    t[0] == v || t[1] == v || t[2] == v
+}
+
+impl Work {
+    #[inline(never)]
+    fn tri(&self, i: u32) -> [u32; 3] {
+        *self.ts.at(i as usize)
+    }
+
+    #[inline(never)]
+    fn p(&self, v: u32) -> V3 {
+        *self.ps.at(v as usize)
+    }
+
+    /// The triangles at u or v, each one once.
+    #[inline(never)]
+    fn around(&self, u: u32, v: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut x = u;
+        loop {
+            for i in self.fans.at(x as usize) {
+                let t = self.tri(*i);
+                if has(&t, x) && (x == u || !has(&t, u)) { put(&mut out, *i); }
+            }
+            if x == v { return out; }
+            x = v;
+        }
+    }
+
+    /// The corners of those triangles, sorted.
+    #[inline(never)]
+    fn link(&self, u: u32, v: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let fan = self.around(u, v);
+        for i in &fan {
+            for w in self.tri(*i) { put(&mut out, w); }
+        }
+        discard(fan);
+        sort_dedup_u32(&mut out);
+        out
+    }
+
+    /// Triangle i with corners u and v at p: its unit normal, or zero if it is too thin to
+    /// keep a direction, also after storing it in 32-bit floats.
+    #[inline(never)]
+    fn normal(&self, i: u32, u: u32, v: u32, p: V3) -> V3 {
+        let t = self.tri(i);
+        let c = |w: u32| if w == u || w == v { p } else { self.p(w) };
+        let a = c(t[0]);
+        let (e, f) = (c(t[1]).sub(a), c(t[2]).sub(a));
+        let n = e.cross(f);
+        let long = e.len2() + f.len2();
+        if n.len() <= 1e-5 * long + 1e-6 * self.size * long.sqrt() { V3::zero() } else { n.norm() }
+    }
+
+    /// Takes p for the point of least cost if it is really better.
+    #[inline(never)]
+    fn offer(&self, q: &Quadric, p: V3, out: &mut (Real, V3)) {
+        let e = eval(q, p.sub(self.mid)).1;
+        if e + self.size * self.size * q[10] * 1e-14 < out.0 { *out = (e, p); }
+    }
+
+    /// The cost of merging u and v and the point to merge them at. An end is kept unless
+    /// another point is really better, so flat and straight parts stay exact.
+    #[inline(never)]
+    fn best(&self, u: u32, v: u32) -> (Real, V3) {
+        let (a, b) = (self.p(u), self.p(v));
+        let mut q = *self.qs.at(u as usize);
+        add(&mut q, self.qs.at(v as usize));
+        let len2 = b.sub(a).len2();
+        let half = a.lerp(b, rl(0.5));
+        let g = eval(&q, half.sub(self.mid)).0;
+        // The point where the gradient is zero, by Cramer's rule.
+        let (x, y, z) = (v3(q[0], q[1], q[2]), v3(q[1], q[3], q[4]), v3(q[2], q[4], q[5]));
+        let yz = y.cross(z);
+        let mut d = yz.mul(g.x).add(z.cross(x).mul(g.y)).add(x.cross(y).mul(g.z)).mul(1.0 / x.dot(yz));
+        if !(d.len2() <= len2) { d = V3::zero(); }
+        let mut out = (rl(1e300), a);
+        self.offer(&q, a, &mut out);
+        self.offer(&q, b, &mut out);
+        self.offer(&q, half.sub(d), &mut out);
+        // Where every choice is free, short edges go first.
+        (out.0 + len2 * q[10] * 1e-8, out.1)
+    }
+
+    /// Whether the triangles that stay keep facing the same way when u and v move to p.
+    #[inline(never)]
+    fn fits(&self, fan: &Vec<u32>, u: u32, v: u32, p: V3) -> bool {
+        for i in fan {
+            let t = self.tri(*i);
+            let (a, b) = (self.normal(*i, NONE, NONE, p), self.normal(*i, u, v, p));
+            if !(has(&t, u) && has(&t, v)) && a.len2() > rl(0.0) && a.dot(b) < rl(0.25) { return false; }
+        }
+        true
+    }
+
+    /// The numbers of triangles at u or v and of their corners.
+    #[inline(never)]
+    fn count(&self, u: u32, v: u32) -> (usize, usize) {
+        (self.around(u, v).len(), self.link(u, v).len())
+    }
+
+    /// Merges v into u if the edge between them still has cost c, and gives the number of
+    /// triangles lost: none, with nothing changed, if that would change the topology or
+    /// turn a face over.
+    #[inline(never)]
+    fn collapse(&mut self, u: u32, v: u32, c: u64) -> usize {
+        let (cost, p) = self.best(u, v);
+        if fkey(cost) != c { return 0; }
+        // Link condition: the only corners next to both ends are the far corners of the one
+        // or two triangles on the edge, and more than a flat pair of triangles is left.
+        // A corner on an open edge has more neighbours than triangles.
+        let (fu, lu) = self.count(u, u);
+        let (fv, lv) = self.count(v, v);
+        let (f, l) = self.count(u, v);
+        let n = fu.plus(fv).minus(f);
+        if n == 0 || n > 2 || (n == 2 && lu != fu.plus(1) && lv != fv.plus(1))
+            || f < n.times(3).minus(1) || lu.plus(lv) != l.plus(n).plus(2) { return 0; }
+        let fan = self.around(u, v);
+        if !self.fits(&fan, u, v, p) {
+            discard(fan);
+            return 0;
+        }
+        *self.ps.at_mut(u as usize) = p;
+        let q = *self.qs.at(v as usize);
+        add(self.qs.at_mut(u as usize), &q);
+        for i in &fan {
+            let t = self.ts.at_mut(*i as usize);
+            let w = if has(t, u) { NONE } else { u };
+            if has(t, v) { *t = if w == u { t.map(|x| if x == v { u } else { x }) } else { [NONE; 3] }; }
+        }
+        discard(std::mem::replace(self.fans.at_mut(u as usize), fan));
+        n
+    }
+
+    /// Each side of a triangle, taken both ways (j of 0 to 5), gives its first corner the plane
+    /// of the triangle and, if it is open or sharp, a plane along it square to the triangle.
+    #[inline(never)]
+    fn weigh(&mut self, i: u32, j: usize) {
+        let t = self.tri(i);
+        let (a, b) = (*t.at(j % 3), *t.at((j / 3 + j + 1) % 3));
+        let d = self.p(b).sub(self.p(a));
+        let n = self.normal(i, NONE, NONE, d);
+        self.hold(a, n, d.len2());
+        let mut sum = V3::zero();
+        let fan = self.around(a, a);
+        for k in &fan {
+            if has(&self.tri(*k), b) { sum = sum.add(self.normal(*k, NONE, NONE, d)); }
+        }
+        discard(fan);
+        if sum.len2() < rl(3.4) { self.hold(a, d.cross(n), rl(10.0)); }
+    }
+
+    /// Adds the plane through corner v square to n, weighted by the square of n's length too.
+    #[inline(never)]
+    fn hold(&mut self, v: u32, n: V3, w: Real) {
+        let d = -n.dot(self.p(v).sub(self.mid));
+        let m = n.mul(w);
+        add(self.qs.at_mut(v as usize), &[m.x * n.x, m.x * n.y, m.x * n.z, m.y * n.y, m.y * n.z, m.z * n.z, m.x * d, m.y * d, m.z * d, w * d * d, w * n.len2()]);
+    }
+
+    /// Goes over the edges from the cheapest until at most `goal` triangles are left. After
+    /// the first part of them it sorts them again, as long as that helps. True if it is stuck.
+    #[inline(never)]
+    fn run(&mut self, goal: usize) -> bool {
+        let mut left = self.ts.len();
+        loop {
+            let start = left;
+            let mut es = Vec::new();
+            let mut ks = Vec::new();
+            for u in &iota32(self.ps.len().u32()) {
+                let link = self.link(*u, *u);
+                for w in &link {
+                    if w > u {
+                        put_key(&mut es, pkey(*u, *w));
+                        put_key(&mut ks, fkey(self.best(*u, *w).0));
+                    }
+                }
+                discard(link);
+            }
+            let mut n = 0;
+            for i in &sort_order(&ks) {
+                if left <= goal { return false; }
+                if left < start && n > es.len() / 4 { break; }
+                let e = *es.at(*i);
+                left = left.minus(self.collapse((e >> 32) as u32, (e & 0xffff_ffff) as u32, *ks.at(*i)));
+                n = n.plus(1);
+            }
+            if left == start { return true; }
+        }
+    }
+}
+
+/// Simplifies `m` to at most `faces` triangles, or to `ratio` of them if that is NaN. Leaves
+/// `m` as it is when it has no more than that.
+#[inline(never)]
+pub fn decimate(m: &mut Mesh, ratio: Real, faces: Real, warn: &mut Vec<String>) -> Result<(), String> {
+    let (lo, hi) = m.bbox();
+    let size = hi.sub(lo).len();
+    let (ps, ts) = m.tri_mesh();
+    let goal = if faces.is_nan() { (fmax(ratio, rl(0.05)) * ts.len().f64()).round() } else { faces };
+    let bad = if ts.is_empty() || !size.is_finite() || size <= rl(0.0) {
+        "decimate: needs a nonempty part"
+    } else if !(ratio > rl(0.0) && ratio <= rl(1.0)) {
+        "decimate: ratio must be in (0, 1]; use faces= for a face count"
+    } else if !goal.is_finite() || goal < rl(0.0) {
+        "decimate: faces must be a count"
+    } else {
+        ""
+    };
+    let goal = fmax(goal, rl(4.0)).to_usize();
+    let n = if bad.is_empty() && ts.len() > goal { ps.len() } else { 0 };
+    let mut g = Work { ps, qs: Vec::with_capacity(n), fans: lists(n), ts, mid: lo.lerp(hi, rl(0.5)), size };
+    if n > 0 {
+        while g.qs.len() < n { g.qs.push([rl(0.0); 11]); }
+        let ids = iota32(g.ts.len().u32());
+        for i in &ids {
+            for v in g.tri(*i) { put(g.fans.at_mut(v as usize), *i); }
+        }
+        for i in &ids {
+            for j in [0, 1, 2, 3, 4, 5] { g.weigh(*i, j); }
+        }
+        if g.run(goal) { warn.push(st("decimate stopped early: fewer faces would break the surface")); }
+        m.faces.clear();
+        for t in &g.ts {
+            if t[0] != NONE { m.tri(t[0], t[1], t[2]); }
+        }
+        std::mem::swap(&mut m.verts, &mut g.ps);
+        drop_unused(m);
+    }
+    discard(g);
+    if bad.is_empty() { Ok(()) } else { Err(st(bad)) }
+}
