@@ -73,7 +73,8 @@ With `light(at=[p1, p2, ...])` each light gets the full `power`, so divide it by
 - `tube(path, [r0, r1])` tapers along a 3D path (a spout, a leg); `sweep(profile, path)` carries a
   2D outline along one.
 - `bevel(vertical, w)` rounds vertical edges (`segs=1` chamfers); `shell(t)` hollows, open at the
-  top by default; `subsurf(n)` smooths a coarse cage (each level quadruples the faces).
+  top by default; `subsurf(n)` smooths a coarse cage (each level turns every face into one quad
+  per corner, 4 per face on a quad mesh).
 - `at=` takes a list of points, so one `cut` drills a whole bolt pattern. `def f(r, h=r * 2) = expr`
   and comprehensions keep repeated parts short.
 - A `thread` starts at z=0, not centred: `align_z0(z)` it onto a bolt head, overlapping a little,
@@ -104,7 +105,9 @@ With `light(at=[p1, p2, ...])` each light gets the full `power`, so divide it by
 - No slices or dicts: `[xs[i] for i in range(0, len(xs), 2)]`, lists join with `+`.
   See `examples/tree.pipe`, `character.pipe`, `pond.pipe` and `game_kit.pipe`.
 - Realistic renders: texture every large surface (`def bark(m) = mat(m, texture=, rough_tex=,
-  bump_tex=, tscale=)`; examples/textures has bark, plaster, flagstone, rock, grass, wood), give
+  bump_tex=, tscale=)`; generate the maps in examples/textures first: bark, plaster, flagstone,
+  rock, pebbles with `python3 examples/textures/make_textures.py`, grass, wood and brick with
+  `bash examples/textures/fetch.sh`), give
   smooth height maps a big `bump=` (10 to 30), split leaves and grass into 2 or 3 parts in
   slightly different colours, light with `world(physical=)` and a low sun, and keep the camera low.
   Water: sink `mat("water", depth=, shader="ripple")` a little into its bed. A cut box must clear

@@ -152,8 +152,8 @@ More scenes are in [examples/](examples).
   fallback; a cut that touches a few faces of a large part redoes only those faces, and
   `cut([parts])` or `cut(part, at=[points])` subtracts overlapping tools correctly. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
-  genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
-  its own mistakes and fix them.
+  genus, volume and bounding box, and where a leak or a stray piece is, so an agent can see
+  its own mistakes and fix them. `--full` adds vertex and triangle counts and surface area.
 - **Materials:** colours are sRGB, as in CSS: `(0.8, 0.1, 0.1)` or `"#cc2222"`. A Principled-style BSDF (metal, roughness, glass, clearcoat, sheen, emission) with
   energy-conserving rough metals, measured metal edge tints, brushed metal (straight, spun or
   sunburst), uneven gloss for smudges and prints (`rough_var=`) and subsurface scattering for
@@ -227,7 +227,7 @@ and set each part's origin to its centre or base.
 mean over 31 parts; the chess pawn is left out because Blender's script for it uses no boolean, so
 it is not the same job. Every engine starts, builds the part and saves a GLB.
 
-| | Bob | Sculta 0.4.8 | Blender 4.0.2 |
+| | Bob | Sculta 0.4.8-dev | Blender 4.0.2 |
 |---|---|---|---|
 | Whole run (start, build, save GLB) | 3.43 ms | 6.40 ms (1.9x slower) | 666 ms (194x slower) |
 | Modeling step only | 1.21 ms | 2.66 ms (2.2x slower) | 30.4 ms (25x slower) |
