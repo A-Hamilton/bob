@@ -156,6 +156,16 @@ def test_protocol(c):
     c.p.stdin.write(b"{not json\n")
     c.p.stdin.flush()
     check(c.q.get(timeout=10).get("error", {}).get("code") == -32700, "bad JSON gives -32700")
+    # A JSON-RPC batch is answered with one array, and notifications get no entry.
+    c.send([{"jsonrpc": "2.0", "id": 101, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 102, "method": "tools/list"}])
+    m = c.q.get(timeout=10)
+    check(isinstance(m, list) and sorted(x.get("id") for x in m) == [101, 102], "a batch is answered with one array")
+    c.send([])
+    check(c.q.get(timeout=10).get("error", {}).get("code") == -32600, "an empty batch is an invalid request")
+    c.send([{"jsonrpc": "2.0", "method": "notifications/initialized"}])
+    check("result" in c.request("ping"), "a notifications-only batch sends nothing")
 
 
 def test_tools(c, d):
@@ -184,6 +194,11 @@ def test_tools(c, d):
 
     r = c.call("inspect", {"path": "out/mug.stl", "cwd": d})
     check("WT=ok" in body(r) and not r["result"]["isError"], "inspect: " + body(r).splitlines()[0])
+    # A batch with a tool call waits for it before answering as one array.
+    c.send([{"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {"name": "spec", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 202, "method": "ping"}])
+    m = c.q.get(timeout=60)
+    check(isinstance(m, list) and sorted(x.get("id") for x in m) == [201, 202], "a batch waits for its tool call")
     r = c.call("inspect", {"path": "missing.stl", "cwd": d})
     check(r["result"]["isError"], "inspect: missing file is a tool error")
 
@@ -375,6 +390,17 @@ def test_cancel_before_worker_starts():
         dispatched.pop()()
     check(not evaluations and not replies, "cancel before dispatch neither calls Bob nor sends a result")
     check(not server._jobs, "cancel before dispatch leaves no active job")
+    # In a batch, the cancelled call must not hold the other request's array back.
+    dispatched, replies = [], []
+    with patch.object(server.threading, "Thread", DelayedThread), patch.object(server, "send", replies.append):
+        batch = server.Batch(2)
+        server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                       "params": {"name": "eval", "arguments": {"script": "box(1,1,1)"}}}, server.Reply(batch))
+        server.handle({"jsonrpc": "2.0", "id": 3, "method": "ping"}, server.Reply(batch))
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}})
+        dispatched.pop()()
+    check(len(replies) == 1 and isinstance(replies[0], list) and [m.get("id") for m in replies[0]] == [3],
+          "a cancelled call in a batch still lets the array out")
 
 
 def test_thin_png_shrink(d):
