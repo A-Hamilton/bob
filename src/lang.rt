@@ -269,10 +269,13 @@ pub enum Expr {
     Neg(Box<Expr>),
     Not(Box<Expr>),
     /// A call, and where its name is.
-    Call(String, Vec<Expr>, Vec<(String, Expr)>, Pos),
+    Call(String, Vec<Expr>, Vec<Kwarg>, Pos),
     Index(Box<Expr>, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
 }
+
+/// A keyword argument: its name, whether that is in ALIASES, and its value.
+type Kwarg = (String, bool, Expr);
 
 #[derive(Drop, Debug)]
 pub enum Stmt {
@@ -578,7 +581,7 @@ impl Parser {
         Ok(a)
     }
 
-    fn call_args(&mut self, args: &mut Vec<Expr>, kwargs: &mut Vec<(String, Expr)>) -> Result<(), String> {
+    fn call_args(&mut self, args: &mut Vec<Expr>, kwargs: &mut Vec<Kwarg>) -> Result<(), String> {
         self.expect(b'(')?;
         while !self.is_sym(b')') {
             if let Tok::Id(k) = self.peek().clone() {
@@ -586,7 +589,8 @@ impl Parser {
                     self.next();
                     self.next();
                     let v = self.expr()?;
-                    kwargs.push((k, v));
+                    let alias = has(ALIASES, &cat!(' ', &k, ':'));
+                    kwargs.push((k, alias, v));
                     if self.is_sym(b',') {
                         self.next();
                     }
@@ -1087,7 +1091,7 @@ pub struct Interp {
 #[derive(Drop)]
 struct Args {
     pos: Vec<Value>,
-    kw: Vec<(String, Value)>,
+    kw: Vec<(String, bool, Value)>,
     fname: String,
     /// The keywords looked up so far (each between spaces), and which of `kw` they
     /// matched, so that a keyword nothing asked for can be reported.
@@ -1110,15 +1114,15 @@ const UNITS: &str = " m meter meters metre metres mm millimeter millimeters mill
 const ALIASES: &str = " radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u z:teeth n:teeth m:module pa:pressure_angle bore_r:bore r_min:r_minor r_in:r_minor r0:r_minor r:r_minor r_maj:r_major r_out:r_major r1:r_major p:pitch n:turns p:part tag:name amount:amt ";
 
 impl Args {
-    /// mesh(0, "base"), moved out of the call rather than copied when it is a mesh.
+    /// mesh(0, name), moved out of the call rather than copied when it is a mesh.
     #[inline(never)]
-    fn base(&mut self) -> Result<Mesh, String> {
-        if self.kw("base").is_none() && self.get(0, "base").is_some() {
+    fn base(&mut self, name: &str) -> Result<Mesh, String> {
+        if self.get(0, name).is_some() && self.kw(name).is_none() {
             if let Some(Value::Mesh(m)) = self.pos.get_mut(0) {
                 return Ok(std::mem::replace(&mut **m, Mesh::new()));
             }
         }
-        self.mesh(0, "base")
+        self.mesh(0, name)
     }
     #[inline(never)]
     fn get(&self, i: usize, name: &str) -> Option<&Value> {
@@ -1147,8 +1151,8 @@ impl Args {
         self.asked.set(asked);
         let mut j = 0;
         while j < self.kw.len() {
-            let (k, v) = &self.kw[j];
-            if is(k, name) || has_pair(ALIASES, k, name) {
+            let (k, alias, v) = &self.kw[j];
+            if is(k, name) || *alias && has_pair(ALIASES, k, name) {
                 self.used.set(self.used.get() | 1u64 << ((j & 63) as u32));
                 return Some(v);
             }
@@ -1691,6 +1695,19 @@ fn sym_op(s: &str, lo: u8, hi: u8) -> Option<u8> {
     None
 }
 
+/// Index `n` into a list of `len`, from its end when negative.
+#[inline(never)]
+fn list_index(n: Real, len: usize) -> Result<usize, String> {
+    let mut k = n.to_i64_in() as i64;
+    if k < 0 {
+        k += len as i64;
+    }
+    if k < 0 || k as usize >= len {
+        return Err(cat!("index ", n, " out of range (length ", len, ')'));
+    }
+    Ok(k as usize)
+}
+
 /// A boxed expression, for the parser.
 #[inline(never)]
 fn bx(e: Expr) -> Box<Expr> {
@@ -1795,8 +1812,8 @@ impl Interp {
                         Value::List(_) if is_meshes(&v) && !name.starts_with('_') => mesh_val(to_mesh(&v).unwrap()),
                         other => other,
                     };
-                    if let Value::Mesh(m) = &v {
-                        let mut mm = (**m).clone();
+                    if let Value::Mesh(m) = v {
+                        let mut mm = *m;
                         if mm.smooth == rl(0.0) && self.scene.default_smooth > rl(0.0) {
                             mm.smooth = self.scene.default_smooth;
                         }
@@ -1968,18 +1985,16 @@ impl Interp {
                 }
             }
             Expr::Index(a, i) => {
+                let mut path = Vec::new();
+                if self.index_path(e, &mut path)? {
+                    return Ok(self.at_path(&path).clone());
+                }
                 let av = self.eval(a)?;
                 let iv = self.eval(i)?;
                 match (av, iv) {
                     (Value::List(xs), Value::Num(n)) => {
-                        let mut k = n.to_i64_in() as i64;
-                        if k < 0 {
-                            k += xs.len() as i64;
-                        }
-                        if k < 0 || k as usize >= xs.len() {
-                            return Err(cat!("index ", n, " out of range (length ", xs.len(), ')'));
-                        }
-                        Ok(xs[k as usize].clone())
+                        let k = list_index(n, xs.len())?;
+                        Ok(xs.at(k).clone())
                     }
                     (a, _) => Err(cat!("cannot index a ", a.kind())),
                 }
@@ -2013,11 +2028,11 @@ impl Interp {
                     pos.push(self.eval(a)?);
                 }
                 let mut kw = Vec::with_capacity(kwargs.len());
-                for (k, v) in kwargs {
-                    kw.push((st(k), self.eval(v)?));
+                for (k, alias, v) in kwargs {
+                    kw.push((st(k), *alias, self.eval(v)?));
                 }
                 if let (true, Some(Expr::Name(n))) = (is(name, "inst") || is(name, "instance"), args.first()) {
-                    kw.push((st("_n"), Value::Str(st(n.trim_start_matches('_')))));
+                    kw.push((st("_n"), false, Value::Str(st(n.trim_start_matches('_')))));
                 }
                 let mut a = Args { pos, kw, fname: st(name), asked: Cell::new(st(" ")), used: Cell::new(0), npos: Cell::new(0), twice: Cell::new(String::new()) };
                 let r = self.call(name, &mut a).and_then(|v| a.unknown().map(|_| v));
@@ -2040,6 +2055,52 @@ impl Interp {
                 r
             }
         }
+    }
+
+    /// Follows `list[i][j]` on a variable that holds a list without copying the list: `path` gets
+    /// the variable's place and then each index. False, with nothing evaluated, for anything else.
+    #[inline(never)]
+    fn index_path(&mut self, e: &Expr, path: &mut Vec<usize>) -> Result<bool, String> {
+        match e {
+            Expr::Name(n) => {
+                let mut i = self.vars.len();
+                while i > 0 {
+                    i -= 1;
+                    let (k, v) = self.vars.at(i);
+                    if is(k, n) {
+                        path.push(i);
+                        return Ok(matches!(v, Value::List(_)));
+                    }
+                }
+                Ok(false)
+            }
+            Expr::Index(a, i) => {
+                if !self.index_path(a, path)? {
+                    return Ok(false);
+                }
+                // Evaluating the index adds and drops variables, but changes none before them.
+                let iv = self.eval(i)?;
+                let (xs, n) = match (self.at_path(path), iv) {
+                    (Value::List(xs), Value::Num(n)) => (xs, n),
+                    (a, _) => return Err(cat!("cannot index a ", a.kind())),
+                };
+                path.push(list_index(n, xs.len())?);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// The value at a path from `index_path`.
+    #[inline(never)]
+    fn at_path(&self, path: &Vec<usize>) -> &Value {
+        let mut v = &self.vars.at(*path.at(0)).1;
+        for i in path.iter().skip(1) {
+            if let Value::List(xs) = v {
+                v = xs.at(*i);
+            }
+        }
+        v
     }
 
     fn call_user(&mut self, idx: usize, a: &Args) -> Result<Value, String> {
@@ -2102,7 +2163,7 @@ impl Interp {
         if self.inst && matches!(a.pos.first(), Some(Value::Num(_))) {
             return Err(cat!(name, ": inst() makes the parts and gives their count; apply ", name, " to the part inside: inst(part | ", name, "(...), at=...)"));
         }
-        if let Some(m) = self.part_op(name, &a)? {
+        if let Some(m) = self.part_op(name, a)? {
             return Ok(mesh_val(m));
         }
         match name {
@@ -2110,9 +2171,10 @@ impl Interp {
                 if a.pos.len() == 1 && a.kw("at").is_none() {
                     return Ok(mesh_val(a.mesh(0, "parts")?));
                 }
-                let base = a.mesh(0, "base")?;
+                let base = a.base("base")?;
                 let tool = self.tool(&a)?;
-                let r = boolean(&base, &tool, Op::Union);
+                let nb = shells(&base);
+                let r = boolean_in(base, &tool, Op::Union);
                 // A part has one material: say when the tool's is dropped.
                 let (tm, rm) = (&tool.mat.name, &r.mat.name);
                 if !is(tm, "default") && !is(tm, rm) {
@@ -2124,7 +2186,7 @@ impl Interp {
                 // A one-piece tool that missed the part is a common slip: say which and where. A
                 // tool in several pieces (at= a list) is a scatter, left alone. A later add that
                 // joins pieces clears it.
-                let (n, nb) = (shells(&r), shells(&base));
+                let n = shells(&r);
                 if n > nb && shells(&tool) == 1 {
                     let (lo, hi) = tool.bbox();
                     self.loose = Some(lo.lerp(hi, rl(0.5)));
@@ -2134,7 +2196,7 @@ impl Interp {
                 Ok(mesh_val(r))
             }
             "cut" | "subtract" | "difference" => {
-                let mut base = a.base()?;
+                let mut base = a.base("base")?;
                 let (bl, bh) = base.bbox();
                 let mut hit = base.verts.is_empty();
                 let mut ts = self.tools(&a)?;
@@ -2155,7 +2217,7 @@ impl Interp {
                 Ok(mesh_val(base))
             }
             "intersect" => {
-                let base = a.base()?;
+                let base = a.base("base")?;
                 let tool = self.tool(&a)?;
                 Ok(mesh_val(boolean_in(base, &tool, Op::Intersect)))
             }
@@ -2173,7 +2235,7 @@ impl Interp {
                         _ => return Err(st("pivot: a point pivot applies to one part: part | pivot((x, y, z))")),
                     }
                 }
-                let mut m = a.mesh(0, "part")?;
+                let mut m = a.base("part")?;
                 let v = match a.get(1, "pivot") {
                     Some(Value::Str(s)) | Some(Value::Sym(s)) => {
                         m.pivot_mode = pivot_mode(s.as_str())?;
@@ -2195,7 +2257,7 @@ impl Interp {
                     self.scene.default_smooth = a.num(0, "angle", rl(35.0))?;
                     return Ok(Value::None);
                 }
-                let mut m = a.mesh(0, "part")?;
+                let mut m = a.base("part")?;
                 m.smooth = a.num(1, "angle", rl(35.0))?;
                 Ok(mesh_val(m))
             }
@@ -2204,7 +2266,7 @@ impl Interp {
                     self.scene.default_smooth = rl(0.0);
                     return Ok(Value::None);
                 }
-                let mut m = a.mesh(0, "part")?;
+                let mut m = a.base("part")?;
                 m.smooth = rl(-1.0);
                 Ok(mesh_val(m))
             }
@@ -2255,7 +2317,7 @@ impl Interp {
             }
             "inst" | "instance" => {
                 // Copies of a part as parts NAME_0, NAME_1, ... (NAME from name= or the part's own name).
-                let mut p = a.mesh(0, "part")?;
+                let mut p = a.base("part")?;
                 let at = match a.get(1, "at").and_then(placements) { Some(x) if !x.is_empty() => x, _ => return Err(bad_at(&a.fname)) };
                 let n = at.len();
                 let each = |v: Option<&Value>, d: V3| -> Option<Vec<V3>> {
@@ -2320,25 +2382,25 @@ impl Interp {
                 Ok(Value::None)
             }
             "section" => {
-                let m = a.mesh(0, "part")?;
+                let m = a.base("part")?;
                 let z = a.num(1, "z", rl(0.0))?;
                 let (area, loops) = ops::section(&m, z);
                 self.scene.log.push(cat!("section z=", fmt_num(z), ": area=", Fixed(area, 4), " loops=", loops));
                 Ok(Value::List(vec![Value::Num(area), Value::Num(rl(loops.f64()))]))
             }
             "clearance" => {
-                let m1 = a.mesh(0, "a")?;
+                let m1 = a.base("a")?;
                 let m2 = a.mesh(1, "b")?;
-                let d = clearance(&m1, &m2, rl(1e300));
+                let d = clearance(&m1, &m2, rl(1e300), rl(0.0));
                 self.scene.log.push(cat!("clearance: ", Fixed(d, 4)));
                 Ok(Value::Num(d))
             }
             "volume" => {
-                let m = a.mesh(0, "part")?;
+                let m = a.base("part")?;
                 Ok(Value::Num(m.volume()))
             }
             "bbox" => {
-                let m = a.mesh(0, "part")?;
+                let m = a.base("part")?;
                 let (lo, hi) = m.bbox();
                 Ok(Value::List(vec![v3val(lo), v3val(hi)]))
             }
@@ -2487,7 +2549,7 @@ impl Interp {
 
     /// The operations that take a part first and give back a changed part.
     /// An operation on the mesh in the first argument; None if `name` is not one.
-    fn part_op(&mut self, name: &str, a: &Args) -> Result<Option<Mesh>, String> {
+    fn part_op(&mut self, name: &str, a: &mut Args) -> Result<Option<Mesh>, String> {
         let k: u8 = match name {
             "move" | "translate" => 0,
             "rot" | "rotate" => 1,
@@ -2513,14 +2575,15 @@ impl Interp {
             "bisect" => 19,
             _ => return Ok(None),
         };
-        let mut m = a.mesh(0, "part")?;
+        let mut m = a.base("part")?;
         Ok(Some(match k {
             0 => {
                 let t = match a.get(1, "x") {
                     Some(Value::List(_)) => a.vec3(1, "x", V3::zero())?,
                     _ => v3(a.num(1, "x", rl(0.0))?, a.num(2, "y", rl(0.0))?, a.num(3, "z", rl(0.0))?),
                 };
-                m.transformed(&Mat::translate(t))
+                m.transform(&Mat::translate(t));
+                m
             }
             1 => {
                 let r = match a.get(1, "rx") {
@@ -2551,7 +2614,8 @@ impl Interp {
                 if !(s.x.is_finite() && s.y.is_finite() && s.z.is_finite()) || s.x == rl(0.0) || s.y == rl(0.0) || s.z == rl(0.0) {
                     return Err(st("scale: factors must be finite and non-zero"));
                 }
-                m.transformed(&Mat::scale(s))
+                m.transform(&Mat::scale(s));
+                m
             }
             3 => {
                 let ax = a.axis(1, 0)?;
@@ -3021,7 +3085,7 @@ pub fn warnings(sc: &Scene, mut out: Vec<String>) -> Vec<String> {
                 && boxes_overlap(al, ah, bl, bh, t)
                 && a.verts.len().times(b.verts.len()) < 1000000
             {
-                let d = clearance(a, b, t);
+                let d = clearance(a, b, t, t * 1e-4);
                 if d > t * 1e-4 && d < t && !any_inside(a, b) && !any_inside(b, a) {
                     out.push(cat!("parts \"", na, "\" and \"", nb, "\" almost touch (gap ", Fixed(d, 4), "); join them with add() or move one"));
                 }
@@ -3036,35 +3100,42 @@ pub fn warnings(sc: &Scene, mut out: Vec<String>) -> Vec<String> {
 /// Whether some vertex of `p` lies inside `q`.
 #[inline(never)]
 fn any_inside(p: &Mesh, q: &Mesh) -> bool {
-    let t = tri_list(q);
-    p.verts.iter().any(|v| inside(*v, &t))
+    let (lo, hi) = q.bbox();
+    let g = RayGrid::new(q);
+    p.verts.iter().any(|v| boxes_overlap(*v, *v, lo, hi, rl(0.0)) && g.inside(*v))
 }
 
 /// The smallest distance from a vertex of either mesh to a triangle of the other, or `cap`
-/// if none is smaller; vertices farther than that from the other mesh's box are skipped.
-fn clearance(a: &Mesh, b: &Mesh, cap: Real) -> Real {
-    let (va, ta) = a.tri_mesh();
-    let (vb, tb) = b.tri_mesh();
-    let (alo, ahi) = a.bbox();
-    let (blo, bhi) = b.bbox();
+/// if none is smaller. It stops at the first one that is no more than `enough`.
+fn clearance(a: &Mesh, b: &Mesh, cap: Real, enough: Real) -> Real {
     let mut best = cap;
-    for p in &va {
-        if boxes_overlap(*p, *p, blo, bhi, best) {
-            for t in &tb {
-                let d = point_tri_dist(*p, (*vb.at((*t.at(0)) as usize)), (*vb.at((*t.at(1)) as usize)), (*vb.at((*t.at(2)) as usize)));
-                if d < best {
-                    best = d;
-                }
-            }
+    for (p, q) in [(a, b), (b, a)] {
+        let ts = tri_list(q);
+        let vs = p.tri_mesh().0;
+        let mut boxes = Vec::with_capacity(ts.len());
+        for (x, y, z) in &ts {
+            boxes.push((x.min(*y).min(*z), x.max(*y).max(*z)));
         }
-    }
-    for p in &vb {
-        if boxes_overlap(*p, *p, alo, ahi, best) {
-            for t in &ta {
-                let d = point_tri_dist(*p, (*va.at((*t.at(0)) as usize)), (*va.at((*t.at(1)) as usize)), (*va.at((*t.at(2)) as usize)));
-                if d < best {
-                    best = d;
-                }
+        let mut grid = Grid::new(boxes);
+        let mut near = Vec::new();
+        let (lo, hi) = q.bbox();
+        for v in &vs {
+            // No triangle outside this box can be nearer.
+            let mut r = best * (1.0 + 1e-9);
+            if best == rl(1e300) && !ts.is_empty() {
+                let (x, y, z) = *ts.at(0);
+                r = point_tri_dist(*v, x, y, z) * (1.0 + 1e-9);
+            }
+            if !boxes_overlap(*v, *v, lo, hi, r) {
+                continue;
+            }
+            grid.query(*v, *v, r, &mut near);
+            for i in &near {
+                let (x, y, z) = *ts.at(*i as usize);
+                best = fmin(best, point_tri_dist(*v, x, y, z));
+            }
+            if best <= enough {
+                return best;
             }
         }
     }
