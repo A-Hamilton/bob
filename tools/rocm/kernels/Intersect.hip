@@ -55,16 +55,17 @@ BOB_DEV float safe_inv(float d) {
     return fabsf(d) < 1e-20f ? copysignf(1e20f, d) : 1.0f / d;
 }
 
-BOB_DEV bool ray_box(float4 lo, float4 hi, F3 o, F3 inv, float tmin, float tmax, float& entry) {
-    float t0 = (lo.x - o.x) * inv.x;
-    float t1 = (hi.x - o.x) * inv.x;
+BOB_DEV bool ray_box(float lx, float ly, float lz, float hx, float hy, float hz,
+                     F3 o, F3 inv, float tmin, float tmax, float& entry) {
+    float t0 = (lx - o.x) * inv.x;
+    float t1 = (hx - o.x) * inv.x;
     float tn = fminf(t0, t1), tf = fmaxf(t0, t1);
-    t0 = (lo.y - o.y) * inv.y;
-    t1 = (hi.y - o.y) * inv.y;
+    t0 = (ly - o.y) * inv.y;
+    t1 = (hy - o.y) * inv.y;
     tn = fmaxf(tn, fminf(t0, t1));
     tf = fminf(tf, fmaxf(t0, t1));
-    t0 = (lo.z - o.z) * inv.z;
-    t1 = (hi.z - o.z) * inv.z;
+    t0 = (lz - o.z) * inv.z;
+    t1 = (hz - o.z) * inv.z;
     tn = fmaxf(tn, fminf(t0, t1));
     tf = fminf(tf, fmaxf(t0, t1));
     entry = fmaxf(tn, tmin);
@@ -98,44 +99,35 @@ BOB_DEV bool hit_tri(const Scene& sc, u32 slot, F3 o, F3 d, float tmin, float tm
 BOB_DEV bool closest_hit(const Scene& sc, F3 o, F3 d, float tmin, float tmax, TriHit& out) {
     if (sc.cfg->counts.w == 0u) return false;
     F3 inv(safe_inv(d.x), safe_inv(d.y), safe_inv(d.z));
-    u32 snodes[BOB_STACK];
-    float sdist[BOB_STACK];
+    u64 sstack[BOB_STACK]; // low 32 bits: node index, high 32 bits: entry distance bits
     float best = tmax;
     bool found = false;
     TriHit hit;
     const BvhNode& root = sc.nodes[0];
-    if (root.meta.z > 0u) {
-        for (u32 k = 0; k < root.meta.z; ++k) {
-            if (hit_tri(sc, root.meta.x + k, o, d, tmin, best, hit)) {
-                best = hit.t;
-                out = hit;
-                found = true;
-            }
-        }
-        return found;
-    }
     int sp = 0;
     float tl, tr;
-    bool hl = ray_box(root.c0lo, root.c0hi, o, inv, tmin, best, tl);
-    bool hr = ray_box(root.c1lo, root.c1hi, o, inv, tmin, best, tr);
+    bool hl = ray_box(root.c0lo[0], root.c0lo[1], root.c0lo[2], root.c0hi[0], root.c0hi[1], root.c0hi[2], o, inv, tmin, best, tl);
+    bool hr = ray_box(root.c1lo[0], root.c1lo[1], root.c1lo[2], root.c1hi[0], root.c1hi[1], root.c1hi[2], o, inv, tmin, best, tr);
     if (hl && hr) {
         if (tl <= tr) {
-            snodes[0] = root.meta.y; sdist[0] = tr;
-            snodes[1] = root.meta.x; sdist[1] = tl;
+            sstack[0] = (u64(__float_as_uint(tr)) << 32) | u64(root.meta.y);
+            sstack[1] = (u64(__float_as_uint(tl)) << 32) | u64(root.meta.x);
         } else {
-            snodes[0] = root.meta.x; sdist[0] = tl;
-            snodes[1] = root.meta.y; sdist[1] = tr;
+            sstack[0] = (u64(__float_as_uint(tl)) << 32) | u64(root.meta.x);
+            sstack[1] = (u64(__float_as_uint(tr)) << 32) | u64(root.meta.y);
         }
         sp = 2;
     } else if (hl) {
-        snodes[0] = root.meta.x; sdist[0] = tl; sp = 1;
+        sstack[0] = (u64(__float_as_uint(tl)) << 32) | u64(root.meta.x);
+        sp = 1;
     } else if (hr) {
-        snodes[0] = root.meta.y; sdist[0] = tr; sp = 1;
+        sstack[0] = (u64(__float_as_uint(tr)) << 32) | u64(root.meta.y);
+        sp = 1;
     }
     while (sp > 0) {
-        --sp;
-        if (sdist[sp] >= best) continue;
-        const BvhNode& node = sc.nodes[snodes[sp]];
+        u64 e = sstack[--sp];
+        if (__uint_as_float(u32(e >> 32)) >= best) continue;
+        const BvhNode& node = sc.nodes[u32(e)];
         u32 count = node.meta.z;
         if (count > 0u) {
             u32 first = node.meta.x;
@@ -149,68 +141,29 @@ BOB_DEV bool closest_hit(const Scene& sc, F3 o, F3 d, float tmin, float tmax, Tr
         } else {
             // Push the farther child first so the nearer one is popped first.
             float cl, cr;
-            bool hcl = ray_box(node.c0lo, node.c0hi, o, inv, tmin, best, cl);
-            bool hcr = ray_box(node.c1lo, node.c1hi, o, inv, tmin, best, cr);
+            bool hcl = ray_box(node.c0lo[0], node.c0lo[1], node.c0lo[2], node.c0hi[0], node.c0hi[1], node.c0hi[2], o, inv, tmin, best, cl);
+            bool hcr = ray_box(node.c1lo[0], node.c1lo[1], node.c1lo[2], node.c1hi[0], node.c1hi[1], node.c1hi[2], o, inv, tmin, best, cr);
             if (hcl && hcr) {
                 if (sp < BOB_STACK - 2) {
                     if (cl <= cr) {
-                        snodes[sp] = node.meta.y; sdist[sp] = cr; ++sp;
-                        snodes[sp] = node.meta.x; sdist[sp] = cl; ++sp;
+                        sstack[sp] = (u64(__float_as_uint(cr)) << 32) | u64(node.meta.y);
+                        sstack[sp + 1] = (u64(__float_as_uint(cl)) << 32) | u64(node.meta.x);
                     } else {
-                        snodes[sp] = node.meta.x; sdist[sp] = cl; ++sp;
-                        snodes[sp] = node.meta.y; sdist[sp] = cr; ++sp;
+                        sstack[sp] = (u64(__float_as_uint(cl)) << 32) | u64(node.meta.x);
+                        sstack[sp + 1] = (u64(__float_as_uint(cr)) << 32) | u64(node.meta.y);
                     }
+                    sp += 2;
                 }
             } else if (hcl) {
-                if (sp < BOB_STACK) { snodes[sp] = node.meta.x; sdist[sp] = cl; ++sp; }
+                if (sp < BOB_STACK) sstack[sp++] = (u64(__float_as_uint(cl)) << 32) | u64(node.meta.x);
             } else if (hcr) {
-                if (sp < BOB_STACK) { snodes[sp] = node.meta.y; sdist[sp] = cr; ++sp; }
+                if (sp < BOB_STACK) sstack[sp++] = (u64(__float_as_uint(cr)) << 32) | u64(node.meta.y);
             }
         }
     }
     return found;
 }
 
-// Any triangle within (tmin, tmax): stops at the first hit, for opaque shadow rays.
-BOB_DEV bool any_hit(const Scene& sc, F3 o, F3 d, float tmin, float tmax) {
-    if (sc.cfg->counts.w == 0u) return false;
-    F3 inv(safe_inv(d.x), safe_inv(d.y), safe_inv(d.z));
-    u32 snodes[BOB_STACK];
-    float sdist[BOB_STACK];
-    int sp = 0;
-    TriHit hit;
-    const BvhNode& root = sc.nodes[0];
-    if (root.meta.z > 0u) {
-        for (u32 k = 0; k < root.meta.z; ++k) {
-            if (hit_tri(sc, root.meta.x + k, o, d, tmin, tmax, hit)) return true;
-        }
-        return false;
-    }
-    float tl, tr;
-    if (ray_box(root.c0lo, root.c0hi, o, inv, tmin, tmax, tl)) { snodes[sp] = root.meta.x; sdist[sp] = tl; ++sp; }
-    if (ray_box(root.c1lo, root.c1hi, o, inv, tmin, tmax, tr)) { snodes[sp] = root.meta.y; sdist[sp] = tr; ++sp; }
-    while (sp > 0) {
-        --sp;
-        if (sdist[sp] >= tmax) continue;
-        const BvhNode& node = sc.nodes[snodes[sp]];
-        u32 count = node.meta.z;
-        if (count > 0u) {
-            u32 first = node.meta.x;
-            for (u32 k = 0; k < count; ++k) {
-                if (hit_tri(sc, first + k, o, d, tmin, tmax, hit)) return true;
-            }
-        } else {
-            float cl, cr;
-            if (ray_box(node.c0lo, node.c0hi, o, inv, tmin, tmax, cl) && sp < BOB_STACK) {
-                snodes[sp] = node.meta.x; sdist[sp] = cl; ++sp;
-            }
-            if (ray_box(node.c1lo, node.c1hi, o, inv, tmin, tmax, cr) && sp < BOB_STACK) {
-                snodes[sp] = node.meta.y; sdist[sp] = cr; ++sp;
-            }
-        }
-    }
-    return false;
-}
 
 BOB_DEV bool surface(const Scene& sc, F3 o, F3 d, float maxT, Hit& s) {
     float floorT = floor_distance(*sc.cfg, o, d, maxT);
@@ -257,44 +210,67 @@ BOB_DEV bool surface(const Scene& sc, F3 o, F3 d, float maxT, Hit& s) {
     return true;
 }
 
-// Opaque scenes only need one any-hit query. Otherwise follow consecutive
-// hits to account for cutouts and the Fresnel loss through glass.
+// Shadow-ray transmittance in one BVH walk: stop at the first opaque hit, otherwise multiply
+// each see-through surface's pass-through (alpha, transmission, Fresnel, absorption) into tr.
+// The product is order-free, as in the CPU's shadow traversal.
 BOB_DEV F3 visibility(const Scene& sc, F3 o, F3 d, float maxT) {
     if (floor_distance(*sc.cfg, o, d, maxT) < maxT) {
         const RawMat& gm = sc.materials[sc.cfg->counts.x];
         if (gm.color.w >= 1.0f && (gm.pbr.z <= 0.0f || gm.pbr.x >= 1.0f)) return F3(0.0f);
     }
     if (sc.cfg->counts.w == 0u) return F3(1.0f);
-    if (sc.cfg->options.z != 0u) {
-        return any_hit(sc, o, d, 1e-7f, maxT) ? F3(0.0f) : F3(1.0f);
-    }
+    const bool opaque_scene = sc.cfg->options.z != 0u;
+    F3 inv(safe_inv(d.x), safe_inv(d.y), safe_inv(d.z));
+    u64 sstack[BOB_STACK]; // low 32 bits: node index, high 32 bits: entry distance bits
+    int sp = 0;
+    const float tmin = 1e-7f;
+    TriHit hit;
+    const BvhNode& root = sc.nodes[0];
     F3 tr(1.0f);
-    float lo = 1e-7f;
-    // Every query advances beyond the last hit. A ray can meet at most
-    // one surface per triangle, even through many layers of cutout glass.
-    for (u32 i = 0; i < sc.cfg->counts.w && lo < maxT; ++i) {
-        TriHit h;
-        if (!closest_hit(sc, o, d, lo, maxT, h)) return tr;
-        u32 tri = h.tri;
-        const RawMat& m = sc.materials[__float_as_uint(sc.attrs[tri].n0.w)];
-        float alpha = saturate(m.color.w);
-        float tm = alpha * saturate(m.pbr.z) * (1.0f - saturate(m.pbr.x));
-        if (alpha >= 1.0f && tm <= 0.0f) return F3(0.0f);
-        float c = dot(geometric_normal(sc, tri), d);
-        bool front = c < 0.0f;
-        float ior = fmaxf(1.0001f, m.pbr.w);
-        // A medium with an absorption depth is taken to hold the ray's start: Fresnel at the
-        // angle outside, so sunlight past the critical angle still reaches a pond bed.
-        float fr = fresnel_dielectric(fabsf(c), (front || m.finish.w > 0.0f) ? ior : 1.0f / ior);
-        F3 tint(1.0f);
-        if (m.finish.w > 0.0f) {
-            if (!front) tint = vpow(vmax(xyz(m.color), 1e-4f), h.t / m.finish.w);
-        } else if (front) {
-            tint = xyz(m.color);
+    float tl, trr;
+    if (ray_box(root.c0lo[0], root.c0lo[1], root.c0lo[2], root.c0hi[0], root.c0hi[1], root.c0hi[2], o, inv, tmin, maxT, tl))
+        sstack[sp++] = (u64(__float_as_uint(tl)) << 32) | u64(root.meta.x);
+    if (ray_box(root.c1lo[0], root.c1lo[1], root.c1lo[2], root.c1hi[0], root.c1hi[1], root.c1hi[2], o, inv, tmin, maxT, trr))
+        sstack[sp++] = (u64(__float_as_uint(trr)) << 32) | u64(root.meta.y);
+    while (sp > 0) {
+        u64 e = sstack[--sp];
+        if (__uint_as_float(u32(e >> 32)) >= maxT) continue;
+        const BvhNode& node = sc.nodes[u32(e)];
+        u32 count = node.meta.z;
+        if (count > 0u) {
+            u32 first = node.meta.x;
+            for (u32 k = 0; k < count; ++k) {
+                if (hit_tri(sc, first + k, o, d, tmin, maxT, hit)) {
+                    if (opaque_scene) return F3(0.0f);
+                    const RawMat& m = sc.materials[__float_as_uint(sc.attrs[hit.tri].n0.w)];
+                    float alpha = saturate(m.color.w);
+                    float tm = alpha * saturate(m.pbr.z) * (1.0f - saturate(m.pbr.x));
+                    if (alpha >= 1.0f && tm <= 0.0f) return F3(0.0f);
+                    float c = dot(geometric_normal(sc, hit.tri), d);
+                    bool front = c < 0.0f;
+                    float ior = fmaxf(1.0001f, m.pbr.w);
+                    // A medium with an absorption depth is taken to hold the ray's start: Fresnel
+                    // at the angle outside, so sunlight past the critical angle reaches a pond bed.
+                    float fr = fresnel_dielectric(fabsf(c), (front || m.finish.w > 0.0f) ? ior : 1.0f / ior);
+                    F3 tint(1.0f);
+                    if (m.finish.w > 0.0f) {
+                        if (!front) tint = vpow(vmax(xyz(m.color), 1e-4f), hit.t / m.finish.w);
+                    } else if (front) {
+                        tint = xyz(m.color);
+                    }
+                    tr *= (1.0f - alpha) + tint * (tm * (1.0f - fr));
+                    if (max3(tr) < 1e-3f) return F3(0.0f);
+                }
+            }
+        } else {
+            float cl, cr;
+            if (ray_box(node.c0lo[0], node.c0lo[1], node.c0lo[2], node.c0hi[0], node.c0hi[1], node.c0hi[2], o, inv, tmin, maxT, cl) && sp < BOB_STACK) {
+                sstack[sp++] = (u64(__float_as_uint(cl)) << 32) | u64(node.meta.x);
+            }
+            if (ray_box(node.c1lo[0], node.c1lo[1], node.c1lo[2], node.c1hi[0], node.c1hi[1], node.c1hi[2], o, inv, tmin, maxT, cr) && sp < BOB_STACK) {
+                sstack[sp++] = (u64(__float_as_uint(cr)) << 32) | u64(node.meta.y);
+            }
         }
-        tr *= (1.0f - alpha) + tint * (tm * (1.0f - fr));
-        if (max3(tr) < 1e-3f) return F3(0.0f);
-        lo = __uint_as_float(__float_as_uint(h.t) + 1u); // next positive float
     }
     return tr;
 }

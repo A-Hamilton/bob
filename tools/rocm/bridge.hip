@@ -28,7 +28,7 @@ static_assert(sizeof(Output) == 48, "Output layout");
 static_assert(sizeof(Attr) == 48, "Attr layout");
 static_assert(sizeof(Light) == 112, "Light layout");
 static_assert(sizeof(ImageInfo) == 16, "ImageInfo layout");
-static_assert(sizeof(BvhNode) == 80, "BvhNode layout");
+static_assert(sizeof(BvhNode) == 64, "BvhNode layout");
 
 enum {
     BufCfg, BufVertices, BufAttrs, BufEdges, BufMaterials, BufLights,

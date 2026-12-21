@@ -34,15 +34,15 @@ struct Emitter {
 }
 
 /// One node of the single-precision BVH built here and traversed in kernels/Intersect.hip.
-/// Inner nodes hold both child boxes inline: c0 for the left child (meta.x) and c1 for the
-/// right child (meta.y), so one load tests both. Leaves (meta.z > 0) hold triangles
-/// [meta.x, meta.x + meta.z) in the order array; their c0 box is their own bounds.
-#[repr(C)]
+/// 64 bytes, one aligned cache line: both child boxes inline (c0 = left child meta.x, c1 =
+/// right child meta.y), 6 floats each. Leaves (meta.z > 0) hold triangles
+/// [meta.x, meta.x + meta.z) and keep their own bounds in c0.
+#[repr(C, align(64))]
 struct BvhNode {
-    c0lo: F4,
-    c0hi: F4,
-    c1lo: F4,
-    c1hi: F4,
+    c0lo: [f32; 3],
+    c0hi: [f32; 3],
+    c1lo: [f32; 3],
+    c1hi: [f32; 3],
     meta: U4,
 }
 
@@ -64,7 +64,7 @@ const _: () = {
     assert!(std::mem::size_of::<Config>() == 256);
     assert!(std::mem::size_of::<RawMat>() == 192);
     assert!(std::mem::size_of::<Emitter>() == 16);
-    assert!(std::mem::size_of::<BvhNode>() == 80);
+    assert!(std::mem::size_of::<BvhNode>() == 64);
 };
 
 extern "C" {
@@ -164,10 +164,29 @@ fn area_half(lo: &[f32; 3], hi: &[f32; 3]) -> f32 {
     }
 }
 
-fn build_bvh(tris: &[Tri]) -> (Vec<BvhNode>, Vec<u32>) {
+const BVH_MAX_DEPTH: usize = 28; // BOB_STACK (32) entries in the kernels' traversal stack
+
+fn tree_depth(nodes: &[BvhNode]) -> usize {
+    if nodes.is_empty() {
+        return 0;
+    }
+    let mut stack = vec![(0u32, 0usize)];
+    let mut maxd = 0;
+    while let Some((i, d)) = stack.pop() {
+        let node = &nodes[i as usize];
+        if node.meta[2] > 0 {
+            maxd = maxd.max(d);
+        } else {
+            stack.push((node.meta[0], d + 1));
+            stack.push((node.meta[1], d + 1));
+        }
+    }
+    maxd
+}
+fn build_bvh(tris: &[Tri]) -> Result<(Vec<BvhNode>, Vec<u32>), String> {
     let n = tris.len();
     if n == 0 {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let mut bmin: Vec<[f32; 3]> = Vec::with_capacity(n);
     let mut bmax: Vec<[f32; 3]> = Vec::with_capacity(n);
@@ -195,6 +214,24 @@ fn build_bvh(tris: &[Tri]) -> (Vec<BvhNode>, Vec<u32>) {
     let mut nodes: Vec<BvhNode> = Vec::with_capacity(2 * n);
     let mut order: Vec<u32> = Vec::with_capacity(n);
 
+    if n <= BVH_LEAF {
+        // Tiny scenes still get an inner root, so the kernels can assume nodes[0] has child boxes.
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for k in 0..3 {
+            for i in 0..n {
+                lo[k] = lo[k].min(bmin[i][k]);
+                hi[k] = hi[k].max(bmax[i][k]);
+            }
+        }
+        let leaf = BvhNode { c0lo: lo, c0hi: hi, c1lo: [0.0; 3], c1hi: [0.0; 3], meta: [0, 0, n as u32, 0] };
+        let root = BvhNode { c0lo: lo, c0hi: hi, c1lo: [f32::MAX; 3], c1hi: [-f32::MAX; 3], meta: [1, 2, 0, 0] };
+        nodes.push(root);
+        nodes.push(leaf);
+        nodes.push(BvhNode { c0lo: lo, c0hi: hi, c1lo: [0.0; 3], c1hi: [0.0; 3], meta: [0, 0, n as u32, 0] });
+        return Ok((nodes, ord));
+    }
+
     fn build(
         ord: &mut [u32],
         nodes: &mut Vec<BvhNode>,
@@ -202,7 +239,8 @@ fn build_bvh(tris: &[Tri]) -> (Vec<BvhNode>, Vec<u32>) {
         cent: &[[f32; 3]],
         bmin: &[[f32; 3]],
         bmax: &[[f32; 3]],
-    ) -> (u32, F4, F4) {
+        balanced: bool,
+    ) -> (u32, [f32; 3], [f32; 3]) {
         let n = ord.len();
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
@@ -221,13 +259,13 @@ fn build_bvh(tris: &[Tri]) -> (Vec<BvhNode>, Vec<u32>) {
         if n <= BVH_LEAF {
             let first = order.len() as u32;
             order.extend_from_slice(ord);
-            let nlo = [lo[0], lo[1], lo[2], 0.0];
-            let nhi = [hi[0], hi[1], hi[2], 0.0];
+            let nlo = lo;
+            let nhi = hi;
             nodes.push(BvhNode {
                 c0lo: nlo,
                 c0hi: nhi,
-                c1lo: [0.0; 4],
-                c1hi: [0.0; 4],
+                c1lo: [0.0; 3],
+                c1hi: [0.0; 3],
                 meta: [first, 0, n as u32, 0],
             });
             return (id, nlo, nhi);
@@ -247,7 +285,7 @@ fn build_bvh(tris: &[Tri]) -> (Vec<BvhNode>, Vec<u32>) {
                 .partial_cmp(&cent[*b as usize][axis])
                 .unwrap_or(std::cmp::Ordering::Equal)
         };
-        if ext > 0.0 && ext.is_finite() {
+        if !balanced && ext > 0.0 && ext.is_finite() {
             let inv = BVH_BINS as f32 / ext;
             let mut cnt = [0u32; BVH_BINS];
             let mut blo = [[f32::INFINITY; 3]; BVH_BINS];
@@ -311,11 +349,11 @@ fn build_bvh(tris: &[Tri]) -> (Vec<BvhNode>, Vec<u32>) {
             mid = n / 2;
         }
         let (left_slice, right_slice) = ord.split_at_mut(mid);
-        nodes.push(BvhNode { c0lo: [0.0; 4], c0hi: [0.0; 4], c1lo: [0.0; 4], c1hi: [0.0; 4], meta: [0; 4] });
-        let (left, llo, lhi) = build(left_slice, nodes, order, cent, bmin, bmax);
-        let (right, rlo, rhi) = build(right_slice, nodes, order, cent, bmin, bmax);
-        let nlo = [lo[0], lo[1], lo[2], 0.0];
-        let nhi = [hi[0], hi[1], hi[2], 0.0];
+        nodes.push(BvhNode { c0lo: [0.0; 3], c0hi: [0.0; 3], c1lo: [0.0; 3], c1hi: [0.0; 3], meta: [0; 4] });
+        let (left, llo, lhi) = build(left_slice, nodes, order, cent, bmin, bmax, balanced);
+        let (right, rlo, rhi) = build(right_slice, nodes, order, cent, bmin, bmax, balanced);
+        let nlo = lo;
+        let nhi = hi;
         nodes[id as usize] = BvhNode {
             c0lo: llo,
             c0hi: lhi,
@@ -326,8 +364,20 @@ fn build_bvh(tris: &[Tri]) -> (Vec<BvhNode>, Vec<u32>) {
         (id, nlo, nhi)
     }
 
-    build(&mut ord, &mut nodes, &mut order, &cent, &bmin, &bmax);
-    (nodes, order)
+    build(&mut ord, &mut nodes, &mut order, &cent, &bmin, &bmax, false);
+    if tree_depth(&nodes) > BVH_MAX_DEPTH {
+        // SAH can make a deep chain; a balanced tree keeps the kernel stack bounded.
+        nodes.clear();
+        order.clear();
+        for (i, o) in ord.iter_mut().enumerate() {
+            *o = i as u32;
+        }
+        build(&mut ord, &mut nodes, &mut order, &cent, &bmin, &bmax, true);
+        if tree_depth(&nodes) > BVH_MAX_DEPTH {
+            return Err("scene has too many triangles for the ROCm BVH stack".to_owned());
+        }
+    }
+    Ok((nodes, order))
 }
 
 pub(super) fn render(
@@ -351,7 +401,7 @@ pub(super) fn render(
     if n > u32::MAX as usize / 3 || ctx.edges.len() > u32::MAX as usize {
         return Err("ROCm triangle or edge index exceeds 32 bits".to_owned());
     }
-    let (nodes, order) = build_bvh(&bvh.tris);
+    let (nodes, order) = build_bvh(&bvh.tris)?;
     // Vertices and shading attributes are stored in BVH leaf order, so a leaf reads
     // contiguous triangles and attributes; triangle indices from here on are leaf slots.
     let mut slot_of = vec![0u32; n];

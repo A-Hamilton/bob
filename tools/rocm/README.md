@@ -33,7 +33,7 @@ A GPU failure returns an error: `ROCm: ... (use --cpu for the reference renderer
 The render statistics name the backend, device and timings:
 
 ```text
-render backend=rocm 1280x720 spp=128 bounces=8 tris=27904 lights=1 device="AMD Radeon RX 7900 XTX (gfx1100)" as=553.033ms trace=2468.234ms finish=1.156ms
+render backend=rocm 1280x720 spp=128 bounces=8 tris=27904 lights=1 device="AMD Radeon RX 7900 XTX (gfx1100)" as=516.284ms trace=1174.459ms finish=1.124ms
 ```
 
 ## What runs where
@@ -42,21 +42,24 @@ render backend=rocm 1280x720 spp=128 bounces=8 tris=27904 lights=1 device="AMD R
   file encoding stay there, exactly as in the Linux binary and the Metal build.
 - [gpu.rs](gpu.rs) packs the evaluated scene into the buffers described in
   [kernels/Shared.hip](kernels/Shared.hip) and builds a single-precision binned-SAH BVH on the host
-  (8 bins, leaves of four; median split only when all centroids coincide). Inner nodes keep both
-  child boxes inline, so one node load tests both children; vertices and shading attributes are
-  stored in leaf order, so a leaf reads contiguous `(p0, e1, e2)` triangles and attributes with
-  no index indirection (the leaf slot is the triangle index everywhere in the kernels).
+  (8 bins, leaves of four; median split only when all centroids coincide, and a balanced rebuild if
+  SAH would exceed 28 levels). Nodes are 64 bytes, one aligned cache line: both child boxes inline
+  as six floats each, so one node load tests both children. Vertices `(p0, e1, e2)` and shading
+  attributes are stored in leaf order with no index indirection (the leaf slot is the triangle
+  index everywhere in the kernels).
 - [bridge.hip](bridge.hip) uploads the buffers, launches the kernels and reads RGBA back.
   [kernels/](kernels) is a port of `tools/metal/shaders`: random numbers, BSDF, materials
-  (procedural shaders, photo textures, wear), lights, sky, HDRI, fog, intersection and multi-hit
-  visibility, the path integrator, the variance-guided denoiser, resolve, bloom, lens effects and
-  tone mapping. The visibility test follows the CPU's rule for media with an absorption depth
-  (water), so sunlight past the critical angle still reaches a pond bed; transmission applies the
-  `1 / eta^2` radiance factor and dielectric sampling uses the bumped material normal.
-- Traversal precomputes the inverse ray direction once per ray, uses a branchless slab test,
-  stores entry distances on the stack and visits the nearer child first. Shadow rays for opaque
-  scenes (`options.z`) use an any-hit walk that stops at the first triangle. The integrator is
-  force-inlined into the 8x8 workgroup kernel; the traversal stack is 32 entries.
+  (procedural shaders, photo textures, wear), lights, sky, HDRI, fog, intersection and visibility,
+  the path integrator, the variance-guided denoiser, resolve, bloom, lens effects and tone mapping.
+- Shadow rays walk the BVH once: the first opaque hit blocks the ray, otherwise each see-through
+  surface's pass-through (alpha, transmission, Fresnel, absorption) multiplies into the
+  transmittance, order-free as in the CPU's shadow traversal. Media with an absorption depth use
+  the CPU's Fresnel rule, so sunlight past the critical angle still reaches a pond bed;
+  transmission applies the `1 / eta^2` radiance factor and dielectric sampling uses the bumped
+  material normal.
+- Traversal precomputes the inverse ray direction once per ray, uses a branchless slab test and
+  visits the nearer child first (closest-hit rays push entry distances so far nodes pop later).
+  The stack is one u64 per entry (node index | entry distance bits), 32 entries.
 - Samples accumulate in batches and large frames are tiled like on Metal.
 - `render(transparent=true)` frames use the CPU path: the GPU computes no alpha coverage.
 - Animated frames overlap scene evaluation, GPU rendering and PNG writing on three threads
@@ -87,18 +90,22 @@ and PNG output, and reports MAE and PSNR of the last pair.
 ## Performance
 
 Measured on Ryzen 9 7950X3D (32 threads) + Radeon RX 7900 XTX, ROCm 7.2 in WSL 2. GPU `trace=` times
-are medians of fresh processes; the same binaries were run alternately to cancel clock drift.
+are medians of fresh processes; the binaries were run alternately to cancel clock drift. The
+second pass (single-walk visibility, 64-byte nodes, packed 32-entry stack) is 1.73x faster overall
+than the commit before it (house 2.04x, pond 1.52x, `material_spheres` 1.46x, `interior_table`
+1.30x).
 
 | Scene | first commit | current | speed-up |
 |---|---|---|---|
-| `material_spheres` 640x360, 16 spp | 71.7 ms | 52.7 ms | 1.36x |
-| `interior_table` 640x360, 16 spp | 485.2 ms | 156.8 ms | 3.09x |
-| `pond` 640x360, 16 spp | 219.3 ms | 148.1 ms | 1.48x |
-| `house` 960x540, 48 spp | 1409.3 ms | 521.7 ms | 2.70x |
+| `material_spheres` 640x360, 16 spp | 77.1 ms | 39.9 ms | 1.93x |
+| `interior_table` 640x360, 16 spp | 479.6 ms | 122.1 ms | 3.93x |
+| `pond` 640x360, 16 spp | 211.4 ms | 92.4 ms | 2.29x |
+| `house` 960x540, 48 spp | 1387.1 ms | 255.0 ms | 5.44x |
 
-`tools/rocm/house.pipe` at 1280x720, 128 spp: ROCm 3.3 s wall (GPU trace 2.47 s, upload and
-BVH 0.55 s) against 10.3 s wall on the 32-thread CPU; the images differ by MAE 0.39 (42.2 dB PSNR).
-The examples at 257x157, 12 spp stay between 43 and 99 dB PSNR.
+`tools/rocm/house.pipe` at 1280x720, 128 spp: ROCm 1.9 s wall (GPU trace 1.17 s, upload and
+BVH 0.52 s) against 10.3 s wall on the 32-thread CPU; the images differ by MAE 0.39 (42.2 dB PSNR).
+The examples at 257x157, 12 spp stay between 43 and 99 dB PSNR, with output byte-identical to the
+first commit for the checked scenes.
 
 ## The test house
 
@@ -120,6 +127,8 @@ physical golden-hour sky. [house.png](house.png) is the ROCm render at 1280x720,
   above the 33 dB / MAE 2 acceptance line of `check.py`.
 - **No geometry cache.** `as=` reports host upload time (buffers, textures, BVH). Every animation
   frame uploads again; HIP's allocator makes later frames cheap (~2 ms upload in animations).
+- **Traversal stack.** 32 entries; the host guards the BVH to at most 28 levels (balanced rebuild
+  otherwise) and rejects a scene whose balanced tree would still not fit.
 - **Bloom limit.** Like Metal, images taller than 16,384 rows with bloom are rejected; use
   `render(bloom=0)` or `--cpu`.
 - **Architectures.** The build auto-detects the architectures `rocminfo` reports or takes a list in

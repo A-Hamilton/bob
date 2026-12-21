@@ -167,4 +167,4 @@ struct Attr { float4 n0, n1, n2; }; // n0.w = bitcast material index, n1.w = bit
 struct LightSample { F3 wi; float dist; F3 radiance; float pdf; }; // dist <= 0 if invalid, radiance pre-divided by pdf
 // Inner nodes hold both child boxes inline (c0 = left, c1 = right); leaves (meta.z > 0) hold
 // triangles [meta.x, meta.x + meta.z) and keep their own bounds in c0.
-struct BvhNode { float4 c0lo, c0hi, c1lo, c1hi; uint4 meta; };
+struct alignas(64) BvhNode { float c0lo[3], c0hi[3], c1lo[3], c1hi[3]; uint4 meta; };
