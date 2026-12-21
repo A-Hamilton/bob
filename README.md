@@ -136,6 +136,11 @@ bob eval --json --out plate.glb --render plate.png plate.pipe
 bob spec        # the language; bob spec all for every topic
 ```
 
+`panel = box(1) | inset(top, 0.1, depth=-0.2)` recesses the top face with a 0.1-wide border.
+Each selected face gets its own border. Positive depth raises the inner face, and
+omitting depth leaves it flush. Select by normal with `top`, `bottom`, `left`, `right`,
+`front`, `back` or `sides`, or use `all`.
+
 More scenes are in [examples/](examples).
 
 </details>
