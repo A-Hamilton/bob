@@ -69,7 +69,13 @@ python3 tools/metal/check.py
 MTL_DEBUG_LAYER=1 python3 tools/metal/check.py --all
 BOB="$PWD/target/bob-metal" python3 tools/mcp/test_mcp.py
 python3 tools/metal/check.py --benchmark
+python3 tools/metal/check.py --fields
 ```
+
+`--fields` runs on any platform. It fails when a field of the CPU's `Material`, `RLight`, `World`,
+`Cam`, `Ctx` or `Env` is never read in [gpu.rs](gpu.rs), so a renderer change that Metal would
+silently ignore shows up before it is merged. Fields Metal needs no copy of, or does not handle yet,
+are listed in check.py with the reason.
 
 The quick check exercises the geometry cases from [#34](https://github.com/Bndrwe/bob/issues/34),
 a repeated denoised render, shadows behind transparent objects and a three-frame animation.
