@@ -167,7 +167,8 @@ lights and the camera; `--scene` only makes it carry every part instead of the l
 colour, and its size in millimetres, converted from `units()` (metres unless the script says
 otherwise). Every part in it must be watertight.
 
-`--out` writes the last part. `--scene` writes every part.
+`--out` writes the last part, or, when parts are bound to a skeleton, all of the bound parts, in any
+format. `--scene` writes every part.
 
 Bob does not write FBX or STEP, and it does not write UV maps. Photo textures are
 projected in world space, so Bob's own renders need no UVs; other tools get the base colour
@@ -224,7 +225,7 @@ Blender's editor. From the README Limits, and from the language:
 - One material per part.
 - The denoiser is simple and can blotch fine surface variation; OIDN in Blender is likely
   better for final frames.
-- No UV unwrap, no FBX/STEP export, no skeleton or skin weights, no interactive viewport.
+- No UV unwrap, no FBX/STEP export, no interactive viewport.
 
 Open Bob's GLB in Blender when you need those tools. The add-on rebuilds Bob's procedural
 shaders, camera, lights, sky and ground.
