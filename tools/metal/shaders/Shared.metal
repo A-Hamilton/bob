@@ -61,13 +61,15 @@ struct Config {
     float4 params;  // ground z, clamp, pixel angle, emitter total
     uint4 frame;    // width, height, samples, bounces
     uint4 counts;   // ground material (0xffffffff = none), lights, emitters, triangles
-    uint4 options;  // seed low, seed high, all opaque, unused
+    uint4 options;  // seed low, seed high, all opaque, transparent background
     World world;
 };
 
 struct ImageInfo { uint width, height, offset, reserved; };
 struct Emitter { uint tri; float cdf; float lum; float pad; };
-struct Output { float4 color; float4 albedo; float4 normal; }; // color.w = luminance second moment
+// color.w accumulates squared luminance. The guide w lanes hold the RNG state
+// between batches, then the inverse hit count and hit count respectively.
+struct Output { float4 color; float4 albedo; float4 normal; };
 struct Attr { float4 n0, n1, n2; }; // n0.w = bitcast material index, n1.w = bitcast edge index
 struct LightSample { float3 wi; float dist; float3 radiance; float pdf; }; // dist <= 0 if invalid, radiance pre-divided by pdf
 

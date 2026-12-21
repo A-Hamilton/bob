@@ -7,7 +7,7 @@ kernel void denoise_prepare(constant Config &cfg [[buffer(0)]],
     const uint2 size = cfg.frame.xy;
     if (any(xy >= size)) return;
     const uint i = xy.y * size.x + xy.x;
-    const float inv = 1.0f / float(cfg.frame.z);
+    const float inv = pixels[i].albedo.w;
     const float3 a = pixels[i].albedo.xyz * inv;
     float3 c = pixels[i].color.xyz * inv;
     // A single sample has zero estimated variance. Reconstructing it by
@@ -22,9 +22,11 @@ kernel void denoise_prepare(constant Config &cfg [[buffer(0)]],
         for (int dx = -1; dx <= 1; ++dx) {
             uint2 q = uint2(int2(xy) + int2(dx, dy));
             if (any(q >= size)) continue;
-            float4 moment = pixels[q.y * size.x + q.x].color * inv;
+            uint j = q.y * size.x + q.x;
+            float invHits = pixels[j].albedo.w;
+            float4 moment = pixels[j].color * invHits;
             float l = lum(moment.xyz);
-            float variance = max(0.0f, moment.w - l * l) * inv;
+            float variance = pixels[j].normal.w > 1.0f ? max(0.0f, moment.w - l * l) * invHits : 0.0f;
             varianceSum += variance;
             if (dx == 0 && dy == 0) {
                 centerLum = l;
@@ -54,7 +56,7 @@ kernel void denoise_atrous(constant Config &cfg [[buffer(0)]],
     const uint2 size = cfg.frame.xy;
     if (any(xy >= size)) return;
     const uint i = xy.y * size.x + xy.x;
-    const float inv = 1.0f / float(cfg.frame.z);
+    const float inv = pixels[i].albedo.w;
     const float4 p = src[i];
     const float3 pn = pixels[i].normal.xyz * inv;
     const float3 pa = pixels[i].albedo.xyz * inv;
@@ -73,13 +75,14 @@ kernel void denoise_atrous(constant Config &cfg [[buffer(0)]],
             float3 q = src[j].xyz;
             // Do not renormalize mean normals. Their length encodes agreement
             // between samples and suppresses mixing across silhouettes.
-            float wn = max(dot(pn, pixels[j].normal.xyz * inv), 0.0f);
+            float invHits = pixels[j].albedo.w;
+            float wn = max(dot(pn, pixels[j].normal.xyz * invHits), 0.0f);
             wn *= wn;
             wn *= wn;
             wn *= wn;
             wn *= wn;
             wn *= wn;
-            float3 da = pa - pixels[j].albedo.xyz * inv;
+            float3 da = pa - pixels[j].albedo.xyz * invHits;
             float dl = abs(pl - lum(q)) * invSigma;
             float weight = taps[dx + 2] * taps[dy + 2] * wn
                          * exp(-50.0f * dot(da, da) - dl);
@@ -89,7 +92,7 @@ kernel void denoise_atrous(constant Config &cfg [[buffer(0)]],
     }
 
     float3 filtered = weightSum > 1e-12f ? sum / weightSum : p.xyz;
-    // The fourth pass restores albedo directly into the linear RGB output.
-    dst[i] = spacing == 8u ? float4(filtered * max(pa, 0.01f), 1.0f)
+    // Restore albedo on the last pass. Coverage must never be filtered.
+    dst[i] = spacing == 8u ? float4(filtered * max(pa, 0.01f), pixels[i].normal.w)
                            : float4(filtered, p.w * 0.7f);
 }

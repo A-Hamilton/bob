@@ -120,7 +120,7 @@ struct Branch {
 // Keep the path loop out of the sample loop. With both inlined on an M5 Max,
 // accumulated guide normals varied between repeated runs of the same scene.
 // The repeatability test covers the final filtered image.
-__attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, float3 d,
+__attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, float3 d,
                          thread Rng &rng, thread float3 &albedo, thread float3 &normal) {
     constant Config &cfg = *sc.cfg;
     float3 L = 0.0f, beta = 1.0f, tint = 1.0f, extinction = 0.0f;
@@ -134,11 +134,12 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
         uint passes = 0;
         for (;;) {
             Hit s;
-            bool found = surface(sc, o, d, 1e30f, s);
-            float dist = found ? s.t : 1e30f;
+            bool found = surface(sc, o, d, 1e30f, s, seg + 1e-7f);
+            float dist = found ? s.t - seg : 1e30f;
+            float3 start = o + d * seg;
             if (any(extinction != 0.0f)) beta *= exp(-extinction * dist);
             if (cfg.world.bottom.w > 0.0f) {
-                fog(cfg.world, o, d, dist, L, beta);
+                fog(cfg.world, start, d, dist, L, beta);
                 if (max3(beta) <= 0.0f) break;
             }
             float cap = bounce >= 2 ? cfg.params.y : 0.0f;
@@ -147,7 +148,7 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
                 for (uint i = 0; i < cfg.counts.y; ++i) {
                     const device Light &lt = sc.lights[i];
                     if (bounce == 0 && lt.le.w == 0.0f) continue;
-                    float lpdf = hit_light(lt,o,d,dist,seg);
+                    float lpdf = hit_light(lt,start,d,dist,seg);
                     if (lpdf > 0.0f) {
                         float w = pdf > 0.0f ? power_heuristic(pdf,lpdf) : 1.0f;
                         L += limit_energy(beta * lt.le.xyz * w, cap);
@@ -155,6 +156,8 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
                 }
             }
             if (!found) {
+                // Cutouts keep bounce at zero. Reflected and refracted sky still lights the object.
+                if (bounce == 0 && cfg.options.w != 0u) return float4(0.0f);
                 float3 skyColor = environment(cfg.world, d, sc.pixels);
                 if (cfg.world.image.x == 0u || !counted) {
                     float w = cfg.world.image.x > 0u && pdf > 0.0f
@@ -181,8 +184,9 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
             float eps = epsilon_at(s.p);
             if (m.alpha < 1.0f && (m.alpha <= 0.0f || rng.f() >= m.alpha)) {
                 if (++passes > 64) break;
-                seg += dist + eps;
-                o = s.p + d * eps;
+                // Advance the same ray past the cutout. Restarting at the rounded
+                // hit point can count a large triangle twice and inflate coverage.
+                seg = max(s.t + eps, as_type<float>(as_type<uint>(s.t) + 1u));
                 continue;
             }
             if (raw.fx.z > 0.0f && bounce < 2) {
@@ -203,7 +207,7 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
             if (max3(m.emit) > 0.0f && s.front && !counted) {
                 float w = 1.0f;
                 if (pdf > 0.0f && cfg.params.w > 0.0f) {
-                    float dt = seg + dist;
+                    float dt = s.t;
                     float lpdf = lum(raw.emission.xyz)*dt*dt / (cfg.params.w*max(-dot(s.ng,d),1e-9f));
                     w = power_heuristic(pdf,lpdf);
                 }
@@ -304,7 +308,7 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
         pdf = blur = 0.0f;
         opaque = guide = false;
     }
-    return L;
+    return float4(L, 1.0f);
 }
 
 kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
@@ -319,6 +323,7 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
                          primitive_acceleration_structure geometry [[buffer(9)]],
                          device Output *outputs [[buffer(10)]],
                          constant uint4 &job [[buffer(11)]],
+                         device uint *hitCounts [[buffer(12)]],
                          uint2 tid [[thread_position_in_grid]]) {
     uint2 xy = tid + job.zw;
     if (any(xy >= cfg.frame.xy)) return;
@@ -326,6 +331,8 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
     Scene sc = {&cfg,vertices,attrs,edges,materials,lights,emitters,info,pixels,geometry};
     Output sum = {};
     if (job.x != 0u) sum = outputs[id];
+    uint hits = job.x;
+    if (cfg.options.w != 0u && job.x != 0u) hits = hitCounts[id];
     Rng rng;
     rng.init(cfg.options.xy,id,job.x,as_type<uint2>(float2(sum.albedo.w,sum.normal.w)));
     float aspect = float(cfg.frame.x)/float(cfg.frame.y);
@@ -348,14 +355,24 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
             }
         }
         float3 albedo = 0.0f, normal = 0.0f;
-        float3 c = trace_path(sc,o,d,rng,albedo,normal);
+        float4 sample = trace_path(sc,o,d,rng,albedo,normal);
+        if (sample.w == 0.0f) continue;
+        ++hits;
+        float3 c = sample.xyz;
         if (!all(isfinite(c))) c = 0.0f;
         float y = lum(c);
         sum.color += float4(c,y*y);
         sum.albedo.xyz += albedo;
         sum.normal.xyz += normal;
     }
-    sum.albedo.w = as_type<float>(uint(rng.state));
-    sum.normal.w = as_type<float>(uint(rng.state >> 32));
+    if (job.x + job.y == cfg.frame.z) {
+        // Average over hits only for straight (unassociated) alpha.
+        sum.albedo.w = 1.0f / float(max(hits, 1u));
+        sum.normal.w = float(hits);
+    } else {
+        if (cfg.options.w != 0u) hitCounts[id] = hits;
+        sum.albedo.w = as_type<float>(uint(rng.state));
+        sum.normal.w = as_type<float>(uint(rng.state >> 32));
+    }
     outputs[id] = sum;
 }

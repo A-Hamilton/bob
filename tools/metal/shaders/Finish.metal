@@ -7,7 +7,8 @@ kernel void resolve_color(constant Config &cfg [[buffer(0)]],
                           uint2 p [[thread_position_in_grid]]) {
     if (any(p >= cfg.frame.xy)) return;
     uint i = p.y * cfg.frame.x + p.x;
-    color[i] = float4(pixels[i].color.xyz / float(cfg.frame.z), 1.0f);
+    float hits = pixels[i].normal.w;
+    color[i] = float4(pixels[i].color.xyz / max(hits, 1.0f), hits);
 }
 
 // Subtract the light that will be redistributed by the three blur levels.
@@ -116,5 +117,7 @@ kernel void finish_image(constant Config &cfg [[buffer(0)]],
     float3 t = finish_tone(c * settings.x, uint(settings.y));
     float3 srgb = select(1.055f * pow(t, float3(1.0f/2.4f)) - 0.055f,
                          12.92f * t, t <= 0.0031308f);
-    out[i] = uchar4(uchar3(saturate(srgb) * 255.0f + 0.5f), 255);
+    // Round coverage once. At up to 65536 spp the numerator fits in a uint.
+    uint alpha = cfg.options.w != 0u ? (uint(color[i].w) * 255u + cfg.frame.z / 2u) / cfg.frame.z : 255u;
+    out[i] = uchar4(uchar3(saturate(srgb) * 255.0f + 0.5f), uchar(alpha));
 }
