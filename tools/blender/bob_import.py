@@ -645,6 +645,12 @@ def build_material(mat, info, centre, half_h, hints=None, origin=None):
         img = bpy.data.images.load(f, check_existing=True)
         if not colour:
             img.colorspace_settings.is_data = True
+        elif f.lower().endswith(".hdr"):
+            # Bob's Radiance maps are linear light, as tools/totex.py writes them.
+            try:
+                img.colorspace_settings.name = "Linear Rec.709"
+            except TypeError:
+                pass
         n = g.node("ShaderNodeTexImage", key)
         n.image = img
         n.projection = "BOX"
@@ -1065,6 +1071,7 @@ def bake_maps(objs, size=1024):
     prev_engine = scene.render.engine
     scene.render.engine = "CYCLES"
     scene.cycles.samples = 1
+    size = max(64, min(int(size or 1024), 4096))
     baked = 0
     for ob in objs:
         if ob.type != "MESH" or not ob.data.materials or not ob.data.materials[0]:
@@ -1157,7 +1164,7 @@ def build_baked_material(mat, images):
 
 def import_bob(context, filepath, rebuild_materials=True, use_camera=True, import_lights=True,
                bob_world=True, bob_ground=True, bob_binary="", pipe_hints=True, report=print, pivot="origin",
-               bake=False):
+               bake=False, bake_size=1024):
     filepath = os.path.abspath(filepath)
     hints = None
     if filepath.lower().endswith(".pipe"):
@@ -1303,7 +1310,7 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
         except TypeError:
             pass
         scene.view_settings.exposure = float(r.get("exposure", 0.0))
-    n_baked = bake_maps(objs) if bake and rebuild_materials else 0
+    n_baked = bake_maps(objs, bake_size) if bake and rebuild_materials else 0
     report({"INFO"}, "Bob: %d objects, %d materials rebuilt%s%s" % (
         len(objs), n_rebuilt, " (with .pipe hints)" if hints else "",
         ", %d baked" % n_baked if n_baked else ""))
@@ -1395,6 +1402,11 @@ class IMPORT_SCENE_OT_bob(bpy.types.Operator, ImportHelper):
                              description="Use scene.pipe beside scene.glb for what the GLB leaves out")
     bake_maps: BoolProperty(name="Bake texture maps", default=False,
                             description="Bake rebuilt Bob materials to colour, roughness and normal maps")
+    bake_size: EnumProperty(name="Bake size", default="1024", items=[
+        ("512", "512", "512 px maps"),
+        ("1024", "1024", "1024 px maps"),
+        ("2048", "2048", "2048 px maps"),
+    ])
     bob_binary: StringProperty(name="Bob binary", subtype="FILE_PATH", default="",
                                description="Overrides the add-on preference for .pipe files")
 
@@ -1404,7 +1416,7 @@ class IMPORT_SCENE_OT_bob(bpy.types.Operator, ImportHelper):
         try:
             import_bob(context, self.filepath, self.rebuild_materials, self.use_camera, self.import_lights,
                        self.bob_world, self.bob_ground, bpy.path.abspath(binary) if binary else "",
-                       self.pipe_hints, self.report, self.pivot, self.bake_maps)
+                       self.pipe_hints, self.report, self.pivot, self.bake_maps, int(self.bake_size))
         except RuntimeError as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
@@ -1459,6 +1471,7 @@ def main(argv):
     for name in ("materials", "camera", "lights", "world", "ground"):
         parser.add_argument("--no-" + name, action="store_true")
     parser.add_argument("--bake", action="store_true", help="Bake rebuilt materials to texture maps")
+    parser.add_argument("--bake-size", type=int, default=1024, help="Bake map size in pixels (default 1024)")
     args = parser.parse_args(argv)
     if args.save is not None:
         if not bpy.app.background or bpy.data.filepath:
@@ -1472,7 +1485,7 @@ def main(argv):
             raise RuntimeError("Blender could not start an empty scene")
     import_bob(bpy.context, args.scene, not args.no_materials, not args.no_camera, not args.no_lights,
                not args.no_world, not args.no_ground, args.bob, report=lambda lvl, msg: print(msg),
-               pivot=args.pivot, bake=args.bake)
+               pivot=args.pivot, bake=args.bake, bake_size=args.bake_size)
     if args.save is not None:
         save_scene(output)
 

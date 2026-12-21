@@ -215,7 +215,8 @@ Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so
 their base colour, with the shader's settings stored in the material's `extras`. Photo maps
 (`texture=`, `rough_tex=`, `bump_tex=`) are stored there too, by the path the script gave. For Blender,
 the add-on `tools/blender/bob_import.py` rebuilds those shaders and photo maps as editable node
-materials, including materials set through helpers like `def oak(m) = mat(m, ...)`, and sets up Bob's camera, lights, sky and ground. Install it with Edit > Preferences > Add-ons >
+materials, including materials set through helpers like `def oak(m) = mat(m, ...)`, can bake them
+to image maps, and sets up Bob's camera, lights, sky and ground. Install it with Edit > Preferences > Add-ons >
 Install, then use File > Import > Bob scene on a `--scene` GLB or a `.pipe`.
 You can also [save a packed `.blend` file in the background](tools/blender/README.md#save-an-editable-file)
 and set each part's origin to its centre or base.
