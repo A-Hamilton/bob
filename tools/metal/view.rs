@@ -341,10 +341,12 @@ fn pick(o: &Orbit, cursor: (f64, f64), aspect: f64, tris: &[[f64; 9]], ground: O
     [0, 1, 2].map(|i| pos[i] + d[i] * best)
 }
 
-/// Moves the target in the screen plane, scaled so the point at the target follows the cursor.
-fn pan(o: &mut Orbit, dx: f64, dy: f64, height_pt: f64, c: &Controls) {
-    let k = 2.0 * o.dist * (o.fov.to_radians() * 0.5).tan() / height_pt * c.pan_speed;
-    let (_, _, right, up) = o.basis();
+/// Moves camera and target in the screen plane, scaled at the depth of `grab` (the point picked
+/// when the button went down) so that point stays under the cursor.
+fn pan(o: &mut Orbit, dx: f64, dy: f64, height_pt: f64, c: &Controls, grab: Option<[f64; 3]>) {
+    let (pos, fwd, right, up) = o.basis();
+    let depth = grab.map_or(o.dist, |g| (0..3).map(|i| (g[i] - pos[i]) * fwd[i]).sum::<f64>()).max(o.dist * 1e-3);
+    let k = 2.0 * depth * (o.fov.to_radians() * 0.5).tan() / height_pt * c.pan_speed;
     for i in 0..3 {
         o.target[i] += (-dx * right[i] + dy * up[i]) * k;
     }
@@ -379,7 +381,7 @@ fn gesture(name: &str, mods: u32, dx: f64, dy: f64, zoom_amount: f64, cursor_pt:
         if let Some(o) = st.orbit.as_mut() {
             match a {
                 Action::Orbit => orbit(o, dx, dy, &ctl, pivot),
-                Action::Pan => pan(o, dx, dy, h_pt, &ctl),
+                Action::Pan => pan(o, dx, dy, h_pt, &ctl, pivot),
                 Action::Zoom => {
                     let p = cursor.map(|cur| pick(o, cur, w_pt / h_pt, &tris, ground));
                     zoom(o, zoom_amount, p, &ctl)
