@@ -94,6 +94,16 @@ fn text(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
+/// The name this executable was started as, so `spec`, the help text and `version` name the
+/// command on the PATH: `bob` after tools/install.sh copies it there, `bob-metal` in target/.
+pub fn program() -> String {
+    std::env::args_os()
+        .next()
+        .and_then(|path| std::path::Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned()))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "bob-metal".to_owned())
+}
+
 pub fn device() -> Result<String, String> {
     let mut name = [0; 256];
     // SAFETY: bob_device writes at most name.len() bytes and retains no references.
