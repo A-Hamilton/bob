@@ -354,6 +354,11 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         crate::csg::cleanup(&mut out);
         return out;
     }
+    if sel == "sharp" && !es.is_empty() {
+        if let Some(out) = bevel_revolve(m, w, segs) {
+            return out;
+        }
+    }
     // A straight z prism without holes is rebuilt from its outline, as Sculta does it:
     // rounded corners for the vertical edges, inset rings for the rims, both for all.
     if let Some((pts, z0, z1)) = if es.is_empty() { None } else { z_prism(m) } {
@@ -362,7 +367,12 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         // all (as chamfers): the walls follow the outline with its corners cut, and the caps
         // the outline set in, each cap point repeated for its corner's points on the wall.
         let (cut, own) = if sel == "all" && segs == 1 { round_outline(&pts, w, 1).unwrap_or((Vec::new(), Vec::new())) } else { (Vec::new(), Vec::new()) };
-        let cap: Vec<(Real, Real)> = if cut.is_empty() { Vec::new() } else { let c = inset(&pts, fmin(w, (z1 - z0) * 0.45)); own.iter().map(|i| *c.at(*i)).collect() };
+        let cap: Vec<(Real, Real)> = if cut.is_empty() {
+            Vec::new()
+        } else {
+            let c = inset(&pts, &inset_dirs(&pts, false), fmin(w, (z1 - z0) * 0.45));
+            own.iter().map(|i| *c.at(*i)).collect()
+        };
         let r = if sel == "vertical" {
             round_outline(&pts, w, segs).map(|o| extrude2d(&o.0, z0, z1))
         } else if top && bot && sel == "all" {
@@ -492,6 +502,13 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     // every cut unchecked.
     let mut out = m.clone();
     let r0 = report(&out);
+    // On a long prism rim the BSP can split faces far from each cut and
+    // multiply the work of every later batch. Retry smaller batches first.
+    // Finer profiles cost more to retry on their own. Keep the usual
+    // order on small jobs, and fall back on groups of up to four so a
+    // failed batch doesn't turn into hundreds of individual booleans.
+    let split_batches = r0.watertight && sel == "sharp" && flat_prism
+        && segs <= 2 && cutters.len() >= 192usize.times(segs);
     let mut work: Vec<Vec<usize>> = Vec::new();
     for pass in [false, true] {
         let first = work.len();
@@ -512,20 +529,28 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         for j in &b {
             c.append(&(*cutters.at(*j)).0);
         }
-        let next = boolean(&out, &c, if (*cutters.at((*b.at(0)))).1 { Op::Union } else { Op::Subtract });
-        discard(c);
-        if !r0.watertight || {
-            let r1 = report(&next);
-            r1.watertight && r1.shells == r0.shells && r1.genus == r0.genus
-        } {
-            discard(std::mem::replace(&mut out, next));
+        let op = if (*cutters.at((*b.at(0)))).1 { Op::Union } else { Op::Subtract };
+        let attempt = if split_batches && b.len() > 4 {
+            try_local_boolean(&out, &c, op)
         } else {
-            if b.len() > 1 {
-                let h = b.len() / 2;
-                work.push(b[h..].to_vec());
-                work.push(b[..h].to_vec());
+            Some(boolean(&out, &c, op))
+        };
+        discard(c);
+        if let Some(next) = attempt {
+            if !r0.watertight || {
+                let r1 = report(&next);
+                r1.watertight && r1.shells == r0.shells && r1.genus == r0.genus
+            } {
+                discard(std::mem::replace(&mut out, next));
+                discard(b);
+                continue;
             }
             discard(next);
+        }
+        if b.len() > 1 {
+            let h = b.len() / 2;
+            work.push(b[h..].to_vec());
+            work.push(b[..h].to_vec());
         }
         discard(b);
     }
@@ -729,16 +754,72 @@ fn round_outline(p: &Vec<(Real, Real)>, w: Real, segs: usize) -> Option<(Vec<(Re
     if crosses(&out) { None } else { Some((out, own)) }
 }
 
-/// The ring with every side moved in by d, each corner along its miter.
+/// Displacement per unit inset on a counter-clockwise outline. Near a pointed
+/// tip the two offset lines meet far down the part. Move one width toward the
+/// mean of the ring instead, as Sculta does for miters longer than sqrt(20).
 #[inline(never)]
-fn inset(p: &Vec<(Real, Real)>, d: Real) -> Vec<(Real, Real)> {
-    let mut out = Vec::with_capacity(p.len());
+fn inset_dirs(p: &Vec<(Real, Real)>, limit_miters: bool) -> Vec<V3> {
+    let mut mean = V3::zero();
+    for &(x, y) in p {
+        mean = mean.add(v3(x, y, rl(0.0)));
+    }
+    let mean = mean.mul(rl(1.0) / p.len().f64());
+    let mut dirs = Vec::with_capacity(p.len());
     let mut i = 0;
     while i < p.len() {
         let (b, u1, u2, _, _) = corner(p, i);
-        let k = d / (1.0 - u1.0 * u2.0 - u1.1 * u2.1);
-        out.push((b.0 + (u1.1 - u2.1) * k, b.1 + (u2.0 - u1.0) * k));
-        i = i.plus(1);
+        let den = 1.0 - u1.0 * u2.0 - u1.1 * u2.1;
+        let dir = if limit_miters && den < rl(0.1) {
+            mean.sub(v3(b.0, b.1, rl(0.0))).norm()
+        } else {
+            v3((u1.1 - u2.1) / den, (u2.0 - u1.0) / den, rl(0.0))
+        };
+        dirs.push(dir);
+        i += 1;
+    }
+    dirs
+}
+
+/// Keep at least a tenth of each edge and leave room for the opposite rim.
+/// A corner can run past the far wall without the final outline crossing itself.
+#[inline(never)]
+fn rim_width(p: &Vec<(Real, Real)>, dirs: &Vec<V3>, mut w: Real) -> Real {
+    let pt = |i: usize| v3(p.at(i).0, p.at(i).1, rl(0.0));
+    let mut gap2 = rl(f64::INFINITY);
+    let mut i = 0;
+    while i < p.len() {
+        let j = (i + 1) % p.len();
+        let a = pt(i);
+        let side = pt(j).sub(a);
+        let len = side.len();
+        let t = side.norm();
+        let shrink = dirs.at(i).sub(*dirs.at(j)).dot(t);
+        if shrink > rl(0.0) {
+            w = fmin(w, 0.9 * len / shrink);
+        }
+        let inward = v3(-t.y, t.x, rl(0.0));
+        let mut k = 0;
+        while k < p.len() {
+            // Skip corners moving away from or nearly parallel to this side.
+            if k != i && k != j && dirs.at(k).dot(inward) < rl(-0.1) {
+                let r = pt(k).sub(a);
+                let gap = r.sub(t.mul(clamp(r.dot(t), rl(0.0), len)));
+                gap2 = fmin(gap2, gap.len2());
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    fmin(w, 0.45 * gap2.sqrt())
+}
+
+fn inset(p: &Vec<(Real, Real)>, dirs: &Vec<V3>, d: Real) -> Vec<(Real, Real)> {
+    let mut out = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        let v = dirs.at(i).mul(d);
+        out.push((p[i].0 + v.x, p[i].1 + v.y));
+        i += 1;
     }
     out
 }
@@ -749,7 +830,10 @@ fn inset(p: &Vec<(Real, Real)>, d: Real) -> Vec<(Real, Real)> {
 fn rim_rings(p: &Vec<(Real, Real)>, z0: Real, z1: Real, w: Real, segs: usize, top: bool, bot: bool, cap: &Vec<(Real, Real)>) -> Option<Mesh> {
     let n = p.len();
     let w = fmin(w, (z1 - z0) * if top && bot { 0.45 } else { 0.9 });
-    if crosses(&if cap.is_empty() { inset(p, w) } else { cap.clone() }) {
+    let dirs = if cap.is_empty() { inset_dirs(p, true) } else { Vec::new() };
+    let w = if cap.is_empty() { rim_width(p, &dirs, w) } else { w };
+    let end = if cap.is_empty() { inset(p, &dirs, w) } else { cap.clone() };
+    if crosses(&end) {
         return None;
     }
     // Rings from the bottom up: the profile from the bottom cap to the side, then from
@@ -770,7 +854,9 @@ fn rim_rings(p: &Vec<(Real, Real)>, z0: Real, z1: Real, w: Real, segs: usize, to
             (w * (1.0 - a.sin()), w * (1.0 - a.cos()))
         };
         if (if up { top } else { bot }) || s == 0 || s == last {
-            for q in if d == w && !cap.is_empty() { cap.clone() } else { inset(p, d) } {
+            let mid = if d != rl(0.0) && d != w { inset(p, &dirs, d) } else { Vec::new() };
+            let ring = if d == rl(0.0) { p } else if d == w { &end } else { &mid };
+            for q in ring {
                 o.add_vert(v3(q.0, q.1, if up { z1 - h } else { z0 + h }));
             }
             k = k.plus(1);
@@ -796,6 +882,107 @@ fn rim_rings(p: &Vec<(Real, Real)>, z0: Real, z1: Real, w: Real, segs: usize, to
     Some(o)
 }
 
+/// A lathe with two poles and smooth sides has one sharp edge per sector
+/// at each sharp turn of its profile. Round those turns once, then revolve
+/// the result, instead of cutting every sector with a separate boolean.
+#[inline(never)]
+fn bevel_revolve(m: &Mesh, w: Real, segs: usize) -> Option<Mesh> {
+    // The first triangle fan gives the sector count. Check the *whole*
+    // mesh below: a deformed lathe can still have exactly the same faces.
+    let mut n = 0usize;
+    for f in &m.faces {
+        if f.len() != 3 || (*f.at(0)) != 0 {
+            break;
+        }
+        n = n.plus(1);
+    }
+    // With at least 12 sectors the side edges turn at most 30 degrees,
+    // so sharp edges can only run around rings.
+    let nv = m.verts.len();
+    if n < 12 || nv < 3 || (nv - 2) % n != 0 || !w.is_finite() || w <= rl(0.0) {
+        return None;
+    }
+    let o = m.verts[0];
+    let axis = m.verts[nv - 1].sub(o);
+    if axis.len() <= rl(1e-12) {
+        return None;
+    }
+    let z = axis.norm();
+    let y = z.cross(m.verts[1].sub(o)).norm();
+    let x = y.cross(z);
+    let frame = Mat { m: [x.x, y.x, z.x, o.x, x.y, y.y, z.y, o.y, x.z, y.z, z.z, o.z] };
+    let mut p = vec![(rl(0.0), rl(0.0))];
+    let mut i = 1usize;
+    while i < nv - 1 {
+        let v = m.verts[i].sub(o);
+        let r = v.dot(x);
+        if r <= rl(1e-12) {
+            return None;
+        }
+        p.push((r, v.dot(z)));
+        i = i.plus(n);
+    }
+    p.push((rl(0.0), axis.len()));
+    // Verify connectivity as well as the position of every vertex.
+    let check = revolve(&p, n, rl(0.0));
+    if check.faces != m.faces || check.verts.len() != nv {
+        return None;
+    }
+    let (lo, hi) = m.bbox();
+    let tol = hi.sub(lo).len() * 1e-10;
+    let mut i = 0;
+    while i < nv {
+        if !(frame.point((*check.verts.at(i))).sub(m.verts[i]).len() <= tol) {
+            return None;
+        }
+        i += 1;
+    }
+    // The face angle and setback are measured at the midpoint of a
+    // ring edge. Project the radius onto the apothem for those two
+    // measurements. The arc itself lies in the original profile plane.
+    let k = (PI / n.f64()).cos();
+    let mut rounded = vec![(*p.at(0))];
+    let mut i = 1usize;
+    while i.plus(1) < p.len() {
+        let (b, u, v, l, r) = corner(&p, i);
+        if l <= rl(1e-12) || r <= rl(1e-12) {
+            return None;
+        }
+        let a = v3(u.0, u.1, rl(0.0));
+        let c = v3(v.0, v.1, rl(0.0));
+        let ua = v3(a.x * k, a.y, rl(0.0));
+        let uc = v3(c.x * k, c.y, rl(0.0));
+        // Sculta rounds ring edges whose adjacent faces turn past 35 degrees.
+        if ua.norm().dot(uc.norm()) < -deg(rl(35.0)).cos() + 1e-9 {
+            rounded.push(b);
+        } else {
+            let da = w / ua.len();
+            let dc = w / uc.len();
+            // Leave crowded corners to the existing width and overlap checks.
+            if da >= 0.45 * l || dc >= 0.45 * r {
+                return None;
+            }
+            for d in bevel_arc(a.mul(da), c.mul(dc), a.dot(c), segs) {
+                let radius = b.0 + d.x;
+                if radius <= rl(1e-12) {
+                    return None;
+                }
+                rounded.push((radius, b.1 + d.y));
+            }
+        }
+        i = i.plus(1);
+    }
+    rounded.push((*p.at(i)));
+    if rounded.len() == p.len() || crosses(&rounded) {
+        return None;
+    }
+    let mut out = revolve(&rounded, n, rl(0.0));
+    out.transform(&frame);
+    out.mat = m.mat.clone();
+    out.smooth = m.smooth;
+    Some(out)
+}
+
 /// Profile points of a bevel around the edge corner at the origin.
 fn bevel_profile(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize) -> Option<(V3, Vec<V3>)> {
     let len = pb.sub(pa).len();
@@ -811,10 +998,13 @@ fn bevel_profile(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize
     if t2.dot(n1) > rl(0.0) {
         t2 = t2.neg();
     }
-    let a = t1.mul(w1);
-    let b = t2.mul(w2);
+    Some((e, bevel_arc(t1.mul(w1), t2.mul(w2), t1.dot(t2), segs)))
+}
+
+/// Rational quadratic through a and b, with the corner at the origin.
+fn bevel_arc(a: V3, b: V3, dot: Real, segs: usize) -> Vec<V3> {
     let mut prof: Vec<V3> = vec![a];
-    let weight = (clamp(t1.dot(t2), rl(-1.0), rl(1.0)).acos() * 0.5).sin();
+    let weight = (clamp(dot, rl(-1.0), rl(1.0)).acos() * 0.5).sin();
     let mut i = 1;
     while i < segs {
         let t = rl(i.f64()) / segs.f64();
@@ -825,7 +1015,7 @@ fn bevel_profile(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usize
         i += 1;
     }
     prof.push(b);
-    Some((e, prof))
+    prof
 }
 
 /// Half-spaces n.p <= w whose intersection with a convex solid bevels the edge.

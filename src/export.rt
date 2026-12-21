@@ -145,6 +145,26 @@ pub fn shade(m: &Mesh) -> Shaded {
     out
 }
 
+/// +0 and -0 are the same coordinate; keep +0 so later bit compares match.
+#[inline(never)]
+fn zero(x: Real) -> Real {
+    if x == rl(0.0) { rl(0.0) } else { x }
+}
+
+#[inline(never)]
+fn canon(v: V3) -> V3 {
+    v3(zero(v.x), zero(v.y), zero(v.z))
+}
+
+/// Coplanar boolean fragments can disagree in the last bits of a face normal.
+/// Snap to 1e-6, then unit length, so those corners share a stored normal.
+#[inline(never)]
+fn snap_nrm(n: V3) -> V3 {
+    let n = canon(n);
+    let s = rl(1.0e6);
+    canon(v3((n.x * s).round() / s, (n.y * s).round() / s, (n.z * s).round() / s)).norm()
+}
+
 /// The f32 bits of v, as stored, mixed into h.
 #[inline(never)]
 fn mix(h: u64, v: V3) -> u64 {
@@ -161,15 +181,31 @@ fn same(a: V3, b: V3) -> bool {
     a.x.to_f32().to_bits() == b.x.to_f32().to_bits() && a.y.to_f32().to_bits() == b.y.to_f32().to_bits() && a.z.to_f32().to_bits() == b.z.to_f32().to_bits()
 }
 
+/// Path of photo map `ti` (1-based into `Scene::tex`); empty when there is none.
+#[inline(never)]
+fn tex_path<'a>(scene: Option<&'a Scene>, ti: u8) -> &'a str {
+    if ti == 0 {
+        return "";
+    }
+    match scene {
+        Some(sc) => {
+            let i = (ti as usize).minus(1);
+            if i < sc.tex.len() { sc.tex.at(i).as_str() } else { "" }
+        }
+        None => "",
+    }
+}
+
 /// shade's soup with one vertex for each set of corners whose stored position and normal are
-/// bit-identical, numbered in order of first use: idx expands back to the same corners in order.
+/// bit-identical after canonical +0 and snapped normals, numbered in order of first use: idx
+/// expands back to the same corners in order.
 #[inline(never)]
 fn weld(sh: &Shaded) -> Shaded {
     let n = sh.pos.len();
     let mut keys: Vec<u64> = Vec::with_capacity(n);
     let mut i = 0;
     while i < n {
-        keys.push(mix(mix(0, (*sh.pos.at(i))), (*sh.nrm.at(i))));
+        keys.push(mix(mix(0, canon((*sh.pos.at(i)))), snap_nrm((*sh.nrm.at(i)))));
         i += 1;
     }
     // A run of equal keys is in ascending corner order: each corner joins the first earlier one equal to it.
@@ -187,7 +223,7 @@ fn weld(sh: &Shaded) -> Shaded {
             let mut k = s;
             while k < j {
                 let d = (*ord.at(k));
-                if (*rep.at(d)) == d && same((*sh.pos.at(d)), (*sh.pos.at(c))) && same((*sh.nrm.at(d)), (*sh.nrm.at(c))) {
+                if (*rep.at(d)) == d && same(canon((*sh.pos.at(d))), canon((*sh.pos.at(c)))) && same(snap_nrm((*sh.nrm.at(d))), snap_nrm((*sh.nrm.at(c)))) {
                     (*rep.at_mut(c)) = d;
                     break;
                 }
@@ -203,8 +239,8 @@ fn weld(sh: &Shaded) -> Shaded {
     while i < n {
         let r = (*rep.at(i));
         (*rep.at_mut(i)) = if r == i {
-            out.pos.push((*sh.pos.at(i)));
-            out.nrm.push((*sh.nrm.at(i)));
+            out.pos.push(canon((*sh.pos.at(i))));
+            out.nrm.push(snap_nrm((*sh.nrm.at(i))));
             out.pos.len().minus(1)
         } else {
             (*rep.at(r))
@@ -293,6 +329,17 @@ impl Piece for Jf {
         } else {
             put!(*out, '0');
         }
+    }
+}
+
+/// Normalized glTF material factor. Keep JSON's zero fallback for non-finite input.
+fn normalized_factor(x: Real) -> Real {
+    if !x.is_finite() || x < rl(0.0) {
+        rl(0.0)
+    } else if x > rl(1.0) {
+        rl(1.0)
+    } else {
+        x
     }
 }
 
@@ -435,14 +482,24 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
         }
         let len_n = bin.len().minus(off_n);
         let off_i = bin.len();
+        // 16-bit indices when every vertex fits, as other exporters do.
+        let short = sh.pos.len() <= 65535;
         for i in &sh.idx {
-            push_u32(&mut bin, *i);
+            if short {
+                let v = if *i <= 65535 { *i } else { 65535 };
+                push_u16(&mut bin, (v & 65535) as u16);
+            } else {
+                push_u32(&mut bin, *i);
+            }
         }
         let len_i = bin.len().minus(off_i);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
         put!(views, Sep);
         put!(views, "{\"buffer\":0,\"byteOffset\":", off_p, ",\"byteLength\":", len_p, ",\"target\":34962},{\"buffer\":0,\"byteOffset\":", off_n, ",\"byteLength\":", len_n, ",\"target\":34962},{\"buffer\":0,\"byteOffset\":", off_i, ",\"byteLength\":", len_i, ",\"target\":34963}");
         put!(accessors, Sep);
-        put!(accessors, "{\"bufferView\":", n_view, ",\"componentType\":5126,\"count\":", sh.pos.len(), ",\"type\":\"VEC3\",\"min\":[", Jf(lo.x), ',', Jf(lo.y), ',', Jf(lo.z), "],\"max\":[", Jf(hi.x), ',', Jf(hi.y), ',', Jf(hi.z), "]},{\"bufferView\":", n_view.plus(1), ",\"componentType\":5126,\"count\":", sh.nrm.len(), ",\"type\":\"VEC3\"},{\"bufferView\":", n_view.plus(2), ",\"componentType\":5125,\"count\":", sh.idx.len(), ",\"type\":\"SCALAR\"}");
+        put!(accessors, "{\"bufferView\":", n_view, ",\"componentType\":5126,\"count\":", sh.pos.len(), ",\"type\":\"VEC3\",\"min\":[", Jf(lo.x), ',', Jf(lo.y), ',', Jf(lo.z), "],\"max\":[", Jf(hi.x), ',', Jf(hi.y), ',', Jf(hi.z), "]},{\"bufferView\":", n_view.plus(1), ",\"componentType\":5126,\"count\":", sh.nrm.len(), ",\"type\":\"VEC3\"},{\"bufferView\":", n_view.plus(2), ",\"componentType\":", if short { 5123 } else { 5125 }, ",\"count\":", sh.idx.len(), ",\"type\":\"SCALAR\"}");
         let mt = &m.mat;
         let mut ext = String::new();
         if mt.emission_strength != rl(1.0) && mt.emissive.max_comp() > rl(0.0) {
@@ -476,12 +533,39 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
         put!(materials, Sep);
         // A viewer without Bob's procedural shaders gets the pattern's mean color.
         let base = if mt.shader.is_empty() { mt.color } else { mt.color.add(mt.color2).mul(rl(0.5)) };
-        put!(materials, "{\"name\":", Quoted(&mt.name, false), ",\"pbrMetallicRoughness\":{\"baseColorFactor\":[", Jf(base.x), ',', Jf(base.y), ',', Jf(base.z), ',', Jf(mt.alpha), "],\"metallicFactor\":", Jf(mt.metallic), ",\"roughnessFactor\":", Jf(mt.roughness), "},\"emissiveFactor\":[", Jf(clamp(mt.emissive.x, rl(0.0), rl(1.0))), ',', Jf(clamp(mt.emissive.y, rl(0.0), rl(1.0))), ',', Jf(clamp(mt.emissive.z, rl(0.0), rl(1.0))), ']', if mt.alpha < rl(1.0) { ",\"alphaMode\":\"BLEND\"" } else { "" });
+        let alpha = normalized_factor(mt.alpha);
+        put!(materials, "{\"name\":", Quoted(&mt.name, false), ",\"pbrMetallicRoughness\":{\"baseColorFactor\":[",
+            Jf(normalized_factor(base.x)), ',', Jf(normalized_factor(base.y)), ',', Jf(normalized_factor(base.z)), ',', Jf(alpha),
+            "],\"metallicFactor\":", Jf(normalized_factor(mt.metallic)), ",\"roughnessFactor\":", Jf(normalized_factor(mt.roughness)),
+            "},\"emissiveFactor\":[", Jf(clamp(mt.emissive.x, rl(0.0), rl(1.0))), ',', Jf(clamp(mt.emissive.y, rl(0.0), rl(1.0))), ',', Jf(clamp(mt.emissive.z, rl(0.0), rl(1.0))), ']',
+            if alpha < rl(1.0) { ",\"alphaMode\":\"BLEND\"" } else { "" });
         if !ext.is_empty() {
             put!(materials, ",\"extensions\":{", ext, '}');
         }
-        if !mt.shader.is_empty() {
-            put!(materials, ",\"extras\":{\"bob_shader\":", Quoted(&mt.shader, false), ",\"bob_color\":[", Jf(mt.color.x), ',', Jf(mt.color.y), ',', Jf(mt.color.z), "],\"bob_color2\":[", Jf(mt.color2.x), ',', Jf(mt.color2.y), ',', Jf(mt.color2.z), "],\"bob_scale\":", Jf(mt.shader_scale), '}');
+        let tp0 = tex_path(scene, *mt.ti.at(0));
+        let tp1 = tex_path(scene, *mt.ti.at(1));
+        let tp2 = tex_path(scene, *mt.ti.at(2));
+        if !mt.shader.is_empty() || !tp0.is_empty() || !tp1.is_empty() || !tp2.is_empty() {
+            put!(materials, ",\"extras\":{");
+            if !mt.shader.is_empty() {
+                put!(materials, "\"bob_shader\":", Quoted(&mt.shader, false), ",\"bob_color\":[", Jf(mt.color.x), ',', Jf(mt.color.y), ',', Jf(mt.color.z), "],\"bob_color2\":[", Jf(mt.color2.x), ',', Jf(mt.color2.y), ',', Jf(mt.color2.z), "],\"bob_scale\":", Jf(mt.shader_scale));
+            }
+            if !tp0.is_empty() || !tp1.is_empty() || !tp2.is_empty() {
+                if !mt.shader.is_empty() {
+                    put!(materials, ',');
+                }
+                put!(materials, "\"bob_tscale\":", Jf(mt.tscale));
+                if !tp0.is_empty() {
+                    put!(materials, ",\"bob_texture\":", Quoted(tp0, false));
+                }
+                if !tp1.is_empty() {
+                    put!(materials, ",\"bob_rough_tex\":", Quoted(tp1, false));
+                }
+                if !tp2.is_empty() {
+                    put!(materials, ",\"bob_bump_tex\":", Quoted(tp2, false));
+                }
+            }
+            put!(materials, '}');
         }
         put!(materials, '}');
         put!(meshes, Sep);
@@ -525,7 +609,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
             put!(lights_json, '}');
             let q = quat_look(yup(l.dir));
             let p = yup(l.pos);
-            put!(nodes, ",{\"name\":\"light_", li, "\",\"translation\":[", Jf(p.x), ',', Jf(p.y), ',', Jf(p.z), "],\"rotation\":[", Jf(q[0]), ',', Jf(q[1]), ',', Jf(q[2]), ',', Jf(q[3]), "],\"extensions\":{\"KHR_lights_punctual\":{\"light\":", li, "}}}");
+            put!(nodes, Sep, "{\"name\":\"light_", li, "\",\"translation\":[", Jf(p.x), ',', Jf(p.y), ',', Jf(p.z), "],\"rotation\":[", Jf(q[0]), ',', Jf(q[1]), ',', Jf(q[2]), ',', Jf(q[3]), "],\"extensions\":{\"KHR_lights_punctual\":{\"light\":", li, "}}}");
             let sep = if node_ids.is_empty() { "" } else { "," };
             put!(node_ids, sep, node_count);
             node_count = node_count.plus(1);
@@ -539,7 +623,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
             cams = cat!("\"cameras\":[{\"type\":\"perspective\",\"perspective\":{\"yfov\":", Jf(deg(c.fov)), ",\"znear\":0.01,\"aspectRatio\":", Jf(rl(sc.render.width.f64()) / sc.render.height.f64()), "}}],");
             let q = quat_look(yup(c.target.sub(c.pos).norm()));
             let p = yup(c.pos);
-            put!(nodes, ",{\"name\":\"camera\",\"camera\":0,\"translation\":[", Jf(p.x), ',', Jf(p.y), ',', Jf(p.z), "],\"rotation\":[", Jf(q[0]), ',', Jf(q[1]), ',', Jf(q[2]), ',', Jf(q[3]), "]}");
+            put!(nodes, Sep, "{\"name\":\"camera\",\"camera\":0,\"translation\":[", Jf(p.x), ',', Jf(p.y), ',', Jf(p.z), "],\"rotation\":[", Jf(q[0]), ',', Jf(q[1]), ',', Jf(q[2]), ',', Jf(q[3]), "]}");
             let sep = if node_ids.is_empty() { "" } else { "," };
             put!(node_ids, sep, node_count);
             node_count = node_count.plus(1);
@@ -590,7 +674,19 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
     if !ext_list.is_empty() {
         put!(json, "\"extensionsUsed\":[", ext_list, "],");
     }
-    put!(json, cams, "\"scene\":0,\"scenes\":[{\"nodes\":[", node_ids, "]}],\"nodes\":[", nodes, "],\"meshes\":[", meshes, "],\"materials\":[", materials, "],\"accessors\":[", accessors, "],\"bufferViews\":[", views, "],\"buffers\":[{\"byteLength\":", bin.len(), "}]");
+    put!(json, cams, "\"scene\":0,\"scenes\":[{");
+    if !node_ids.is_empty() {
+        put!(json, "\"nodes\":[", node_ids, ']');
+    }
+    put!(json, "}]");
+    if !nodes.is_empty() {
+        put!(json, ",\"nodes\":[", nodes, ']');
+    }
+    if !bin.is_empty() {
+        put!(json, ",\"meshes\":[", meshes, "],\"materials\":[", materials,
+            "],\"accessors\":[", accessors, "],\"bufferViews\":[", views,
+            "],\"buffers\":[{\"byteLength\":", bin.len(), "}]");
+    }
     if !lights_json.is_empty() {
         put!(json, ",\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[", lights_json, "]}}");
     }
