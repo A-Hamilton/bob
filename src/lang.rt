@@ -8,7 +8,8 @@ use crate::csg::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::ops;
-use crate::rig::{self, Bone, Rig};
+use crate::rig::{self, Rig};
+use std::sync::Arc;
 use crate::text::{bool_word, find, has, is, lower, st, Fixed};
 
 // ------------------------------------------------------------------ lexer
@@ -1085,7 +1086,7 @@ pub struct Interp {
     /// The frame being evaluated, the number of frames and frames a second.
     pub time: [Real; 3],
     /// Weights that bind() worked out, by what they were for: kept from frame to frame.
-    pub binds: Vec<std::sync::Arc<rig::Bind>>,
+    pub binds: Vec<Arc<rig::Bind>>,
     /// Whether the statement has called inst(), which gives a count, not a part.
     inst: bool,
 }
@@ -2121,7 +2122,14 @@ impl Interp {
             _ => return Ok(None),
         };
         let mut v = if k == 0 { new_rig() } else { a.get(0, "rig").unwrap_or(&Value::None).clone() };
-        let r = match &mut v {
+        self.rig_do(k, &mut v, a).map(|_| Some(v))
+    }
+
+    /// Makes `v`, a skeleton, what call `k` gives.
+    #[inline(never)]
+    fn rig_do(&mut self, k: usize, v: &mut Value, a: &Args) -> Result<(), String> {
+        let name = &a.fname;
+        let r = match v {
             Value::Rig(r) => r,
             _ => return Err(bad_arg(name, "rig", "a skeleton: p = pose(rig, ...), then part | bind(p)", "")),
         };
@@ -2134,34 +2142,34 @@ impl Interp {
                 }
             }
             for x in items(a.get(1, "turns").unwrap_or(&Value::None)) {
-                match items(x) {
-                    [w, t] => set_bone(r, name, word(w), t)?,
-                    _ => return Err(bad_arg(name, "turns", "[(\"bone\", degrees), ...]", "")),
-                }
+                let x = items(x);
+                set_bone(r, name, x.first().map_or("", word), x.get(1).unwrap_or(&Value::None))?;
             }
             a.used.set(!0);
         } else {
             let i = bone_at(r, name, word(a.get(1, "bone").unwrap_or(&Value::None)))?;
             if k == 3 {
-                return Ok(Some(v3val(r.posed(i, a.num(2, "along", rl(0.0))?))));
+                let p = r.posed(i, a.num(2, "along", rl(0.0))?);
+                *v = v3val(p);
+                return Ok(());
             }
-            let far = V3::splat(rl(1e300));
-            let given = |p: V3| if p.x == far.x { None } else { Some(p) };
-            let to = a.vec3(2, "to", far)?;
-            let d = r.reach(i, to, given(a.vec3(3, "bend", far)?), given(a.vec3(4, "turn", far)?).map(rig::Quat::euler));
-            if !matches!(d, Some(d) if d.is_finite()) || to == far {
+            let far = V3::splat(rl(f64::INFINITY));
+            let mut p = [far; 3];
+            for (j, w) in ["to", "bend", "turn"].iter().enumerate() {
+                p[j] = a.vec3(j.plus(2), w, far)?;
+            }
+            let d = r.reach(i, p).unwrap_or(rl(f64::INFINITY));
+            if !d.is_finite() {
                 return Err(cat!("reach: takes a pose, a bone with two above it (foot_l has shin_l and thigh_l) and a point, not '", r.name(i), '\''));
             }
-            if let Some(d) = d {
-                if d > rl(1e-6) {
-                    self.scene.warn.push(cat!(Line(self.line), ": reach: ", r.name(i), " is ", Fixed(d, 3), " short of its target"));
-                }
+            if d > rl(1e-6) {
+                self.scene.warn.push(cat!(Line(self.line), ": reach: ", r.name(i), " is ", Fixed(d, 3), " short of its target"));
             }
         }
-        if let Some(i) = r.settle() {
-            return Err(cat!("skeleton: bone '", r.name(i), "' has no length: its head and tail must differ"));
+        match r.settle() {
+            Some(i) => Err(cat!("skeleton: bone '", r.name(i), "' has no length: its head and tail must differ")),
+            None => Ok(()),
         }
-        Ok(Some(v))
     }
 
     /// skeleton(bones, size=1, add=[...], NAME=(x, y, z)): fills `r`.
@@ -2204,9 +2212,17 @@ impl Interp {
     #[inline(never)]
     fn bind(&mut self, a: &Args) -> Result<Value, String> {
         let mut out = mesh_val(a.mesh(0, "part")?);
-        let mut v = a.get(1, "rig").unwrap_or(&Value::None).clone();
-        let (m, r) = match (&mut out, &mut v) {
-            (Value::Mesh(m), Value::Rig(r)) if !m.faces.is_empty() => (m, r),
+        if let Value::Mesh(m) = &mut out {
+            self.bend(m, a.get(1, "rig").unwrap_or(&Value::None).clone(), a)?;
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn bend(&mut self, m: &mut Mesh, v: Value, a: &Args) -> Result<(), String> {
+        let mut v = v;
+        let r = match &mut v {
+            Value::Rig(r) if !m.faces.is_empty() => r,
             _ => return Err(st("bind: needs a part that is not empty and a skeleton: part | bind(pose(rig, ...))")),
         };
         if let Some(only) = a.get(2, "bones") {
@@ -2219,27 +2235,29 @@ impl Interp {
             }
         }
         // Weights depend on the rest shape alone: the next frame takes them from here.
-        let mut key = rig::mark(&m.verts, 0);
-        for b in &r.bones {
-            key = rig::mix(rig::mix(rig::mix(key, b.head), b.tail), V3::splat(rl(b.up.min(255).f64()) + if b.on { 0.5 } else { 0.0 }));
-        }
+        let mut key = rig::key(&v, rig::mark(&m.verts, 0), false);
         for f in &m.faces {
             for i in f {
                 key = (key ^ *i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             }
             key = key ^ (key >> 29);
         }
-        let known = self.binds.iter().position(|x| x.key == key);
-        let rest = match known {
-            Some(i) => self.binds.at(i).rest.clone(),
-            None => rig::weights(m, r),
-        };
-        let b = rig::bend(m, key, rest, (**r).clone());
-        if known.is_none() {
+        let mut rest = Arc::new(Vec::new());
+        for b in &self.binds {
+            if b.key == key {
+                rest = b.rest.clone();
+            }
+        }
+        let new = rest.is_empty();
+        if new {
+            rest = Arc::new(rig_of(&v).map_or(Vec::new(), |r| rig::weights(m, r)));
+        }
+        let b = rig::bend(m, key, rest, v);
+        if new {
             self.binds.truncate(63);
             self.binds.push(b);
         }
-        Ok(out)
+        Ok(())
     }
 
     fn op(&mut self, name: &str, a: &mut Args) -> Result<Value, String> {
@@ -2909,6 +2927,12 @@ fn bone_at(r: &Rig, fname: &str, w: &str) -> Result<usize, String> {
         Some(i) => Ok(i),
         None => Err(cat!(fname, ": no bone '", w, '\'', closest(w, &r.names, "; did you mean '", "'?"), " (bones:", r.names, ')')),
     }
+}
+
+/// The skeleton in a value.
+#[inline(never)]
+pub fn rig_of(v: &Value) -> Option<&Rig> {
+    match v { Value::Rig(r) => Some(r), _ => None }
 }
 
 /// A skeleton without bones.
