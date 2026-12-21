@@ -347,6 +347,24 @@ class Gltf(unittest.TestCase):
         self.assertNotIn("animations", g.doc)
         self.assertLess(gap(g.skin("body"), obj(BODY + "body = _b | bind(pose(rig, arm_l=60))\n")[0]), 2e-6)
 
+    def test_faces_that_get_a_middle_point(self):
+        for shape in ("_b | bisect(normal=(0,0,-1), offset=-0.02)", "_b + box(0.3,0.3,0.3,at=(0,0,1.2)) - box(0.1,1,0.1,at=(0,0,1.2))",
+                      "box(0.4,0.4,1.7,z0=0) + cyl(0.3,0.2,at=(0,0,1.7))", 'text3d("BOB 8", 0.3) | rot(90,0,0)'):
+            with self.subTest(shape=shape):
+                src = BODY + "body = %s | bind(pose(rig, arm_l=60, chest=(0,20,40), thigh_r=50))\n" % shape
+                g = Glb(src)
+                self.assertEqual(g.errors, [])
+                self.assertLess(gap(g.skin("body"), obj(src)[0]), 2e-6)
+
+    def test_examples(self):
+        for name, parts in (("bird_flight", 6), ("walk_cycle", 12)):
+            with self.subTest(name=name):
+                src = (Path(__file__).parent.parent / "examples" / (name + ".pipe")).read_text()
+                g = Glb(src)
+                self.assertEqual((g.errors, g.out.stderr), ([], ""))
+                self.assertEqual(sum("skin" in n for n in g.doc["nodes"]), parts)
+                self.assertEqual((len(g.doc["nodes"]) > parts, len(g.doc["skins"]), len(g.doc["animations"])), (True, 1, 1))
+
     def test_two_characters_and_plain_parts(self):
         g = Glb(ARM + '''
 render(frames=4, fps=4)

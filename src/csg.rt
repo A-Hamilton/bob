@@ -2,7 +2,7 @@
 // vertex welding and T-junction repair so results are watertight manifolds.
 
 use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
-use crate::at::{At, AtMut};
+use crate::at::{At, AtMut, Span};
 use crate::math::*;
 use crate::mesh::*;
 
@@ -809,10 +809,12 @@ pub fn bisect(m: &Mesh, n: V3, w: Real) -> Option<Mesh> {
     let mut back = Vec::new();
     let mut same = Vec::new();
     let mut front = Vec::new();
+    let mut opp = Vec::new();
     for (p, _) in to_polys(&split_warped(m)) {
-        split(&plane, p, &mut same, &mut Vec::new(), &mut front, &mut back, eps);
-        front.clear();
+        split(&plane, p, &mut same, &mut opp, &mut front, &mut back, eps);
     }
+    discard(front);
+    discard(opp);
     back.extend(same);
     let mut edges = Vec::new();
     let mut touches = Vec::new();
@@ -831,26 +833,25 @@ pub fn bisect(m: &Mesh, n: V3, w: Real) -> Option<Mesh> {
             i += 1;
         }
     }
+    let mut fails = false;
     if !edges.is_empty() {
         match chain_region(edges, n, eps, size * 1e-7) {
             Some(cap) => {
                 for v in cap {
                     // A bore tangent to the plane can touch the cap's interior
                     // even though every edge still has two incident faces.
-                    if touches.iter().any(|q| pt_in_convex(*q, &v, n, -eps)) {
-                        return None;
-                    }
+                    fails = fails || touches.iter().any(|q| pt_in_convex(*q, &v, n, -eps));
                     if let Some(p) = Poly::from_pts(v) {
                         back.push(p);
                     }
                 }
             }
-            None if is_watertight(m) => return None,
-            None => {}
+            None => fails = is_watertight(m),
         }
     }
+    discard(touches);
     let out = from_polys(back, &m.mat, m.smooth, rl(0.0), Vec::new());
-    if !is_watertight(&out) && is_watertight(m) { None } else { Some(out) }
+    if fails || !is_watertight(&out) && is_watertight(m) { None } else { Some(out) }
 }
 
 #[inline(never)]
@@ -2702,6 +2703,8 @@ fn cell_of(v: Real, lo: Real, c: Real, n: usize) -> usize {
 const ON_NONE: u8 = 0;
 const ON_SAME: u8 = 1;
 const ON_OPP: u8 = 2;
+/// A piece that is known to stay.
+const STAYS: u8 = 3;
 
 /// Splits polygon p by the planes of every polygon in `others` that crosses
 /// it. Fragments coplanar with an overlapping polygon are cut to its outline
@@ -2878,140 +2881,76 @@ fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relativ
     // Splitting snaps points within EPS of a plane onto it; below a metre that is scaled down
     // with the parts, or small parts (a 3 cm tube) leave cracks where they cross.
     let seps = EPS * fmin(rl(1.0), scale - 1.0);
+    // A's polygons then B's, which merge_fragments looks up by id.
     let mut pa = to_polys(a);
-    let mut pb = to_polys(b);
-    let na = pa.len().u32_in();
+    let na = pa.len();
+    pa.extend(to_polys(b));
+    let mut boxes: Vec<(V3, V3)> = Vec::with_capacity(pa.len());
     let mut i = 0;
     while i < pa.len() {
         pa[i].0.id = i.u32_in();
+        boxes.push(poly_box(&pa[i].0));
         i += 1;
     }
-    let mut i = 0;
-    while i < pb.len() {
-        pb[i].0.id = na.plus(i.u32_in());
-        i += 1;
-    }
-    let boxes_a: Vec<(V3, V3)> = pa.iter().map(|p| poly_box(&p.0)).collect();
-    let boxes_b: Vec<(V3, V3)> = pb.iter().map(|p| poly_box(&p.0)).collect();
-    let grid_b = Grid::new(boxes_b.clone());
-    let grid_a = Grid::new(boxes_a.clone());
+    let grid_a = Grid::new(boxes.span(0, na).to_vec());
+    let grid_b = Grid::new(boxes.span(na, boxes.len()).to_vec());
     let ray_b = RayGrid::new(b);
-    // A's polygons then B's, which merge_fragments looks up by id.
-    let na = pa.len();
-    let nb = pb.len();
-    for p in pb {
-        pa.push(p);
-    }
     let mut out: Vec<Poly> = Vec::new();
     let mut near: Vec<u32> = Vec::new();
     let mut crossing: Vec<&Poly> = Vec::new();
-    // Side A.
     let mut i = 0;
-    while i < na {
+    while i < pa.len() {
+        // What stays of a polygon: the part outside the other solid, or the part inside it. Coplanar
+        // parts are owned by A's side.
+        let of_b = i >= na;
+        let (ray, grid, other) = if of_b { (ray_a, &grid_a, 0) } else { (&ray_b, &grid_b, na) };
+        let keep_out = if of_b { op == Op::Union } else { op != Op::Intersect };
+        let keep_same = !of_b && op != Op::Subtract;
+        let keep_opp = !of_b && op == Op::Subtract;
+        let flip = of_b && op == Op::Subtract;
         let p = &(*pa.at(i)).0;
-        let pbx = (*boxes_a.at(i));
-        grid_b.query(pbx.0, pbx.1, pad, &mut near);
-        crossing.clear();
-        for j in &near {
-            let j = *j as usize;
-            let q = &(*pa.at(na.plus(j))).0;
-            if may_cross(p, &pbx, q, &(*boxes_b.at(j)), eps) {
-                crossing.push(q);
-            }
-        }
-        if !crossing.is_empty() {
-            let keep_out = op != Op::Intersect;
-            if let Some(polys) = face_region(p, &crossing, keep_out, op != Op::Subtract, op == Op::Subtract, &ray_b, eps, tol) {
-                for v in polys {
-                    out.push(Poly { v, n: p.n, w: p.w, id: u32::MAX, tag: 0 });
-                }
-                i += 1;
-                continue;
-            }
-        }
-        if crossing.is_empty() {
-            // Whole polygon: test it before copying it.
-            let ins = ray_b.inside(centroid(p));
-            if ins == (op == Op::Intersect) {
-                out.push(p.clone());
-            }
-            i += 1;
-            continue;
-        }
-        let frags = split_local(p.clone(), &crossing, eps, seps);
-        for f in frags {
-            let keep = if f.tag == ON_SAME {
-                op == Op::Union || op == Op::Intersect
-            } else if f.tag == ON_OPP {
-                op == Op::Subtract
-            } else {
-                let ins = ray_b.inside(centroid(&f));
-                match op {
-                    Op::Union | Op::Subtract => !ins,
-                    Op::Intersect => ins,
-                }
-            };
-            if keep {
-                out.push(f);
-            } else {
-                discard(f);
-            }
-        }
+        let pbx = (*boxes.at(i));
         i += 1;
-    }
-    // Side B.
-    let mut i = 0;
-    while i < nb {
-        let p = &(*pa.at(na.plus(i))).0;
-        let pbx = (*boxes_b.at(i));
-        grid_a.query(pbx.0, pbx.1, pad, &mut near);
+        grid.query(pbx.0, pbx.1, pad, &mut near);
         crossing.clear();
         for j in &near {
-            let j = *j as usize;
+            let j = other.plus(*j as usize);
             let q = &(*pa.at(j)).0;
-            if may_cross(p, &pbx, q, &(*boxes_a.at(j)), eps) {
+            if may_cross(p, &pbx, q, &(*boxes.at(j)), eps) {
                 crossing.push(q);
-            }
-        }
-        if !crossing.is_empty() {
-            let keep_out = op == Op::Union;
-            if let Some(polys) = face_region(p, &crossing, keep_out, false, false, ray_a, eps, tol) {
-                for v in polys {
-                    let mut g = Poly { v, n: p.n, w: p.w, id: u32::MAX, tag: 0 };
-                    if op == Op::Subtract {
-                        g.flip();
-                    }
-                    out.push(g);
-                }
-                i += 1;
-                continue;
             }
         }
         if crossing.is_empty() {
             // Whole polygon: test it before copying it.
-            let ins = ray_a.inside(centroid(p));
-            if ins != (op == Op::Union) {
+            if ray.inside(centroid(p)) != keep_out {
                 let mut g = p.clone();
-                if op == Op::Subtract {
+                if flip {
                     g.flip();
                 }
                 out.push(g);
             }
-            i += 1;
             continue;
         }
-        let frags = split_local(p.clone(), &crossing, eps, seps);
-        for mut f in frags {
-            // Coplanar parts are owned by A's side.
-            let keep = f.tag == ON_NONE && {
-                let ins = ray_a.inside(centroid(&f));
-                match op {
-                    Op::Union => !ins,
-                    Op::Subtract | Op::Intersect => ins,
-                }
+        let mut frags = Vec::new();
+        if let Some(polys) = face_region(p, &crossing, keep_out, keep_same, keep_opp, ray, eps, tol) {
+            for v in polys {
+                frags.push(Poly { v, n: p.n, w: p.w, id: u32::MAX, tag: STAYS });
+            }
+        } else {
+            frags = split_local(p.clone(), &crossing, eps, seps);
+        }
+        for f in frags {
+            let mut f = f;
+            let keep = if f.tag == ON_SAME {
+                keep_same
+            } else if f.tag == ON_OPP {
+                keep_opp
+            } else {
+                f.tag == STAYS || ray.inside(centroid(&f)) != keep_out
             };
             if keep {
-                if op == Op::Subtract {
+                f.tag = 0;
+                if flip {
                     f.flip();
                 }
                 out.push(f);
@@ -3019,7 +2958,6 @@ fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relativ
                 discard(f);
             }
         }
-        i += 1;
     }
     merge_fragments(out, &pa, true)
 }
