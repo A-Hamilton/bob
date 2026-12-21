@@ -2795,6 +2795,16 @@ const ON_NONE: u8 = 0;
 const ON_SAME: u8 = 1;
 const ON_OPP: u8 = 2;
 
+/// `split`, with a polygon in the plane counted as in front.
+#[inline(never)]
+fn cut(pl: &Plane, p: Poly, front: &mut Vec<Poly>, back: &mut Vec<Poly>, eps: Real) {
+    let mut cof = Vec::new();
+    let mut cob = Vec::new();
+    split(pl, p, &mut cof, &mut cob, front, back, eps);
+    front.append(&mut cof);
+    front.append(&mut cob);
+}
+
 /// Splits polygon p by the planes of every polygon in `others` that crosses
 /// it. Fragments coplanar with an overlapping polygon are cut to its outline
 /// and tagged ON_SAME or ON_OPP; split hands a fragment's tag on to its pieces.
@@ -2843,12 +2853,8 @@ fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<P
                     let ep = Plane { n: en, w: en.dot(a) };
                     let mut keep_in: Vec<Poly> = Vec::new();
                     for r in rest {
-                        let mut cof = Vec::new();
-                        let mut cob = Vec::new();
-                        split(&ep, r, &mut cof, &mut cob, &mut outside_parts, &mut keep_in, seps);
                         // Degenerate (coplanar with the edge plane) pieces: treat as outside.
-                        outside_parts.extend(cof);
-                        outside_parts.extend(cob);
+                        cut(&ep, r, &mut outside_parts, &mut keep_in, seps);
                     }
                     rest = keep_in;
                     e += 1;
@@ -2859,15 +2865,11 @@ fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<P
                     next.push(ip);
                 }
                 // Pieces of f, which is ON_NONE, so they are too.
-                next.extend(outside_parts);
+                next.append(&mut outside_parts);
             } else {
-                let mut cof = Vec::new();
-                let mut cob = Vec::new();
                 let mut bk = Vec::new();
-                split(&pl, f, &mut cof, &mut cob, &mut next, &mut bk, seps);
-                next.extend(bk);
-                next.extend(cof);
-                next.extend(cob);
+                cut(&pl, f, &mut next, &mut bk, seps);
+                next.append(&mut bk);
             }
             let mut last = i;
             let mut first = true;
@@ -2983,13 +2985,12 @@ fn boolean_regions(a: &Mesh, b: &Mesh, op: Op, relative: bool) -> Option<Mesh> {
     Some(r)
 }
 
-/// A grid over the boxes that meet lo..hi, and which boxes those are.
+/// A grid over those of the boxes i..end that meet lo..hi, and which boxes those are.
 #[inline(never)]
-fn reach(boxes: &Vec<(V3, V3)>, lo: V3, hi: V3, pad: Real) -> (Grid, Vec<u32>) {
+fn reach(boxes: &Vec<(V3, V3)>, mut i: usize, end: usize, lo: V3, hi: V3, pad: Real) -> (Grid, Vec<u32>) {
     let mut ids = Vec::new();
     let mut some = Vec::new();
-    let mut i = 0;
-    while i < boxes.len() {
+    while i < end {
         let (a, b) = (*boxes.at(i));
         if boxes_overlap(a, b, lo, hi, pad) {
             ids.push(i.u32_in());
@@ -3008,156 +3009,75 @@ fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relativ
     // Splitting snaps points within EPS of a plane onto it; below a metre that is scaled down
     // with the parts, or small parts (a 3 cm tube) leave cracks where they cross.
     let seps = EPS * fmin(rl(1.0), scale - 1.0);
-    let mut pa = to_polys(a);
-    let mut pb = to_polys(b);
-    let na = pa.len().u32_in();
-    let mut i = 0;
-    while i < pa.len() {
-        pa[i].0.id = i.u32_in();
-        i += 1;
-    }
-    let mut i = 0;
-    while i < pb.len() {
-        pb[i].0.id = na.plus(i.u32_in());
-        i += 1;
-    }
-    let boxes_a: Vec<(V3, V3)> = pa.iter().map(|p| poly_box(&p.0)).collect();
-    let boxes_b: Vec<(V3, V3)> = pb.iter().map(|p| poly_box(&p.0)).collect();
-    // Faces out of reach of the other solid's box are outside it: only the others are looked at.
-    let ((alo, ahi), (blo, bhi)) = (a.bbox(), b.bbox());
-    let (mut grid_a, near_a) = reach(&boxes_a, blo, bhi, pad);
-    let (mut grid_b, near_b) = reach(&boxes_b, alo, ahi, pad);
-    let ray_b = RayGrid::new(b, alo, ahi);
     // A's polygons then B's, which merge_fragments looks up by id.
-    let na = pa.len();
-    let nb = pb.len();
-    for p in pb {
-        pa.push(p);
+    let mut ps = to_polys(a);
+    let na = ps.len();
+    ps.extend(to_polys(b));
+    let mut boxes: Vec<(V3, V3)> = Vec::with_capacity(ps.len());
+    for p in ps.iter_mut() {
+        p.0.id = boxes.len().u32_in();
+        boxes.push(poly_box(&p.0));
     }
+    let ray_b = RayGrid::new(b, a.bbox().0, a.bbox().1);
     let mut out: Vec<Poly> = Vec::new();
     let mut near: Vec<u32> = Vec::new();
     let mut crossing: Vec<&Poly> = Vec::new();
-    // Side A.
-    let mut i = 0;
-    while i < na {
-        let p = &(*pa.at(i)).0;
-        let pbx = (*boxes_a.at(i));
-        let far = !boxes_overlap(pbx.0, pbx.1, blo, bhi, pad);
-        near.clear();
-        if !far {
-            grid_b.query(pbx.0, pbx.1, pad, &mut near);
-        }
-        crossing.clear();
-        for j in &near {
-            let j = (*near_b.at(*j as usize)) as usize;
-            let q = &(*pa.at(na.plus(j))).0;
-            if may_cross(p, &pbx, q, &(*boxes_b.at(j)), eps) {
-                crossing.push(q);
+    // A's faces against B, then B's against A. Coplanar parts are owned by A's side.
+    for of_b in [false, true] {
+        let (mut i, end, olo, oend) = if of_b { (na, ps.len(), 0, na) } else { (0, na, na, ps.len()) };
+        let (ray, (lo, hi)) = if of_b { (ray_a, a.bbox()) } else { (&ray_b, b.bbox()) };
+        let keep_out = if of_b { op == Op::Union } else { op != Op::Intersect };
+        let (keep_same, keep_opp) = (!of_b && op != Op::Subtract, !of_b && op == Op::Subtract);
+        let flip = of_b && op == Op::Subtract;
+        let (blo, bhi) = if of_b { b.bbox() } else { a.bbox() };
+        let (mut grid, ids) = reach(&boxes, olo, oend, blo, bhi, pad);
+        while i < end {
+            let p = &(*ps.at(i)).0;
+            let pbx = (*boxes.at(i));
+            i = i.plus(1);
+            // A face out of reach of the other solid's box is outside it.
+            let far = !boxes_overlap(pbx.0, pbx.1, lo, hi, pad);
+            near.clear();
+            if !far {
+                grid.query(pbx.0, pbx.1, pad, &mut near);
             }
-        }
-        if !crossing.is_empty() {
-            let keep_out = op != Op::Intersect;
-            if let Some(polys) = face_region(p, &crossing, keep_out, op != Op::Subtract, op == Op::Subtract, &ray_b, eps, tol) {
-                for v in polys {
-                    out.push(Poly { v, n: p.n, w: p.w, id: u32::MAX, tag: 0 });
+            crossing.clear();
+            for j in &near {
+                let j = (*ids.at(*j as usize)) as usize;
+                let q = &(*ps.at(j)).0;
+                if may_cross(p, &pbx, q, &(*boxes.at(j)), eps) {
+                    crossing.push(q);
                 }
-                i += 1;
+            }
+            if crossing.is_empty() {
+                // Whole polygon: merge_fragments puts it in.
+                if (!far && ray.inside(centroid(p))) != keep_out {
+                    out.push(Poly { v: Vec::new(), n: p.n, w: p.w, id: p.id, tag: if flip { ON_OPP } else { ON_NONE } });
+                }
                 continue;
             }
-        }
-        if crossing.is_empty() {
-            // Whole polygon: test it before copying it.
-            let ins = !far && ray_b.inside(centroid(p));
-            if ins == (op == Op::Intersect) {
-                out.push(Poly { v: Vec::new(), n: p.n, w: p.w, id: p.id, tag: ON_NONE });
-            }
-            i += 1;
-            continue;
-        }
-        let frags = split_local(p.clone(), &crossing, eps, seps);
-        for f in frags {
-            let keep = if f.tag == ON_SAME {
-                op == Op::Union || op == Op::Intersect
-            } else if f.tag == ON_OPP {
-                op == Op::Subtract
-            } else {
-                let ins = ray_b.inside(centroid(&f));
-                match op {
-                    Op::Union | Op::Subtract => !ins,
-                    Op::Intersect => ins,
-                }
-            };
-            if keep {
-                out.push(f);
-            } else {
-                discard(f);
-            }
-        }
-        i += 1;
-    }
-    // Side B.
-    let mut i = 0;
-    while i < nb {
-        let p = &(*pa.at(na.plus(i))).0;
-        let pbx = (*boxes_b.at(i));
-        let far = !boxes_overlap(pbx.0, pbx.1, alo, ahi, pad);
-        near.clear();
-        if !far {
-            grid_a.query(pbx.0, pbx.1, pad, &mut near);
-        }
-        crossing.clear();
-        for j in &near {
-            let j = (*near_a.at(*j as usize)) as usize;
-            let q = &(*pa.at(j)).0;
-            if may_cross(p, &pbx, q, &(*boxes_a.at(j)), eps) {
-                crossing.push(q);
-            }
-        }
-        if !crossing.is_empty() {
-            let keep_out = op == Op::Union;
-            if let Some(polys) = face_region(p, &crossing, keep_out, false, false, ray_a, eps, tol) {
+            let mut parts: Vec<Poly> = Vec::new();
+            if let Some(polys) = face_region(p, &crossing, keep_out, keep_same, keep_opp, ray, eps, tol) {
                 for v in polys {
-                    let mut g = Poly { v, n: p.n, w: p.w, id: u32::MAX, tag: 0 };
-                    if op == Op::Subtract {
-                        g.flip();
-                    }
-                    out.push(g);
+                    parts.push(Poly { v, n: p.n, w: p.w, id: u32::MAX, tag: ON_NONE });
                 }
-                i += 1;
-                continue;
+            } else {
+                parts = split_local(p.clone(), &crossing, eps, seps);
+                parts.retain(|f| match f.tag {
+                    ON_SAME => keep_same,
+                    ON_OPP => keep_opp,
+                    _ => ray.inside(centroid(f)) != keep_out,
+                });
             }
-        }
-        if crossing.is_empty() {
-            // Whole polygon: test it before copying it.
-            let ins = !far && ray_a.inside(centroid(p));
-            if ins != (op == Op::Union) {
-                out.push(Poly { v: Vec::new(), n: p.n, w: p.w, id: p.id, tag: if op == Op::Subtract { ON_OPP } else { ON_NONE } });
-            }
-            i += 1;
-            continue;
-        }
-        let frags = split_local(p.clone(), &crossing, eps, seps);
-        for mut f in frags {
-            // Coplanar parts are owned by A's side.
-            let keep = f.tag == ON_NONE && {
-                let ins = ray_a.inside(centroid(&f));
-                match op {
-                    Op::Union => !ins,
-                    Op::Subtract | Op::Intersect => ins,
-                }
-            };
-            if keep {
-                if op == Op::Subtract {
+            if flip {
+                for f in parts.iter_mut() {
                     f.flip();
                 }
-                out.push(f);
-            } else {
-                discard(f);
             }
+            out.append(&mut parts);
         }
-        i += 1;
     }
-    merge_fragments(out, &mut pa, true)
+    merge_fragments(out, &mut ps, true)
 }
 
 impl Grid {
