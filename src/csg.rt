@@ -741,7 +741,7 @@ fn boolean_near(a: &mut Mesh, b: &Mesh, op: Op) -> Result<(), bool> {
     let mut outer = flags(nv, false);
     let (mut p, ray) = near_split(a, blo, bhi, 1e-6 * scale, ahi.sub(alo).max(V3::splat(rl(1e-9))).len(), &mut outer).ok_or(false)?;
     p.verts = std::mem::take(&mut a.verts);
-    let polys = local_polys(&p, b, op, &ray, scale);
+    let polys = local_polys(&p, b, op, &ray, scale, false);
     a.verts = std::mem::take(&mut p.verts);
     discard(ray);
     // The corners of p on faces that stay go first in r, so that the weld keeps them in
@@ -949,9 +949,18 @@ fn open_dir(fs: &Vec<Vec<u32>>, o: &mut Vec<u64>) -> bool {
 fn boolean_try(a: &Mesh, b: &Mesh, op: Op, retry: bool) -> Mesh {
     let (mut r, closed) = boolean_checked(a, b, op);
     split_nonmanifold(&mut r);
-    // Last, rather than leave a hole: the tool nudged by 1e-5 of its size, which breaks exact
-    // coincidences such as a bent tube and its mirror image crossing on the mirror plane.
     if retry && !closed && !is_watertight(&r) && is_watertight(a) && is_watertight(b) {
+        // Before moving the tool, try joining cut endpoints at the scale
+        // of the parts. The usual tolerance can erase a short cap segment
+        // on a tiny extrusion while the wall keeps its matching edge.
+        if let Some(mut local) = boolean_regions(a, b, op, true) {
+            if is_watertight(&local) {
+                split_nonmanifold(&mut local);
+                return local;
+            }
+        }
+        // Last, rather than leave a hole: the tool nudged by 1e-5 of its size, which breaks exact
+        // coincidences such as a bent tube and its mirror image crossing on the mirror plane.
         let (lo, hi) = b.bbox();
         let n = boolean_try(a, &b.transformed(&Mat::translate(vf(0.31, 0.57, 0.76).mul(1e-5 * hi.sub(lo).len()))), op, false);
         if is_watertight(&n) {
@@ -2674,18 +2683,20 @@ pub fn try_local_boolean(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
 
 /// Exact local boolean. None if the inputs are unsuitable.
 fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
+    boolean_regions(a, b, op, false)
+}
+
+fn boolean_regions(a: &Mesh, b: &Mesh, op: Op, relative: bool) -> Option<Mesh> {
     let (alo, ahi) = a.bbox();
     let (blo, bhi) = b.bbox();
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
-    Some(from_polys(local_polys(a, b, op, &RayGrid::new(a), scale), &a.mat, a.smooth, rl(0.0), Vec::new()))
+    Some(from_polys(local_polys(a, b, op, &RayGrid::new(a), scale, relative), &a.mat, a.smooth, rl(0.0), Vec::new()))
 }
 
 /// The faces of the local boolean, with `ray_a` for points inside a.
-fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real) -> Vec<Poly> {
+fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relative: bool) -> Vec<Poly> {
     let eps = 1e-9 * scale;
-    // Join cut endpoints relative to the parts. The extra metre in scale
-    // can erase a short segment on a small cap while the wall keeps its edge.
-    let tol = 1e-8 * (scale - 1.0);
+    let tol = if relative { 1e-8 * (scale - 1.0) } else { eps * 10.0 };
     let pad = 1e-7 * scale;
     // Splitting snaps points within EPS of a plane onto it; below a metre that is scaled down
     // with the parts, or small parts (a 3 cm tube) leave cracks where they cross.
