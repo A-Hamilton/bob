@@ -22,12 +22,15 @@ Usage:
   fuzz.py show SEED               print the script for one seed
 Exit status is nonzero if any case fails (run) or any repro passes/fails (check, see --expect).
 """
-import argparse, copy, json, math, os, random, re, resource, struct, subprocess, sys, tempfile
+import argparse, copy, json, math, os, random, re, resource, shutil, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BOB = os.environ.get("BOB", os.path.join(HERE, "..", "bazel-bin", "bob"))
 SCULTA = os.environ.get("SCULTA", "/home/user/ext/sculta/target/release/sculta")
+# Without Sculta the checks against it are skipped; the rest (watertightness,
+# boolean identities, translation and rotation invariance, crashes) still run.
+HAVE_SCULTA = bool(shutil.which(SCULTA) or os.path.isfile(SCULTA))
 TIMEOUT = float(os.environ.get("FUZZ_TIMEOUT", "10"))
 MEM_LIMIT = int(os.environ.get("FUZZ_MEM_MB", "800")) << 20
 
@@ -352,7 +355,7 @@ def run_script(src, sculta=True, bob=True):
         path = f.name
     try:
         b = run_engine(BOB, path) if bob else None
-        s = run_engine(SCULTA, path) if sculta else None
+        s = run_engine(SCULTA, path) if sculta and HAVE_SCULTA else None
         # Sculta aborts the whole script on an empty boolean result (or other
         # per-line invariant errors); drop that line and retry so the other
         # parts can still be compared.
@@ -403,7 +406,8 @@ def check(b, s, only=None, loose=()):
 
     if not b.get("ok"):
         # Bob failing where Sculta succeeds (or Bob crashing outright) is a bug.
-        if b.get("crash") or (s and s.get("ok")):
+        # With no Sculta to compare against, any Bob failure counts.
+        if b.get("crash") or (s is None and not HAVE_SCULTA) or (s and s.get("ok")):
             if want("crash", "*"):
                 fails.append(("crash", "*", str(b.get("error"))[:200]))
         return fails
@@ -955,6 +959,8 @@ def main():
     sh = sub.add_parser("show")
     sh.add_argument("seed", type=int)
     args = ap.parse_args()
+    if not HAVE_SCULTA:
+        print("sculta not found: skipping the checks against it", file=sys.stderr)
 
     if args.cmd == "show":
         case = Gen(args.seed).case()
