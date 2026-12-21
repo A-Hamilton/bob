@@ -188,7 +188,9 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 ## Using Bob's files in other tools
 
 - **Blender, three.js, Unity, Unreal, Godot:** use GLB. It carries meshes, PBR materials, lights
-  and the camera. In Blender: File > Import > glTF.
+  and the camera. In Blender: File > Import > glTF. The GLB has no UVs (Bob boxes textures on in
+  world space); for an engine that needs them, `python3 tools/glb_uv.py in.glb out.glb` adds a
+  TEXCOORD_0 by the renderer's own box projection (`--double-sided` also turns off back-face culling).
 - **3D printing and slicers:** use STL.
 - **Everything else:** OBJ.
 
