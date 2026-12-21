@@ -1,6 +1,6 @@
 # FAQ
 
-Short answers for Bob 1.0.1. The language is `bob spec` (`bob spec all` for every topic). Setup
+Short answers about Bob. The language is `bob spec` (`bob spec all` for every topic). Setup
 lives in the [README](../README.md) and the [MCP notes](../tools/mcp/README.md).
 
 ## How do I install Bob and connect it to Claude, Codex, Cursor, or an MCP client?
@@ -63,7 +63,7 @@ joint. A `--scene` GLB then has parent nodes (`hero` > `spine` > `shoulder_l` > 
 arm turns at the shoulder in Blender or three.js. [examples/character.pipe](../examples/character.pipe)
 is built that way: one part per bone, groups nested on the joints.
 
-Bob 1.0 has named hierarchies and joint pivots. It has no skeletons, armatures, skin weights or
+Bob has named hierarchies and joint pivots. It has no skeletons, armatures, skin weights or
 skinned deformation. Turning a node moves that node's parts as rigid pieces.
 
 ## Can Bob make organic shapes, characters, and faces?
@@ -102,8 +102,8 @@ The release program is a 64-bit Linux binary. Its compiler targets x86-64 Linux.
 ## What are the system requirements?
 
 - One static Linux x86-64 binary, 1,150,624 bytes, no shared libraries and no extra data files.
-- Modeling is light. On Bob's published benchmark set (Bob 0.1.7, 4-core machine) peak memory
-  was 1.90 MB on average, and 1.2–4.7 MB per part.
+- Modeling is light. On Bob's published benchmark set (4-core machine) peak memory
+  was 1.99 MB on average, and 1.2–4.8 MB per part.
 - The release renderer is a CPU path tracer. It uses every core by default (`render(threads=)`
   overrides that, up to 256). A 1280×720 still takes from a few seconds to a couple of minutes,
   depending on the scene and the machine. Image size is at most 8,192×4,096 pixels in all.
@@ -147,7 +147,7 @@ GLB also carries lights and the camera. STL is for 3D printing. OBJ is the plain
 
 `--out` writes the last part. `--scene` writes every part.
 
-Bob 1.0 does not write FBX, STEP or 3MF, and it does not write UV maps. Photo textures are
+Bob does not write FBX, STEP or 3MF, and it does not write UV maps. Photo textures are
 projected in world space, so Bob's own renders need no UVs; other tools get the base colour
 unless you rebuild the shaders with the Blender add-on.
 
@@ -190,7 +190,7 @@ Then `--scene --out scene.glb` writes both. `join()` also keeps the first mesh's
 ## What is missing compared with Blender?
 
 Bob models, lights, path-traces and exports from a script. It is not a replacement for
-Blender's editor. From the README Limits, and from the 1.0 language:
+Blender's editor. From the README Limits, and from the language:
 
 - The release binary renders on the CPU. Experimental GPU builds cover a subset of scenes:
   [Metal on Apple Silicon](../tools/metal/README.md) and
