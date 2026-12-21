@@ -108,6 +108,17 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="bob-metal-") as directory:
         tmp = Path(directory)
+        # tools/install.sh installs this binary as bob. Its help, spec and version must name
+        # the command that runs it, or agents that read `bob spec` call a missing bob-metal.
+        installed = tmp / "bob"
+        installed.write_bytes(binary.read_bytes())
+        installed.chmod(0o755)
+        for name, path in [("bob", installed), (binary.name, binary)]:
+            text = "".join(subprocess.run([path, *verb], capture_output=True, text=True, timeout=30).stdout
+                           for verb in (["--help"], ["spec"], ["version"]))
+            other = "bob-metal" if name == "bob" else "bob "
+            check(f"{name} spec" in text and f"{name} devices" in text and other not in text,
+                  f"{path.name}: help, spec or version names the wrong command")
         parts = invoke("eval", "-", script=ISSUE_34)[0]["parts"]
         for name, genus in [("bevelled", 0), ("cutout", 1), ("plate", 5)]:
             p = parts[name]
