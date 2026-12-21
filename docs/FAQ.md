@@ -106,7 +106,9 @@ The release program is a 64-bit Linux binary. Its compiler targets x86-64 Linux.
   was 1.88 MB on average, and 1.1–4.7 MB per part.
 - The release renderer is a CPU path tracer. It uses every core by default (`render(threads=)`
   overrides that, up to 256). A 1280×720 still takes from a few seconds to a couple of minutes,
-  depending on the scene and the machine. Image size is at most 8,192×4,096 pixels in all.
+  depending on the scene and the machine. For Full HD, use
+  `bob render --out f.png --size 1920x1080 scene.pipe`; for 4K, `--size 3840x2160` or
+  `render(size=(3840,2160))` in the script. Image size is at most 8,192×4,096 pixels in all.
 - The Linux release binary does not publish a minimum RAM or OS version. Modeling fits on a small
   Linux machine; a large render needs RAM for the image, the BVH and the mesh. The experimental
   Metal build above needs macOS 13 or later.

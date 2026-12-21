@@ -164,7 +164,9 @@ More scenes are in [examples/](examples).
 - **Light and rendering:** point, spot, round or rectangular area and sun lights, rows of lights
   from one call (`light(at=[...])`), HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
-  mapping. `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
+  mapping. `--size 1920x1080` or `render(size=(3840,2160))`
+  sets the image size, up to 8192x4096 pixels in all.
+  `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
   backdrop, while the sky still lights the model. Experimental GPU builds, [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on
   Windows and [Metal](tools/metal/README.md) for Apple Silicon, render a subset of scenes.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
