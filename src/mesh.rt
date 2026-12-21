@@ -360,7 +360,9 @@ impl Mesh {
                 out.push(b);
                 continue;
             }
-            let (convex, collinear) = convexity(self, f);
+            let start = out.len();
+            let n = self.face_normal(f);
+            let (convex, collinear) = convexity_in(self, f, n);
             if convex && !collinear {
                 let mut i = 1;
                 while i.plus(1) < f.len() {
@@ -382,30 +384,33 @@ impl Mesh {
                     i += 1;
                 }
             } else {
-                let start = out.len();
                 ear_clip(self, f, &mut out);
-                if stl {
-                    // A narrow ear can flip when the STL stores its vertices as
-                    // floats. Retry just this polygon at the stored precision.
-                    let n = self.face_normal(f);
-                    let round = |x: Real| rl(crate::cli::wide_f32(x.to_f32().to_bits()));
-                    let point = |p: V3| v3(round(p.x), round(p.y), round(p.z));
-                    let mut i = start;
-                    while i < out.len() {
-                        let t = *out.at(i);
-                        let a = point(*verts.at(t[0] as usize));
-                        let b = point(*verts.at(t[1] as usize));
-                        let c = point(*verts.at(t[2] as usize));
-                        if b.sub(a).cross(c.sub(a)).dot(n) < rl(0.0) {
-                            if stored.verts.is_empty() {
-                                stored.verts = self.verts.iter().map(|v| point(*v)).collect();
-                            }
-                            while out.len() > start { out.pop(); }
-                            ear_clip(&stored, f, &mut out);
-                            break;
+            }
+            if stl && !(convex && collinear) {
+                // Both fans and ears can flatten or flip at STL precision.
+                // Keep the old split unless all replacement triangles face
+                // forward both before and after storing the coordinates.
+                let mut i = start;
+                while i < out.len() {
+                    let t = *out.at(i);
+                    let a = stl_point(*verts.at(t[0] as usize));
+                    let b = stl_point(*verts.at(t[1] as usize));
+                    let c = stl_point(*verts.at(t[2] as usize));
+                    if b.sub(a).cross(c.sub(a)).dot(n) <= rl(0.0) {
+                        if stored.verts.is_empty() {
+                            stored.verts = self.verts.iter().map(|v| stl_point(*v)).collect();
                         }
-                        i += 1;
+                        let mut retry = Vec::new();
+                        ear_clip(&stored, f, &mut retry);
+                        if retry.len() == f.len() - 2 && retry.iter().all(|t| {
+                            faces_forward(&stored, *t, n) && faces_forward(self, *t, n)
+                        }) {
+                            while out.len() > start { out.pop(); }
+                            for t in retry { out.push(t); }
+                        }
+                        break;
                     }
+                    i += 1;
                 }
             }
         }
@@ -573,7 +578,10 @@ pub fn face_is_convex(m: &Mesh, f: &Vec<u32>) -> bool {
 
 /// (convex, has collinear vertices)
 fn convexity(m: &Mesh, f: &Vec<u32>) -> (bool, bool) {
-    let n = m.face_normal(f);
+    convexity_in(m, f, m.face_normal(f))
+}
+
+fn convexity_in(m: &Mesh, f: &Vec<u32>, n: V3) -> (bool, bool) {
     let k = f.len();
     let mut collinear = false;
     let mut i = 0;
@@ -594,6 +602,19 @@ fn convexity(m: &Mesh, f: &Vec<u32>) -> (bool, bool) {
         i += 1;
     }
     (true, collinear)
+}
+
+#[inline(never)]
+fn stl_point(p: V3) -> V3 {
+    let round = |x: Real| rl(crate::cli::wide_f32(x.to_f32().to_bits()));
+    v3(round(p.x), round(p.y), round(p.z))
+}
+
+fn faces_forward(m: &Mesh, t: [u32; 3], n: V3) -> bool {
+    let a = *m.verts.at(t[0] as usize);
+    let b = *m.verts.at(t[1] as usize);
+    let c = *m.verts.at(t[2] as usize);
+    b.sub(a).cross(c.sub(a)).dot(n) > rl(0.0)
 }
 
 #[inline(never)]
