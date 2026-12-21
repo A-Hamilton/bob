@@ -8,6 +8,8 @@ use crate::csg::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::ops;
+use crate::rig::{self, Rig};
+use std::sync::Arc;
 use crate::text::{bool_word, find, has, is, lower, st, Fixed};
 
 // ------------------------------------------------------------------ lexer
@@ -735,6 +737,7 @@ pub enum Value {
     List(Vec<Value>),
     Mesh(Box<Mesh>),
     Sym(String),
+    Rig(Box<Rig>),
     None,
 }
 
@@ -748,6 +751,7 @@ impl Clone for Value {
             Value::List(xs) => Value::List(xs.clone()),
             Value::Mesh(m) => Value::Mesh(Box::new((**m).clone())),
             Value::Sym(s) => Value::Sym(st(s)),
+            Value::Rig(r) => Value::Rig(r.clone()),
             Value::None => Value::None,
         }
     }
@@ -762,6 +766,7 @@ impl Value {
             Value::List(_) => "list",
             Value::Mesh(_) => "mesh",
             Value::Sym(_) => "name",
+            Value::Rig(_) => "skeleton",
             Value::None => "none",
         }
     }
@@ -1084,6 +1089,8 @@ pub struct Interp {
     pub strict: bool,
     /// The frame being evaluated, the number of frames and frames a second.
     pub time: [Real; 3],
+    /// Weights that bind() worked out, by what they were for: kept from frame to frame.
+    pub binds: Vec<Arc<rig::Bind>>,
     /// Whether the statement has called inst(), which gives a count, not a part.
     inst: bool,
 }
@@ -1624,7 +1631,7 @@ fn truthy(v: &Value) -> bool {
         Value::Num(n) => *n != rl(0.0),
         Value::Str(s) => !s.is_empty(),
         Value::List(l) => !l.is_empty(),
-        Value::Mesh(_) => true,
+        Value::Mesh(_) | Value::Rig(_) => true,
         Value::Sym(s) => !is_false(s),
         Value::None => false,
     }
@@ -1726,15 +1733,17 @@ pub fn axis_index(s: &str) -> usize {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], inst: false }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), inst: false }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
     #[inline(never)]
     pub fn reset(&mut self) {
         let assets = std::mem::take(&mut self.assets);
+        let binds = std::mem::take(&mut self.binds);
         *self = Interp::new();
         self.assets = assets;
+        self.binds = binds;
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -2155,8 +2164,167 @@ impl Interp {
         if let Some(m) = primitive(name, &a, &mut self.assets, &mut self.missing_assets, line, self.strict, &mut self.scene.warn)? {
             return Ok(mesh_val(place(m, &a)?));
         }
+        if let Some(v) = self.rig_op(name, a)? {
+            return Ok(v);
+        }
         // Operations on meshes (first argument).
         self.op(name, a)
+    }
+
+    /// Skeletons: skeleton, pose, reach, bone and bind. An unknown name gives None.
+    #[inline(never)]
+    fn rig_op(&mut self, name: &str, a: &Args) -> Result<Option<Value>, String> {
+        let k = match name {
+            "skeleton" => 0,
+            "pose" => 1,
+            "reach" => 2,
+            "bone" => 3,
+            "bind" => return self.bind(a).map(Some),
+            _ => return Ok(None),
+        };
+        let mut v = if k == 0 { new_rig() } else { a.get(0, "rig").unwrap_or(&Value::None).clone() };
+        self.rig_do(k, &mut v, a).map(|_| Some(v))
+    }
+
+    /// Makes `v`, a skeleton, what call `k` gives.
+    #[inline(never)]
+    fn rig_do(&mut self, k: usize, v: &mut Value, a: &Args) -> Result<(), String> {
+        let name = &a.fname;
+        let r = match v {
+            Value::Rig(r) => r,
+            _ => return Err(bad_arg(name, "rig", "a skeleton: p = pose(rig, ...), then part | bind(p)", "")),
+        };
+        if k == 0 {
+            self.skeleton(r, a)?;
+        } else if k == 1 {
+            for (w, _, v) in &a.kw {
+                if !has_pair(" rig turns ", w, "") {
+                    set_bone(r, name, w, v)?;
+                }
+            }
+            for x in items(a.get(1, "turns").unwrap_or(&Value::None)) {
+                let x = items(x);
+                set_bone(r, name, x.first().map_or("", word), x.get(1).unwrap_or(&Value::None))?;
+            }
+            a.used.set(!0);
+        } else {
+            let i = bone_at(r, name, word(a.get(1, "bone").unwrap_or(&Value::None)))?;
+            if k == 3 {
+                let p = r.posed(i, a.num(2, "along", rl(0.0))?);
+                *v = v3val(p);
+                return Ok(());
+            }
+            let far = V3::splat(rl(f64::INFINITY));
+            let mut p = [far; 3];
+            for (j, w) in ["to", "bend", "turn"].iter().enumerate() {
+                p[j % 3] = a.vec3(j.plus(2), w, far)?;
+            }
+            let d = r.reach(i, p).unwrap_or(rl(f64::INFINITY));
+            if !d.is_finite() {
+                return Err(cat!("reach: takes a pose, a bone with two above it (foot_l has shin_l and thigh_l) and a point, not '", r.name(i), '\''));
+            }
+            if d > rl(1e-6) {
+                self.scene.warn.push(cat!(Line(self.line), ": reach: ", r.name(i), " is ", Fixed(d, 3), " short of its target"));
+            }
+        }
+        match r.settle() {
+            Some(i) => Err(cat!("skeleton: bone '", r.name(i), "' has no length: its head and tail must differ")),
+            None => Ok(()),
+        }
+    }
+
+    /// skeleton(bones, size=1, add=[...], NAME=(x, y, z)): fills `r`.
+    #[inline(never)]
+    fn skeleton(&mut self, r: &mut Rig, a: &Args) -> Result<(), String> {
+        let size = a.num(1, "size", rl(1.0))?;
+        for i in [0, 2] {
+            let mut v = a.get(i, if i == 0 { "bones" } else { "add" }).unwrap_or(&Value::None).clone();
+            let s = rig::preset(word(&v));
+            if !s.is_empty() {
+                v = self.eval_text(s)?;
+            }
+            for x in items(&v) {
+                grow(r, items(x), size, false)?;
+                grow(r, items(x), size, true)?;
+            }
+        }
+        for (w, _, v) in &a.kw {
+            if !has_pair(" bones size add ", w, "") {
+                set_bone(r, &a.fname, w, v)?;
+            }
+        }
+        a.used.set(!0);
+        if r.bones.is_empty() || r.bones.len() > rig::MOST {
+            return Err(cat!("skeleton: takes biped, bird, quadruped or 1 to ", rig::MOST, " bones [(name, head, tail, parent), ...]"));
+        }
+        Ok(())
+    }
+
+    /// The value of an expression that comes with Bob.
+    #[inline(never)]
+    fn eval_text(&mut self, s: &str) -> Result<Value, String> {
+        match parse(s)?.first() {
+            Some(Stmt::Expr(e, _)) => self.eval(e),
+            _ => Ok(Value::None),
+        }
+    }
+
+    /// part | bind(pose, bones=): the part bent with the skeleton, or with those bones only.
+    #[inline(never)]
+    fn bind(&mut self, a: &Args) -> Result<Value, String> {
+        let mut out = mesh_val(a.mesh(0, "part")?);
+        if let Value::Mesh(m) = &mut out {
+            self.bend(m, a.get(1, "rig").unwrap_or(&Value::None).clone(), a)?;
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn bend(&mut self, m: &mut Mesh, v: Value, a: &Args) -> Result<(), String> {
+        let mut v = v;
+        let r = match &mut v {
+            Value::Rig(r) if !m.faces.is_empty() => r,
+            _ => return Err(st("bind: needs a part that is not empty and a skeleton: part | bind(pose(rig, ...))")),
+        };
+        if let Some(only) = a.get(2, "bones") {
+            for b in r.bones.iter_mut() {
+                b.on = false;
+            }
+            for w in if items(only).is_empty() { std::slice::from_ref(only) } else { items(only) } {
+                let i = bone_at(r, "bind", word(w))?;
+                r.get_mut(i).on = true;
+            }
+        }
+        // A face that needs a point in its middle to be cut into triangles gets it here, with weights.
+        let (vs, ts) = m.tri_mesh();
+        if vs.len() > m.verts.len() {
+            m.verts = vs;
+            m.faces = ts.iter().map(|t| t.to_vec()).collect();
+        }
+        // Weights depend on the rest shape alone: the next frame takes them from here.
+        let mut key = rig::key(&v, rig::mark(&m.verts, 0), false);
+        for f in &m.faces {
+            for i in f {
+                key = (key ^ *i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+            key = key ^ (key >> 29);
+        }
+        let mut rest = Arc::new(Vec::new());
+        for b in &self.binds {
+            if b.key == key {
+                rest = b.rest.clone();
+            }
+        }
+        let new = rest.is_empty();
+        if new {
+            rest = Arc::new(rig_of(&v).map_or(Vec::new(), |r| rig::weights(m, r)));
+        }
+        let b = rig::bend(m, key, rest, v);
+        if new {
+            self.binds.truncate(63);
+            self.binds.push(b);
+        }
+        Ok(())
     }
 
     fn op(&mut self, name: &str, a: &mut Args) -> Result<Value, String> {
@@ -2828,6 +2996,97 @@ impl Interp {
     }
 }
 
+/// The bone called `w`.
+#[inline(never)]
+fn bone_at(r: &Rig, fname: &str, w: &str) -> Result<usize, String> {
+    match r.find(w, false) {
+        Some(i) => Ok(i),
+        None => Err(cat!(fname, ": no bone '", w, '\'', closest(w, &r.names, "; did you mean '", "'?"), " (bones:", r.names, ')')),
+    }
+}
+
+/// The skeleton in a value.
+#[inline(never)]
+pub fn rig_of(v: &Value) -> Option<&Rig> {
+    match v { Value::Rig(r) => Some(r), _ => None }
+}
+
+/// A skeleton without bones.
+#[inline(never)]
+fn new_rig() -> Value {
+    Value::Rig(Box::new(Rig { names: String::new(), bones: Vec::new() }))
+}
+
+/// The items of a list, none of another value.
+#[inline(never)]
+fn items(v: &Value) -> &[Value] {
+    match v { Value::List(xs) => xs.as_slice(), _ => &[] }
+}
+
+/// The text of a string or a bare word, none of another value.
+#[inline(never)]
+fn word(v: &Value) -> &str {
+    match v { Value::Str(s) | Value::Sym(s) => s.as_str(), _ => "" }
+}
+
+/// Adds the bone (name, head, tail, parent) to a skeleton or, with `other`, the `x_r` across from an
+/// `x_l`, which a bone listed later may replace. A head that is no point is the parent's tail.
+#[inline(never)]
+fn grow(r: &mut Rig, x: &[Value], size: Real, other: bool) -> Result<(), String> {
+    let (n, u) = (x.first().map_or("", word), x.get(3).map_or("", word));
+    if other && !n.ends_with("_l") {
+        return Ok(());
+    }
+    let at = |v: Option<&Value>| -> Option<V3> {
+        match v {
+            Some(Value::List(_)) => to_v3(v?).map(|p| v3(if other { -p.x } else { p.x }, p.y, p.z).mul(size)),
+            _ => None,
+        }
+    };
+    let up = if u.is_empty() { Some(rig::ROOT) } else { r.find(u, other).or_else(|| r.find(u, false)) };
+    let old = r.find(n, other);
+    if let (Some(up), Some(tail), false) = (up, at(x.get(2)), n.is_empty() || n.contains(' ') || is(n, "move") || (old.is_some() && !n.ends_with("_r"))) {
+        if let Some(head) = at(x.get(1)).or_else(|| r.bones.get(up).map(|b| b.tail)) {
+            if old.is_none() {
+                put!(r.names, ' ', n.span(0, n.len().minus(other as usize)), if other { "r" } else { "" });
+            }
+            r.set(old.unwrap_or(rig::ROOT), head, tail, up);
+            return Ok(());
+        }
+    }
+    Err(cat!("skeleton: bone '", n, "' is not (name, head, tail, parent) with a name of its own, two points and a parent listed before it"))
+}
+
+/// One NAME=VALUE of pose(): a turn, degrees toward the front or about (x, y, z); move= shifts the
+/// skeleton. Of skeleton(): the joint is at VALUE, and on the other side for an `_l` bone.
+#[inline(never)]
+fn set_bone(r: &mut Rig, fname: &str, w: &str, v: &Value) -> Result<(), String> {
+    let fit = is(fname, "skeleton");
+    let p = to_v3(v).unwrap_or(V3::splat(rl(f64::INFINITY)));
+    if !p.len().is_finite() {
+        return Err(bad_arg(fname, w, if fit { "the place of the joint (x, y, z)" } else { "degrees: one number or (rx, ry, rz)" }, ""));
+    }
+    if !fit && is(w, "move") {
+        for b in r.bones.iter_mut() {
+            if b.up == rig::ROOT {
+                b.mv = b.mv.add(p);
+            }
+        }
+        return Ok(());
+    }
+    let i = bone_at(r, fname, w)?;
+    if fit {
+        if let Some(j) = r.find(w, true) {
+            r.put(j, v3(-p.x, p.y, p.z));
+        }
+        r.put(i, p);
+    } else {
+        let b = r.get_mut(i);
+        b.q = b.q.mul(if let Value::Num(d) = v { rig::Quat::about(b.hinge(), *d) } else { rig::Quat::euler(p) });
+    }
+    Ok(())
+}
+
 fn v3val(p: V3) -> Value {
     Value::List(vec![Value::Num(p.x), Value::Num(p.y), Value::Num(p.z)])
 }
@@ -2838,6 +3097,16 @@ pub fn show(v: &Value) -> String {
         Value::Str(s) => st(s),
         Value::Sym(s) => st(s),
         Value::None => st("none"),
+        Value::Rig(r) => {
+            // Each joint where the pose puts it, and the bone's parent.
+            let mut s = String::new();
+            for i in 0..r.bones.len() {
+                let b = r.get(i);
+                let p = r.posed(i, rl(0.0));
+                put!(s, "\n ", r.name(i), " (", Fixed(p.x, 3), ", ", Fixed(p.y, 3), ", ", Fixed(p.z, 3), ") ", if b.up == rig::ROOT { "" } else { r.name(b.up) });
+            }
+            s
+        }
         Value::Mesh(m) => cat!("<mesh V=", m.verts.len(), " F=", m.faces.len(), '>'),
         Value::List(xs) => {
             let mut s = st("[");
@@ -3274,31 +3543,57 @@ fn unit_arg(name: &str, x: Real) -> Result<Real, String> {
     Ok(clamp(x, rl(-1.0), rl(1.0)))
 }
 
-fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
-    let f1 = |a: &Args| -> Result<Real, String> { a.req(0, "x") };
-    let r = match name {
+/// The functions of one number.
+#[inline(never)]
+fn fn_of_x(name: &str, x: Real) -> Result<Real, String> {
+    Ok(match name {
         "sqrt" => {
-            let x = f1(a)?;
             if x < rl(0.0) {
                 return Err(st("sqrt of a negative number"));
             }
             x.sqrt()
         }
-        "sin" => f1(a)?.sin(),
-        "cos" => f1(a)?.cos(),
-        "tan" => f1(a)?.tan(),
-        "asin" => unit_arg("asin", f1(a)?)?.asin(),
-        "acos" => unit_arg("acos", f1(a)?)?.acos(),
-        "atan" => f1(a)?.atan(),
+        "sin" => x.sin(),
+        "cos" => x.cos(),
+        "tan" => x.tan(),
+        "asin" | "acos" => {
+            let x = unit_arg(name, x)?;
+            if is(name, "asin") { x.asin() } else { x.acos() }
+        }
+        "atan" => x.atan(),
+        "abs" => x.abs(),
+        "floor" => x.floor(),
+        "ceil" => x.ceil(),
+        "round" => x.round(),
+        "radians" | "rad" => deg(x),
+        "degrees" | "deg" => x * 180.0 / PI,
+        "exp" => x.exp(),
+        "log" => x.ln(),
+        "int" => x.trunc(),
+        "ease" => {
+            let x = clamp(x, rl(0.0), rl(1.0));
+            x * x * (rl(3.0) - x * 2.0)
+        }
+        _ => x,
+    })
+}
+
+/// A list of points as a value.
+#[inline(never)]
+fn pts_val(ps: &Vec<V3>) -> Value {
+    let mut out = Vec::with_capacity(ps.len());
+    for p in ps {
+        out.push(v3val(*p));
+    }
+    Value::List(out)
+}
+
+fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
+    if has_pair(" sqrt sin cos tan asin acos atan abs floor ceil round radians rad degrees deg exp log int float ease ", name, "") {
+        return fn_of_x(name, a.req(0, "x")?).map(|x| Some(Value::Num(x)));
+    }
+    let r = match name {
         "atan2" => a.req(0, "y")?.atan2(a.req(1, "x")?),
-        "abs" => f1(a)?.abs(),
-        "floor" => f1(a)?.floor(),
-        "ceil" => f1(a)?.ceil(),
-        "round" => f1(a)?.round(),
-        "radians" | "rad" => deg(f1(a)?),
-        "degrees" | "deg" => f1(a)? * 180.0 / PI,
-        "exp" => f1(a)?.exp(),
-        "log" => f1(a)?.ln(),
         "pow" => a.req(0, "x")?.powf(a.req(1, "y")?),
         // Sculta's rand(i, seed=0): a number in [0, 1) fixed by two whole numbers, from the same
         // SplitMix64 mix of their bits, so it gives Sculta's numbers.
@@ -3315,43 +3610,22 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
             };
             rl((mix((i + 0.0).get().to_bits() ^ mix((sd + 0.0).get().to_bits())) >> 11).f64_in()) * (rl(1.0) / 9007199254740992.0)
         }
-        "int" => f1(a)?.trunc(),
-        "float" => f1(a)?,
         "lerp" => {
             let x = a.req(0, "a")?;
             x + (a.req(1, "b")? - x) * a.req(2, "x")?
         }
-        "ease" => {
-            let x = clamp(f1(a)?, rl(0.0), rl(1.0));
-            x * x * (rl(3.0) - x * 2.0)
-        }
-        "clamp" => clamp(f1(a)?, a.req(1, "lo")?, a.req(2, "hi")?),
+        "clamp" => clamp(a.req(0, "x")?, a.req(1, "lo")?, a.req(2, "hi")?),
         "min" | "max" => {
-            let mut xs: Vec<Real> = Vec::new();
-            let items: Vec<Value> = if a.pos.len() == 1 {
-                match &a.pos[0] {
-                    Value::List(v) => v.clone(),
-                    v => vec![v.clone()],
-                }
-            } else {
-                a.pos.clone()
-            };
-            for v in items {
-                match v {
-                    Value::Num(n) => xs.push(n),
-                    _ => return Err(cat!(name, " needs numbers")),
-                }
+            let xs: &[Value] = match a.pos.as_slice() { [Value::List(v)] => v.as_slice(), all => all };
+            let mut best = None;
+            for v in xs {
+                let Value::Num(x) = v else { return Err(cat!(name, " needs numbers")) };
+                best = match best {
+                    Some(b) if !(if is(name, "min") { *x < b } else { *x > b }) => Some(b),
+                    _ => Some(*x),
+                };
             }
-            if xs.is_empty() {
-                return Err(cat!(name, " of nothing"));
-            }
-            let mut best = xs[0];
-            for x in xs {
-                if (is(name, "min") && x < best) || (is(name, "max") && x > best) {
-                    best = x;
-                }
-            }
-            best
+            match best { Some(x) => x, None => return Err(cat!(name, " of nothing")) }
         }
         "len" => match a.pos.get(0) {
             Some(Value::List(v)) => Real::of_usize(v.len()),
@@ -3415,29 +3689,23 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
                 return Err(st("resample: smooth must be between 0 and 1"));
             }
             let path = if smooth > rl(0.0) { smooth_path(&p, smooth) } else { p };
-            let mut out = Vec::with_capacity(n.plus(1));
-            for q in sample_path(&path, n, a.boolean(99, "cubic", true)) {
-                out.push(v3val(q));
-            }
-            return Ok(Some(Value::List(out)));
+            return Ok(Some(pts_val(&sample_path(&path, n, a.boolean(99, "cubic", true)))));
         }
         "spline" => {
             let v = a.get(0, "pts");
             let p = match v.and_then(to_pts3) { Some(x) => x, None => return Err(st("spline: points must be [(x,y), ...] or [(x,y,z), ...]")) };
             let n = count_of(a, 1, "n", rl(8.0), 1.0, 256.0)?;
-            let mut out = Vec::new();
-            for q in spline(&p, n, a.boolean(99, "closed", false)) {
-                out.push(v3val(q));
-            }
-            return Ok(Some(Value::List(out)));
+            return Ok(Some(pts_val(&spline(&p, n, a.boolean(99, "closed", false)))));
         }
         "bezier" => {
             let c = match a.get(0, "points").and_then(to_pts3) { Some(x) if x.len() > 1 => x, _ => return Err(st("bezier: needs 2 or more control points")) };
             let n = count_of(a, 1, "segs", rl(24.0), 4.0, 128.0)?;
             let mut out = Vec::new();
+            let mut w: Vec<V3> = Vec::new();
             let mut i = 0;
             while i <= n {
-                let mut w = c.clone();
+                w.clear();
+                w.extend_from_slice(&c);
                 let mut k = w.len();
                 while k > 1 {
                     let mut j = 0;
@@ -3447,10 +3715,10 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
                     }
                     k -= 1;
                 }
-                out.push(v3val(*w.at(0)));
+                out.push(*w.at(0));
                 i = i.plus(1);
             }
-            return Ok(Some(Value::List(out)));
+            return Ok(Some(pts_val(&out)));
         }
         "str" => return Ok(Some(Value::Str(show(a.pos.get(0).unwrap_or(&Value::None))))),
         "zip" => {
@@ -4027,7 +4295,7 @@ fn spec_names() -> String {
     out
 }
 
-pub const SPEC: &str = r#"Bob-Pipe (Sculta-Pipe compatible): Z up, metres, degrees, # comments. More: bob spec materials|scene|anim|sculta|cli|all
+pub const SPEC: &str = r#"Bob-Pipe (Sculta-Pipe compatible): Z up, metres, degrees, # comments. More: bob spec materials|scene|anim|rig|sculta|cli|all
 name = shape(...) | op(...) | ...  (a line starting with | continues; _name: a helper, not exported)
  x = 0.5; def f(a, b=a*2) = expr; [e for i in range(n) if c]; a if c else b; points (x,y,z)
  + - * / // % ** sqrt sin cos tan asin acos atan atan2 exp log pow int float abs floor ceil round min max len sum range linspace zip str pi radians degrees
@@ -4088,8 +4356,31 @@ terrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=
 @anim
 render(frames=1, fps=30) reruns the script per frame with t (seconds), frame (0..frames-1), frames, fps set (a still has t=0)
  e.g. rot(0,0,90*t), camera((4*cos(t),4*sin(t),2),(0,0,0)), power=lerp(20,80,ease(t)); ease(x) smooths 0..1
- f.png writes f_0000.png f_0001.png ...; f.gif loops; f.y4m raw video (ffmpeg -i f.y4m f.mp4); --out exports frame 0
+ f.png writes f_0000.png f_0001.png ...; f.gif loops; f.y4m raw video (ffmpeg -i f.y4m f.mp4); --out exports frame 0, or a clip of parts that move with a skeleton (more: rig)
  each frame is a full render: try --preview --frames 4 first
+@rig
+skeleton("biped"|"bird"|"quadruped",size=1): bones for a body that faces -y with its left at +x; size is its height, wingspan or shoulder height. print(rig) lists each bone, its joint and its parent
+ NAME=(x,y,z) moves a joint to fit your body, an _l one also its _r; add=[(name,head,tail,parent),...] adds bones
+skeleton([(name,head,tail,parent),...]): your own, parents first; the first has parent 0; head 0 is the parent's tail; x_l also makes x_r
+pose(rig,NAME=turn,...,move=(x,y,z)): a turn is degrees toward the front (up, for bones that point to the front or back) or (rx,ry,rz) as in rot(), about the joint; the bones after it follow
+ pose(rig,[("arm_l",30),...]) takes names as text; poses add up
+reach(pose,"foot_l",(x,y,z),bend=(0,-1,0),turn=(rx,ry,rz)): bends the two bones above to put that joint at the point, the knee toward bend=; turn= holds the foot at that angle. Feet placed so do not slide
+bone(pose,"hand_l",along=0): the point of a posed bone, 0 its joint, 1 its end
+part | bind(pose): bends the part, modelled around the skeleton at rest, with automatic weights: best for one closed mesh (remesh() makes one). bind(pose,"head") or a list: with those bones only (eyes, hats)
+ bind after every change of shape; smooth() and mat() can follow
+--out f.glb writes all bound parts with one skin and a clip of every frame; it loops if the pose repeats after frames/fps seconds
+Example (waves):
+ render(frames=24, fps=24)
+ rig = skeleton("biped", 1.7, forearm_l=(0.36,0,1.13), hand_l=(0.5,0,0.93))
+ _half = join(tube([(0.1,0,0.9),(0.09,0,0.5),(0.09,0.01,0.05)], [0.09,0.065,0.05]), tube([(0.09,0.03,0.04),(0.09,-0.16,0.03)], [0.04,0.03]),
+  tube([(0,0,1.35),(0.18,0,1.36),(0.36,0,1.13),(0.5,0,0.93),(0.56,0,0.82)], [0.06,0.06,0.045,0.035,0.03]))
+ _body = join(_half, _half | mirror(x), tube([(0,0,0.85),(0,0,1.1),(0,0,1.35),(0,0,1.5)], [0.14,0.13,0.14,0.05]), sphere(0.11, at=(0,0,1.6))) | remesh(0.02)
+ w = sin(2*pi*t)
+ p = pose(rig, hips=(0,3*w,0), arm_l=(0,-60,0), forearm_l=(0,-55+25*w,0), arm_r=(0,-28,0), move=(0.03*w,0,-0.02))
+ p = reach(p, "foot_l", (0.09,0.01,0.08), bend=(0,-1,0), turn=(0,0,0))
+ p = reach(p, "foot_r", (-0.09,0.01,0.08), bend=(0,-1,0), turn=(0,0,0))
+ eyes = sphere(0.014, at=[(0.04,-0.1,1.62),(-0.04,-0.1,1.62)]) | bind(p, "head") | mat("eye", color=(0.07,0.07,0.07))
+ body = _body | bind(p) | smooth(60) | mat("skin", color=(0.79,0.56,0.42))
 @sculta
 loft([(z,[(x,y),...]),...],segs=24,t=0,align=true): sections sorted by z, point counts may differ; t>0 is an open wall
 loft([[(x,y,z),...],...],closed=false): skins 3D sections of one point count in order (a one-point section is a tip)

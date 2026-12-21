@@ -6,9 +6,9 @@ description: Model 3D parts and scenes with Bob, a headless modeler and path tra
 # Modeling with Bob
 
 Run `bob spec` first: the grammar, shapes, operations, materials, lights, pitfalls and an example.
-Read `bob spec materials`, `scene`, `anim`, `sculta` (gears, threads, text, lofts, deforms,
-copies) or `cli` only when you need them. Through MCP the same steps are the tools `spec`, `eval`,
-`render` (it shows you the PNG) and `inspect`.
+Read `bob spec materials`, `scene`, `anim`, `rig` (skeletons, poses, characters that move),
+`sculta` (gears, threads, text, lofts, deforms, copies) or `cli` only when you need them. Through
+MCP the same steps are the tools `spec`, `eval`, `render` (it shows you the PNG) and `inspect`.
 
 ## The loop
 

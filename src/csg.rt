@@ -864,10 +864,12 @@ pub fn bisect(m: &Mesh, n: V3, w: Real) -> Option<Mesh> {
     let mut back = Vec::new();
     let mut same = Vec::new();
     let mut front = Vec::new();
+    let mut opp = Vec::new();
     for (p, _) in to_polys(&split_warped(m)) {
-        split(&plane, p, &mut same, &mut Vec::new(), &mut front, &mut back, eps);
-        front.clear();
+        split(&plane, p, &mut same, &mut opp, &mut front, &mut back, eps);
     }
+    discard(front);
+    discard(opp);
     back.extend(same);
     let mut edges = Vec::new();
     let mut touches = Vec::new();
@@ -886,26 +888,25 @@ pub fn bisect(m: &Mesh, n: V3, w: Real) -> Option<Mesh> {
             i += 1;
         }
     }
+    let mut fails = false;
     if !edges.is_empty() {
         match chain_region(edges, n, eps, size * 1e-7) {
             Some(cap) => {
                 for v in cap {
                     // A bore tangent to the plane can touch the cap's interior
                     // even though every edge still has two incident faces.
-                    if touches.iter().any(|q| pt_in_convex(*q, &v, n, -eps)) {
-                        return None;
-                    }
+                    fails = fails || touches.iter().any(|q| pt_in_convex(*q, &v, n, -eps));
                     if let Some(p) = Poly::from_pts(v) {
                         back.put(p);
                     }
                 }
             }
-            None if is_watertight(m) => return None,
-            None => {}
+            None => fails = is_watertight(m),
         }
     }
+    discard(touches);
     let out = from_polys(back, &m.mat, m.smooth, rl(0.0), Vec::new());
-    if !is_watertight(&out) && is_watertight(m) { None } else { Some(out) }
+    if fails || !is_watertight(&out) && is_watertight(m) { None } else { Some(out) }
 }
 
 #[inline(never)]
@@ -1424,26 +1425,17 @@ fn merge_fragments(ps: Vec<Poly>, originals: &mut Vec<(Poly, usize)>, general: b
         out.put(p);
     }
     // Partially kept polygons: merge their fragments into one outline.
-    for g in groups {
-        if g.is_empty() {
-            discard(g);
-            continue;
-        }
-        if g.len() == 1 {
-            out.extend(g);
-            continue;
-        }
-        match merge_group(&g, general) {
-            Some(polys) => {
-                let n0 = g[0].n;
-                let w0 = g[0].w;
+    for g in groups.iter_mut() {
+        if g.len() > 1 {
+            if let Some(polys) = merge_group(g, general) {
+                let (n, w, id) = (g[0].n, g[0].w, g[0].id);
+                g.clear();
                 for v in polys {
-                    out.put(Poly { v, n: n0, w: w0, id: g[0].id, tag: 0 });
+                    g.put(Poly { v, n, w, id, tag: 0 });
                 }
-                discard(g);
             }
-            None => out.extend(g),
         }
+        pour(g, &mut out);
     }
     out
 }
@@ -1682,9 +1674,10 @@ fn convex_merge(tris: Vec<Vec<usize>>, pts: &Vec<(Real, Real)>) -> Vec<Vec<usize
             cross2(pv, c, nx) >= -tol * scale
         };
         if !(ok_at(ia) && ok_at(ib)) {
+            discard(merged);
             continue;
         }
-        (*polys.at_mut(p)) = merged;
+        discard(std::mem::replace(polys.at_mut(p), merged));
         (*alive.at_mut(q)) = false;
         (*owner.at_mut(q)) = p;
     }
@@ -1692,7 +1685,7 @@ fn convex_merge(tris: Vec<Vec<usize>>, pts: &Vec<(Real, Real)>) -> Vec<Vec<usize
     let mut i = 0;
     while i < np {
         if (*alive.at(i)) {
-            out.put((*polys.at(i)).clone());
+            out.put(std::mem::take(polys.at_mut(i)));
         }
         i += 1;
     }
@@ -1971,11 +1964,7 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
             i += 1;
         }
         discard(l);
-        if o.len() >= 3 {
-            loops3.push(o);
-        } else {
-            discard(o);
-        }
+        if o.len() >= 3 { loops3.push(o) } else { discard(o) }
     }
     let loops2: Vec<Vec<(Real, Real)>> = loops3.iter().map(|l| l.iter().map(|p| proj2(*p, n)).collect()).collect();
     let mut outers: Vec<usize> = Vec::new();
@@ -1990,6 +1979,7 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
         i += 1;
     }
     let mut result: Vec<Vec<V3>> = Vec::new();
+    let mut ok = true;
     let mut assigned = vec![usize::MAX; loops2.len()];
     for h in &holes {
         for o in &outers {
@@ -2001,11 +1991,12 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
                 }
             }
         }
-        if (*assigned.at(*h)) == usize::MAX {
-            return None;
-        }
+        ok = ok && (*assigned.at(*h)) != usize::MAX;
     }
     for o in &outers {
+        if !ok {
+            break;
+        }
         let mut ring3: Vec<V3> = (*loops3.at(*o)).clone();
         let mut ring2: Vec<(Real, Real)> = (*loops2.at(*o)).clone();
         let mut hs: Vec<usize> = holes.iter().cloned().filter(|h| (*assigned.at(*h)) == *o).collect();
@@ -2041,14 +2032,15 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
             hs = s;
         }
         let mut hi = 0;
-        while hi < hs.len() {
+        while ok && hi < hs.len() {
             let h = hs[hi];
             let (hv, _) = maxx(&(*loops2.at(h)));
             let hp = (*(*loops2.at(h)).at(hv));
             // Closest ring vertex visible from hp.
             let pick = bridge_pick(&ring2, hp, &loops2, &hs[hi..]);
             if pick == usize::MAX {
-                return None;
+                ok = false;
+                break;
             }
             // Splice: ring[..=pick], hole from hv around back to hv, ring[pick..].
             let hl2 = &(*loops2.at(h));
@@ -2079,15 +2071,13 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
             hi += 1;
         }
         // Ear clipping on the (possibly bridged) ring.
-        let tris = match ear_clip(&ring2) {
-            Some(t) => t,
-            None => return None,
-        };
-        for p in convex_merge(tris, &ring2) {
+        let tris = if ok { ear_clip(&ring2) } else { None };
+        ok = tris.is_some();
+        for p in &convex_merge(tris.unwrap_or(Vec::new()), &ring2) {
             result.push(p.iter().map(|i| (*ring3.at(*i))).collect());
         }
     }
-    Some(result)
+    if ok { Some(result) } else { None }
 }
 
 /// Weld, repair T-junctions and drop slivers.
@@ -2795,6 +2785,12 @@ const ON_NONE: u8 = 0;
 const ON_SAME: u8 = 1;
 const ON_OPP: u8 = 2;
 
+/// Moves the polygons of `from` to the end of `to`.
+#[inline(never)]
+fn pour(from: &mut Vec<Poly>, to: &mut Vec<Poly>) {
+    to.extend(std::mem::take(from));
+}
+
 /// `split`, with a polygon in the plane counted as in front.
 #[inline(never)]
 fn cut(pl: &Plane, p: Poly, front: &mut Vec<Poly>, back: &mut Vec<Poly>, eps: Real) {
@@ -2860,10 +2856,10 @@ fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<P
                     e += 1;
                 }
                 let same = if rest.is_empty() { ON_NONE } else if rest[0].n.dot(q.n) > rl(0.0) { ON_SAME } else { ON_OPP };
-                for mut ip in rest {
+                for ip in rest.iter_mut() {
                     ip.tag = same;
-                    next.put(ip);
                 }
+                pour(&mut rest, &mut next);
                 // Pieces of f, which is ON_NONE, so they are too.
                 next.append(&mut outside_parts);
             } else {
@@ -3229,7 +3225,9 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
         let dir = if keep_outside { dir } else { dir.neg() };
         cands.put(if s1.sub(s0).dot(dir) < rl(0.0) { (s1, s0) } else { (s0, s1) });
     }
-    for (s0, s1) in cands {
+    let mut along = false;
+    for c in &cands {
+        let (s0, s1) = *c;
         // Clip to p.
         let mut t0 = 0.0f64;
         let mut t1 = 1.0f64;
@@ -3266,38 +3264,31 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
             continue;
         }
         // Endpoints on p's boundary split its edges.
-        let mut on_a = usize::MAX;
-        let mut on_b = usize::MAX;
         let mut e = 0;
         while e < k {
             let (n, w) = (*en.at(e));
-            if (n.dot(a) - w).abs() <= tol {
-                on_a = e;
-                let ea = p.v[e];
-                let eb = p.v[(e + 1) % k];
-                let l2 = eb.sub(ea).len2();
-                (*ins.at_mut(e)).put((a.sub(ea).dot(eb.sub(ea)) / l2, a));
+            let ea = p.v[e];
+            let eb = p.v[(e + 1) % k];
+            let l2 = eb.sub(ea).len2();
+            let mut on = 0;
+            for q in &[a, b] {
+                if (n.dot(*q) - w).abs() <= tol {
+                    on += 1;
+                    (*ins.at_mut(e)).put((q.sub(ea).dot(eb.sub(ea)) / l2, *q));
+                }
             }
-            if (n.dot(b) - w).abs() <= tol {
-                on_b = e;
-                let ea = p.v[e];
-                let eb = p.v[(e + 1) % k];
-                let l2 = eb.sub(ea).len2();
-                (*ins.at_mut(e)).put((b.sub(ea).dot(eb.sub(ea)) / l2, b));
-            }
-            if on_a == e && on_b == e {
-                return None; // segment runs along p's edge
-            }
+            along = along || on == 2; // segment runs along p's edge
             e += 1;
         }
         segs.put((a, b));
     }
+    discard(cands);
+    if along {
+        return None;
+    }
     if segs.is_empty() {
-        if let Some(keep) = cover {
-            return if keep { Some(vec![p.v.clone()]) } else { Some(Vec::new()) };
-        }
-        let ins_ = ray.inside(centroid(p));
-        return if ins_ != keep_outside { Some(vec![p.v.clone()]) } else { Some(Vec::new()) };
+        let keep = match cover { Some(keep) => keep, None => ray.inside(centroid(p)) != keep_outside };
+        return Some(if keep { vec![p.v.clone()] } else { Vec::new() });
     }
     // Directed edges: kept pieces of p's boundary, plus the segments.
     let mut edges: Vec<(V3, V3)> = segs;

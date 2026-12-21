@@ -180,6 +180,9 @@ More scenes are in [examples/](examples).
   Windows and [Metal](tools/metal/README.md) for Apple Silicon, render a subset of scenes.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
+- **Characters:** skeletons for a person, a bird, a four-legged animal or your own, poses, feet that
+  stay planted and automatic skinning. The GLB has the skin and the clip (`bob spec rig`, and
+  [bird_flight.pipe](examples/bird_flight.pipe), [walk_cycle.pipe](examples/walk_cycle.pipe)).
 - **Export:** compact GLB with PBR materials, lights and camera (corners that share a position and
   normal share one vertex, 16-bit indices when the mesh fits, and photo-texture paths in the
   material extras), plus STL and OBJ. A scene with only a camera and lights still exports a valid GLB.
