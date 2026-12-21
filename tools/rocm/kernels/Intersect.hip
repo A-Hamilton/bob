@@ -228,10 +228,23 @@ BOB_DEV F3 visibility(const Scene& sc, F3 o, F3 d, float maxT) {
     const BvhNode& root = sc.nodes[0];
     F3 tr(1.0f);
     float tl, trr;
-    if (ray_box(root.c0lo[0], root.c0lo[1], root.c0lo[2], root.c0hi[0], root.c0hi[1], root.c0hi[2], o, inv, tmin, maxT, tl))
-        sstack[sp++] = (u64(__float_as_uint(tl)) << 32) | u64(root.meta.x);
-    if (ray_box(root.c1lo[0], root.c1lo[1], root.c1lo[2], root.c1hi[0], root.c1hi[1], root.c1hi[2], o, inv, tmin, maxT, trr))
-        sstack[sp++] = (u64(__float_as_uint(trr)) << 32) | u64(root.meta.y);
+    {
+        bool hl = ray_box(root.c0lo[0], root.c0lo[1], root.c0lo[2], root.c0hi[0], root.c0hi[1], root.c0hi[2], o, inv, tmin, maxT, tl);
+        bool hr = ray_box(root.c1lo[0], root.c1lo[1], root.c1lo[2], root.c1hi[0], root.c1hi[1], root.c1hi[2], o, inv, tmin, maxT, trr);
+        if (hl && hr) {
+            if (tl <= trr) {
+                sstack[sp++] = (u64(__float_as_uint(trr)) << 32) | u64(root.meta.y);
+                sstack[sp++] = (u64(__float_as_uint(tl)) << 32) | u64(root.meta.x);
+            } else {
+                sstack[sp++] = (u64(__float_as_uint(tl)) << 32) | u64(root.meta.x);
+                sstack[sp++] = (u64(__float_as_uint(trr)) << 32) | u64(root.meta.y);
+            }
+        } else if (hl) {
+            sstack[sp++] = (u64(__float_as_uint(tl)) << 32) | u64(root.meta.x);
+        } else if (hr) {
+            sstack[sp++] = (u64(__float_as_uint(trr)) << 32) | u64(root.meta.y);
+        }
+    }
     while (sp > 0) {
         u64 e = sstack[--sp];
         if (__uint_as_float(u32(e >> 32)) >= maxT) continue;
@@ -264,11 +277,22 @@ BOB_DEV F3 visibility(const Scene& sc, F3 o, F3 d, float maxT) {
             }
         } else {
             float cl, cr;
-            if (ray_box(node.c0lo[0], node.c0lo[1], node.c0lo[2], node.c0hi[0], node.c0hi[1], node.c0hi[2], o, inv, tmin, maxT, cl) && sp < BOB_STACK) {
-                sstack[sp++] = (u64(__float_as_uint(cl)) << 32) | u64(node.meta.x);
-            }
-            if (ray_box(node.c1lo[0], node.c1lo[1], node.c1lo[2], node.c1hi[0], node.c1hi[1], node.c1hi[2], o, inv, tmin, maxT, cr) && sp < BOB_STACK) {
-                sstack[sp++] = (u64(__float_as_uint(cr)) << 32) | u64(node.meta.y);
+            bool hcl = ray_box(node.c0lo[0], node.c0lo[1], node.c0lo[2], node.c0hi[0], node.c0hi[1], node.c0hi[2], o, inv, tmin, maxT, cl);
+            bool hcr = ray_box(node.c1lo[0], node.c1lo[1], node.c1lo[2], node.c1hi[0], node.c1hi[1], node.c1hi[2], o, inv, tmin, maxT, cr);
+            if (hcl && hcr) {
+                if (sp < BOB_STACK - 2) {
+                    if (cl <= cr) {
+                        sstack[sp++] = (u64(__float_as_uint(cr)) << 32) | u64(node.meta.y);
+                        sstack[sp++] = (u64(__float_as_uint(cl)) << 32) | u64(node.meta.x);
+                    } else {
+                        sstack[sp++] = (u64(__float_as_uint(cl)) << 32) | u64(node.meta.x);
+                        sstack[sp++] = (u64(__float_as_uint(cr)) << 32) | u64(node.meta.y);
+                    }
+                }
+            } else if (hcl) {
+                if (sp < BOB_STACK) sstack[sp++] = (u64(__float_as_uint(cl)) << 32) | u64(node.meta.x);
+            } else if (hcr) {
+                if (sp < BOB_STACK) sstack[sp++] = (u64(__float_as_uint(cr)) << 32) | u64(node.meta.y);
             }
         }
     }

@@ -58,7 +58,7 @@ render backend=rocm 1280x720 spp=128 bounces=8 tris=27904 lights=1 device="AMD R
   transmission applies the `1 / eta^2` radiance factor and dielectric sampling uses the bumped
   material normal.
 - Traversal precomputes the inverse ray direction once per ray, uses a branchless slab test and
-  visits the nearer child first (closest-hit rays push entry distances so far nodes pop later).
+  pushes the farther child first so nearer nodes pop first, for closest-hit and shadow walks.
   The stack is one u64 per entry (node index | entry distance bits), 32 entries.
 - Samples accumulate in batches and large frames are tiled like on Metal.
 - `render(transparent=true)` frames use the CPU path: the GPU computes no alpha coverage.
@@ -92,18 +92,19 @@ and PNG output, and reports MAE and PSNR of the last pair.
 Measured on Ryzen 9 7950X3D (32 threads) + Radeon RX 7900 XTX, ROCm 7.2 in WSL 2. GPU `trace=` times
 are medians of fresh processes; the binaries were run alternately to cancel clock drift. The
 second pass (single-walk visibility, 64-byte nodes, packed 32-entry stack) is 1.73x faster overall
-than the commit before it (house 2.04x, pond 1.52x, `material_spheres` 1.46x, `interior_table`
-1.30x).
+than the commit before it; popping nearer shadow-ray children first adds another 1.03x overall
+(house and interior_table +6-7%, at the cost of about 8% on `material_spheres`).
 
 | Scene | first commit | current | speed-up |
 |---|---|---|---|
-| `material_spheres` 640x360, 16 spp | 77.1 ms | 39.9 ms | 1.93x |
-| `interior_table` 640x360, 16 spp | 479.6 ms | 122.1 ms | 3.93x |
-| `pond` 640x360, 16 spp | 211.4 ms | 92.4 ms | 2.29x |
-| `house` 960x540, 48 spp | 1387.1 ms | 255.0 ms | 5.44x |
+| `material_spheres` 640x360, 16 spp | 113.1 ms | 51.0 ms | 2.22x |
+| `interior_table` 640x360, 16 spp | 543.8 ms | 122.7 ms | 4.43x |
+| `pond` 640x360, 16 spp | 373.8 ms | 144.3 ms | 2.59x |
+| `house` 960x540, 48 spp | 1598.2 ms | 263.6 ms | 6.06x |
 
-`tools/rocm/house.pipe` at 1280x720, 128 spp: ROCm 1.9 s wall (GPU trace 1.17 s, upload and
-BVH 0.52 s) against 10.3 s wall on the 32-thread CPU; the images differ by MAE 0.39 (42.2 dB PSNR).
+`tools/rocm/house.pipe` at 1280x720, 128 spp: ROCm about 1.9-2.0 s wall (GPU trace 1.1-1.2 s,
+upload and BVH 0.53 s; the first GPU operation in a fresh WSL process itself costs about 0.5 s)
+against 10.3 s wall on the 32-thread CPU; the images differ by MAE 0.39 (42.2 dB PSNR).
 The examples at 257x157, 12 spp stay between 43 and 99 dB PSNR, with output byte-identical to the
 first commit for the checked scenes.
 
