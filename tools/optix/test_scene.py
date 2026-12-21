@@ -77,20 +77,24 @@ inst(_part, at=[(2,3,4),(-2,6,1)], rot=[(0,0,0),(25,30,45)], scale=[(1,1,1),(2,1
 
     def test_shared_triangle(self):
         # A sloped face distinguishes the normal matrix from the position matrix.
-        binary = struct.pack("<18f3I", 0,0,0, 1,0,0, 0,1,1, *([0,-0.70710678,0.70710678] * 3), 0,1,2)
+        binary = struct.pack("<18f", 0,0,0, 1,0,0, 0,1,1, *([0,-0.70710678,0.70710678] * 3))
+        # Two padding bytes align the 32-bit view but are outside the 16-bit one.
+        binary += struct.pack("<3H2x3I", 0,1,2, 2,0,1)
         matrix = [2,0,0,0, 0,3,0,0, 0,0,4,0, 1,2,3,1]
         doc = {
-            "nodes": [{"mesh": 0, "name": "one"}, {"mesh": 0, "name": "two", "matrix": matrix}],
-            "meshes": [{"name": "one", "primitives": [
-                {"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 0}
-            ]}],
+            "nodes": [{"mesh": 0, "name": "one"}, {"mesh": 0, "name": "two", "matrix": matrix},
+                      {"mesh": 1, "name": "wide"}],
+            "meshes": [{"name": name, "primitives": [
+                {"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": index, "material": 0}
+            ]} for name, index in [("one", 2), ("wide", 3)]],
             "materials": [{}],
             "buffers": [{"byteLength": len(binary)}],
-            "scenes": [{"nodes": [0, 1]}], "scene": 0, "asset": {"version": "2.0"},
-            "bufferViews": [{"buffer": 0, "byteOffset": i*36, "byteLength": n}
-                            for i, n in enumerate((36, 36, 12))],
-            "accessors": [{"count": 3, "bufferView": i, "componentType": 5126 if i < 2 else 5125,
-                           "type": "VEC3" if i < 2 else "SCALAR"} for i in range(3)],
+            "scenes": [{"nodes": [0, 1, 2]}], "scene": 0, "asset": {"version": "2.0"},
+            "bufferViews": [{"buffer": 0, "byteOffset": offset, "byteLength": size}
+                            for offset, size in [(0, 36), (36, 36), (72, 6), (80, 12)]],
+            "accessors": [{"count": 3, "bufferView": i, "componentType": component,
+                           "type": "VEC3" if i < 2 else "SCALAR"}
+                          for i, component in enumerate((5126, 5126, 5123, 5125))],
         }
         data = json.dumps(doc).encode()
         data += b" " * (-len(data) % 4)
@@ -98,11 +102,12 @@ inst(_part, at=[(2,3,4),(-2,6,1)], rot=[(0,0,0),(25,30,45)], scale=[(1,1,1),(2,1
         raw = header + data + struct.pack("<I4s", len(binary), b"BIN\0") + binary
         scene = {}
         bob_scene._geometry(raw, scene, {"two": 0.125}, [])
-        self.assertEqual(scene["mesh_names"], ["one", "two"])
-        self.assertEqual([m["round"] for m in scene["materials"]], [0, 0.125])
-        np.testing.assert_array_equal(scene["ids"], [0, 1])
-        np.testing.assert_allclose(scene["vertices"][3:], [[1,-3,2], [3,-3,2], [1,-7,5]])
-        np.testing.assert_allclose(scene["normals"][3:], [[0,-0.6,-0.8]] * 3)
+        self.assertEqual(scene["mesh_names"], ["one", "two", "wide"])
+        self.assertEqual([m["round"] for m in scene["materials"]], [0, 0.125, 0])
+        np.testing.assert_array_equal(scene["ids"], [0, 1, 2])
+        np.testing.assert_allclose(scene["vertices"][3:6], [[1,-3,2], [3,-3,2], [1,-7,5]])
+        np.testing.assert_allclose(scene["normals"][3:6], [[0,-0.6,-0.8]] * 3)
+        np.testing.assert_array_equal(scene["vertices"][6:], [[0,-1,1], [0,0,0], [1,0,0]])
 
     def test_dynamic_settings(self):
         scene = self.sample("""
