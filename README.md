@@ -26,6 +26,16 @@ line](#how-to-use-it). If you want to support future work on Bob,
   part cost about 70% fewer tokens per model than 20 separate calls. Works from the shell or as an
   [MCP server](tools/mcp/README.md).
 
+**New in 1.0.1**
+- Many cuts on one big part are fast and leak-free: a 384x192 sphere with 268 overlapping crater
+  cuts builds in about 2 s, every part watertight (1.0 did not finish it in 40 minutes).
+- `cut([parts])` and `cut(part, at=[points])` subtract overlapping tools correctly.
+- GLBs are smaller (21.5% for the median example, up to 38%), and scenes with only a camera and
+  lights export valid GLBs.
+- Photo maps travel inside the GLB, so the Blender add-on rebuilds textured materials without the
+  `.pipe`; it also reads materials set through helpers like `def oak(m) = mat(m, ...)`.
+- Bevel fixes for thin outlines, small holes and lathe parts, from contributors.
+
 ![Bob against Sculta and Blender](bench/results/figures/summary.png)
 
 ## How to use it
@@ -213,10 +223,10 @@ node name and transform. Bob bakes a stretched copy separately when the stretch 
 crease angles or how a non-planar quad splits into triangles.
 
 Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so other tools get
-their base colour, with the shader's settings stored in the material's `extras`. Photo-map paths
-(`texture`, `rough_tex`, `bump_tex`, `tscale`) are stored there too. For Blender, the add-on
-`tools/blender/bob_import.py` rebuilds those shaders as editable node materials, can bake them
-to image maps, and sets up Bob's camera, lights, sky and ground. Install it with Edit >
+their base colour, with the shader's settings stored in the material's `extras`. Photo maps
+(`texture=`, `rough_tex=`, `bump_tex=`) are stored there too, by the path the script gave. For Blender,
+the add-on `tools/blender/bob_import.py` rebuilds those shaders as editable node materials, can bake
+them to image maps, and sets up Bob's camera, lights, sky and ground. Install it with Edit >
 Preferences > Add-ons > Install, then use File > Import > Bob scene on a `--scene` GLB or a `.pipe`.
 You can also [save a packed `.blend` file in the background](tools/blender/README.md#save-an-editable-file)
 and set each part's origin to its centre or base.
@@ -250,7 +260,7 @@ Sculta's; the three they checked were slow bevels on outlines with holes, fixed 
 0.05 s (Sculta 0.02 s) and bevels its top rim with a hole cut through it in about 0.06 s (Sculta
 0.02 s). In 1.0, a plate with four 64-sided holes and `bevel(all)` builds in 0.05 s, against 184 s
 in 0.1.10, and the bevelled rims are now exact. Bob 1.0's path tracer renders the 24 example scenes
-in 63.2 s instead of 84.7 s before its speedups, with byte-identical images. In 1.0.1, a 384x192 sphere with 268 overlapping crater cuts builds in about 2 s, every part watertight; 1.0 did not finish it in 40 minutes. Its GLBs are also about 24% smaller. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+in 63.2 s instead of 84.7 s before its speedups, with byte-identical images. In 1.0.1, a 384x192 sphere with 268 overlapping crater cuts builds in about 2 s, every part watertight; 1.0 did not finish it in 40 minutes. Its GLBs are smaller too: 21.5% for the median example, up to 38%. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
 To run them: `python3 bench/compare.py` checks and times every part against Sculta,
