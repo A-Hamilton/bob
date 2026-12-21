@@ -268,8 +268,8 @@ Prerequisites are in [bench/README.md](bench/README.md).
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop. `BOB_NATIVE=1` installs a native,
   unproved build instead.
-- **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate`, `bisect` or a separate `pivot`
-  operation yet (`group()` takes `pivot=`). On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
+- **Not all of Sculta:** no `nurbs`, `unwrap` or `decimate` operation yet.
+  GLB node origins work with `pivot(...)` on a part or scene, or `group(..., pivot=)`. On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
 - **Import:** OBJ and STL meshes load with `load("file.obj")` (and `import()`), with
   `yup=true` to rotate Y-up files; GLB/3MF/STEP import is not implemented yet.

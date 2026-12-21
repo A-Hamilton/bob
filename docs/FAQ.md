@@ -63,6 +63,8 @@ joint. A `--scene` GLB then has parent nodes (`hero` > `spine` > `shoulder_l` > 
 arm turns at the shoulder in Blender or three.js. [examples/character.pipe](../examples/character.pipe)
 is built that way: one part per bone, groups nested on the joints.
 
+`part | pivot((x, y, z))` puts one part's node origin on a hinge without moving it in the scene;
+`pivot("origin"|"center"|"base")` sets the default for ungrouped parts.
 Bob has named hierarchies and joint pivots. It has no skeletons, armatures, skin weights or
 skinned deformation. Turning a node moves that node's parts as rigid pieces.
 
@@ -201,8 +203,8 @@ Blender's editor. From the README Limits, and from the language:
   [Metal on Apple Silicon](../tools/metal/README.md) and
   [CUDA/OptiX](../tools/optix/README.md).
 - Linux binary; macOS and Windows use Docker or WSL. Apple Silicon Rosetta is wrong for Bob.
-- Not all of Sculta: no `nurbs`, `unwrap`, `remesh`, `decimate`, `bisect` or a separate `pivot`
-  operation (`group()` takes `pivot=`).
+- Not all of Sculta: no `nurbs`, `unwrap`, `remesh`, `decimate` or `bisect` operation yet.
+  GLB node origins work with `pivot(...)` on a part or scene, or `group(..., pivot=)`.
 - Import is OBJ and STL. GLB, 3MF and STEP import are not implemented.
 - One material per part.
 - The denoiser is simple and can blotch fine surface variation; OIDN in Blender is likely
