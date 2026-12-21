@@ -185,6 +185,14 @@ render(size=({WIDTH},{HEIGHT}),spp=8,bounces=1,seed=11,threads=1,denoise=false,g
             self.assertGreater(bl[2], max(bl[0], bl[1]) + 40, (tex, "bl", bl))
             self.assertGreater(min(br[0], br[1]), br[2] + 40, (tex, "br", br))
 
+    def test_ignored_short_faces_leave_valid_uvs_intact(self):
+        mat = 'texture="quad.hdr",uv=true'
+        expected = self.render_y4m(self.quad_scene(mat))
+        for face in ("f 1 2", "f 1/0", "f 1/x 2/1", "f 1/1 2/99 bad"):
+            with self.subTest(face=face):
+                (self.dir / "short.obj").write_text(UNIT_QUAD_OBJ + face + "\n", encoding="utf-8")
+                self.assertEqual(self.render_y4m(self.quad_scene(mat, "short.obj")), expected)
+
     def test_default_triplanar_preserved_and_differs_from_uv(self):
         tri_default = self.render_y4m(self.quad_scene('texture="quad_rect.hdr",tscale=1'))
         tri_explicit = self.render_y4m(self.quad_scene('texture="quad_rect.hdr",tscale=1,uv=false'))
