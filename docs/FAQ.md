@@ -52,21 +52,27 @@ Yes. `render(frames=48, fps=24)` reruns the script for every frame with `t` (sec
 - `--render clip.gif` writes a looping GIF
 - `--render clip.y4m` writes a Y4M video (`ffmpeg -i clip.y4m clip.mp4`)
 
-`--out` still exports frame 0. Each frame is a full render; try `--preview --frames 4` first.
+`--out` still exports frame 0, except that a GLB of parts bound to a skeleton has the whole clip
+(see the next question). Each frame is a full render; try `--preview --frames 4` first.
 `bob spec anim` is the short reference. [examples/animation.pipe](../examples/animation.pipe)
 swings a pendulum while the camera circles.
 
 ## Does Bob have rigging and joints?
 
-`group("arm/hand", ["hand"], pivot=(x,y,z))` names a hierarchy and puts each group's origin on a
-joint. A `--scene` GLB then has parent nodes (`hero` > `spine` > `shoulder_l` > `elbow_l`) so an
-arm turns at the shoulder in Blender or three.js. [examples/character.pipe](../examples/character.pipe)
-is built that way: one part per bone, groups nested on the joints.
+Yes. `skeleton("biped"|"bird"|"quadruped", size)`, or your own list of bones, `pose()` turns the
+bones, `reach()` puts a foot or a hand at a point, and `part | bind(pose)` bends a one-piece body with
+automatic weights. A GLB then has the skin and the clip, which plays in Blender, three.js, Unity and
+Godot. `bob spec rig` is the reference; [bird_flight.pipe](../examples/bird_flight.pipe) and
+[walk_cycle.pipe](../examples/walk_cycle.pipe) are complete examples. Only parts bound to a skeleton
+move in the GLB: another part that changes with `t` is exported as it is in frame 0. To animate a
+rigid part there, bind it to a single bone.
 
+For parts that you want to turn yourself in another program, `group("arm/hand", ["hand"],
+pivot=(x,y,z))` names a hierarchy and puts each group's origin on a joint. A `--scene` GLB then has
+parent nodes (`hero` > `spine` > `shoulder_l` > `elbow_l`).
+[examples/character.pipe](../examples/character.pipe) is built that way, one part per bone.
 `part | pivot((x, y, z))` puts one part's node origin on a hinge without moving it in the scene;
 `pivot("origin"|"center"|"base")` sets the default for ungrouped parts.
-Bob has named hierarchies and joint pivots. It has no skeletons, armatures, skin weights or
-skinned deformation. Turning a node moves that node's parts as rigid pieces.
 
 ## Can Bob make organic shapes, characters, and faces?
 

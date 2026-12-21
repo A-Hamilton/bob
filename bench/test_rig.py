@@ -57,6 +57,10 @@ def logs(source):
 
 
 class Glb:
+    @staticmethod
+    def bad(word):
+        raise ValueError("not JSON: " + word)
+
     def __init__(self, source, *flags):
         with TemporaryDirectory() as d:
             p = Path(d) / "m.glb"
@@ -64,7 +68,7 @@ class Glb:
             self.errors = check(str(p))[0]
             raw = p.read_bytes()
         n = struct.unpack_from("<I", raw, 12)[0]
-        self.raw, self.doc, self.bin = raw, json.loads(raw[20:20 + n]), raw[28 + n:]
+        self.raw, self.doc, self.bin = raw, json.loads(raw[20:20 + n], parse_constant=self.bad), raw[28 + n:]
 
     def data(self, i):
         a = self.doc["accessors"][i]
