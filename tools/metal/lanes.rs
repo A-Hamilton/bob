@@ -19,6 +19,7 @@ impl<const N: usize> Lanes<N> {
     pub(super) fn from_array(xs: [f64; N]) -> Self { Self(xs) }
     pub(super) fn to_array(self) -> [f64; N] { self.0 }
     pub(super) fn abs(self) -> Self { Self(self.0.map(f64::abs)) }
+    pub(super) fn exp(self) -> Self { Self(self.0.map(f64::exp)) }
     pub(super) fn simd_lt(self, b: Self) -> Mask<N> { Mask(from_fn(|i| self.0[i] < b.0[i])) }
     pub(super) fn simd_le(self, b: Self) -> Mask<N> { Mask(from_fn(|i| self.0[i] <= b.0[i])) }
     pub(super) fn simd_gt(self, b: Self) -> Mask<N> { b.simd_lt(self) }
