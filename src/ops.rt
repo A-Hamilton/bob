@@ -2059,3 +2059,419 @@ fn root(p: &mut Vec<usize>, mut x: usize) -> usize {
     }
     x
 }
+
+/// Undirected edge key.
+#[inline(never)]
+fn ekey(a: u32, b: u32) -> u64 {
+    if a < b { pkey(a, b) } else { pkey(b, a) }
+}
+
+/// Index of `key` in a sorted key list, or none.
+#[inline(never)]
+fn key_find(keys: &Vec<u64>, key: u64) -> Option<usize> {
+    let mut lo = 0;
+    let mut hi = keys.len();
+    while lo < hi {
+        let mid = lo.plus(hi).over(2);
+        let k = (*keys.at(mid));
+        if k == key {
+            return Some(mid);
+        }
+        if k < key {
+            lo = mid.plus(1);
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+/// Sort `keys` and `vals` together by key.
+#[inline(never)]
+fn sort_pairs(keys: &mut Vec<u64>, vals: &mut Vec<u32>) {
+    let ord = sort_order(keys);
+    let mut nk = Vec::with_capacity(keys.len());
+    let mut nv = Vec::with_capacity(vals.len());
+    for i in &ord {
+        nk.push((*keys.at(*i)));
+        nv.push((*vals.at(*i)));
+    }
+    *keys = nk;
+    *vals = nv;
+}
+
+/// Radial offset of `p` from the cylinder axis through `o` along `ax`.
+#[inline(never)]
+fn cyl_r(p: V3, o: V3, ax: usize) -> Real {
+    let d = p.sub(o);
+    if ax == 0 {
+        v3(rl(0.0), d.y, d.z).len()
+    } else if ax == 1 {
+        v3(d.x, rl(0.0), d.z).len()
+    } else {
+        v3(d.x, d.y, rl(0.0)).len()
+    }
+}
+
+/// Outward radial unit vector of `p` about the axis, or zero on the axis.
+#[inline(never)]
+fn cyl_n(p: V3, o: V3, ax: usize) -> V3 {
+    let d = p.sub(o);
+    let r = if ax == 0 {
+        v3(rl(0.0), d.y, d.z)
+    } else if ax == 1 {
+        v3(d.x, rl(0.0), d.z)
+    } else {
+        v3(d.x, d.y, rl(0.0))
+    };
+    r.norm()
+}
+
+/// `p` moved in the radial plane so its distance from the axis is `r`.
+#[inline(never)]
+fn cyl_set_r(p: V3, o: V3, ax: usize, r: Real) -> V3 {
+    let n = cyl_n(p, o, ax);
+    let a = p.axis(ax);
+    let q = o.add(n.mul(r));
+    if ax == 0 {
+        v3(a, q.y, q.z)
+    } else if ax == 1 {
+        v3(q.x, a, q.z)
+    } else {
+        v3(q.x, q.y, a)
+    }
+}
+
+/// Angle of `p` about the axis, in turns [0, 1), plus `rot` degrees.
+#[inline(never)]
+fn cyl_u(p: V3, o: V3, ax: usize, rot: Real) -> Real {
+    let d = p.sub(o);
+    let (x, y) = if ax == 0 {
+        (d.y, d.z)
+    } else if ax == 1 {
+        (d.z, d.x)
+    } else {
+        (d.x, d.y)
+    };
+    let mut u = y.atan2(x) / (2.0 * PI) + rot / 360.0;
+    u = u - u.floor();
+    if u >= rl(1.0) { rl(0.0) } else { u }
+}
+
+/// Bilinear sample of a height map; `u` wraps, `v` is 0 at the top row.
+#[inline(never)]
+fn height_sample(h: &Height, u: Real, v: Real) -> Real {
+    if h.w == 0 || h.h == 0 || h.px.is_empty() {
+        return rl(0.5);
+    }
+    let mut uu = u - u.floor();
+    if uu < rl(0.0) {
+        uu += 1.0;
+    }
+    let vv = clamp(v, rl(0.0), rl(1.0));
+    let x = uu * h.w.f64();
+    let y = vv * (h.h.minus(1).f64());
+    let x0 = x.floor().to_usize().modulo(h.w);
+    let y0 = y.floor().to_usize().min(h.h.minus(1));
+    let x1 = x0.plus(1).modulo(h.w);
+    let y1 = y0.plus(1).min(h.h.minus(1));
+    let fx = x - x.floor();
+    let fy = y - y.floor();
+    let s00 = (*h.px.at(y0.times(h.w).plus(x0)));
+    let s10 = (*h.px.at(y0.times(h.w).plus(x1)));
+    let s01 = (*h.px.at(y1.times(h.w).plus(x0)));
+    let s11 = (*h.px.at(y1.times(h.w).plus(x1)));
+    let a = s00 + (s10 - s00) * fx;
+    let b = s01 + (s11 - s01) * fx;
+    a + (b - a) * fy
+}
+
+/// Midpoint of edge `a`-`b`, created on first use and projected onto the cylinder.
+#[inline(never)]
+fn take_mid(m: &mut Mesh, keys: &mut Vec<u64>, mids: &mut Vec<u32>, a: u32, b: u32, o: V3, ax: usize) -> u32 {
+    let key = ekey(a, b);
+    if let Some(i) = key_find(keys, key) {
+        return (*mids.at(i));
+    }
+    let pa = (*m.verts.at(a as usize));
+    let pb = (*m.verts.at(b as usize));
+    let mid = pa.lerp(pb, rl(0.5));
+    let r = (cyl_r(pa, o, ax) + cyl_r(pb, o, ax)) * 0.5;
+    let p = if r > rl(1e-12) { cyl_set_r(mid, o, ax, r) } else { mid };
+    let id = m.add_vert(p);
+    keys.push(key);
+    mids.push(id);
+    sort_pairs(keys, mids);
+    id
+}
+
+/// Split every marked wall face once, projecting new vertices onto the cylinder.
+#[inline(never)]
+fn split_walls(m: &mut Mesh, wall: &mut Vec<bool>, keys: &mut Vec<u64>, mids: &mut Vec<u32>, o: V3, ax: usize) {
+    let nf = m.faces.len();
+    let mut fi = 0;
+    while fi < nf {
+        if (*wall.at(fi)) {
+            let f = (*m.faces.at(fi)).clone();
+            let k = f.len();
+            let mut i = 0;
+            while i < k {
+                take_mid(m, keys, mids, (*f.at(i)), (*f.at((i.plus(1)) % k)), o, ax);
+                i = i.plus(1);
+            }
+        }
+        fi = fi.plus(1);
+    }
+    let mut faces: Vec<Vec<u32>> = Vec::new();
+    let mut nw: Vec<bool> = Vec::new();
+    fi = 0;
+    while fi < nf {
+        let f = (*m.faces.at(fi)).clone();
+        if !(*wall.at(fi)) {
+            faces.push(f);
+            nw.push(false);
+        } else if f.len() == 3 {
+            let (a, b, c) = ((*f.at(0)), (*f.at(1)), (*f.at(2)));
+            let (ab, bc, ca) = (take_mid(m, keys, mids, a, b, o, ax), take_mid(m, keys, mids, b, c, o, ax), take_mid(m, keys, mids, c, a, o, ax));
+            faces.push(vec![a, ab, ca]);
+            faces.push(vec![ab, b, bc]);
+            faces.push(vec![ca, bc, c]);
+            faces.push(vec![ab, bc, ca]);
+            nw.push(true);
+            nw.push(true);
+            nw.push(true);
+            nw.push(true);
+        } else if f.len() == 4 {
+            let (a, b, c, d) = ((*f.at(0)), (*f.at(1)), (*f.at(2)), (*f.at(3)));
+            let (ab, bc, cd, da) = (
+                take_mid(m, keys, mids, a, b, o, ax),
+                take_mid(m, keys, mids, b, c, o, ax),
+                take_mid(m, keys, mids, c, d, o, ax),
+                take_mid(m, keys, mids, d, a, o, ax),
+            );
+            let ctr_p = (*m.verts.at(a as usize)).add(*m.verts.at(b as usize)).add(*m.verts.at(c as usize)).add(*m.verts.at(d as usize)).mul(rl(0.25));
+            let rr = (cyl_r(*m.verts.at(a as usize), o, ax) + cyl_r(*m.verts.at(b as usize), o, ax) + cyl_r(*m.verts.at(c as usize), o, ax) + cyl_r(*m.verts.at(d as usize), o, ax)) * 0.25;
+            let ctr = m.add_vert(if rr > rl(1e-12) { cyl_set_r(ctr_p, o, ax, rr) } else { ctr_p });
+            faces.push(vec![a, ab, ctr, da]);
+            faces.push(vec![ab, b, bc, ctr]);
+            faces.push(vec![ctr, bc, c, cd]);
+            faces.push(vec![da, ctr, cd, d]);
+            nw.push(true);
+            nw.push(true);
+            nw.push(true);
+            nw.push(true);
+        } else {
+            // Fan an n-gon from a projected centroid, then the next level splits the triangles.
+            let mut c = V3::zero();
+            let mut rr = rl(0.0);
+            for i in &f {
+                c = c.add(*m.verts.at(*i as usize));
+                rr += cyl_r(*m.verts.at(*i as usize), o, ax);
+            }
+            let n = f.len().f64();
+            c = c.mul(rl(1.0) / n);
+            rr = rr / n;
+            let ci = m.add_vert(if rr > rl(1e-12) { cyl_set_r(c, o, ax, rr) } else { c });
+            let mut i = 0;
+            while i < f.len() {
+                faces.push(vec![ci, (*f.at(i)), (*f.at((i.plus(1)) % f.len()))]);
+                nw.push(true);
+                i = i.plus(1);
+            }
+        }
+        fi = fi.plus(1);
+    }
+    m.faces = faces;
+    *wall = nw;
+}
+
+/// Vertices along original edge `a`-`b`, from `a` to `b`, including both ends.
+#[inline(never)]
+fn edge_chain(keys: &Vec<u64>, mids: &Vec<u32>, a: u32, b: u32, out: &mut Vec<u32>) {
+    out.push(a);
+    fill_chain(keys, mids, a, b, out);
+    out.push(b);
+}
+
+#[inline(never)]
+fn fill_chain(keys: &Vec<u64>, mids: &Vec<u32>, a: u32, b: u32, out: &mut Vec<u32>) {
+    if let Some(i) = key_find(keys, ekey(a, b)) {
+        let mid = (*mids.at(i));
+        fill_chain(keys, mids, a, mid, out);
+        out.push(mid);
+        fill_chain(keys, mids, mid, b, out);
+    }
+}
+
+/// Insert subdivided rim vertices into faces that were not themselves split.
+#[inline(never)]
+fn sew_faces(m: &mut Mesh, wall: &Vec<bool>, keys: &Vec<u64>, mids: &Vec<u32>) {
+    let mut faces = Vec::with_capacity(m.faces.len());
+    let mut fi = 0;
+    while fi < m.faces.len() {
+        let f = m.faces.at(fi);
+        if (*wall.at(fi)) || keys.is_empty() {
+            faces.push(f.clone());
+        } else {
+            let mut nf = Vec::new();
+            let k = f.len();
+            let mut i = 0;
+            while i < k {
+                let a = (*f.at(i));
+                let b = (*f.at((i.plus(1)) % k));
+                let mut chain = Vec::new();
+                edge_chain(keys, mids, a, b, &mut chain);
+                let mut j = 0;
+                while j.plus(1) < chain.len() {
+                    nf.push((*chain.at(j)));
+                    j = j.plus(1);
+                }
+                i = i.plus(1);
+            }
+            faces.push(nf);
+        }
+        fi = fi.plus(1);
+    }
+    m.faces = faces;
+}
+
+/// Wrap a height map around the cylindrical outer wall of `m` and push that wall
+/// along its outward radial normal by `(sample - midlevel) * strength`.
+/// Caps, rims and interior faces stay put, so a closed solid stays closed.
+#[inline(never)]
+pub fn displace_cyl(m: &Mesh, img: &Height, strength: Real, midlevel: Real, z0: Real, z1: Real, r_min: Real, feather: Real, ax: usize, subdivs: usize, rot: Real) -> Mesh {
+    if m.faces.is_empty() || img.w < 1 || img.h < 1 {
+        return m.clone();
+    }
+    let ax = ax % 3;
+    let mut o = m.clone();
+    let (lo, hi) = o.bbox();
+    let mut origin = lo.lerp(hi, rl(0.5));
+    origin = if ax == 0 { v3(rl(0.0), origin.y, origin.z) } else if ax == 1 { v3(origin.x, rl(0.0), origin.z) } else { v3(origin.x, origin.y, rl(0.0)) };
+    // Recentre on the outer wall so a handle or a side cut does not pull the axis.
+    let mut rmax = rl(0.0);
+    for p in &o.verts {
+        rmax = fmax(rmax, cyl_r(*p, origin, ax));
+    }
+    let mut c = V3::zero();
+    let mut nc = 0usize;
+    for p in &o.verts {
+        if cyl_r(*p, origin, ax) > rmax * 0.9 {
+            c = c.add(*p);
+            nc = nc.plus(1);
+        }
+    }
+    if nc > 0 {
+        c = c.mul(rl(1.0) / nc.f64());
+        origin = if ax == 0 { v3(rl(0.0), c.y, c.z) } else if ax == 1 { v3(c.x, rl(0.0), c.z) } else { v3(c.x, c.y, rl(0.0)) };
+        rmax = rl(0.0);
+        for p in &o.verts {
+            rmax = fmax(rmax, cyl_r(*p, origin, ax));
+        }
+    }
+    let r_cut = if r_min > rl(0.0) { r_min } else { rmax * 0.55 };
+    let mut wall = flags(o.faces.len(), false);
+    let mut fi = 0;
+    while fi < o.faces.len() {
+        let f = o.faces.at(fi);
+        let n = o.face_normal(f);
+        let mut cen = V3::zero();
+        let mut rmin_f = rl(1e300);
+        for i in f {
+            let p = (*o.verts.at(*i as usize));
+            cen = cen.add(p);
+            rmin_f = fmin(rmin_f, cyl_r(p, origin, ax));
+        }
+        cen = cen.mul(rl(1.0) / f.len().f64());
+        if n.axis(ax).abs() <= rl(0.7) && rmin_f >= r_cut && n.dot(cyl_n(cen, origin, ax)) > rl(0.25) {
+            (*wall.at_mut(fi)) = true;
+        }
+        fi = fi.plus(1);
+    }
+    let mut keys: Vec<u64> = Vec::new();
+    let mut mids: Vec<u32> = Vec::new();
+    let mut sd = subdivs.min(5);
+    while sd > 0 && o.faces.len().times(4) > 120000 {
+        sd = sd.minus(1);
+    }
+    let mut s = 0;
+    while s < sd {
+        // Record every wall-edge midpoint so rim faces can be sewn afterwards.
+        let nf = o.faces.len();
+        let mut fi = 0;
+        while fi < nf {
+            if (*wall.at(fi)) {
+                let f = (*o.faces.at(fi)).clone();
+                let k = f.len();
+                let mut i = 0;
+                while i < k {
+                    take_mid(&mut o, &mut keys, &mut mids, (*f.at(i)), (*f.at((i.plus(1)) % k)), origin, ax);
+                    i = i.plus(1);
+                }
+            }
+            fi = fi.plus(1);
+        }
+        split_walls(&mut o, &mut wall, &mut keys, &mut mids, origin, ax);
+        s = s.plus(1);
+    }
+    sew_faces(&mut o, &wall, &keys, &mids);
+    // Caps and rims: any vertex that still belongs to a cap-like face stays exact.
+    let mut frozen = flags(o.verts.len(), false);
+    fi = 0;
+    while fi < o.faces.len() {
+        let f = o.faces.at(fi);
+        let n = o.face_normal(f);
+        if n.axis(ax).abs() > rl(0.7) {
+            for i in f {
+                if (*i as usize) < frozen.len() {
+                    (*frozen.at_mut(*i as usize)) = true;
+                }
+            }
+        }
+        fi = fi.plus(1);
+    }
+    let mut on_wall = flags(o.verts.len(), false);
+    fi = 0;
+    while fi < o.faces.len() {
+        if fi < wall.len() && (*wall.at(fi)) {
+            for i in o.faces.at(fi) {
+                if (*i as usize) < on_wall.len() {
+                    (*on_wall.at_mut(*i as usize)) = true;
+                }
+            }
+        }
+        fi = fi.plus(1);
+    }
+    let zlo = fmin(z0, z1);
+    let zhi = fmax(z0, z1);
+    let span = fmax(zhi - zlo, rl(1e-12));
+    let mut vi = 0;
+    while vi < o.verts.len() {
+        if (*on_wall.at(vi)) && !(*frozen.at(vi)) {
+            let p = (*o.verts.at(vi));
+            let r = cyl_r(p, origin, ax);
+            let z = p.axis(ax);
+            if r >= r_cut && z >= zlo && z <= zhi {
+                let mut fade = rl(1.0);
+                if feather > rl(0.0) {
+                    fade = fmin(smooth_step(zlo, zlo + feather, z), smooth_step(zhi, zhi - feather, z));
+                }
+                if fade > rl(0.0) {
+                    let u = cyl_u(p, origin, ax, rot);
+                    // Image top (row 0) sits at z_max.
+                    let v = (zhi - z) / span;
+                    let h = height_sample(img, u, v);
+                    let mut nr = r + (h - midlevel) * strength * fade;
+                    if nr < rl(1e-8) {
+                        nr = rl(1e-8);
+                    }
+                    (*o.verts.at_mut(vi)) = cyl_set_r(p, origin, ax, nr);
+                }
+            }
+        }
+        vi = vi.plus(1);
+    }
+    o.look_of(m);
+    o.orient();
+    o
+}

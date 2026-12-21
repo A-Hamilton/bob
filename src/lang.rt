@@ -1069,6 +1069,10 @@ pub struct Interp {
     pub assets: Vec<(String, Mesh)>,
     /// Mesh paths the script asked for that are not loaded yet, with their line.
     pub missing_assets: Vec<(String, usize)>,
+    /// Height maps read by the CLI, keyed by their path.
+    pub maps: Vec<(String, Height)>,
+    /// Height-map paths the script asked for that are not loaded yet, with their line.
+    pub missing_maps: Vec<(String, usize)>,
     /// Whether a self-crossing outline is an error (`--strict`, the default) or a warning.
     pub strict: bool,
     /// The frame being evaluated, the number of frames and frames a second.
@@ -1692,15 +1696,17 @@ pub fn axis_index(s: &str) -> usize {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], inst: false }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), maps: Vec::new(), missing_maps: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], inst: false }
     }
 
-    /// Reset per-frame evaluation state while retaining loaded mesh assets.
+    /// Reset per-frame evaluation state while retaining loaded mesh assets and height maps.
     #[inline(never)]
     pub fn reset(&mut self) {
         let assets = std::mem::take(&mut self.assets);
+        let maps = std::mem::take(&mut self.maps);
         *self = Interp::new();
         self.assets = assets;
+        self.maps = maps;
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -2249,6 +2255,67 @@ impl Interp {
                 }
                 self.inst = true;
                 Ok(Value::Num(rl(n.f64())))
+            }
+            "displace_cyl" | "displace" => {
+                let mut m = a.mesh(0, "part")?;
+                let path = match a.get(1, "image") {
+                    Some(Value::Str(s)) | Some(Value::Sym(s)) => st(s),
+                    _ => return Err(st("displace_cyl: needs a height-map path: displace_cyl(\"map.png\", strength=0.001)")),
+                };
+                if path.is_empty() {
+                    return Err(st("displace_cyl: empty height-map path"));
+                }
+                let strength = a.num(2, "strength", rl(0.001))?;
+                let midlevel = a.num(99, "midlevel", rl(0.5))?;
+                if !strength.is_finite() || !midlevel.is_finite() {
+                    return Err(st("displace_cyl: strength and midlevel must be finite"));
+                }
+                let ax = a.axis(99, 2)?;
+                let (lo, hi) = m.bbox();
+                let mut z0 = lo.axis(ax);
+                let mut z1 = hi.axis(ax);
+                if let Some(v) = a.kw("z") {
+                    match to_v3(v) {
+                        Some(p) => {
+                            z0 = p.x;
+                            z1 = p.y;
+                        }
+                        None => return Err(st("displace_cyl: z= must be (z_min, z_max)")),
+                    }
+                }
+                z0 = a.num(99, "z0", z0)?;
+                z1 = a.num(99, "z1", z1)?;
+                let margin = a.num(99, "margin", rl(0.0))?;
+                if a.kw("z").is_none() && a.kw("z0").is_none() && a.kw("z1").is_none() && margin > rl(0.0) {
+                    z0 += margin;
+                    z1 -= margin;
+                }
+                let r_min = a.num(99, "r_min", rl(0.0))?;
+                let feather = a.num(99, "feather", rl(0.0))?;
+                let rot = a.num(99, "rot", rl(0.0))?;
+                let subdivs = count_of(a, 99, "subdivs", rl(3.0), 0.0, 5.0)?;
+                if !(z0.is_finite() && z1.is_finite() && r_min.is_finite() && feather.is_finite() && rot.is_finite()) || feather < rl(0.0) || r_min < rl(0.0) {
+                    return Err(st("displace_cyl: z, r_min, feather and rot must be finite, r_min and feather >= 0"));
+                }
+                let mut found: Option<Height> = None;
+                let mut i = 0;
+                while i < self.maps.len() {
+                    if is(&(*self.maps.at(i)).0, &path) {
+                        found = Some((*self.maps.at(i)).1.clone());
+                        break;
+                    }
+                    i = i.plus(1);
+                }
+                match found {
+                    Some(img) => {
+                        m = ops::displace_cyl(&m, &img, strength, midlevel, z0, z1, r_min, feather, ax, subdivs, rot);
+                        Ok(mesh_val(m))
+                    }
+                    None => {
+                        self.missing_maps.push((path, self.line));
+                        Ok(mesh_val(m))
+                    }
+                }
             }
             "del" | "remove" => {
                 let n = a.word(0, "name", "");
@@ -3825,7 +3892,7 @@ Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) array(n,s
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
  bevel(vertical|horizontal|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
  shell(t,open_top=true) solidify(t) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
- More: gear thread text3d loft sheet bezier deform inst group join (sculta); terrain (scene); volume bbox section clearance print (cli)
+ More: gear thread text3d loft sheet bezier deform displace_cyl inst group join (sculta); terrain (scene); volume bbox section clearance print (cli)
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=) (more: materials), presets:
  steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon
  light("area"|"point"|"spot"|"sun",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32) (more: scene)
@@ -3886,6 +3953,7 @@ group("a/b",["part",...],pivot=(x,y,z)): GLB parent nodes a > b over the parts (
 join(part,[parts],...): one part of meshes as they are, no boolean: fast for many overlapping pieces (branches)
 tube(...,segs=12) arc_tube(...,segs=24): ring segments
 deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[(x,y,z),...],axis=z) deform(lattice,corners=[8 absolute pts in (x,y,z) bit order]); subdivs= refines (not lattice)
+displace_cyl("map.png|.pgm|.hdr", strength=0.001, midlevel=0.5, z=(z0,z1), z0=, z1=, margin=, r_min=, feather=, axis=z, subdivs=3, rot=deg): wrap a height map round the outer cylinder and push that wall out by (sample-midlevel)*strength; caps, rims and inner walls stay exact; u=0 on +x, image top at z_max; PNG 8-bit gray/RGB, PGM, Radiance .hdr
 solidify(t,offset=-1,open_top=false) subsurf(levels,crease=0); bevel(vertical) rounds a prism's inner corners too
 Sculta names work too: cube cylinder uvsphere tube_cyl lathe prism ngon helix text translate rotate chamfer hollow subdivide union subtract difference material instance remove unit rad lamp sky settings, radius= segments= width=...
 @cli

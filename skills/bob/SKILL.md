@@ -74,6 +74,8 @@ With `light(at=[p1, p2, ...])` each light gets the full `power`, so divide it by
   2D outline along one.
 - `bevel(vertical, w)` rounds vertical edges (`segs=1` chamfers); `shell(t)` hollows, open at the
   top by default; `subsurf(n)` smooths a coarse cage (each level quadruples the faces).
+- `displace_cyl("relief.png", strength=0.001, midlevel=0.5, z=(z0,z1), r_min=, subdivs=3)` wraps a
+  height map around the outer cylinder and pushes that wall out; rims, caps and bores stay exact.
 - `at=` takes a list of points, so one `cut` drills a whole bolt pattern. `def f(r, h=r * 2) = expr`
   and comprehensions keep repeated parts short.
 - A `thread` starts at z=0, not centred: `align_z0(z)` it onto a bolt head, overlapping a little,

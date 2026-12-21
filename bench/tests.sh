@@ -37,6 +37,9 @@ fi
 echo "== handmade degenerate cases (bench/cases)"
 if ! python3 bench/fuzz.py check --expect pass bench/cases/*.pipe; then status=1; fi
 
+echo "== cylindrical image displacement (bench/test_displace_cyl.py)"
+if ! python3 bench/test_displace_cyl.py; then status=1; fi
+
 echo "== MCP server (tools/mcp)"
 if ! python3 tools/mcp/test_mcp.py | grep -v '^ok '; then status=1; fi
 
