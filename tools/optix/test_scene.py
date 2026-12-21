@@ -109,6 +109,48 @@ inst(_part, at=[(2,3,4),(-2,6,1)], rot=[(0,0,0),(25,30,45)], scale=[(1,1,1),(2,1
         np.testing.assert_allclose(scene["normals"][3:6], [[0,-0.6,-0.8]] * 3)
         np.testing.assert_array_equal(scene["vertices"][6:], [[0,-1,1], [0,0,0], [1,0,0]])
 
+    def test_group_pivots_preserve_world_geometry(self):
+        script = """
+_crate = box(4,2,6,at=(1,0,0)) | mat("steel", round=.02)
+inst(_crate, at=[(-10,0,3),(10,20,3)], rot=[(0,0,0),(25,30,45)], scale=[(1,1,1),(2,1,3)])
+plate = box(40,30,2,at=(1,4,1)) | mat("aluminum")
+tag = box(1,1,2,at=(50,4,1))
+"""
+        plain = self.sample(script)
+        grouped = self.sample(script + """
+group("assembly", ["plate"], pivot=(7,13,19))
+group("assembly/rack/parts", ["crate"], pivot=(-11,17,23))
+""")
+        # The scene roots start with tag, but material IDs follow mesh node order.
+        self.assertEqual(grouped["mesh_names"], ["crate_0", "crate_1", "plate", "tag"])
+        self.assertEqual(grouped["materials"], plain["materials"])
+        np.testing.assert_array_equal(grouped["ids"], plain["ids"])
+        np.testing.assert_array_equal(grouped["normals"], plain["normals"])
+        np.testing.assert_allclose(grouped["vertices"], plain["vertices"], atol=2e-6)
+
+    def test_scene_without_meshes(self):
+        # Bob 1.0.1 can omit both the nodes array and the BIN chunk.
+        doc = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{}]}
+        for camera in (False, True):
+            if camera:
+                doc["cameras"] = [{"type": "perspective", "perspective": {"yfov": 1, "znear": 0.1}}]
+                doc["nodes"] = [{"camera": 0, "translation": [4, 2, -3]}]
+                doc["scenes"][0]["nodes"] = [0]
+            data = json.dumps(doc).encode()
+            data += b" " * (-len(data) % 4)
+            raw = struct.pack("<4s3I4s", b"glTF", 2, 20 + len(data), len(data), b"JSON") + data
+            with self.subTest(camera=camera), self.assertRaisesRegex(ValueError, "No triangles to render"):
+                bob_scene._geometry(raw, {}, {}, [])
+
+    def test_invalid_group_hierarchy(self):
+        root = {"children": [1], "translation": [1, 2, 3]}
+        doc = {"scene": 0, "scenes": [{"nodes": [0]}], "nodes": [root, {"children": [0]}]}
+        with self.assertRaisesRegex(ValueError, "hierarchy"):
+            bob_scene._group_offsets(doc)
+        root["translation"] = [1, 2]
+        with self.assertRaisesRegex(ValueError, "translation"):
+            bob_scene._group_offsets(doc)
+
     def test_dynamic_settings(self):
         scene = self.sample("""
 # camera((99,99,99), (0,0,0))
