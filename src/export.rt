@@ -6,7 +6,7 @@ use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
 use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
-use crate::text::{is, st, Piece, Quoted, Sep};
+use crate::text::{is, lower, st, Piece, Quoted, Sep};
 
 /// Render-ready triangle soup with crease-aware vertex normals.
 #[derive(Drop)]
@@ -253,6 +253,7 @@ fn weld(sh: &Shaded) -> Shaded {
 
 // ------------------------------------------------------------------ STL / OBJ
 
+#[inline(never)]
 fn push_u32(b: &mut Vec<u8>, v: u32) {
     add(b, &v.to_le_bytes());
 }
@@ -315,7 +316,156 @@ pub fn obj(parts: &Vec<(&str, &Mesh)>) -> Vec<u8> {
     s.into_bytes()
 }
 
+// ------------------------------------------------------------------ 3MF
+
+/// Text in an XML attribute. A character XML has no way to write becomes `_`.
+#[derive(Clone, Copy)]
+struct Xml<'a>(&'a str);
+
+impl<'a> Piece for Xml<'a> {
+    #[inline(never)]
+    fn put_to(self, out: &mut String) {
+        for c in self.0.chars() {
+            let t = match c {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '"' => "&quot;",
+                '\u{0}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => "_",
+                _ => "",
+            };
+            if t.is_empty() {
+                put!(*out, c);
+            } else {
+                put!(*out, t);
+            }
+        }
+    }
+}
+
+/// Millimetres in one unit of a script; `unit` is a name units() takes.
+fn unit_mm(unit: &str) -> Real {
+    let u = lower(unit.trim());
+    let at = |i: usize| u.as_bytes().get(i).copied().unwrap_or(0);
+    rl(match (at(0), at(1), at(2)) {
+        (b'u', _, _) | (b'm', b'i', b'c') => 0.001,
+        (b'm', b'm' | b'i', _) => 1.0,
+        (b'c', _, _) => 10.0,
+        (b'i', _, _) => 25.4,
+        (b'f', _, _) => 304.8,
+        _ => 1000.0,
+    })
+}
+
+/// A linear colour channel as two sRGB hex digits.
+#[inline(never)]
+fn put_channel(s: &mut String, x: Real) {
+    let v = (clamp(crate::render::srgb(x), rl(0.0), rl(1.0)) * 255.0).round().to_usize();
+    put!(*s, (*b"0123456789ABCDEF".at(v / 16 & 15)) as char, (*b"0123456789ABCDEF".at(v & 15)) as char);
+}
+
+/// An attribute with a length in millimetres, to a nanometre.
+#[inline(never)]
+fn put_length(s: &mut String, key: &str, x: Real) {
+    put!(*s, key, zero((x * 1e6).round() / 1e6), '"');
+}
+
+/// Core 3MF: each part is an object with its name and base colour, in millimetres, Z up. Copies made
+/// by inst are parts of their own, already in place. Coordinates are rounded to a nanometre.
+#[inline(never)]
+pub fn mf3(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, String> {
+    if parts.is_empty() {
+        return Err(st("3MF: no parts to write"));
+    }
+    let mm = unit_mm(unit);
+    let mut s = st("<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources><basematerials id=\"1\">");
+    for (_, m) in parts {
+        let mt = &m.mat;
+        put!(s, "<base name=\"", Xml(&mt.name), "\" displaycolor=\"#");
+        let c = mean_color(mt);
+        put_channel(&mut s, c.x);
+        put_channel(&mut s, c.y);
+        put_channel(&mut s, c.z);
+        put!(s, "\"/>");
+    }
+    put!(s, "</basematerials>");
+    for (i, (name, m)) in parts.iter().enumerate() {
+        let r = report(m);
+        if !r.watertight && r.tris > 0 {
+            return Err(cat!("3MF: part '", name, "' is not watertight (", r.boundary_edges, " open and ", r.nonmanifold_edges, " non-manifold edges)"));
+        }
+        let (mut vs, ts) = m.tri_mesh();
+        put!(s, "<object id=\"", i.plus(2), "\" name=\"", Xml(name), "\" pid=\"1\" pindex=\"", i, "\"><mesh><vertices>");
+        let o = vs.first().map_or(V3::zero(), |p| *p);
+        for p in &mut vs {
+            put!(s, "<vertex");
+            put_length(&mut s, " x=\"", p.x * mm);
+            put_length(&mut s, " y=\"", p.y * mm);
+            put_length(&mut s, " z=\"", p.z * mm);
+            put!(s, "/>");
+            // From here on only the volume is wanted: near the origin it keeps its digits.
+            *p = p.sub(o);
+        }
+        let v = tri_volume(&vs, &ts);
+        if !v.is_finite() || v <= rl(0.0) {
+            return Err(cat!("3MF: part '", name, "' is empty, flat or inside out"));
+        }
+        put!(s, "</vertices><triangles>");
+        for t in &ts {
+            put!(s, "<triangle v1=\"", t[0], "\" v2=\"", t[1], "\" v3=\"", t[2], "\"/>");
+        }
+        put!(s, "</triangles></mesh></object>");
+    }
+    put!(s, "</resources><build>");
+    for i in 0..parts.len() {
+        put!(s, "<item objectid=\"", i.plus(2), "\"/>");
+    }
+    put!(s, "</build></model>");
+    if s.len() > 1 << 30 {
+        return Err(st("3MF: the model is too large"));
+    }
+    Ok(zip([
+        ("[Content_Types].xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>"),
+        ("_rels/.rels", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"m\" Target=\"/3D/3dmodel.model\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>"),
+        ("3D/3dmodel.model", &s),
+    ]))
+}
+
+/// A zip archive of three deflated files, dated 1980-01-01 so equal models give equal bytes.
+fn zip(files: [(&str, &str); 3]) -> Vec<u8> {
+    let (mut out, mut dir) = (Vec::new(), Vec::new());
+    let table = crc_table();
+    for (name, text) in files {
+        let data = text.as_bytes();
+        let z = deflate(data);
+        let (at, from) = (out.len().u32(), dir.len());
+        add(&mut dir, b"PK\x01\x02\x14\0\x14\0\0\0\x08\0\0\0\x21\0");
+        for v in [crc(&table, data), z.len().u32(), data.len().u32(), name.len().u32()] {
+            push_u32(&mut dir, v);
+        }
+        // The local header is the central one without its signature and first version.
+        add(&mut out, b"PK\x03\x04");
+        add(&mut out, dir.span(from.plus(6), dir.len()));
+        add(&mut dir, &[0; 10]);
+        push_u32(&mut dir, at);
+        add(&mut dir, name.as_bytes());
+        add(&mut out, name.as_bytes());
+        add(&mut out, &z);
+    }
+    let at = out.len().u32();
+    add(&mut out, &dir);
+    add(&mut out, b"PK\x05\x06\0\0\0\0\x03\0\x03\0");
+    push_u32(&mut out, dir.len().u32());
+    push_u32(&mut out, at);
+    add(&mut out, &[0; 2]);
+    out
+}
+
 // ------------------------------------------------------------------ glTF
+
+/// The colour of a material where Bob's procedural shaders are unknown: the pattern's mean.
+fn mean_color(mt: &Material) -> V3 {
+    if mt.shader.is_empty() { mt.color } else { mt.color.add(mt.color2).mul(rl(0.5)) }
+}
 
 /// A number for JSON: a non-finite one is written as 0.
 #[derive(Clone, Copy)]
@@ -565,8 +715,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
                 ext_used.push("KHR_materials_sheen");
             }
         }
-        // A viewer without Bob's procedural shaders gets the pattern's mean color.
-        let base = if mt.shader.is_empty() { mt.color } else { mt.color.add(mt.color2).mul(rl(0.5)) };
+        let base = mean_color(mt);
         let alpha = normalized_factor(mt.alpha);
         let mut mat = String::new();
         put!(mat, "\"pbrMetallicRoughness\":{\"baseColorFactor\":[",
@@ -781,6 +930,7 @@ fn quat_look(d: V3) -> [Real; 4] {
 
 // ------------------------------------------------------------------ PNG
 
+#[inline(never)]
 fn crc_table() -> Vec<u32> {
     let mut t = Vec::with_capacity(256);
     let mut n = 0u32;

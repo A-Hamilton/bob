@@ -55,7 +55,7 @@ TOOLS = [
     {
         "name": "eval",
         "description": "Run a script; returns each part's checks (watertight, volume, bbox; components if not 1, genus if not 0) "
-        "and warnings as JSON. out: files to export (.glb .stl .obj), the last part or all with scene=true. "
+        "and warnings as JSON. out: files to export (.glb .stl .obj .3mf), the last part or all with scene=true. "
         "Batch, one call for many models: scripts {name: script} and/or sets [{var: value}, ...] (variants of "
         "script, each replacing the script's top-level var = ...); writes out_dir/<name>[_k].<ext>, one JSON line each.",
         "inputSchema": {
@@ -606,8 +606,8 @@ def tool_batch(args, job):
         raise ToolError("ext must be a list of file types")
     exts = [e.lower().lstrip(".") if isinstance(e, str) else e for e in exts]
     for e in exts:
-        if e not in ("glb", "stl", "obj", "png"):
-            raise ToolError("ext is glb, stl, obj or png")
+        if e not in ("glb", "stl", "obj", "3mf", "png"):
+            raise ToolError("ext is glb, stl, obj, 3mf or png")
     if out_dir:
         arg, full = bob_path(out_dir, cwd, mode)
         try:
@@ -666,7 +666,7 @@ def tool_eval(args, job):
     if not isinstance(outs, list) or not all(isinstance(o, str) for o in outs):
         raise ToolError("out must be a list of file paths")
     for o in outs:
-        argv += ["--out", prepare_out(o, cwd, mode, (".glb", ".stl", ".obj"))]
+        argv += ["--out", prepare_out(o, cwd, mode, (".glb", ".stl", ".obj", ".3mf"))]
     if args.get("scene"):
         argv.append("--scene")
     argv.append("-")
