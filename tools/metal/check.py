@@ -64,12 +64,88 @@ def metrics(a, b):
     return absolute / len(a), db
 
 
+# The CPU structures gpu.rs packs for Metal, and how gpu.rs names each one. A field that
+# gpu.rs never reads is dropped silently: the render still succeeds, it only looks different.
+FIELD_SOURCES = [
+    ("src/mesh.rt", "Material", r"\bm"),
+    ("src/render.rt", "RLight", r"\bl"),
+    ("src/lang.rt", "World", r"\b(?:ctx\.)?world"),
+    ("src/render.rt", "Cam", r"\bcam"),
+    ("src/render.rt", "Ctx", r"\bctx"),
+    ("src/render.rt", "Env", r"\bctx\.env"),
+]
+# Fields Metal needs no copy of, with the reason.
+FIELD_EXEMPT = {
+    "Material.name": "only names the part",
+    "Material.shader": "parsed into sk",
+    "World.sky": "render.rt folds it into the studio rig",
+    "World.sun_color": "render.rt folds it into the sun light",
+    "World.sun_size": "render.rt folds it into the sun light",
+    "World.hdri": "the HDRI is the last image",
+    "World.hdri_rot": "Env.rot",
+    "Ctx.emit_tri": "the shaders find emitters from emit_cdf",
+    "Ctx.emit_le": "the shaders read emission from the material",
+    "Ctx.emit_ng": "the shaders take normals from the triangle",
+    "Env.w": "the HDRI image's own width",
+    "Env.h": "the HDRI image's own height",
+    "Env.img": "the HDRI is the last image",
+    "Env.k": "World.strength",
+}
+# Fields Metal does not handle yet. Each pending entry is reported and does not fail.
+FIELD_PENDING = {
+    "Material.rough_var": "#109",
+    "Material.brush": "#109",
+    "RLight.size2": "#109",
+    "Ctx.clear": "#109; transparent frames use the CPU",
+}
+
+
+def struct_fields(source, name):
+    match = re.search(rf"^(?:pub )?struct {name}\b[^{{]*\{{(.*?)^\}}", source, re.M | re.S)
+    check(match is not None, f"tools/metal/check.py: no struct {name}; update FIELD_SOURCES")
+    # (field, length of a fixed-size array or 0)
+    fields = [(f, int(n or 0)) for f, n in re.findall(
+        r"^\s*(?:pub(?:\([^)]*\))? )?([a-z_][a-z0-9_]*)\s*:\s*(?:\[[^;\]]*;\s*(\d+)\s*\])?", match.group(1), re.M)]
+    check(fields, f"tools/metal/check.py: no fields found in struct {name}")
+    return fields
+
+
+def check_fields():
+    gpu = Path("tools/metal/gpu.rs").read_text()
+    missing, pending, stale = [], [], []
+    for path, name, var in FIELD_SOURCES:
+        for field, length in struct_fields(Path(path).read_text(), name):
+            key = f"{name}.{field}"
+            # A fixed-size array must be read up to its last element: [u8; 3] growing to
+            # [u8; 4] adds a slot that Metal would ignore.
+            last = rf"\s*\[\s*{length - 1}\s*\]" if length else r"\b"
+            used = re.search(rf"{var}\s*\.\s*{field}{last}", gpu) is not None
+            if key in FIELD_EXEMPT:
+                continue
+            if key in FIELD_PENDING:
+                (stale if used else pending).append(key)
+            elif not used:
+                missing.append(f"{key}{f'[{length - 1}]' if length else ''} ({path})")
+    for key in pending:
+        print(f"NOTE {key} is not on Metal yet ({FIELD_PENDING[key]})")
+    for key in stale:
+        print(f"NOTE {key} is now on Metal; remove it from FIELD_PENDING")
+    check(not missing, "gpu.rs never reads " + ", ".join(missing) +
+          ". Pass it to the shaders, or list it in FIELD_EXEMPT or FIELD_PENDING with the reason")
+    print(f"PASS every field of {', '.join(name for _, name, _ in FIELD_SOURCES)} reaches Metal or is listed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=Path("target/bob-metal"))
     parser.add_argument("--all", action="store_true", help="check benchmark parts and all available examples")
     parser.add_argument("--benchmark", action="store_true", help="also time four scenes at 1080p, 64 spp")
+    parser.add_argument("--fields", action="store_true",
+                        help="only check that CPU material, light and scene fields reach gpu.rs (no Mac needed)")
     args = parser.parse_args()
+    check_fields()
+    if args.fields:
+        return
     binary = args.bin.resolve()
     if not binary.is_file():
         parser.error(f"build {binary} first or pass --bin PATH")
