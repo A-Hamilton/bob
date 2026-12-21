@@ -21,7 +21,8 @@ MCP the same steps are the tools `spec`, `eval`, `render` (it shows you the PNG)
    sizes, layout and contact from the boxes (a cup stands on a table when its `bbox_min` z equals
    the table's `bbox_max` z): no render needed for that.
 4. Look once: `bob eval --preview --render s.png s.pipe` (400 px, 8 samples, under a second).
-5. Final: `bob eval --render s.png --out s.glb s.pipe`. `--out` writes the last part; add
+5. Final: `bob eval --render s.png --out s.glb s.pipe`. `--out` writes the last part (all
+   the parts bound to a skeleton, if there are any); add
    `--scene` to write every part, with the lights and camera.
 
 An error gives the line and column and what is wrong: fix exactly that and rerun.
