@@ -283,11 +283,11 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     if convex {
         // Convex solid: the beveled shape is the solid clipped by one plane per
         // profile chord; no booleans needed.
-        let mut polys: Vec<Vec<V3>> = m.faces.iter().map(|f| f.iter().map(|i| (*m.verts.at(*i as usize))).collect()).collect();
+        let mut polys = sides(m);
         let mut k = 0;
         for (pa, pb, n1, n2) in &es {
             for (n, w) in bevel_planes(*pa, *pb, *n1, *n2, (*ws.at(k)).0, (*ws.at(k)).1, segs) {
-                polys = clip_convex(polys, n, w);
+                clip_convex(&mut polys, n, w);
             }
             k = k.plus(1);
         }
@@ -332,7 +332,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
                             if n.dot(v.sub(p0)) < rl(0.0) {
                                 n = n.neg();
                             }
-                            polys = clip_convex(polys, n, n.dot(p0));
+                            clip_convex(&mut polys, n, n.dot(p0));
                         }
                     }
                     discard(dirs);
@@ -343,7 +343,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         let mut out = Mesh::new();
         out.look_of(m);
         for p in polys {
-            add_face(&mut out, &p);
+            add_face(&mut out, &p.v);
             discard(p);
         }
         crate::csg::cleanup(&mut out);
@@ -1670,82 +1670,134 @@ fn solve3(a: [[Real; 3]; 3], r: [Real; 3]) -> Option<V3> {
 
 /// True if every edge of the mesh is convex (or flat).
 pub fn is_convex_solid(m: &Mesh) -> bool {
-    // Every vertex lies behind every face plane.
+    convex_planes(m).is_some()
+}
+
+/// The face planes of a convex solid: every vertex lies behind each. None for other solids.
+#[inline(never)]
+fn convex_planes(m: &Mesh) -> Option<Vec<(V3, Real)>> {
     let planes = face_planes(m);
     let (lo, hi) = m.bbox();
     let tol = 1e-7 * fmax(rl(1.0), hi.sub(lo).len());
     for (n, w) in &planes {
         for p in &m.verts {
             if n.dot(*p) - *w > tol {
-                return false;
+                return None;
             }
         }
     }
-    true
+    Some(planes)
 }
 
 /// Distinct face planes of a mesh.
 fn face_planes(m: &Mesh) -> Vec<(V3, Real)> {
     let mut planes: Vec<(V3, Real)> = Vec::new();
+    // Equal normals are found by cell: ones with a cosine over 1 - 1e-9 are under 5e-5 apart.
+    let mut grid = PGrid::with_capacity(rl(2e-4), m.faces.len());
     for f in &m.faces {
         let n = m.face_normal(f);
         let w = n.dot((*m.verts.at((*f.at(0)) as usize)));
+        let (a, b) = (grid.key(n.sub(V3::splat(rl(5e-5)))), grid.key(n.add(V3::splat(rl(5e-5)))));
         let mut dup = false;
-        for (pn, pw) in &planes {
-            if pn.dot(n) > rl(1.0) - 1e-9 && (*pw - w).abs() < rl(1e-7) {
-                dup = true;
-                break;
+        for i in 0..8 {
+            let c = |bit: usize, p: i64, q: i64| if i / bit % 2 == 0 { p } else { q };
+            let mut at = grid.first((c(1, a.0, b.0), c(2, a.1, b.1), c(4, a.2, b.2)));
+            while at != u32::MAX && !dup {
+                let (id, more) = grid.next(at);
+                at = more;
+                let (pn, pw) = (*planes.at(id as usize));
+                dup = pn.dot(n) > rl(1.0) - 1e-9 && (pw - w).abs() < rl(1e-7);
             }
         }
         if !dup {
+            grid.insert(n, planes.len().u32_in());
             planes.push((n, w));
         }
     }
     planes
 }
 
-/// Clips a convex polyhedron (list of convex polygons) by the half-space
-/// n.p <= w, capping the cut.
-fn clip_convex(polys: Vec<Vec<V3>>, n: V3, w: Real) -> Vec<Vec<V3>> {
-    let eps = rl(1e-10);
-    let mut out: Vec<Vec<V3>> = Vec::with_capacity(polys.len().plus(1));
-    let mut cut_pts: Vec<V3> = Vec::new();
-    for poly in polys {
-        let k = poly.len();
-        // Most faces survive a bevel plane unchanged. Keep points within eps
-        // on the clipping path since they also contribute to the cap.
-        if k >= 3 && poly.iter().all(|p| n.dot(*p) - w < -eps) {
-            out.push(poly);
-            continue;
-        }
-        let mut np: Vec<V3> = Vec::new();
-        let mut i = 0;
-        while i < k {
-            let a = poly[i];
-            let b = poly[(i + 1) % k];
-            let da = n.dot(a) - w;
-            let db = n.dot(b) - w;
-            if da <= eps {
-                np.push(a);
-                if da.abs() <= eps {
-                    cut_pts.push(a);
-                }
-            }
-            if (da < -eps && db > eps) || (da > eps && db < -eps) {
-                let t = da / (da - db);
-                let p = a.lerp(b, t);
-                np.push(p);
-                cut_pts.push(p);
-            }
-            i += 1;
-        }
-        discard(poly);
-        if np.len() >= 3 {
-            out.push(np);
-        } else {
-            discard(np);
-        }
+/// A face of a convex solid that is being clipped, in a ball about c of radius r.
+#[derive(Drop)]
+struct Side {
+    v: Vec<V3>,
+    c: V3,
+    r: Real,
+}
+
+#[inline(never)]
+fn side(v: Vec<V3>) -> Side {
+    let mut c = V3::zero();
+    for p in &v {
+        c = c.add(*p);
     }
+    c = c.mul(rl(1.0) / v.len().max(1).f64());
+    let mut r = rl(0.0);
+    for p in &v {
+        r = fmax(r, p.sub(c).len());
+    }
+    Side { v, c, r }
+}
+
+#[inline(never)]
+fn sides(m: &Mesh) -> Vec<Side> {
+    m.faces.iter().map(|f| side(f.iter().map(|i| (*m.verts.at(*i as usize))).collect())).collect()
+}
+
+/// Clips a convex solid (its faces) by the half-space n.p <= w, capping the cut.
+#[inline(never)]
+fn clip_convex(polys: &mut Vec<Side>, n: V3, w: Real) {
+    let eps = rl(1e-10);
+    let mut cut_pts: Vec<V3> = Vec::new();
+    // In place: the faces that stay move up over those that go.
+    let mut kept = 0;
+    let mut at = 0;
+    while at < polys.len() {
+        let s = polys.at_mut(at);
+        // Most faces lie well behind the plane, which their balls tell, with room for rounding.
+        let d = n.dot(s.c) - w + s.r;
+        let mut stays = s.v.len() >= 3 && d < -eps - 1e-9 * (d.abs() + s.r + w.abs());
+        if !stays {
+            let poly = std::mem::take(&mut s.v);
+            let k = poly.len();
+            // Keep points within eps on the clipping path since they also contribute to the cap.
+            if k >= 3 && poly.iter().all(|p| n.dot(*p) - w < -eps) {
+                s.v = poly;
+                stays = true;
+            } else {
+                let mut np: Vec<V3> = Vec::new();
+                let mut i = 0;
+                while i < k {
+                    let a = poly[i];
+                    let b = poly[(i + 1) % k];
+                    let da = n.dot(a) - w;
+                    let db = n.dot(b) - w;
+                    if da <= eps {
+                        np.push(a);
+                        if da.abs() <= eps {
+                            cut_pts.push(a);
+                        }
+                    }
+                    if (da < -eps && db > eps) || (da > eps && db < -eps) {
+                        let t = da / (da - db);
+                        let p = a.lerp(b, t);
+                        np.push(p);
+                        cut_pts.push(p);
+                    }
+                    i += 1;
+                }
+                discard(poly);
+                stays = np.len() >= 3;
+                *s = side(np);
+            }
+        }
+        if stays {
+            polys.swap(kept, at);
+            kept = kept.plus(1);
+        }
+        at = at.plus(1);
+    }
+    polys.truncate(kept);
     // Cap: order the cut points around their centroid.
     if cut_pts.len() >= 3 {
         let mut c = V3::zero();
@@ -1797,28 +1849,24 @@ fn clip_convex(polys: Vec<Vec<V3>>, n: V3, w: Real) -> Vec<Vec<V3>> {
             if nn.dot(n) < rl(0.0) {
                 cap.reverse();
             }
-            out.push(cap);
+            polys.push(side(cap));
         }
     }
-    out
 }
 
 /// Erosion of a convex solid by t (exact): intersect its face planes moved
 /// inward. Planes in `skip` are left out (open shells).
-fn erode_convex(m: &Mesh, t: Real, open_top: bool) -> Mesh {
+fn erode_convex(m: &Mesh, planes: Vec<(V3, Real)>, t: Real, open_top: bool) -> Mesh {
     let (lo, hi) = m.bbox();
     let d = hi.sub(lo).len() + t * 4.0 + 1.0;
     let big = make_box(rl(1.0), rl(1.0), rl(1.0)).transformed(&Mat::translate(lo.add(hi).mul(rl(0.5))).mul(&Mat::scale(V3::splat(d * 2.0))));
-    let mut polys: Vec<Vec<V3>> = Vec::new();
-    for f in &big.faces {
-        polys.push(f.iter().map(|i| (*big.verts.at(*i as usize))).collect());
-    }
+    let mut polys = sides(&big);
     let tol = 1e-6 * fmax(rl(1.0), hi.sub(lo).len());
-    for (n, w) in face_planes(m) {
+    for (n, w) in planes {
         if open_top && n.z > rl(0.999) && (w - hi.z).abs() < tol {
             continue;
         }
-        polys = clip_convex(polys, n, w - t);
+        clip_convex(&mut polys, n, w - t);
         if polys.is_empty() {
             break;
         }
@@ -1826,8 +1874,8 @@ fn erode_convex(m: &Mesh, t: Real, open_top: bool) -> Mesh {
     let mut out = Mesh::new();
     for p in polys {
         let mut f = Vec::new();
-        for v in p {
-            f.push(out.add_vert(v));
+        for v in &p.v {
+            f.push(out.add_vert(*v));
         }
         out.faces.push(f);
     }
@@ -1842,8 +1890,8 @@ pub fn shell(m0: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
     // Warped quads are offset as the two triangles they are drawn as, so the
     // inner surface is split the same way as the outer one.
     let m = &split_warped(m0);
-    if is_convex_solid(m) {
-        let inner = erode_convex(m, t, open_top);
+    if let Some(planes) = convex_planes(m) {
+        let inner = erode_convex(m, planes, t, open_top);
         if inner.faces.is_empty() {
             return Some(m.clone());
         }
