@@ -942,6 +942,8 @@ def signature(case, fail):
             else:
                 ops.add(n["op"])
     pk = fail[1].split("_")[0]
+    if pk == "*":  # a crash anywhere: not a name, and * is not a legal file name
+        pk = "any"
     return f"{fail[0]}-{pk}-{'+'.join(sorted(ops)) or 'none'}-{'+'.join(sorted(leaves))}"
 
 
