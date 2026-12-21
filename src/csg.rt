@@ -578,6 +578,64 @@ impl Grid {
     }
 }
 
+/// Whether the edge from u to v passes through triangle t, by more than eps on both sides.
+#[inline(never)]
+fn pierces(u: V3, v: V3, t: &(V3, V3, V3), eps: Real) -> bool {
+    let (p, q, r) = (*t);
+    let n = q.sub(p).cross(r.sub(p));
+    let l = n.len();
+    let n = n.mul(rl(1.0) / l);
+    let (d, f) = (u.sub(p).dot(n), v.sub(p).dot(n));
+    let x = u.lerp(v, d / (d - f));
+    // Which side of an edge x is on, in units of length.
+    let on = |a: V3, b: V3| b.sub(a).cross(x.sub(a)).dot(n) > -eps * b.sub(a).len();
+    // Nothing crosses a triangle without an area.
+    l > eps * (q.sub(p).len() + r.sub(p).len()) && fmin(d, f) < -eps && fmax(d, f) > eps && on(p, q) && on(q, r) && on(r, p)
+}
+
+/// Whether an edge of triangle a passes through triangle b.
+#[inline(never)]
+fn enters(a: &(V3, V3, V3), b: &(V3, V3, V3), eps: Real) -> bool {
+    pierces(a.0, a.1, b, eps) || pierces(a.1, a.2, b, eps) || pierces(a.2, a.0, b, eps)
+}
+
+/// The triangles that pass through one another.
+#[inline(never)]
+pub fn crossings(ts: &Vec<(V3, V3, V3)>, eps: Real) -> Vec<usize> {
+    let mut keys: Vec<u64> = Vec::with_capacity(ts.len());
+    let mut boxes: Vec<(V3, V3)> = Vec::with_capacity(ts.len());
+    for (a, b, c) in ts {
+        let lo = a.min(*b).min(*c);
+        keys.push(fkey(lo.x));
+        boxes.push((lo, a.max(*b).max(*c)));
+    }
+    let ord = sort_order(&keys);
+    let mut out: Vec<usize> = Vec::new();
+    let mut a = 0;
+    while a < ord.len() {
+        let i = (*ord.at(a));
+        let (l, h) = (*boxes.at(i));
+        a = a.plus(1);
+        let mut b = a;
+        while b < ord.len() {
+            let j = (*ord.at(b));
+            let (k, g) = (*boxes.at(j));
+            if k.x > h.x {
+                break;
+            }
+            if boxes_overlap(l, h, k, g, rl(0.0)) && (enters(ts.at(i), ts.at(j), eps) || enters(ts.at(j), ts.at(i), eps)) {
+                out.push(i);
+                out.push(j);
+            }
+            b = b.plus(1);
+        }
+    }
+    discard(boxes);
+    discard(ord);
+    discard(keys);
+    out
+}
+
 /// Point-in-solid by ray parity against a triangle list.
 #[inline(never)]
 pub fn inside(p: V3, tris: &Vec<(V3, V3, V3)>) -> bool {
@@ -715,7 +773,7 @@ fn classify(m: &Mesh, polys: &Vec<(Poly, usize)>, other_grid: &Grid, other_tris:
     (cand, ins)
 }
 
-fn uf_find(p: &mut Vec<usize>, mut x: usize) -> usize {
+pub fn uf_find(p: &mut Vec<usize>, mut x: usize) -> usize {
     while (*p.at(x)) != x {
         let g = (*p.at((*p.at(x))));
         (*p.at_mut(x)) = g;
@@ -1772,7 +1830,7 @@ fn bridge_pick(order: &Vec<(Real, usize)>, ring2: &Vec<(Real, Real)>, hp: (Real,
     pick
 }
 
-fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<Vec<V3>>> {
+pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<Vec<V3>>> {
     // Drop collinear vertices.
     let mut loops3: Vec<Vec<V3>> = Vec::new();
     for l in loops {
@@ -1832,7 +1890,8 @@ fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<Vec<V
             result.push(ring3);
             continue;
         }
-        // Bridge holes in order of decreasing max x.
+        // Bridge holes in order of decreasing max x, those of a column by y: in the order they
+        // come, a grid of holes can end in a ring that has no ear.
         let maxx = |l: &Vec<(Real, Real)>| -> (usize, Real) {
             let mut bi = 0;
             let mut j = 1;
@@ -1847,7 +1906,9 @@ fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<Vec<V
         {
             let mut ks: Vec<u64> = Vec::with_capacity(hs.len());
             for h in &hs {
-                ks.push(!fkey(maxx(&(*loops2.at(*h))).1));
+                let l = loops2.at(*h);
+                let (i, x) = maxx(l);
+                ks.push(!fkey(x - l.at(i).1 * 1e-9));
             }
             let ord = sort_order(&ks);
             let mut s: Vec<usize> = Vec::with_capacity(hs.len());
@@ -2792,18 +2853,6 @@ fn centroid(p: &Poly) -> V3 {
         }
         s.mul(rl(1.0) / k.f64_in())
     }
-}
-
-/// For a batch of disjoint tools that can be split and retried. Accept the
-/// same closed local result as boolean_checked, without its global fallbacks.
-#[inline(never)]
-pub fn try_local_boolean(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
-    let mut local = boolean_local(a, b, op)?;
-    if !is_watertight(&local) {
-        return None;
-    }
-    split_nonmanifold(&mut local);
-    Some(local)
 }
 
 /// Exact local boolean. None if the inputs are unsuitable.
