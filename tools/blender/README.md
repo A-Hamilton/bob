@@ -103,6 +103,8 @@ Blender's own bake, expect image maps. Tick **Bake texture maps** in the import 
 `--bake` (and optionally `--bake-size 1024`), to unwrap each mesh and bake colour, roughness and
 normals to packed images, then replace the node tree with those maps. Baking needs Cycles.
 
+The CPU-only `clearcoat_tex` mask is omitted from GLB and ignored by the importer.
+
 ## Run the importer tests
 
 With the `bpy` Python package installed (tested with 4.5.18), run from the repository root
