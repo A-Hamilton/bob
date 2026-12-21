@@ -11,7 +11,7 @@ line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88). Setup and capability questions: [FAQ](docs/FAQ.md).
 
 - **Small:** one static binary of 1,150,624 bytes, no dependencies.
-- **Fast:** on Bob's 31-part benchmark set, up to 652x faster than Blender (218x on average) and
+- **Fast:** on Bob's 31-part benchmark set, up to 652x faster than Blender (219x on average) and
   up to 2.8x faster than Sculta (1.9x on average) ([numbers and limits](#benchmarks)). Many cuts
   on one big part stay fast: a 384x192 sphere with 268 overlapping crater cuts builds in about 2 s,
   every part watertight.
@@ -228,7 +228,7 @@ it is not the same job. Every engine starts, builds the part and saves a GLB.
 
 | | Bob | Sculta 0.4.8 | Blender 4.0.2 |
 |---|---|---|---|
-| Whole run (start, build, save GLB) | 2.41 ms | 4.58 ms (1.9x slower) | 526 ms (218x slower) |
+| Whole run (start, build, save GLB) | 2.41 ms | 4.58 ms (1.9x slower) | 526 ms (219x slower) |
 | Modeling step only | 0.89 ms | 1.90 ms (2.1x slower) | 23.5 ms (26x slower) |
 | Peak memory | 1.99 MB | 6.19 MB (3.1x more) | 220 MB (110x more) |
 | Cold start | 0.81 ms | 1.37 ms | 382 ms |
