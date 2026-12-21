@@ -107,10 +107,11 @@ The release program is a 64-bit Linux binary. Its compiler targets x86-64 Linux.
 - The release renderer is a CPU path tracer. It uses every core by default (`render(threads=)`
   overrides that, up to 256). A 1280×720 still takes from a few seconds to a couple of minutes,
   depending on the scene and the machine. Image size is at most 8,192×4,096 pixels in all.
-- The repo does not publish a minimum RAM or OS version. Modeling fits on a small Linux machine;
-  a large render needs RAM for the image, the BVH and the mesh.
-- macOS and Windows need Docker or WSL as above. The MCP server needs Python 3.8 or newer
-  (standard library only).
+- The Linux release binary does not publish a minimum RAM or OS version. Modeling fits on a small
+  Linux machine; a large render needs RAM for the image, the BVH and the mesh. The experimental
+  Metal build above needs macOS 13 or later.
+- The release binary on macOS and Windows runs through Docker or WSL as above; the native Apple
+  Silicon builds do not. The MCP server needs Python 3.8 or newer (standard library only).
 
 ## How do triangle count and level of detail work?
 
@@ -120,7 +121,8 @@ to `segs=32`; `tube` defaults to 12; `loft` to 24. Spheres and tori also take `r
 
 `smooth(angle=35)` changes shading: edges sharper than `angle` stay creased. It does not add
 triangles. `flat()` turns smoothing off. `subsurf(levels)` is the operation that densifies a
-mesh; each level quadruples the faces. `icosphere(r, subdiv)` does the same for a sphere.
+mesh; each level turns every face into one quad per corner (4 per face on a quad mesh).
+`icosphere(r, subdiv)` does the same for a sphere.
 
 `bob eval --json` reports `faces` (polygon count) for every part. `--full` adds `verts`, `tris`
 and `surface_area`. The text report prints `V=` (vertices) and `F=` (faces). `bob inspect` on an
@@ -142,8 +144,9 @@ Bob's work in Blender, export GLB (File > Import > glTF) or use
 
 ## Which export formats does Bob write? What is missing?
 
-`--out file.glb`, `--out file.stl` and `--out file.obj`. GLB carries PBR materials; a `--scene`
-GLB also carries lights and the camera. STL is for 3D printing. OBJ is the plain mesh.
+`--out file.glb`, `--out file.stl` and `--out file.obj`. GLB carries PBR materials, the
+lights and the camera; `--scene` only makes it carry every part instead of the last. STL is for
+3D printing. OBJ is the plain mesh.
 
 `--out` writes the last part. `--scene` writes every part.
 
