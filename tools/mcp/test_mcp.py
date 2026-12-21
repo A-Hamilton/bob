@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zlib
 from unittest.mock import patch
 
@@ -274,28 +275,75 @@ def test_batch(c, d):
           "batch: the files hint has no doubled dot")
 
 
-def test_timeout_and_cancel(d):
+def process_alive(pid):
+    if os.name == "nt":
+        r = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid], capture_output=True, text=True)
+        return str(pid) in r.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def wait_dead(pid, timeout=5.0):
+    deadline = time.time() + timeout
+    while process_alive(pid) and time.time() < deadline:
+        time.sleep(0.1)
+    return not process_alive(pid)
+
+
+def slow_bob(d, pidfile):
+    """A bob that records its process id and then hangs until it is stopped."""
+    helper = os.path.join(d, "slow_bob.py")
+    with open(helper, "w", encoding="utf-8") as f:
+        f.write("import os, sys, time\n"
+                "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+                "time.sleep(30)\n")
     if os.name == "nt":
         fake = os.path.join(d, "slowbob.cmd")
         with open(fake, "w", encoding="ascii") as f:
-            f.write('@"%s" -c "import time; time.sleep(30)"\r\n' % sys.executable)
+            f.write('@"%s" "%s" "%s"\r\n' % (sys.executable, helper, pidfile))
     else:
         fake = os.path.join(d, "slowbob")
-        with open(fake, "w") as f:
-            f.write("#!/bin/sh\nexec sleep 30\n")
+        with open(fake, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\nexec "%s" "%s" "%s"\n' % (sys.executable, helper, pidfile))
         os.chmod(fake, 0o755)
-    c = Client({"BOB": fake, "BOB_MCP_TIMEOUT": "6"})
+    return fake
+
+
+def read_pid(pidfile, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with open(pidfile) as f:
+                return int(f.read())
+        except (OSError, ValueError):
+            time.sleep(0.05)
+    return None
+
+
+def test_timeout_and_cancel(d):
+    pidfile = os.path.join(d, "bob.pid")
+    c = Client({"BOB": slow_bob(d, pidfile), "BOB_MCP_TIMEOUT": "6"})
     notes = []
     r = c.request("tools/call", {"name": "eval", "_meta": {"progressToken": 7},
                                  "arguments": {"script": "x = box(1,1,1)", "cwd": d}}, timeout=30, notes=notes)
     check(r["result"]["isError"] and "did not finish" in body(r), "timeout stops bob and says so")
     check([n["params"]["progressToken"] for n in notes] == [7], "progress notification while bob runs")
+    pid = read_pid(pidfile)
+    check(pid is not None and wait_dead(pid), "timeout kills the bob process")
+    os.unlink(pidfile)
     c.next_id += 1
     c.send({"jsonrpc": "2.0", "id": c.next_id, "method": "tools/call",
             "params": {"name": "eval", "arguments": {"script": "x = 1", "cwd": d}}})
+    pid = read_pid(pidfile)  # wait for it to start before cancelling it
     c.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": c.next_id}})
     r = c.request("ping", timeout=20)
     check("result" in r and c.q.empty(), "cancelled call sends no result; server still answers")
+    check(pid is not None and wait_dead(pid), "cancel kills the bob process")
     c.close()
 
     c = Client({"BOB": os.path.join(d, "no-such-bob")})
