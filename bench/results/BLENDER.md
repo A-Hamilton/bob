@@ -35,10 +35,10 @@ Blender implementations: the 12 tasks from Sculta's `bench/tasks.py` run Sculta'
 
 | | Bob | Sculta | Blender |
 |---|---|---|---|
-| Executable | 1.15 MB (1,150,624 B) | 4.06 MB | 79.15 MB |
+| Executable | 1.14 MB (1,138,336 B) | 4.06 MB | 79.15 MB |
 | Shared libraries it links (ldd closure) | 0.00 MB (0 files, libc/libm/libgcc_s) | 3.50 MB (4 files) | 466.48 MB (339 files) |
 | Data files | none | none | /usr/share/blender 69.90 MB (+ system Python stdlib 51.50 MB) |
-| Executable + data | 1.15 MB | 4.06 MB | 149.04 MB |
+| Executable + data | 1.14 MB | 4.06 MB | 149.04 MB |
 | Cold start wall (`version` / `--python-expr pass`) | 0.81 ms | 1.37 ms | 381.5 ms |
 | Cold start peak RSS | 0.3 MB | 3.0 MB | 195.5 MB |
 
