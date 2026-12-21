@@ -123,6 +123,13 @@ group("assembly/rack/parts", ["crate"], pivot=(-11,17,23))
         np.testing.assert_array_equal(grouped["normals"], plain["normals"])
         np.testing.assert_allclose(grouped["vertices"], plain["vertices"], atol=2e-6)
 
+    def test_scene_without_meshes(self):
+        # Bob 1.0.1 can omit the nodes array and the BIN chunk entirely.
+        for script in ("print(1)", "camera((4,3,2),(0,0,0))"):
+            with self.subTest(script=script):
+                with self.assertRaisesRegex(ValueError, "No triangles to render"):
+                    self.sample(script)
+
     def test_invalid_group_hierarchy(self):
         root = {"children": [1], "translation": [1, 2, 3]}
         doc = {"scene": 0, "scenes": [{"nodes": [0]}], "nodes": [root, {"children": [0]}]}
