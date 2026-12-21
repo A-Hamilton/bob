@@ -29,6 +29,16 @@ sun((0,0,-1), strength=3)
 camera((0,-3,1), (0,0,0.05), fov=20)
 render(ground=false, denoise=false, bounces=1, bloom=0)
 """
+# A low sun reaches a floor under water through the refracting surface, past the critical
+# angle of a straight shadow ray.
+WATER = """
+floor = box(4,4,0.1,at=(0,0,-0.05)) | mat(color=(0.8,0.8,0.8), roughness=1)
+water = box(3,3,0.3,at=(0,0,0.16)) | mat("water")
+world(color=(0,0,0))
+sun((1,0,-0.6), strength=3)
+camera((0,0,6), (0,0,0), fov=30)
+render(ground=false, denoise=false, bounces=1, bloom=0)
+"""
 
 
 def check(ok, message):
@@ -118,11 +128,14 @@ def main():
         render(layers, "gpu", "64x64", 4)
         row = rgb(tmp / "gpu.png", "64x64")[32*64*3:33*64*3]
         check(min(row[12*3:20*3]) > 120 and max(row[44*3:52*3]) < 10, "shadow after 64 crossings")
+        water = tmp / "water.pipe"
+        water.write_text(WATER)
+        compare(water, "64x64", 16)
         render("examples/animation.pipe", "gpu", "137x83", 4, frames=3)
         frames = sorted(tmp.glob("gpu*.png"))
         check(frames == [tmp / f"gpu_{i:04d}.png" for i in range(3)], "wrong frame names")
         check(len({rgb(f, "137x83") for f in frames}) == 3, "animation did not move")
-        print("PASS #34 topology, Metal repeat, transparent shadows, animation")
+        print("PASS #34 topology, Metal repeat, transparent shadows, sun under water, animation")
 
         if args.all:
             # Frames 0 and 1 change only material and camera, frame 2 moves vertices and
