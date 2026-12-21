@@ -23,9 +23,9 @@ inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng
         return {wi, 1e30f, l.color.xyz * l.color.w, pdf};
     }
     if (kind == 2u) {
-        float size = l.dir.w;
-        float u = (rng.f() - 0.5f) * size;
-        float v = (rng.f() - 0.5f) * size;
+        float width = l.dir.w, height = l.shape.z;
+        float u = (rng.f() - 0.5f) * width;
+        float v = (rng.f() - 0.5f) * height;
         float3 d = (l.pos.xyz - p) + l.tangent.xyz * u + l.bitangent.xyz * v;
         float dist2 = dot(d, d);
         if (dist2 < 1e-18f) return {};
@@ -33,7 +33,7 @@ inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng
         float3 wi = d / dist;
         float cosine = -dot(wi, l.dir.xyz);
         if (cosine <= 1e-6f) return {};
-        float pdf = dist2 / (cosine * size * size);
+        float pdf = dist2 / (cosine * width * height);
         return {wi, dist * (1.0f - 1e-6f) - 1e-6f, l.le.xyz / pdf, pdf};
     }
 
@@ -51,8 +51,8 @@ inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng
     float intensity = l.color.w / (4.0f * PI * dist2);
     if (kind == 1u) {
         float ca = -dot(wi, l.dir.xyz);
-        if (ca <= l.cone.x) return {};
-        float s = saturate((ca - l.cone.x) / max(l.cone.y - l.cone.x, 1e-6f));
+        if (ca <= l.shape.x) return {};
+        float s = saturate((ca - l.shape.x) / max(l.shape.y - l.shape.x, 1e-6f));
         intensity *= s * s * (3.0f - 2.0f * s);
     }
     return {wi, dist - 1e-4f, l.color.xyz * intensity, 0.0f};
@@ -69,11 +69,11 @@ inline float hit_light(const device Light &l, float3 o, float3 d, float tmax, fl
         float t = dot(toLight, l.dir.xyz) / dn;
         if (t <= 1e-6f || t >= tmax) return 0.0f;
         float3 q = d * t - toLight;
-        float size = l.dir.w;
-        if (abs(dot(q, l.tangent.xyz)) > 0.5f * size ||
-            abs(dot(q, l.bitangent.xyz)) > 0.5f * size) return 0.0f;
+        float width = l.dir.w, height = l.shape.z;
+        if (abs(dot(q, l.tangent.xyz)) > 0.5f * width ||
+            abs(dot(q, l.bitangent.xyz)) > 0.5f * height) return 0.0f;
         float dist = t + seg_t;
-        return dist * dist / (-dn * size * size);
+        return dist * dist / (-dn * width * height);
     }
     if (kind == 3u && tmax >= 1e29f) {
         float cap = sun_cap(l);

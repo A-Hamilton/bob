@@ -135,12 +135,12 @@ fn material(m: &Material, tex: (V3, Real)) -> RawMat {
             f4(m.clearcoat, m.sheen, m.aniso, m.depth),
             [m.sk as f32, m.bump.to_f32(), m.snow.to_f32(), m.tscale.to_f32()],
             xyz(m.fx, m.sss.to_f32()),
-            xyz(m.edge, 0.0),
+            xyz(m.edge, m.rough_var.to_f32()),
             xyz(tex.0, tex.1.to_f32()),
             xyz(m.sss_radius, 0.0),
             xyz(m.sss_color, 0.0),
         ],
-        images: [m.ti[0] as u32, m.ti[1] as u32, m.ti[2] as u32, 0],
+        images: [m.ti[0] as u32, m.ti[1] as u32, m.ti[2] as u32, m.brush as u32],
     }
 }
 
@@ -152,7 +152,7 @@ fn light(l: &RLight) -> [F4; 7] {
         xyz(l.b, l.cos_max.to_f32()),
         xyz(l.color, l.power.to_f32()),
         xyz(l.le, if l.camera { 1.0 } else { 0.0 }),
-        [l.cos_out.to_f32(), l.cos_in.to_f32(), 0.0, 0.0],
+        [l.cos_out.to_f32(), l.cos_in.to_f32(), l.size2.to_f32(), 0.0],
     ]
 }
 
@@ -177,10 +177,13 @@ pub(super) fn render(
     nlights: usize,
 ) -> Result<Image, String> {
     let bounces = u32::try_from(ctx.bounces).map_err(|_| "Metal bounce count exceeds 32 bits".to_owned())?;
+    // Match render.rt: screen-space effects do not apply to a transparent background.
+    let bloom = if ctx.clear { 0.0 } else { bloom.to_f32().min(1.0) };
+    let lens = if ctx.clear { 0.0 } else { rs.lens.to_f32() };
     // A box blur's radius scales with the image height. The total-pixel
     // budget alone permits very thin images with hundreds of thousands of
     // taps per pixel, which would stall a single GPU submission.
-    if bloom.0 > 0.0 && h > 16_384 {
+    if bloom > 0.0 && h > 16_384 {
         return Err("Metal bloom supports heights up to 16384. Set render(bloom=0) or use --cpu.".to_owned());
     }
     let bvh = ctx.bvh;
@@ -243,7 +246,7 @@ pub(super) fn render(
         params: [ground_z, ctx.clamp.to_f32(), ctx.pix.to_f32(), ctx.emit_total.to_f32()],
         frame: [w as u32, h as u32, spp as u32, bounces],
         counts: [ground_id, lights.len() as u32, emitters.len() as u32, n as u32],
-        options: [rs.seed as u32, (rs.seed >> 32) as u32, ctx.opaque.iter().all(|&x| x) as u32, 0],
+        options: [rs.seed as u32, (rs.seed >> 32) as u32, ctx.opaque.iter().all(|&x| x) as u32, ctx.clear as u32],
         world: [
             xyz(world.top, world.strength.to_f32()),
             xyz(world.horizon, world.physical.to_f32()),
@@ -266,7 +269,7 @@ pub(super) fn render(
         blob(&images),
         blob(&pixels),
     ];
-    let settings = [exposure as f32, rs.tonemap as f32, bloom.to_f32().min(1.0), rs.lens.to_f32()];
+    let settings = [exposure as f32, rs.tonemap as f32, bloom, lens];
     let mut rgba = vec![0u8; w * h * 4];
     let mut timing = Timings { build_ms: 0.0, trace_ms: 0.0, finish_ms: 0.0, name: [0; 128] };
     let mut err = [0; 16384];
@@ -289,12 +292,16 @@ pub(super) fn render(
         return Err(format!("Metal: {} (use --cpu for the reference renderer)", text(&err)));
     }
     let mut rgb = Vec::with_capacity(w * h * 3);
+    let mut a = Vec::with_capacity(if ctx.clear { w * h } else { 0 });
     for p in rgba.chunks_exact(4) {
         rgb.extend_from_slice(&p[..3]);
+        if ctx.clear {
+            a.push(p[3]);
+        }
     }
     let stats = format!(
         "render backend=metal {w}x{h} spp={spp} bounces={} tris={n} lights={nlights} device=\"{}\" as={:.3}ms trace={:.3}ms finish={:.3}ms",
         ctx.bounces, text(&timing.name), timing.build_ms, timing.trace_ms, timing.finish_ms
     );
-    Ok(Image { w, h, rgb, a: Vec::new(), stats })
+    Ok(Image { w, h, rgb, a, stats })
 }

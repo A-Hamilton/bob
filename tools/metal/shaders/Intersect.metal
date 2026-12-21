@@ -35,13 +35,15 @@ inline float3 geometric_normal(const thread Scene &sc, uint tri) {
     return unit(cross(v[1].xyz - v[0].xyz, v[2].xyz - v[0].xyz));
 }
 
-inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thread Hit &s) {
+inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thread Hit &s,
+                    float minT = 1e-7f) {
     float floorT = floor_distance(*sc.cfg, o, d, maxT);
-    if (sc.cfg->counts.w > 0u && floorT > 1e-7f) {
+    if (floorT < minT) floorT = maxT;
+    if (sc.cfg->counts.w > 0u && floorT > minT) {
         intersector<triangle_data> isect;
         isect.assume_geometry_type(geometry_type::triangle);
         isect.force_opacity(forced_opacity::opaque);
-        auto h = isect.intersect(ray(o, d, 1e-7f, floorT), sc.geometry);
+        auto h = isect.intersect(ray(o, d, minT, floorT), sc.geometry);
         if (h.type != intersection_type::none) {
             uint tri = h.primitive_id;
             const device Attr &at = sc.attrs[tri];

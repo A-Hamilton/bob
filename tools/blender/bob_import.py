@@ -100,12 +100,22 @@ def _ev(node, env):
     raise ValueError("unsupported")
 
 
+def _number_hint(value, default):
+    # The hint reader can leave unresolved names as strings.
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else default
+
+
 def _split_top(s, sep):
     out, depth, cur, q = [], 0, [], None
+    escaped = False
     for c in s:
         if q:
             cur.append(c)
-            if c == q:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == q:
                 q = None
             continue
         if c in "\"'":
@@ -114,12 +124,18 @@ def _split_top(s, sep):
             depth += 1
         elif c in ")]}":
             depth -= 1
-        if c == sep and depth == 0:
+        if c in sep and depth == 0:
             out.append("".join(cur))
             cur = []
         else:
             cur.append(c)
-    out.append("".join(cur))
+    tail = "".join(cur)
+    if "\n" in sep and (q or depth):
+        # Keep completed multiline calls. A malformed tail should not hide later hints.
+        for line in tail.splitlines():
+            out.extend(_split_top(line, ";"))
+    else:
+        out.append(tail)
     return out
 
 
@@ -139,7 +155,8 @@ def _call(seg, env):
             else:
                 args.append(_ev(ast.parse(a.strip(), mode="eval").body, env))
         except Exception:
-            pass
+            if km and km.group(1) == "at" and m.group(1) in ("light", "lamp"):
+                kw["at"] = None  # The number of placements is only known to Bob.
     return m.group(1), args, kw
 
 
@@ -193,8 +210,8 @@ def read_pipe(path):
     except OSError:
         return hints
     stmts = []
-    for line in text.splitlines():
-        line = _strip_comment(line)
+    text = "\n".join(_strip_comment(line) for line in text.splitlines())
+    for line in _split_top(text, "\n;"):
         if not line.strip():
             continue
         if line.lstrip().startswith("|") and stmts:
@@ -248,10 +265,16 @@ def read_pipe(path):
                     hints["camera"]["look"] = args[1]
             elif fn in ("render", "settings") and not name:
                 hints["render"].update(kw)
-            elif fn in ("light", "sun") and not name:
-                d = dict(kw)
-                d["_kind"] = args[0] if fn == "light" and args else "sun"
-                hints["lights"].append(d)
+            elif fn in ("light", "lamp", "sun"):
+                if fn == "sun":
+                    d = dict(kw, _kind="sun", radius=kw.get("angle", 0.5))
+                else:
+                    kind = args[0] if args else kw.get("kind", "point")
+                    d = dict(kw, _kind=kind)
+                    d.setdefault("radius", 0.5 if kind == "sun" else 0.1)
+                at = d.get("at", ())
+                count = len(at) if isinstance(at, tuple) and at and isinstance(at[0], tuple) else 1
+                hints["lights"].extend([d] * count)
     return hints
 
 
@@ -407,7 +430,7 @@ def build_material(mat, info, centre, half_h, hints=None, origin=None):
 
     info: {'shader', 'color', 'color2', 'scale', 'metallic', 'roughness', 'alpha',
     'emissive', 'emission', 'transmission', 'ior', 'clearcoat', 'sheen', plus hint keys
-    'bump', 'wear', 'dirt', 'plank', 'aniso', 'edge', 'lit', 'snow', 'round', 'texture',
+    'bump', 'wear', 'dirt', 'plank', 'aniso', 'brush', 'rough_var', 'edge', 'lit', 'snow', 'round', 'texture',
     'rough_tex', 'bump_tex', 'tscale'}; centre/half_h: the part's bounding box centre (object
     space) and half height, which Bob's patterns are relative to."""
     mat.use_nodes = True
@@ -619,6 +642,13 @@ def build_material(mat, info, centre, half_h, hints=None, origin=None):
         sm = g.fbm(g.vmath("MULTIPLY_ADD", p, (25.0,) * 3, (3.1, 7.7, 1.3)), 4, "wear smudges")
         base = g.vmath("SCALE", base, scale=g.math("SUBTRACT", 1.0, g.math("MULTIPLY", sm, 0.12 * wear)))
         rough = g.math("MULTIPLY_ADD", g.smoothstep(0.4, 0.8, sm), wear * 0.25, rough)
+    rough_var = _number_hint(info.get("rough_var"), 0.0)
+    if rough_var > 0:
+        # Rotate the noise lattice as in turn() in render.rt, before photo map overrides.
+        rows = ((0, 0.8, 0.6), (-0.8, 0.36, -0.48), (-0.6, -0.48, 0.64))
+        turned = g.combine(*(g.vmath("DOT_PRODUCT", p, row) for row in rows))
+        sm = g.fbm(g.vmath("SCALE", turned, scale=30.0), 5, "rough_var")
+        rough = g.math("MULTIPLY_ADD", g.smoothstep(0.3, 0.85, sm), 0.3 * rough_var, rough, clamp=True)
     dirt = float(info.get("dirt", 0.0) or 0.0)
     if dirt > 0:
         ao = g.node("ShaderNodeAmbientOcclusion", "dirt (crevices)")
@@ -733,6 +763,9 @@ def build_material(mat, info, centre, half_h, hints=None, origin=None):
         tg.direction_type = "RADIAL"
         tg.axis = "Z"
         g.set(I["Tangent"], tg.outputs[0])
+        if info.get("brush") == "spun":
+            # The radial tangent follows a circle. Spun grooves need roughness across it.
+            I["Anisotropic Rotation"].default_value = 0.25
     I["IOR"].default_value = float(info.get("ior", 1.5))
     tr = float(info.get("transmission", 0.0))
     if tr > 0:
@@ -937,66 +970,79 @@ def studio_rig(lo, hi):
 # Bob writes KHR_lights_punctual intensities as P/(4 pi) W/sr for point and spot lights,
 # P/(2 pi) for area lights (exported as 90 degree spots) and W/m2 for the sun. Blender's
 # watts follow the same convention as Bob's (a spot has the intensity of a point light of
-# the same power), so energy = P. Area lights come back as square area lights; their size
-# is not in the GLB, so it is read from the .pipe when known (1 m otherwise).
+# the same power), so energy = P. Dimensions come from the .pipe when known.
 AREA_POWER_SCALE = 1.0
+
+
+def _light_hints(lights, hints):
+    """Match .pipe settings to Bob's light names in glTF order, before Blender sorts objects."""
+    names = {}
+    for light in lights:
+        name = light.get("name", "")
+        names.setdefault(name.rsplit("_", 1)[0], []).append(name)
+    result = {}
+    world = hints.get("world") or {}
+    world_sun = world.get("sun_strength", world.get("sun") or world.get("physical"))
+    for kind, group in names.items():
+        settings = [h for h in hints.get("lights", []) if h["_kind"] == kind]
+        if kind == "sun" and world_sun and len(group) > len(settings):
+            # Bob appends the world's sun after all explicit lights.
+            result[group.pop()] = {"radius": world.get("sun_size", 2.0)}
+        if len(settings) == 1 and len(group) > 1 and kind in ("point", "spot"):
+            # Keep the single-call radius fallback for procedural point and spot arrays.
+            settings *= len(group)
+        elif len(settings) < len(group):
+            # A computed at= list can have several placements. Only infer an unambiguous count.
+            unknown = [i for i, h in enumerate(settings) if not isinstance(h.get("at", ()), tuple)]
+            if len(unknown) == 1:
+                i = unknown[0]
+                settings[i:i] = [settings[i]] * (len(group) - len(settings))
+        if len(settings) == len(group):
+            result.update(zip(group, settings))
+    return result
 
 
 def fix_lights(objs, gl, hints):
     lights = (gl.get("extensions", {}).get("KHR_lights_punctual", {}) or {}).get("lights", [])
     by_name = {l.get("name"): l for l in lights}
-    hint_lights = [h for h in (hints or {}).get("lights", [])]
-    hint_area = [h for h in hint_lights if h.get("_kind") == "area"]
-    ai = 0
-    for ob in sorted([o for o in objs if o.type == "LIGHT"], key=lambda o: o.name):
+    settings = _light_hints(lights, hints or {})
+    for ob in objs:
+        if ob.type != "LIGHT":
+            continue
         L = ob.data
         src = by_name.get(L.name.split(".")[0]) or by_name.get(L.name)
         if not src:
             continue
         kind = src["name"].rsplit("_", 1)[0]
+        hint = settings.get(src["name"], {})
         col = tuple(src.get("color", (1, 1, 1)))
         inten = float(src.get("intensity", 1.0))
         if kind == "area":
-            size = 1.0
-            if ai < len(hint_area):
-                size = float(hint_area[ai].get("size", 1.0))
-            ai += 1
-            nl = bpy.data.lights.new(src["name"], "AREA")
-            nl.shape = "SQUARE"
-            nl.size = size
-            nl.energy = inten * 2.0 * math.pi * AREA_POWER_SCALE
-            nl.color = col
-            ob.data = nl
+            size = hint.get("size", 1.0)
+            width, height = size if isinstance(size, tuple) and len(size) == 2 else (size, 0)
+            width, height = _number_hint(width, None), _number_hint(height, None)
+            if width is None or height is None:
+                width, height = 1.0, 0
+            L.type = "AREA"
+            L = ob.data  # Reacquire the AreaLight after changing the imported spot's type.
+            L.shape = "RECTANGLE" if height > 0 else "SQUARE"
+            L.size = max(1e-6, width)
+            if L.shape == "RECTANGLE":
+                L.size_y = max(1e-6, height)
+            L.energy = inten * 2.0 * math.pi * AREA_POWER_SCALE
         elif L.type == "SUN":
             L.energy = inten
-            L.color = col
-            L.angle = math.radians(0.5 if kind == "sun" else 2.0)
+            angle = _number_hint(hint.get("radius"), 0.5 if kind == "sun" else 2.0)
+            L.angle = math.radians(max(0, min(angle, 180)))
         else:
             L.energy = inten * 4.0 * math.pi
-            L.color = col
+            L.shadow_soft_size = max(0, _number_hint(hint.get("radius"), 0.0))
             if L.type == "SPOT" and "spot" in src:
                 outer = float(src["spot"].get("outerConeAngle", math.pi / 4))
                 inner = float(src["spot"].get("innerConeAngle", 0.0))
                 L.spot_size = 2.0 * outer
                 L.spot_blend = 1.0 - inner / outer if outer > 0 else 0.0
-        if hasattr(L, "shadow_soft_size") and ob.data.type in ("POINT", "SPOT"):
-            ob.data.shadow_soft_size = 0.0
-    # Sun angle and point radius from the .pipe, matched in order.
-    suns = [o for o in objs if o.type == "LIGHT" and o.name in bpy.data.objects and o.data.type == "SUN"]
-    hs = [h for h in hint_lights if h.get("_kind") == "sun"]
-    w = (hints or {}).get("world") or {}
-    for o, h in zip(suns, hs):
-        if "angle" in h:
-            o.data.angle = math.radians(float(h["angle"]))
-    if suns and len(suns) > len(hs) and "sun_size" in w:
-        suns[-1].data.angle = math.radians(float(w["sun_size"]))
-    pts = [o for o in objs if o.type == "LIGHT" and o.name in bpy.data.objects and o.data.type in ("POINT", "SPOT")]
-    hp = [h for h in hint_lights if h.get("_kind") in ("point", "spot")]
-    if len(hp) == 1 and len(pts) > 1:   # blender53-vs patch: light(at=[...]) is one statement, several lights
-        hp = hp * len(pts)
-    for o, h in zip(pts, hp):
-        if "radius" in h:
-            o.data.shadow_soft_size = float(h["radius"])
+        L.color = col
 
 
 # ---------------------------------------------------------------------------
@@ -1233,12 +1279,12 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
         info = material_info(gm)
         hk = hints["mats"].get(base, {}) if hints else {}
         for kk, vv in hk.items():
-            if kk in ("bump", "wear", "dirt", "plank", "aniso", "edge", "lit", "snow", "round", "depth",
+            if kk in ("bump", "wear", "dirt", "plank", "aniso", "brush", "rough_var", "edge", "lit", "snow", "round", "depth",
                       "texture", "rough_tex", "bump_tex", "tscale"):
                 info[kk] = vv
         if hints and "round" not in info and "round" in hints.get("render", {}):
             info["round"] = hints["render"]["round"]
-        if not info.get("shader") and info["transmission"] <= 0 and not any(kk in info for kk in ("bump", "wear", "dirt", "aniso", "edge", "texture", "rough_tex", "bump_tex", "round", "depth")):
+        if not info.get("shader") and info["transmission"] <= 0 and not any(kk in info for kk in ("bump", "wear", "dirt", "aniso", "rough_var", "edge", "texture", "rough_tex", "bump_tex", "round", "depth")):
             continue
         bmin = Vector(map(min, *[Vector(c) for c in ob.bound_box]))
         bmax = Vector(map(max, *[Vector(c) for c in ob.bound_box]))
@@ -1281,7 +1327,8 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
     if hints is not None:
         if bob_world:
             setup_world(scene, hints.get("world"), hints)
-            if hints.get("world") is None and not hints.get("lights") and import_lights and lo.x < 1e29:
+            if (hints.get("world") is None and not hints.get("lights") and import_lights
+                    and not any(o.type == "LIGHT" for o in objs) and lo.x < 1e29):
                 # No world() and no lights: Bob lights the part with its studio rig and a dimmer sky.
                 scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value *= 0.3
                 for i, (pos, tgt, pw, sz, col) in enumerate(studio_rig(lo, hi)):

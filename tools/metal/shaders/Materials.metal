@@ -167,6 +167,11 @@ inline float3 mat_photo(ImageInfo im, const device float4 *pixels, float3 p,
     return c / max(weight.x + weight.y + weight.z, 1e-12f);
 }
 
+// Match turn() in render.rt. The transpose maps noise gradients back to the part.
+constant float3x3 mat_turn = float3x3(float3(0.0f, -0.8f, -0.6f),
+                                     float3(0.8f, 0.36f, -0.48f),
+                                     float3(0.6f, -0.48f, 0.64f));
+
 // Pattern space uses the part's bounding-box centre. Texture maps use world space.
 inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
                          float3 d, float fp, const device ImageInfo *info,
@@ -202,7 +207,7 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
                 float3 f = unit(float3(d.x, d.y + 1e-9f, 0.0f));
                 float3 side = float3(-f.y, f.x, 0.0f);
                 float3 g = mat_fbm(float3(dot(q, f), dot(q, side)*0.25f, q.z), 4).xyz;
-                grad = f*g.x + side*(g.y*0.25f);
+                grad = (f*g.x + side*(g.y*0.25f)) * abs(n.z);
             }
         } else if (kind == SH_BRICK) {
             float4 noise = mat_fbm(q*3.0f, 3);
@@ -257,8 +262,12 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
         float sm = mat_fbm(local*25.0f + float3(3.1f, 7.7f, 1.3f), 4).w;
         out.base *= 1.0f - 0.12f*wear*sm;
         out.rough += wear*0.25f*smoothstep(0.4f, 0.8f, sm);
-        float3 g = mat_noise(local*700.0f).xyz;
-        n = unit(n - (g - n*dot(g, n)) * (wear*0.08f*saturate(1.0f - fp*700.0f)));
+        float3 g = transpose(mat_turn) * mat_fbm((mat_turn * local)*250.0f, 3).xyz;
+        n = unit(n - (g - n*dot(g, n)) * (wear*0.02f*saturate(1.0f - fp*500.0f)));
+    }
+    if (m.edge.w > 0.0f) {
+        float sm = mat_fbm((mat_turn * local)*30.0f, 5).w;
+        out.rough += m.edge.w*0.3f*smoothstep(0.3f, 0.85f, sm);
     }
 
     float tile = max(m.pattern.w, 1e-3f);
@@ -287,6 +296,9 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
     out.cc_a = 0.0025f;
     out.edge = m.edge.xyz;
     out.asp = sqrt(1.0f - 0.9f*saturate(m.finish.z));
+    // Spun grooves are circular, sunburst grooves radial. Roughness runs across them.
+    out.bt = m.images.w == 1u ? local.xy :
+             m.images.w == 2u ? float2(-local.y, local.x) : float2(0.0f);
     out.lam = false;
     return out;
 }

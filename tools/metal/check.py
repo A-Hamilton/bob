@@ -19,6 +19,64 @@ cutout = box(4,2,0.4) | cut(cyl(0.5,0.6,segs=64))
 plate = box(4,2,0.4) | bevel(vertical,0.3,segs=6) | cut(cyl(0.5,0.6,segs=64))
   | cut(cyl(0.25,0.6,segs=48), at=[(1.4,0.5,0),(-1.4,0.5,0),(1.4,-0.5,0),(-1.4,-0.5,0)])
 """
+# Every covered sample emits the same color, even at the silhouette.
+TRANSPARENT = """
+orb = sphere(0.77, segs=48, rings=24) | mat(emissive=(0.8,0.4,0.2), emission=1)
+world(color=(0.08,1,1))
+camera((0,-4,0), (0,0,0), fov=36)
+render(transparent=true, bounces=0, bloom=1, lens=1)
+"""
+# A ray hits the emitter inside the glass, so an exit cannot cancel the entry factor.
+GLASS_ENTRY = """
+glass = box(6,6,1) | mat("glass", roughness={roughness}, ior=1.5)
+panel = box(6,6,0.1,at=(0,0,-0.05)) | mat(emissive=(0.8,0.4,0.2), emission=1)
+world(color=(0,0,0))
+camera((0,0,6), (0,0,0), fov=32)
+render(ground=false, denoise=false, bounces=1, bloom=0)
+"""
+# Small CPU/Metal comparisons that also run without the example textures.
+SHADING_CASES = {
+    "split_entry": GLASS_ENTRY.format(roughness=0.01),
+    "rough_entry": GLASS_ENTRY.format(roughness=0.3),
+    "brushed": """
+a = cyl(0.04,0.006,segs=96,at=(-0.044,0,0)) | mat("steel", aniso=0.9, brush="spun", roughness=0.25)
+b = cyl(0.04,0.006,segs=96,at=(0.044,0,0))
+  | mat("brass", aniso=0.9, brush="sunburst", roughness=0.2, rough_var=0.7, wear=0.3)
+camera((0,-0.14,0.17), (0,0,0), fov=35)
+light("area", at=(0,0.10,0.13), look=(0,0,0), size=0.048, power=0.35)
+world(color=(0.2,0.2,0.24))
+ground(color=(0.28,0.29,0.33), roughness=0.6)
+""",
+    "rect_area": """
+orb = sphere(0.86, segs=64, rings=32, at=(0,0,0.86)) | mat(color=(0.065,0.32,0.68), roughness=0.18, metallic=0.35)
+base = box(20,20,0.1, at=(0,0,-0.05)) | mat(color=(0.34,0.4,0.47))
+world(color=(0.07,0.09,0.15))
+light("area", at=(-1.5,-1.5,3.5), look=(0,0,0), size=(3,0.5), power=210)
+light("area", at=(2,0.8,1.5), look=(0,0,0.8), size=(0.3,2.5), power=40, color="#ffbf83")
+camera((0,-4.7,2.3), (0,0,0.8), fov=32)
+render(ground=false)
+""",
+    "subsurface": """
+item = sphere(1, segs=48, rings=24) | mat(color=(0.6,0.2,0.1), subsurface=1, sss_radius=(0.1,0.05,0.05))
+world(color=(0.2,0.2,0.2))
+light("area", at=(-1,-2,2), look=(0,0,0), size=1, power=120)
+camera((0,-4,0.1),(0,0,0),fov=35)
+render(ground=false)
+""",
+    "ripple": """
+water = box(7,7,0.05) | mat("water", shader="ripple", scale=3, bump=3)
+block = box(1,1,2,at=(0,1,1.1)) | mat(color=(1,0.2,0.1))
+floor1 = box(8,8,0.1,at=(0,0,-0.5)) | mat(color=(0.3,0.4,0.5))
+world(physical=1,sun=(0.5,0.2,1))
+camera((0,-4,1),(0,0,0),fov=35)
+""",
+    "rough_glass": """
+orb = sphere(1, segs=64, rings=32) | mat("glass", roughness=0.5)
+box1 = box(1,1,1,at=(0,2,0)) | mat(color=(1,0.1,0.3))
+world(physical=1,sun=(0.5,0.2,1))
+camera((0,-4,0.5),(0,0,0),fov=40)
+""",
+}
 # The sun reaches the left half after 64 transparent intersections. The roof blocks the right.
 LAYERS = """
 base = box(10,10,0.1) | mat("plastic")
@@ -46,10 +104,11 @@ def check(ok, message):
         raise SystemExit(f"FAIL: {message}")
 
 
-def rgb(path, size):
+def rgb(path, size, *, alpha=False):
+    expected = 4 if alpha else 3
     w, h, channels, _, rows = png_read(path.read_bytes())
     pixels = b"".join(rows)
-    check(f"{w}x{h}" == size and channels == 3 and len(pixels) == w*h*3, f"invalid image {path}")
+    check(f"{w}x{h}" == size and channels == expected and len(pixels) == w*h*channels, f"invalid image {path}")
     return pixels
 
 
@@ -92,12 +151,7 @@ FIELD_EXEMPT = {
     "Env.k": "World.strength",
 }
 # Fields Metal does not handle yet. Each pending entry is reported and does not fail.
-FIELD_PENDING = {
-    "Material.rough_var": "#109",
-    "Material.brush": "#109",
-    "RLight.size2": "#109",
-    "Ctx.clear": "#109; transparent frames use the CPU",
-}
+FIELD_PENDING = {}
 
 
 def struct_fields(source, name):
@@ -133,6 +187,15 @@ def check_fields():
     check(not missing, "gpu.rs never reads " + ", ".join(missing) +
           ". Pass it to the shaders, or list it in FIELD_EXEMPT or FIELD_PENDING with the reason")
     print(f"PASS every field of {', '.join(name for _, name, _ in FIELD_SOURCES)} reaches Metal or is listed")
+
+
+def missing_assets(scene):
+    # The *_real examples build paths like _T + "grass_bump.hdr".
+    text = scene.read_text()
+    prefixes = dict(re.findall(r'(?m)^\s*(\w+)\s*=\s*"([^"\n]*/)"', text))
+    refs = re.findall(r'(?:(\w+)\s*\+\s*)?"([^"\n]+\.hdr)"', text)
+    paths = {prefixes.get(var, "") + name for var, name in refs}
+    return sorted(path for path in paths if not Path(path).is_file())
 
 
 def main():
@@ -210,6 +273,22 @@ def main():
             p = parts[name]
             check(p["watertight"] and p["components"] == 1 and p["genus"] == genus, f"#34 {name}: {p}")
         compare(SPHERES, "480x270", 16, repeat=True)
+        # 82 spp crosses the 64-sample batch boundary. Denoising must preserve coverage.
+        clear = tmp / "transparent.pipe"
+        for denoise in ("false", "true"):
+            clear.write_text(TRANSPARENT + f"render(denoise={denoise})\n")
+            render(clear, "cpu", "109x73", 82)
+            render(clear, "gpu", "109x73", 82, use_default=denoise == "true")
+            cpu = rgb(tmp / "cpu.png", "109x73", alpha=True)
+            gpu = rgb(tmp / "gpu.png", "109x73", alpha=True)
+            alpha = gpu[3::4]
+            center = len(alpha) // 2
+            solid = gpu[4*center:4*center+3]
+            check(not any(gpu[:4]) and alpha[center] == 255 and 128 in alpha, "missing coverage")
+            check(metrics(cpu[3::4], alpha)[0] < 0.01, "incorrect alpha")
+            check(all(gpu[4*i:4*i+3] == solid for i, a in enumerate(alpha) if a), "premultiplied edges")
+            check(metrics(cpu, gpu)[0] < 0.1, "transparent color mismatch")
+        print("PASS straight alpha, sample batches and unfiltered coverage")
         layers = tmp / "layers.pipe"
         layers.write_text(LAYERS)
         render(layers, "gpu", "64x64", 4)
@@ -225,6 +304,20 @@ def main():
         print("PASS #34 topology, Metal repeat, transparent shadows, sun under water, animation")
 
         if args.all:
+            # Wide cutout faces can self-intersect if the ray restarts at a rounded hit.
+            clear.write_text("""
+panel = box(2000,0.1,10) | mat(alpha=0.25)
+camera((0,-4,0), (0,0,0), fov=36)
+render(transparent=true, bounces=0, denoise=false)
+""")
+            for mode in ("cpu", "gpu"):
+                render(clear, mode, "4121x13", 16)
+            check(rgb(tmp / "cpu.png", "4121x13", alpha=True)[3::4] ==
+                  rgb(tmp / "gpu.png", "4121x13", alpha=True)[3::4], "tiled cutout coverage")
+            for name, source in SHADING_CASES.items():
+                scene = tmp / f"{name}.pipe"
+                scene.write_text(source)
+                compare(scene, "137x101", 24)
             # Frames 0 and 1 change only material and camera, frame 2 moves vertices and
             # frame 3 reuses the new geometry.
             sequence = tmp / "sequence.png"
@@ -286,8 +379,7 @@ render(size=(96,64), spp=4, frames=4, fps=12)
             examples = sorted(Path("examples").glob("*.pipe"))
             skipped = 0
             for scene in examples:
-                assets = re.findall(r'"([^"]+\.hdr)"', scene.read_text())
-                missing = [path for path in assets if not Path(path).is_file()]
+                missing = missing_assets(scene)
                 if missing:
                     skipped += 1
                     print(f"SKIP {scene.name} (missing {', '.join(missing)})")

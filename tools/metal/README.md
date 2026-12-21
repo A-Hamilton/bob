@@ -16,6 +16,7 @@ Run these commands from the Bob checkout.
 python3 tools/metal/build.py
 target/bob-metal devices
 target/bob-metal render --out target/spheres.png examples/material_spheres.pipe
+target/bob-metal render --gpu --out target/cutout.png tools/reel/scenes/cutout.pipe
 target/bob-metal render --cpu --out target/cpu.png examples/material_spheres.pipe
 ```
 
@@ -43,8 +44,15 @@ Metal builds a triangle acceleration structure, traces paths, samples direct lig
 glass, subsurface scattering, procedural materials, photo textures and HDR environments. The GPU
 also runs the guided denoiser, bloom, lens effects and tone mapping. Samples are accumulated in
 batches and large frames are split into tiles. Glass and alpha surfaces use transmissive shadow
-rays. `render(transparent=true)` frames use the CPU path, since Metal computes no
-alpha coverage. Metal uses single precision, so thin surfaces, distant coordinates and grazing reflections
+rays.
+
+With `render(transparent=true)`, Metal writes straight-alpha RGBA PNGs, including
+numbered animation frames. Alpha measures camera-ray coverage. Only hits contribute
+to RGB, so antialiased edges retain their color. Reflections and refractions still
+see the environment. As on the CPU, the ground plane, bloom and lens effects are
+disabled, and denoising leaves coverage unchanged.
+
+Metal uses single precision, so thin surfaces, distant coordinates and grazing reflections
 can differ from the CPU path. Keep small parts near the origin or use `--cpu` for those scenes.
 The bloom filter's radius scales with height. Above 16,384 rows, use `render(bloom=0)` or
 `--cpu` to avoid an excessively long GPU pass.
@@ -78,11 +86,20 @@ silently ignore shows up before it is merged. Fields Metal needs no copy of, or 
 are listed in check.py with the reason.
 
 The quick check exercises the geometry cases from [#34](https://github.com/Bndrwe/bob/issues/34),
-a repeated denoised render, shadows behind transparent objects and a three-frame animation.
-`--all` compares the parts in `bench/tasks` with Bob's recorded topology and volume, then
+a repeated denoised render, shadows behind transparent objects, straight alpha across
+sample batches and a three-frame animation.
+`--all` checks rectangular area lights, brushed metal, subsurface scattering, rippled water
+and rough glass without external assets. An emitter inside glass tests refraction through
+a single smooth or rough interface. The suite checks cutout alpha across tile boundaries,
+compares the parts in `bench/tasks` with Bob's recorded topology and volume, then
 compares CPU and Metal output on the examples. It lists any scenes skipped for missing assets.
-To include those scenes, run `bash bench/photoreal/fetch_hdr.sh` and
-`bash examples/textures/fetch.sh` first. The photo converter needs Pillow.
+To include those scenes, install Pillow and NumPy and run these commands first.
+
+```sh
+bash bench/photoreal/fetch_hdr.sh
+bash examples/textures/fetch.sh
+python3 examples/textures/make_textures.py
+```
 
 `--benchmark` measures both backends in this executable. It reports the median of three fresh
 processes per backend after one warm-up each, alternating order and including PNG output. It

@@ -75,12 +75,14 @@ inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat
         beta /= 1.0f - 0.5f * weight;
         return true;
     }
-    float3 a = clamp(max3(raw.sssColor.xyz) > 0.0f ? raw.sssColor.xyz : m.base, 0.0f, 0.999f);
-    float3 scale = 1.9f - a + 3.5f * (a - 0.8f) * (a - 0.8f);
-    float3 extinction = 1.0f / max(raw.sssRadius.xyz * scale, 1e-7f);
+    float3 alb = saturate(max3(raw.sssColor.xyz) > 0.0f ? raw.sssColor.xyz : m.base);
+    float3 a = min(alb, 0.999f);
+    float3 extinction = 1.0f / max(raw.sssRadius.xyz, 1e-7f);
     float3 sigma = extinction * (1.0f - exp(a * (-5.09406f + a * (2.61188f - a * 4.31805f))));
-    float3 w = 1.0f - fresnel_dielectric(dot(n,wo),m.ior);
-    float3 d = sample_diffuse(-s.ng, rng);
+    // Match walk() in render.rt: refract the incoming diffuse sample into the critical cone.
+    float3 w = (1.0f - fresnel_dielectric(dot(n,wo),m.ior)) / (0.8f + 0.2f * alb);
+    float2 r = rng.pair();
+    float3 d = cosine_sample(-s.ng, r.x, r.y / (m.ior * m.ior));
     float3 o = s.p - s.ng*epsilon_at(s.p);
     for (uint i = 0; i < 256; ++i) {
         uint k = min(uint(rng.f()*3.0f),2u);
@@ -118,7 +120,7 @@ struct Branch {
 // Keep the path loop out of the sample loop. With both inlined on an M5 Max,
 // accumulated guide normals varied between repeated runs of the same scene.
 // The repeatability test covers the final filtered image.
-__attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, float3 d,
+__attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, float3 d,
                          thread Rng &rng, thread float3 &albedo, thread float3 &normal) {
     constant Config &cfg = *sc.cfg;
     float3 L = 0.0f, beta = 1.0f, tint = 1.0f, extinction = 0.0f;
@@ -132,11 +134,12 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
         uint passes = 0;
         for (;;) {
             Hit s;
-            bool found = surface(sc, o, d, 1e30f, s);
-            float dist = found ? s.t : 1e30f;
+            bool found = surface(sc, o, d, 1e30f, s, seg + 1e-7f);
+            float dist = found ? s.t - seg : 1e30f;
+            float3 start = o + d * seg;
             if (any(extinction != 0.0f)) beta *= exp(-extinction * dist);
             if (cfg.world.bottom.w > 0.0f) {
-                fog(cfg.world, o, d, dist, L, beta);
+                fog(cfg.world, start, d, dist, L, beta);
                 if (max3(beta) <= 0.0f) break;
             }
             float cap = bounce >= 2 ? cfg.params.y : 0.0f;
@@ -145,7 +148,7 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
                 for (uint i = 0; i < cfg.counts.y; ++i) {
                     const device Light &lt = sc.lights[i];
                     if (bounce == 0 && lt.le.w == 0.0f) continue;
-                    float lpdf = hit_light(lt,o,d,dist,seg);
+                    float lpdf = hit_light(lt,start,d,dist,seg);
                     if (lpdf > 0.0f) {
                         float w = pdf > 0.0f ? power_heuristic(pdf,lpdf) : 1.0f;
                         L += limit_energy(beta * lt.le.xyz * w, cap);
@@ -153,6 +156,8 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
                 }
             }
             if (!found) {
+                // Cutouts keep bounce at zero. Reflected and refracted sky still lights the object.
+                if (bounce == 0 && cfg.options.w != 0u) return float4(0.0f);
                 float3 skyColor = environment(cfg.world, d, sc.pixels);
                 if (cfg.world.image.x == 0u || !counted) {
                     float w = cfg.world.image.x > 0u && pdf > 0.0f
@@ -179,8 +184,9 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
             float eps = epsilon_at(s.p);
             if (m.alpha < 1.0f && (m.alpha <= 0.0f || rng.f() >= m.alpha)) {
                 if (++passes > 64) break;
-                seg += dist + eps;
-                o = s.p + d * eps;
+                // Advance the same ray past the cutout. Restarting at the rounded
+                // hit point can count a large triangle twice and inflate coverage.
+                seg = max(s.t + eps, as_type<float>(as_type<uint>(s.t) + 1u));
                 continue;
             }
             if (raw.fx.z > 0.0f && bounce < 2) {
@@ -201,7 +207,7 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
             if (max3(m.emit) > 0.0f && s.front && !counted) {
                 float w = 1.0f;
                 if (pdf > 0.0f && cfg.params.w > 0.0f) {
-                    float dt = seg + dist;
+                    float dt = s.t;
                     float lpdf = lum(raw.emission.xyz)*dt*dt / (cfg.params.w*max(-dot(s.ng,d),1e-9f));
                     w = power_heuristic(pdf,lpdf);
                 }
@@ -212,32 +218,42 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
             seg = 0.0f;
             float3 wo = -d;
             if (m.transmission > 0.0f && rng.f() < m.transmission * (1.0f - m.metallic)) {
-                float3 h = s.n;
-                if (m.rough > 0.03f) {
-                    float2 u = rng.pair();
-                    h = ggx_sample_h(s.n,m.rough*m.rough,u.x,u.y);
-                }
+                // Follow the bumped normal for both smooth and rough dielectrics.
+                bool smooth = m.rough <= 0.03f;
+                float a = m.rough*m.rough;
                 float eta = s.front ? m.ior : 1.0f/m.ior;
-                float ci = dot(wo,h);
-                float fr = fresnel_dielectric(max(ci,0.0f),eta);
                 float k = 1.0f/eta;
-                float c2 = 1.0f - k*k*(1.0f-ci*ci);
-                float3 reflected = unit(h*(2.0f*ci)-wo);
-                float3 transmitted = unit(d*k+h*(k*ci-sqrt(max(0.0f,c2))));
-                // Split the first three sharp dielectric interactions. Tracing
-                // both directions keeps the sky's reflection on glass stable.
-                bool split = !opaque && m.rough <= 0.03f && splits < 3u && fr > 0.0f && fr < 1.0f
-                             && c2 >= 0.0f && dot(reflected,s.ng) > 0.0f && dot(transmitted,s.ng) < 0.0f;
-                if (split) {
-                    pending[queued++] = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1};
-                    ++splits;
-                    beta *= (1.0f-fr);
+                float3 h = smooth ? n : dielectric_normal(n,wo,a,rng);
+                float3 reflected, transmitted;
+                bool refl = false;
+                for (uint tries = 0; tries < 8; ++tries) {
+                    float ci = dot(wo,h);
+                    float fr = fresnel_dielectric(max(ci,0.0f),eta);
+                    float c2 = 1.0f - k*k*(1.0f-ci*ci);
+                    reflected = unit(h*(2.0f*ci)-wo);
+                    transmitted = unit(d*k+h*(k*ci-sqrt(max(0.0f,c2))));
+                    // Trace both directions for the first three sharp interactions.
+                    if (!opaque && smooth && splits < 3u && fr > 0.0f && fr < 1.0f &&
+                        c2 >= 0.0f && dot(reflected,s.ng) > 0.0f && dot(transmitted,s.ng) < 0.0f) {
+                        pending[queued++] = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1};
+                        ++splits;
+                        beta *= (1.0f-fr);
+                        break;
+                    }
+                    refl = c2 < 0.0f || rng.f() < fr;
+                    float3 wi = refl ? reflected : transmitted;
+                    // Resample a masked direction or one on the wrong side, as in render.rt.
+                    if (refl == (dot(wi,s.ng) > 0.0f) &&
+                        (smooth || rng.f() < smith_g1(abs(dot(wi,n)),a))) break;
+                    if (!smooth) h = dielectric_normal(n,wo,a,rng);
                 }
-                if (!split && (rng.f() < fr || c2 < 0.0f)) {
+                if (refl) {
                     if (dot(reflected,s.ng) <= 0.0f) break;
                     d = reflected;
                 } else {
                     if (dot(transmitted,s.ng) >= 0.0f) break;
+                    // Radiance scales by (n_i / n_t)^2 on transmission, including split paths.
+                    beta *= k*k;
                     extinction = 0.0f;
                     if (s.front) {
                         if (raw.finish.w > 0.0f) extinction = -log(max(raw.color.xyz,1e-4f)) / raw.finish.w;
@@ -294,7 +310,7 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
         pdf = blur = 0.0f;
         opaque = guide = false;
     }
-    return L;
+    return float4(L, 1.0f);
 }
 
 kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
@@ -309,6 +325,7 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
                          primitive_acceleration_structure geometry [[buffer(9)]],
                          device Output *outputs [[buffer(10)]],
                          constant uint4 &job [[buffer(11)]],
+                         device uint *hitCounts [[buffer(12)]],
                          uint2 tid [[thread_position_in_grid]]) {
     uint2 xy = tid + job.zw;
     if (any(xy >= cfg.frame.xy)) return;
@@ -316,6 +333,8 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
     Scene sc = {&cfg,vertices,attrs,edges,materials,lights,emitters,info,pixels,geometry};
     Output sum = {};
     if (job.x != 0u) sum = outputs[id];
+    uint hits = job.x;
+    if (cfg.options.w != 0u && job.x != 0u) hits = hitCounts[id];
     Rng rng;
     rng.init(cfg.options.xy,id,job.x,as_type<uint2>(float2(sum.albedo.w,sum.normal.w)));
     float aspect = float(cfg.frame.x)/float(cfg.frame.y);
@@ -338,14 +357,24 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
             }
         }
         float3 albedo = 0.0f, normal = 0.0f;
-        float3 c = trace_path(sc,o,d,rng,albedo,normal);
+        float4 sample = trace_path(sc,o,d,rng,albedo,normal);
+        if (sample.w == 0.0f) continue;
+        ++hits;
+        float3 c = sample.xyz;
         if (!all(isfinite(c))) c = 0.0f;
         float y = lum(c);
         sum.color += float4(c,y*y);
         sum.albedo.xyz += albedo;
         sum.normal.xyz += normal;
     }
-    sum.albedo.w = as_type<float>(uint(rng.state));
-    sum.normal.w = as_type<float>(uint(rng.state >> 32));
+    if (job.x + job.y == cfg.frame.z) {
+        // Average over hits only for straight (unassociated) alpha.
+        sum.albedo.w = 1.0f / float(max(hits, 1u));
+        sum.normal.w = float(hits);
+    } else {
+        if (cfg.options.w != 0u) hitCounts[id] = hits;
+        sum.albedo.w = as_type<float>(uint(rng.state));
+        sum.normal.w = as_type<float>(uint(rng.state >> 32));
+    }
     outputs[id] = sum;
 }

@@ -144,6 +144,7 @@ typedef struct {
     id<MTLBuffer> input[9];
     id<MTLAccelerationStructure> scene;
     id<MTLBuffer> pixels;
+    id<MTLBuffer> out; // Between trace batches the RGBA buffer holds one hit count per pixel.
     uint32_t width, height, samples, bounces;
     id<MTLCommandBuffer> pending[Window];
     size_t submitted;
@@ -177,6 +178,7 @@ static int trace(BobPipelines *p, Frame *f, Error err) {
                     [enc setBuffer:f->pixels offset:0 atIndex:10];
                     uint32_t job[] = { s, MIN(batch, f->samples - s), x, y };
                     [enc setBytes:job length:sizeof(job) atIndex:11];
+                    [enc setBuffer:f->out offset:0 atIndex:12];
                     MTLSize grid = MTLSizeMake(MIN(tileW, f->width - x), MIN(tileH, f->height - y), 1);
                     [enc dispatchThreads:grid threadsPerThreadgroup:group];
                     [enc endEncoding];
@@ -199,8 +201,7 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings, BOOL d
     id<MTLBuffer> b = nil, c = nil;
     if (denoise || bloom) b = [device newBufferWithLength:count * 16 options:MTLResourceStorageModePrivate];
     if (bloom) c = [device newBufferWithLength:count * 16 options:MTLResourceStorageModePrivate];
-    id<MTLBuffer> out = [device newBufferWithLength:count * 4 options:MTLResourceStorageModeShared];
-    if (!a || ((denoise || bloom) && !b) || (bloom && !c) || !out)
+    if (!a || ((denoise || bloom) && !b) || (bloom && !c))
         return fail(err, @"Cannot allocate the Metal image buffers");
 
     // A serial encoder orders all ping-pong reads and writes.
@@ -248,7 +249,7 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings, BOOL d
     }
     [enc setComputePipelineState:p->kernels[Finish]];
     [enc setBuffer:a offset:0 atIndex:2];
-    [enc setBuffer:out offset:0 atIndex:3];
+    [enc setBuffer:f->out offset:0 atIndex:3];
     [enc dispatchThreads:grid threadsPerThreadgroup:group];
     [enc endEncoding];
     // Post-processing shares the ordered queue with tracing, so the last sample batches
@@ -263,7 +264,7 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings, BOOL d
     }
     if (complete(cmd, err)) return 1;
     timings->finish_ms = (cmd.GPUEndTime - cmd.GPUStartTime) * 1000;
-    memcpy(rgba, out.contents, count * 4);
+    memcpy(rgba, f->out.contents, count * 4);
     return 0;
 }
 
@@ -331,7 +332,8 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
         if (count * 48 > device.maxBufferLength)
             return fail(err, @"Requested image exceeds the Metal device buffer limit");
         f.pixels = [device newBufferWithLength:count * 48 options:MTLResourceStorageModePrivate];
-        if (!f.pixels) return fail(err, @"Cannot allocate the Metal path accumulation buffer");
+        f.out = [device newBufferWithLength:count * 4 options:MTLResourceStorageModeShared];
+        if (!f.pixels || !f.out) return fail(err, @"Cannot allocate the Metal path accumulation buffers");
         if (build) {
             if (complete(build, err)) return 1;
             timings->build_ms = (build.GPUEndTime - build.GPUStartTime) * 1000;
