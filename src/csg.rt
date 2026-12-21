@@ -2706,12 +2706,23 @@ const ON_OPP: u8 = 2;
 /// A piece that is known to stay.
 const STAYS: u8 = 3;
 
+/// Moves the polygons of `from` to the end of `to`.
+#[inline(never)]
+fn pour(from: &mut Vec<Poly>, to: &mut Vec<Poly>) {
+    to.extend(std::mem::take(from));
+}
+
 /// Splits polygon p by the planes of every polygon in `others` that crosses
 /// it. Fragments coplanar with an overlapping polygon are cut to its outline
 /// and tagged ON_SAME or ON_OPP; split hands a fragment's tag on to its pieces.
 fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<Poly> {
     p.tag = ON_NONE;
     let mut frags: Vec<Poly> = vec![p];
+    // What split() gives, emptied after each cut.
+    let mut cof = Vec::new();
+    let mut cob = Vec::new();
+    let mut fr = Vec::new();
+    let mut bk = Vec::new();
     for q in others {
         let pl = Plane { n: q.n, w: q.w };
         let qb = poly_box(q);
@@ -2738,7 +2749,6 @@ fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<P
                 // Cut f to q's outline with q's edge planes.
                 let k = q.v.len();
                 let mut rest = vec![f];
-                let mut inside_part: Vec<Poly> = Vec::new();
                 let mut outside_parts: Vec<Poly> = Vec::new();
                 let mut e = 0;
                 while e < k {
@@ -2748,39 +2758,29 @@ fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<P
                     let ep = Plane { n: en, w: en.dot(a) };
                     let mut keep_in: Vec<Poly> = Vec::new();
                     for r in rest {
-                        let mut cof = Vec::new();
-                        let mut cob = Vec::new();
-                        let mut fr = Vec::new();
-                        let mut bk = Vec::new();
-                        split(&ep, r, &mut cof, &mut cob, &mut fr, &mut bk, seps);
-                        outside_parts.extend(fr);
-                        keep_in.extend(bk);
+                        split(&ep, r, &mut cof, &mut cob, &mut fr, &mut keep_in, seps);
+                        pour(&mut fr, &mut outside_parts);
                         // Degenerate (coplanar with the edge plane) pieces: treat as outside.
-                        outside_parts.extend(cof);
-                        outside_parts.extend(cob);
+                        pour(&mut cof, &mut outside_parts);
+                        pour(&mut cob, &mut outside_parts);
                     }
                     rest = keep_in;
                     e += 1;
                 }
-                inside_part.extend(rest);
-                let same = if inside_part.is_empty() { ON_NONE } else if inside_part[0].n.dot(q.n) > rl(0.0) { ON_SAME } else { ON_OPP };
-                for mut ip in inside_part {
+                let same = if rest.is_empty() { ON_NONE } else if rest[0].n.dot(q.n) > rl(0.0) { ON_SAME } else { ON_OPP };
+                for ip in rest.iter_mut() {
                     ip.tag = same;
-                    next.push(ip);
                 }
+                pour(&mut rest, &mut next);
                 // Pieces of f, which is ON_NONE, so they are too.
-                next.extend(outside_parts);
+                pour(&mut outside_parts, &mut next);
                 continue;
             }
-            let mut cof = Vec::new();
-            let mut cob = Vec::new();
-            let mut fr = Vec::new();
-            let mut bk = Vec::new();
             split(&pl, f, &mut cof, &mut cob, &mut fr, &mut bk, seps);
-            next.extend(fr);
-            next.extend(bk);
-            next.extend(cof);
-            next.extend(cob);
+            pour(&mut fr, &mut next);
+            pour(&mut bk, &mut next);
+            pour(&mut cof, &mut next);
+            pour(&mut cob, &mut next);
         }
         frags = next;
     }
@@ -3095,7 +3095,9 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
         let dir = if keep_outside { dir } else { dir.neg() };
         cands.push(if s1.sub(s0).dot(dir) < rl(0.0) { (s1, s0) } else { (s0, s1) });
     }
-    for (s0, s1) in cands {
+    let mut along = false;
+    for c in &cands {
+        let (s0, s1) = *c;
         // Clip to p.
         let mut t0 = 0.0f64;
         let mut t1 = 1.0f64;
@@ -3132,38 +3134,31 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
             continue;
         }
         // Endpoints on p's boundary split its edges.
-        let mut on_a = usize::MAX;
-        let mut on_b = usize::MAX;
         let mut e = 0;
         while e < k {
             let (n, w) = (*en.at(e));
-            if (n.dot(a) - w).abs() <= tol {
-                on_a = e;
-                let ea = p.v[e];
-                let eb = p.v[(e + 1) % k];
-                let l2 = eb.sub(ea).len2();
-                (*ins.at_mut(e)).push((a.sub(ea).dot(eb.sub(ea)) / l2, a));
+            let ea = p.v[e];
+            let eb = p.v[(e + 1) % k];
+            let l2 = eb.sub(ea).len2();
+            let mut on = 0;
+            for q in &[a, b] {
+                if (n.dot(*q) - w).abs() <= tol {
+                    on += 1;
+                    (*ins.at_mut(e)).push((q.sub(ea).dot(eb.sub(ea)) / l2, *q));
+                }
             }
-            if (n.dot(b) - w).abs() <= tol {
-                on_b = e;
-                let ea = p.v[e];
-                let eb = p.v[(e + 1) % k];
-                let l2 = eb.sub(ea).len2();
-                (*ins.at_mut(e)).push((b.sub(ea).dot(eb.sub(ea)) / l2, b));
-            }
-            if on_a == e && on_b == e {
-                return None; // segment runs along p's edge
-            }
+            along = along || on == 2; // segment runs along p's edge
             e += 1;
         }
         segs.push((a, b));
     }
+    discard(cands);
+    if along {
+        return None;
+    }
     if segs.is_empty() {
-        if let Some(keep) = cover {
-            return if keep { Some(vec![p.v.clone()]) } else { Some(Vec::new()) };
-        }
-        let ins_ = ray.inside(centroid(p));
-        return if ins_ != keep_outside { Some(vec![p.v.clone()]) } else { Some(Vec::new()) };
+        let keep = match cover { Some(keep) => keep, None => ray.inside(centroid(p)) != keep_outside };
+        return Some(if keep { vec![p.v.clone()] } else { Vec::new() });
     }
     // Directed edges: kept pieces of p's boundary, plus the segments.
     let mut edges: Vec<(V3, V3)> = segs;
