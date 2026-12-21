@@ -106,7 +106,9 @@ The release program is a 64-bit Linux binary. Its compiler targets x86-64 Linux.
   was 1.99 MB on average, and 1.2–4.8 MB per part.
 - The release renderer is a CPU path tracer. It uses every core by default (`render(threads=)`
   overrides that, up to 256). A 1280×720 still takes from a few seconds to a couple of minutes,
-  depending on the scene and the machine. Image size is at most 8,192×4,096 pixels in all.
+  depending on the scene and the machine. Full HD and 4K renders already work:
+  `bob render --out f.png --size 1920x1080 scene.pipe` for Full HD, `--size 3840x2160` for 4K,
+  or `render(size=(3840,2160))` in a `.pipe` script. Image size is at most 8,192×4,096 pixels in all.
 - The repo does not publish a minimum RAM or OS version. Modeling fits on a small Linux machine;
   a large render needs RAM for the image, the BVH and the mesh.
 - macOS and Windows need Docker or WSL as above. The MCP server needs Python 3.8 or newer
