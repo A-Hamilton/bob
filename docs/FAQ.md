@@ -148,13 +148,15 @@ Bob's work in Blender, export GLB (File > Import > glTF) or use
 
 ## Which export formats does Bob write? What is missing?
 
-`--out file.glb`, `--out file.stl` and `--out file.obj`. GLB carries PBR materials, the
+`--out file.glb`, `--out file.stl`, `--out file.obj` and `--out file.3mf`. GLB carries PBR materials, the
 lights and the camera; `--scene` only makes it carry every part instead of the last. STL is for
-3D printing. OBJ is the plain mesh.
+3D printing. OBJ is the plain mesh. 3MF is for 3D printing too: it keeps each part's name and base
+colour, and its size in millimetres, converted from `units()` (metres unless the script says
+otherwise). Every part in it must be watertight.
 
 `--out` writes the last part. `--scene` writes every part.
 
-Bob does not write FBX, STEP or 3MF, and it does not write UV maps. Photo textures are
+Bob does not write FBX or STEP, and it does not write UV maps. Photo textures are
 projected in world space, so Bob's own renders need no UVs; other tools get the base colour
 unless you rebuild the shaders with the Blender add-on.
 
@@ -209,7 +211,7 @@ Blender's editor. From the README Limits, and from the language:
 - One material per part.
 - The denoiser is simple and can blotch fine surface variation; OIDN in Blender is likely
   better for final frames.
-- No UV unwrap, no FBX/STEP/3MF export, no skeleton or skin weights, no interactive viewport.
+- No UV unwrap, no FBX/STEP export, no skeleton or skin weights, no interactive viewport.
 
 Open Bob's GLB in Blender when you need those tools. The add-on rebuilds Bob's procedural
 shaders, camera, lights, sky and ground.
