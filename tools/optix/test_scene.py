@@ -124,11 +124,18 @@ group("assembly/rack/parts", ["crate"], pivot=(-11,17,23))
         np.testing.assert_allclose(grouped["vertices"], plain["vertices"], atol=2e-6)
 
     def test_scene_without_meshes(self):
-        # Bob 1.0.1 can omit the nodes array and the BIN chunk entirely.
-        for script in ("print(1)", "camera((4,3,2),(0,0,0))"):
-            with self.subTest(script=script):
-                with self.assertRaisesRegex(ValueError, "No triangles to render"):
-                    self.sample(script)
+        # Bob 1.0.1 can omit both the nodes array and the BIN chunk.
+        doc = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{}]}
+        for camera in (False, True):
+            if camera:
+                doc["cameras"] = [{"type": "perspective", "perspective": {"yfov": 1, "znear": 0.1}}]
+                doc["nodes"] = [{"camera": 0, "translation": [4, 2, -3]}]
+                doc["scenes"][0]["nodes"] = [0]
+            data = json.dumps(doc).encode()
+            data += b" " * (-len(data) % 4)
+            raw = struct.pack("<4s3I4s", b"glTF", 2, 20 + len(data), len(data), b"JSON") + data
+            with self.subTest(camera=camera), self.assertRaisesRegex(ValueError, "No triangles to render"):
+                bob_scene._geometry(raw, {}, {}, [])
 
     def test_invalid_group_hierarchy(self):
         root = {"children": [1], "translation": [1, 2, 3]}
