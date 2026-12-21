@@ -67,6 +67,10 @@ struct Bvh {
     root: (u32, u32),
     tris: Vec<Tri>,
     attrs: Vec<TriAttr>,
+    uvs: Vec<[[Real; 2]; 3]>,
+    /// Optional sparse index from BVH triangle index to `uvs` (`u32::MAX` for non-UV triangles).
+    /// Empty when no part uses `uv=true` or when every triangle in the scene has UVs.
+    uv_idx: Vec<u32>,
 }
 
 /// Deferred BVH nodes as (start, count) and their entry distances.
@@ -152,7 +156,7 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
 }
 
 impl Bvh {
-    fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>) -> Bvh {
+    fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>, uvs: Vec<[[Real; 2]; 3]>, mut uv_idx: Vec<u32>) -> Bvh {
         let n = tris.len();
         let mut boxes: Vec<(V3, V3)> = Vec::with_capacity(n);
         for t in &tris {
@@ -317,11 +321,17 @@ impl Bvh {
         }
         idx = Vec::new();
         let mut i = 0;
+        let mut uvs_mut = uvs;
         while i < n {
             while (*q.at(i)) != i {
                 let j = (*q.at(i));
                 tris.swap(i, j);
                 attrs.swap(i, j);
+                if !uv_idx.is_empty() {
+                    uv_idx.swap(i, j);
+                } else if !uvs_mut.is_empty() {
+                    uvs_mut.swap(i, j);
+                }
                 q.swap(i, j);
             }
             i += 1;
@@ -343,7 +353,7 @@ impl Bvh {
             });
             i = i.plus(2);
         }
-        Bvh { pairs, quads, root: kid(0), tris, attrs }
+        Bvh { pairs, quads, root: kid(0), tris, attrs, uvs: uvs_mut, uv_idx }
     }
 
     /// Closest hit; with `opaque`, an any-hit query that returns a hit on an
@@ -498,6 +508,8 @@ struct Surf {
     ng: V3, // geometric normal, facing the ray's side
     front: bool,
     mat: usize,
+    has_uv: bool,
+    uv: [Real; 2],
 }
 
 fn hash3(x: i64, y: i64, z: i64) -> Real {
@@ -736,7 +748,7 @@ fn planks(p: V3, w: Real, fp: Real) -> (V3, Real, Real) {
 
 /// `tex` = (part centre, half height): patterns live in object space so
 /// they stick to the part, and the gradient spans the part's height.
-fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, imgs: &Vec<Img>) -> (Mat, V3) {
+fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, imgs: &Vec<Img>, has_uv: bool, uv: [Real; 2]) -> (Mat, V3) {
     let mut base = m.color;
     let mut rough = m.roughness;
     let mut metallic = m.metallic;
@@ -868,7 +880,11 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
         rough += m.rough_var * 0.3 * smooth_step(rl(0.3), rl(0.85), fbm(turn(pw.sub(tex.0)).mul(rl(30.0)), 5));
     }
     if m.ti != [0; 3] {
-        (base, rough, nn) = photo(m, imgs, pw, nn, base, rough);
+        if m.uv && has_uv {
+            (base, rough) = photo_uv(m, imgs, uv, base, rough);
+        } else {
+            (base, rough, nn) = photo(m, imgs, pw, nn, base, rough);
+        }
     }
     (
         Mat {
@@ -893,6 +909,46 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
         },
         nn,
     )
+}
+
+/// Photo textures on material m sampled at corner-interpolated UV coordinates.
+#[inline(never)]
+fn photo_uv(m: &Material, imgs: &Vec<Img>, uv: [Real; 2], base: V3, rough: Real) -> (V3, Real) {
+    let mut r = (base, rough);
+    if m.ti[0] > 0 {
+        r.0 = texel_uv(imgs.at((*m.ti.at(0) as usize).minus(1)), uv[0], uv[1]).hadamard(m.color);
+    }
+    if m.ti[1] > 0 {
+        r.1 = texel_uv(imgs.at((*m.ti.at(1) as usize).minus(1)), uv[0], uv[1]).lum();
+    }
+    r
+}
+
+/// Periodic bilinear lookup of a repeating image in OBJ UV space ([0, 1)^2, v up, no aspect warp).
+/// Wraps across tile borders including u=0/1, v=0/1, and negative coords (modulo guards w/h == 1
+/// defensively; `decode_hdr` currently enforces `w.min(h) >= 2`).
+#[inline(never)]
+fn texel_uv(im: &Img, u: Real, v: Real) -> V3 {
+    let (w, h) = (rl(im.w.f64()), rl(im.h.f64()));
+    let fu = u - u.floor();
+    let fv = v - v.floor();
+    let fx = fu * w - 0.5;
+    let fy = (rl(1.0) - fv) * h - 0.5;
+    let x0f = fx.floor();
+    let y0f = fy.floor();
+    let tx = fx - x0f;
+    let ty = fy - y0f;
+    let ix0 = if x0f < rl(0.0) { im.w.minus(1) } else { x0f.to_usize().modulo(im.w) };
+    let iy0 = if y0f < rl(0.0) { im.h.minus(1) } else { y0f.to_usize().modulo(im.h) };
+    let ix1 = ix0.plus(1).modulo(im.w);
+    let iy1 = iy0.plus(1).modulo(im.h);
+    let c00 = *im.px.at(iy0.times(im.w).plus(ix0));
+    let c10 = *im.px.at(iy0.times(im.w).plus(ix1));
+    let c01 = *im.px.at(iy1.times(im.w).plus(ix0));
+    let c11 = *im.px.at(iy1.times(im.w).plus(ix1));
+    let top = c00.mul(rl(1.0) - tx).add(c10.mul(tx));
+    let bot = c01.mul(rl(1.0) - tx).add(c11.mul(tx));
+    top.mul(rl(1.0) - ty).add(bot.mul(ty))
 }
 
 /// Photo textures on material m at world point p with normal n: colour times `color`,
@@ -1561,8 +1617,19 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
         if cv < rl(0.02) {
             n = n.sub(d.mul(0.02 - cv)).norm();
         }
+        let (has_uv, uv) = if !c.bvh.uvs.is_empty() && (*c.mats.at(at.mat as usize)).uv {
+            let ui = if c.bvh.uv_idx.is_empty() { h.tri } else { (*c.bvh.uv_idx.at(h.tri)) as usize };
+            if ui != u32::MAX as usize {
+                let tu = *c.bvh.uvs.at(ui);
+                (true, [tu[0][0] * w + tu[1][0] * h.u + tu[2][0] * h.v, tu[0][1] * w + tu[1][1] * h.u + tu[2][1] * h.v])
+            } else {
+                (false, [rl(0.0), rl(0.0)])
+            }
+        } else {
+            (false, [rl(0.0), rl(0.0)])
+        };
         best_t = h.t;
-        surf = Some(Surf { p, n, ng: ngf, front, mat: at.mat as usize });
+        surf = Some(Surf { p, n, ng: ngf, front, mat: at.mat as usize, has_uv, uv });
     }
     if let Some((gz, gm)) = c.ground {
         if d.z.abs() > rl(1e-12) {
@@ -1574,7 +1641,7 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
                 let up = d.z < rl(0.0);
                 let nn = if up { vf(0.0, 0.0, 1.0) } else { vf(0.0, 0.0, -1.0) };
                 best_t = t;
-                surf = Some(Surf { p, n: nn, ng: nn, front: up, mat: gm });
+                surf = Some(Surf { p, n: nn, ng: nn, front: up, mat: gm, has_uv: false, uv: [rl(0.0), rl(0.0)] });
             }
         }
     }
@@ -1638,7 +1705,7 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let pdf = (*c.emit_lum.at(lo)) * dist2 / (c.emit_total * cos_l);
     let mi = (*c.bvh.attrs.at(k)).mat as usize;
     let mt = &(*c.mats.at(mi));
-    let le = if mt.sk == 0 { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs).0.emit };
+    let le = if mt.sk == 0 { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs, false, [rl(0.0), rl(0.0)]).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
@@ -1794,7 +1861,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         };
         travel += th;
         let raw = &(*c.mats.at(s.mat));
-        let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)), d, travel * c.pix * (1.0 + 30.0 * blur), c.imgs);
+        let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)), d, travel * c.pix * (1.0 + 30.0 * blur), c.imgs, s.has_uv, s.uv);
         if blur > rl(0.0) && m.transmission <= rl(0.0) {
             // Path regularisation (like Cycles' Filter Glossy): glossy
             // lobes seen after a diffuse bounce are blurred, which removes
@@ -2197,8 +2264,12 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             }
         }
     }
+    let any_uv = parts.iter().any(|m| m.mat.uv);
+    let all_uv = any_uv && parts.iter().all(|m| m.mat.uv);
     let mut tris: Vec<Tri> = Vec::with_capacity(est);
     let mut attrs: Vec<TriAttr> = Vec::with_capacity(est);
+    let mut uv_tris: Vec<[[Real; 2]; 3]> = if all_uv { Vec::with_capacity(est) } else { Vec::new() };
+    let mut uv_idx: Vec<u32> = if any_uv && !all_uv { Vec::with_capacity(est) } else { Vec::new() };
     let mut tex: Vec<(V3, Real)> = Vec::new();
     let mut mats: Vec<Material> = Vec::new();
     let mut lo = V3::splat(rl(1e300));
@@ -2246,9 +2317,14 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
                 }
             }
         }
+        let use_uv = mt.uv;
         mats.push(mt);
         let (plo, phi) = m.bbox();
         tex.push((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
+        let m_uv = if use_uv { m.tri_mesh_uv().2 } else { Vec::new() };
+        if use_uv && m_uv.len().times(3) != sh.idx.len() {
+            panic!("uv triangle count mismatch");
+        }
         let mut k = 0;
         while k.plus(2) < sh.idx.len() {
             let a = (*sh.idx.at(k)) as usize;
@@ -2259,6 +2335,17 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             hi = hi.max(p0).max((*sh.pos.at(b))).max((*sh.pos.at(cc)));
             tris.push(Tri { p0, e1: (*sh.pos.at(b)).sub(p0), e2: (*sh.pos.at(cc)).sub(p0) });
             attrs.push(TriAttr { n0: (*sh.nrm.at(a)), n1: (*sh.nrm.at(b)), n2: (*sh.nrm.at(cc)), mat: mi, edge: if eb == u32::MAX { eb } else { eb.plus((k / 3).u32()) } });
+            if any_uv {
+                if use_uv {
+                    let ti = k / 3;
+                    if !all_uv {
+                        uv_idx.push(uv_tris.len().u32());
+                    }
+                    uv_tris.push(*m_uv.at(ti));
+                } else {
+                    uv_idx.push(u32::MAX);
+                }
+            }
             k = k.plus(3);
         }
     }
@@ -2267,7 +2354,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         hi = V3::splat(rl(1.0));
     }
     let ntris = tris.len();
-    let bvh = Bvh::build(tris, attrs);
+    let bvh = Bvh::build(tris, attrs, uv_tris, uv_idx);
     let t_bvh = clock() - t_start;
     let ground = if rs.ground && !rs.transparent {
         mats.push(rs.ground_mat.clone());

@@ -57,9 +57,10 @@ pub struct Material {
     pub brush: u8,
     /// Photo textures: colour, roughness and height pictures, each 1 + its index in
     /// `Scene::tex` (0 = none), boxed onto the surface in world space in tiles `tscale` metres
-    /// wide.
+    /// wide (or sampled with OBJ `vt` corner UVs when `uv` is true).
     pub tscale: Real,
     pub ti: [u8; 3],
+    pub uv: bool,
     /// Subsurface scattering: weight 0..1 of the random walk that replaces the diffuse lobe,
     /// mean free path per channel in metres, and colour (zero = `color`).
     pub sss: Real,
@@ -99,6 +100,7 @@ impl Clone for Material {
             brush: self.brush,
             tscale: self.tscale,
             ti: self.ti,
+            uv: self.uv,
             sss: self.sss,
             sss_radius: self.sss_radius,
             sss_color: self.sss_color,
@@ -197,10 +199,32 @@ impl Material {
             brush: 0,
             tscale: rl(1.0),
             ti: [0; 3],
+            uv: false,
             sss: rl(0.0),
             sss_radius: vf(0.003, 0.0015, 0.001),
             sss_color: V3::zero(),
         }
+    }
+}
+
+pub const UV_NONE: u8 = 0;
+pub const UV_COMPLETE: u8 = 1;
+pub const UV_PARTIAL: u8 = 2;
+pub const UV_INVALID: u8 = 3;
+pub const UV_LOST: u8 = 4;
+
+/// Corner UV table kept separate from position vertices so UV seams survive welding.
+/// Stored behind `Arc` so cloning a `Mesh` across asset cache, scene, and instances is O(1).
+#[derive(Drop, Debug)]
+pub struct UvMap {
+    pub coords: Vec<[Real; 2]>,
+    pub faces: Vec<Vec<u32>>,
+}
+
+impl Clone for UvMap {
+    #[inline(never)]
+    fn clone(&self) -> UvMap {
+        UvMap { coords: self.coords.clone(), faces: self.faces.clone() }
     }
 }
 
@@ -211,20 +235,96 @@ pub struct Mesh {
     pub mat: Box<Material>,
     /// Smooth-shading crease angle in degrees, 0 = flat.
     pub smooth: Real,
+    /// Optional per-face-corner UVs parallel to `faces`.
+    pub uvs: Option<std::sync::Arc<UvMap>>,
+    /// One of `UV_*`: tracks missing, partial, invalid, or op-dropped UVs.
+    pub uv_state: u8,
 }
 
 impl Clone for Mesh {
     /// Field by field and out of line: a derived clone is inlined at every use.
     #[inline(never)]
     fn clone(&self) -> Mesh {
-        Mesh { verts: self.verts.clone(), faces: self.faces.clone(), mat: Box::new((*self.mat).clone()), smooth: self.smooth }
+        Mesh {
+            verts: self.verts.clone(),
+            faces: self.faces.clone(),
+            mat: Box::new((*self.mat).clone()),
+            smooth: self.smooth,
+            uvs: match &self.uvs {
+                Some(u) => Some(u.clone()),
+                None => None,
+            },
+            uv_state: self.uv_state,
+        }
+    }
+}
+
+fn lost_uv_state(a: u8, b: u8) -> u8 {
+    if a == UV_INVALID || b == UV_INVALID {
+        UV_INVALID
+    } else if a == UV_PARTIAL || b == UV_PARTIAL {
+        UV_PARTIAL
+    } else if a != UV_NONE || b != UV_NONE {
+        UV_LOST
+    } else {
+        UV_NONE
+    }
+}
+
+#[inline(never)]
+fn uv_tri(cs: &Vec<[Real; 2]>, a: u32, b: u32, c: u32) -> [[Real; 2]; 3] {
+    [*cs.at(a as usize), *cs.at(b as usize), *cs.at(c as usize)]
+}
+
+#[inline(never)]
+fn reverse_uvs(uvs: &mut Option<std::sync::Arc<UvMap>>) {
+    if let Some(u) = uvs {
+        let mut next = (**u).clone();
+        for uf in next.faces.iter_mut() {
+            uf.reverse();
+        }
+        *uvs = Some(std::sync::Arc::new(next));
     }
 }
 
 impl Mesh {
     #[inline(never)]
     pub fn new() -> Mesh {
-        Mesh { verts: Vec::new(), faces: Vec::new(), mat: Box::new(Material::default_mat()), smooth: rl(0.0) }
+        Mesh {
+            verts: Vec::new(),
+            faces: Vec::new(),
+            mat: Box::new(Material::default_mat()),
+            smooth: rl(0.0),
+            uvs: None,
+            uv_state: UV_NONE,
+        }
+    }
+
+    /// Drops corner UVs after a topology-changing op, preserving `UV_INVALID`/`UV_PARTIAL`.
+    #[inline(never)]
+    pub fn drop_uvs(&mut self) {
+        self.uvs = None;
+        self.uv_state = lost_uv_state(self.uv_state, UV_NONE);
+    }
+
+    /// Records lost UV state when rebuilding or modifying a mesh from inputs `sa`/`sb`.
+    #[inline(never)]
+    pub fn mark_uv_lost_states(&mut self, sa: u8, sb: u8) {
+        let next = lost_uv_state(sa, sb);
+        if next != UV_NONE {
+            self.uvs = None;
+            self.uv_state = next;
+        }
+    }
+
+    /// Records `UV_LOST` (or preserves `UV_INVALID`/`UV_PARTIAL`) from inputs `a` and `b`.
+    #[inline(never)]
+    pub fn mark_uv_lost_from(&mut self, a: &Mesh, b: Option<&Mesh>) {
+        let sb = match b {
+            Some(m) => m.uv_state,
+            None => UV_NONE,
+        };
+        self.mark_uv_lost_states(a.uv_state, sb);
     }
 
     /// Takes the material and smoothing of `m`.
@@ -232,6 +332,9 @@ impl Mesh {
     pub fn look_of(&mut self, m: &Mesh) {
         self.mat = m.mat.clone();
         self.smooth = m.smooth;
+        if self.uv_state == UV_NONE && m.uv_state != UV_NONE {
+            self.uv_state = lost_uv_state(m.uv_state, UV_NONE);
+        }
     }
 
     /// Turns every face over if the solid is inside out (negative volume).
@@ -241,6 +344,7 @@ impl Mesh {
             for f in self.faces.iter_mut() {
                 f.reverse();
             }
+            reverse_uvs(&mut self.uvs);
         }
     }
 
@@ -262,7 +366,21 @@ impl Mesh {
         (self.verts.len() - 1).u32()
     }
 
+    /// Appends `o` into `self` in place.
     pub fn append(&mut self, o: &Mesh) {
+        let mut acc: Option<UvMap> = None;
+        self.append_with_uv(o, &mut acc);
+        if let Some(u) = acc {
+            self.uvs = Some(std::sync::Arc::new(u));
+        }
+    }
+
+    /// Appends `o` into `self` while accumulating UV maps in a single owned `acc` buffer so
+    /// repeated `join()` calls stay O(n) instead of deep-copying the shared `Arc<UvMap>` each time.
+    /// Callers must store `acc` back into `self.uvs` via `Arc::new` when done.
+    #[inline(never)]
+    pub fn append_with_uv(&mut self, o: &Mesh, acc: &mut Option<UvMap>) {
+        let was_empty = self.faces.is_empty() && self.uv_state == UV_NONE && acc.is_none();
         let base = self.verts.len().u32();
         for p in &o.verts {
             self.verts.push(*p);
@@ -273,6 +391,63 @@ impl Mesh {
                 nf.push((*i).plus(base));
             }
             self.faces.push(nf);
+        }
+        if was_empty {
+            *acc = None;
+            self.uvs = match &o.uvs {
+                Some(u) => Some(u.clone()),
+                None => None,
+            };
+            self.uv_state = o.uv_state;
+        } else if self.uv_state == UV_COMPLETE && o.uv_state == UV_COMPLETE {
+            match &o.uvs {
+                Some(ou) => {
+                    if acc.is_none() {
+                        match &self.uvs {
+                            Some(su) => {
+                                *acc = Some((**su).clone());
+                                self.uvs = None;
+                            }
+                            None => {
+                                *acc = None;
+                                self.uvs = None;
+                                self.uv_state = UV_PARTIAL;
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(dst) = acc {
+                        let ubase = dst.coords.len().u32();
+                        for c in &ou.coords {
+                            dst.coords.push(*c);
+                        }
+                        for uf in &ou.faces {
+                            let mut nuf = Vec::with_capacity(uf.len());
+                            for idx in uf {
+                                nuf.push((*idx).plus(ubase));
+                            }
+                            dst.faces.push(nuf);
+                        }
+                    }
+                }
+                None => {
+                    *acc = None;
+                    self.uvs = None;
+                    self.uv_state = UV_PARTIAL;
+                }
+            }
+        } else if self.uv_state == UV_NONE && o.uv_state == UV_NONE {
+            *acc = None;
+            self.uvs = None;
+        } else {
+            *acc = None;
+            self.uvs = None;
+            let w = lost_uv_state(self.uv_state, o.uv_state);
+            self.uv_state = if w == UV_LOST && (self.uv_state == UV_COMPLETE || o.uv_state == UV_COMPLETE) && self.uv_state != UV_LOST && o.uv_state != UV_LOST {
+                UV_PARTIAL
+            } else {
+                w
+            };
         }
     }
 
@@ -287,6 +462,7 @@ impl Mesh {
             for f in self.faces.iter_mut() {
                 f.reverse();
             }
+            reverse_uvs(&mut self.uvs);
         }
     }
 
@@ -331,24 +507,56 @@ impl Mesh {
     /// Triangulates every face. Convex faces with collinear (T-junction)
     /// vertices are fanned from an added centroid so no triangle is degenerate.
     pub fn tri_mesh(&self) -> (Vec<V3>, Vec<[u32; 3]>) {
+        let (vs, ts, _) = self.tri_mesh_impl(false);
+        (vs, ts)
+    }
+
+    /// Triangulates every face and emits matching per-triangle corner UVs.
+    /// Uses the exact same diagonal splits, centroid fans, and ear clipping as `tri_mesh`.
+    pub fn tri_mesh_uv(&self) -> (Vec<V3>, Vec<[u32; 3]>, Vec<[[Real; 2]; 3]>) {
+        self.tri_mesh_impl(true)
+    }
+
+    fn tri_mesh_impl(&self, want_uv: bool) -> (Vec<V3>, Vec<[u32; 3]>, Vec<[[Real; 2]; 3]>) {
         let mut verts = self.verts.clone();
         let mut out = Vec::new();
+        let mut uv_out: Vec<[[Real; 2]; 3]> = Vec::new();
         let ws = splits(self);
+        let uv_ref = if want_uv {
+            match &self.uvs {
+                Some(u) => Some(&**u),
+                None => None,
+            }
+        } else {
+            None
+        };
         let mut fi = 0;
         for f in &self.faces {
             let w = *ws.at(fi);
+            let uf = match uv_ref {
+                Some(u) if fi < u.faces.len() && u.faces.at(fi).len() == f.len() => Some((&u.coords, u.faces.at(fi))),
+                _ => None,
+            };
             fi = fi.plus(1);
             if f.len() < 3 {
                 continue;
             }
             if f.len() == 3 {
-                out.push([f[0], f[1], f[2]]);
+                out.push([*f.at(0), *f.at(1), *f.at(2)]);
+                if let Some((cs, u)) = uf {
+                    uv_out.push(uv_tri(cs, *u.at(0), *u.at(1), *u.at(2)));
+                }
                 continue;
             }
             if w != 0 {
                 let (a, b) = quad_halves(f, w);
                 out.push(a);
                 out.push(b);
+                if let Some((cs, u)) = uf {
+                    let (ua, ub) = quad_halves(u, w);
+                    uv_out.push(uv_tri(cs, ua[0], ua[1], ua[2]));
+                    uv_out.push(uv_tri(cs, ub[0], ub[1], ub[2]));
+                }
                 continue;
             }
             let (convex, collinear) = convexity(self, f);
@@ -356,6 +564,9 @@ impl Mesh {
                 let mut i = 1;
                 while i.plus(1) < f.len() {
                     out.push([(*f.at(0)), (*f.at(i)), (*f.at(i.plus(1)))]);
+                    if let Some((cs, u)) = uf {
+                        uv_out.push(uv_tri(cs, *u.at(0), *u.at(i), *u.at(i.plus(1))));
+                    }
                     i = i.plus(1);
                 }
             } else if convex {
@@ -366,17 +577,33 @@ impl Mesh {
                 c = c.mul(rl(1.0) / f.len().f64());
                 verts.push(c);
                 let ci = (verts.len() - 1).u32();
+                let mut cu = [rl(0.0), rl(0.0)];
+                if let Some((cs, u)) = uf {
+                    let uinv = rl(1.0) / u.len().f64();
+                    let mut su = rl(0.0);
+                    let mut sv = rl(0.0);
+                    for ui in u {
+                        let tc = *cs.at(*ui as usize);
+                        su += tc[0] * uinv;
+                        sv += tc[1] * uinv;
+                    }
+                    cu = [su, sv];
+                }
                 let k = f.len();
                 let mut i = 0;
                 while i < k {
-                    out.push([ci, f[i], f[(i + 1) % k]]);
-                    i += 1;
+                    let j = i.plus(1).modulo(k);
+                    out.push([ci, *f.at(i), *f.at(j)]);
+                    if let Some((cs, u)) = uf {
+                        uv_out.push([cu, *cs.at((*u.at(i)) as usize), *cs.at((*u.at(j)) as usize)]);
+                    }
+                    i = i.plus(1);
                 }
             } else {
-                ear_clip(self, f, &mut out);
+                ear_clip_impl(self, f, uf, &mut out, &mut uv_out);
             }
         }
-        (verts, out)
+        (verts, out, uv_out)
     }
 
     pub fn triangles(&self) -> Vec<[u32; 3]> {
@@ -516,21 +743,44 @@ fn splits(m: &Mesh) -> Vec<usize> {
 pub fn split_warped(m: &Mesh) -> Mesh {
     let ws = splits(m);
     let mut out = m.clone();
+    let any_warped = ws.iter().any(|&w| w != 0);
+    if !any_warped {
+        return out;
+    }
+    let mut next_uv: Option<UvMap> = match &m.uvs {
+        Some(u) => Some((**u).clone()),
+        None => None,
+    };
     let mut i = 0;
     for f in &m.faces {
         let w = *ws.at(i);
-        i = i.plus(1);
         if w != 0 {
             let (a, b) = quad_halves(f, w);
             out.faces.push(a.to_vec());
             out.faces.push(b.to_vec());
+            if let Some(uv) = &mut next_uv {
+                if i < uv.faces.len() && uv.faces.at(i).len() == f.len() {
+                    let (ua, ub) = quad_halves(uv.faces.at(i), w);
+                    uv.faces.push(ua.to_vec());
+                    uv.faces.push(ub.to_vec());
+                }
+            }
         }
+        i = i.plus(1);
     }
     i = 0;
     out.faces.retain(|_| {
         i = i.plus(1);
         i > ws.len() || *ws.at(i.minus(1)) == 0
     });
+    if let Some(mut uv) = next_uv {
+        let mut j = 0;
+        uv.faces.retain(|_| {
+            j = j.plus(1);
+            j > ws.len() || *ws.at(j.minus(1)) == 0
+        });
+        out.uvs = Some(std::sync::Arc::new(uv));
+    }
     out
 }
 
@@ -564,19 +814,25 @@ fn convexity(m: &Mesh, f: &Vec<u32>) -> (bool, bool) {
 }
 
 #[inline(never)]
-fn ear_clip(m: &Mesh, f: &Vec<u32>, out: &mut Vec<[u32; 3]>) {
+fn ear_clip_impl(m: &Mesh, f: &Vec<u32>, uf: Option<(&Vec<[Real; 2]>, &Vec<u32>)>, out: &mut Vec<[u32; 3]>, uv_out: &mut Vec<[[Real; 2]; 3]>) {
     let n = m.face_normal(f);
     let mut idx: Vec<u32> = f.clone();
+    let mut uidx: Vec<u32> = match uf {
+        Some((_, u)) => u.clone(),
+        None => Vec::new(),
+    };
     let mut guard = 0;
     while idx.len() > 3 && guard < 10000 {
-        guard += 1;
+        guard = guard.plus(1);
         let k = idx.len();
         let mut found = false;
         let mut i = 0;
         while i < k {
-            let ia = idx[(i + k - 1) % k];
-            let ib = idx[i];
-            let ic = idx[(i + 1) % k];
+            let pi = if i == 0 { k.minus(1) } else { i.minus(1) };
+            let ni = if i.plus(1) == k { 0 } else { i.plus(1) };
+            let ia = *idx.at(pi);
+            let ib = *idx.at(i);
+            let ic = *idx.at(ni);
             let a = (*m.verts.at(ia as usize));
             let b = (*m.verts.at(ib as usize));
             let c = (*m.verts.at(ic as usize));
@@ -584,7 +840,7 @@ fn ear_clip(m: &Mesh, f: &Vec<u32>, out: &mut Vec<[u32; 3]>) {
                 let mut inside = false;
                 let mut j = 0;
                 while j < k {
-                    let q = idx[j];
+                    let q = *idx.at(j);
                     if q != ia && q != ib && q != ic {
                         let p = (*m.verts.at(q as usize));
                         if point_in_tri(p, a, b, c, n) {
@@ -592,29 +848,45 @@ fn ear_clip(m: &Mesh, f: &Vec<u32>, out: &mut Vec<[u32; 3]>) {
                             break;
                         }
                     }
-                    j += 1;
+                    j = j.plus(1);
                 }
                 if !inside {
                     out.push([ia, ib, ic]);
+                    if !uidx.is_empty() {
+                        if let Some((cs, _)) = uf {
+                            uv_out.push(uv_tri(cs, *uidx.at(pi), *uidx.at(i), *uidx.at(ni)));
+                        }
+                        uidx.remove(i);
+                    }
                     idx.remove(i);
                     found = true;
                     break;
                 }
             }
-            i += 1;
+            i = i.plus(1);
         }
         if !found {
             // Degenerate: fall back to a fan.
             let mut j = 1;
             while j.plus(1) < idx.len() {
                 out.push([(*idx.at(0)), (*idx.at(j)), (*idx.at(j.plus(1)))]);
+                if !uidx.is_empty() {
+                    if let Some((cs, _)) = uf {
+                        uv_out.push(uv_tri(cs, *uidx.at(0), *uidx.at(j), *uidx.at(j.plus(1))));
+                    }
+                }
                 j = j.plus(1);
             }
             return;
         }
     }
     if idx.len() == 3 {
-        out.push([idx[0], idx[1], idx[2]]);
+        out.push([*idx.at(0), *idx.at(1), *idx.at(2)]);
+        if uidx.len() == 3 {
+            if let Some((cs, _)) = uf {
+                uv_out.push(uv_tri(cs, *uidx.at(0), *uidx.at(1), *uidx.at(2)));
+            }
+        }
     }
 }
 
@@ -1702,23 +1974,48 @@ pub fn weld(m: &mut Mesh, eps: Real) {
         i += 1;
     }
     let mut faces = Vec::with_capacity(m.faces.len());
+    let mut uv_faces: Vec<Vec<u32>> = match &m.uvs {
+        Some(_) => Vec::with_capacity(m.faces.len()),
+        None => Vec::new(),
+    };
+    let mut fi = 0;
     for f in &m.faces {
+        let uf = match &m.uvs {
+            Some(u) if fi < u.faces.len() && u.faces.at(fi).len() == f.len() => Some(u.faces.at(fi)),
+            _ => None,
+        };
         let mut nf: Vec<u32> = Vec::with_capacity(f.len());
+        let mut nuf: Vec<u32> = Vec::with_capacity(if uf.is_some() { f.len() } else { 0 });
+        let mut ci = 0;
         for i in f {
             let r = (*remap.at(*i as usize));
             if nf.is_empty() || *nf.last().unwrap() != r {
                 nf.push(r);
+                if let Some(u) = uf {
+                    nuf.push(*u.at(ci));
+                }
             }
+            ci = ci.plus(1);
         }
         while nf.len() > 1 && nf[0] == *nf.last().unwrap() {
             nf.pop();
+            if !nuf.is_empty() {
+                nuf.pop();
+            }
         }
         if nf.len() >= 3 {
             faces.push(nf);
+            if uf.is_some() {
+                uv_faces.push(nuf);
+            }
         }
+        fi = fi.plus(1);
     }
     m.verts = newv;
     m.faces = faces;
+    if let Some(u) = &m.uvs {
+        m.uvs = Some(std::sync::Arc::new(UvMap { coords: u.coords.clone(), faces: uv_faces }));
+    }
 }
 
 #[derive(Drop)]

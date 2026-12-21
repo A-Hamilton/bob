@@ -740,6 +740,8 @@ fn boolean_near(a: &mut Mesh, b: &Mesh, op: Op) -> Result<(), bool> {
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
     let mut outer = flags(nv, false);
     let (mut p, ray) = near_split(a, blo, bhi, 1e-6 * scale, ahi.sub(alo).max(V3::splat(rl(1e-9))).len(), &mut outer).ok_or(false)?;
+    // near_split reorders a.faces in place, so invalidate UVs on both Ok and Err(true) paths.
+    a.mark_uv_lost_states(a.uv_state, b.uv_state);
     p.verts = std::mem::take(&mut a.verts);
     let polys = local_polys(&p, b, op, &ray, scale);
     a.verts = std::mem::take(&mut p.verts);
@@ -1008,6 +1010,7 @@ fn tri_copy(m: &Mesh) -> Mesh {
     let mut o = m.clone();
     o.verts = vs;
     o.faces = Vec::with_capacity(ts.len());
+    o.drop_uvs();
     for t in &ts {
         o.tri(t[0], t[1], t[2]);
     }
@@ -1150,7 +1153,8 @@ fn boolean_impl(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
         }
     }
     let merged = merge_fragments(out, &originals, false);
-    let r = from_polys(merged, &a.mat, a.smooth, rl(0.0), Vec::new());
+    let mut r = from_polys(merged, &a.mat, a.smooth, rl(0.0), Vec::new());
+    r.mark_uv_lost_from(a, Some(b));
     r
 }
 
@@ -2276,6 +2280,7 @@ pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
         r = re;
     }
     let mut new_faces: Vec<Vec<u32>> = Vec::with_capacity(m.faces.len());
+    let mut changed = false;
     let mut c = 0usize;
     for f in &m.faces {
         let k = f.len();
@@ -2289,13 +2294,18 @@ pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
                 let v = (*hitv.at(s0.plus(h)));
                 if *nf.last().unwrap() != v {
                     nf.push(v);
+                    changed = true;
                 }
                 h = h.plus(1);
             }
             c = c.plus(1);
             e += 1;
         }
+        let before_spikes = nf.len();
         drop_spikes(&mut nf);
+        if nf.len() != before_spikes {
+            changed = true;
+        }
         // A weld can also close a sliver along part of its length: the face then runs
         // out and back along the same edges, which pair with the faces beside the
         // sliver as well. Cut the loop off at the innermost such pair until none is left.
@@ -2316,6 +2326,7 @@ pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
             if cut.1 == k {
                 break;
             }
+            changed = true;
             // The loop between the two edges becomes a face of its own (iota32 keeps the
             // allocation out of line); the rest stays.
             let (i, j) = cut;
@@ -2336,9 +2347,14 @@ pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
         }
         if nf.len() >= 3 {
             new_faces.push(nf);
+        } else {
+            changed = true;
         }
     }
     m.faces = new_faces;
+    if changed {
+        m.drop_uvs();
+    }
 }
 
 /// Union of many meshes, done as a balanced tree of pairwise unions.
@@ -2677,7 +2693,9 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
     let (alo, ahi) = a.bbox();
     let (blo, bhi) = b.bbox();
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
-    Some(from_polys(local_polys(a, b, op, &RayGrid::new(a), scale), &a.mat, a.smooth, rl(0.0), Vec::new()))
+    let mut r = from_polys(local_polys(a, b, op, &RayGrid::new(a), scale), &a.mat, a.smooth, rl(0.0), Vec::new());
+    r.mark_uv_lost_from(a, Some(b));
+    Some(r)
 }
 
 /// The faces of the local boolean, with `ray_a` for points inside a.

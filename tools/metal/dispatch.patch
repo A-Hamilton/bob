@@ -1,25 +1,20 @@
 --- cli.rs
 +++ cli.rs
-@@ -16,4 +16,5 @@
- 
+@@ -17,2 +17,3 @@
  struct Opts {
 +    metal: bool,
      json: bool,
-     outs: Vec<String>,
-@@ -121,9 +122,9 @@
-     let cli = spec_text("cli");
+@@ -132,3 +133,3 @@
      let n = find(cli, "\n ", 0).unwrap_or(cli.len());
 -    cat!("bob: 3D modeling and path tracing from a script; `bob spec` gives the language.", cli.span(4, n))
 +    cat!("bob: 3D modeling and path tracing from a script; `bob spec` gives the language.", cli.span(4, n)).replace("bob ", "bob-metal ") + "\n  bob-metal devices\n  render and eval accept --gpu (default) or --cpu"
  }
- 
+@@ -136,3 +137,3 @@
  fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
 -    let mut o = Opts { json: false, outs: Vec::new(), renders: Vec::new(), scene: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false, strict: true, scripts: Vec::new(), sets: Vec::new(), variants: Vec::new(), out_dir: String::new(), exts: Vec::new() };
 +    let mut o = Opts { metal: true, json: false, outs: Vec::new(), renders: Vec::new(), scene: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false, strict: true, scripts: Vec::new(), sets: Vec::new(), variants: Vec::new(), out_dir: String::new(), exts: Vec::new() };
      let mut i = start;
-     while i < args.len() {
-@@ -137,4 +138,14 @@
-         };
+@@ -148,2 +149,12 @@
          match a {
 +            "--cpu" => o.metal = false,
 +            "--gpu" => o.metal = true,
@@ -32,23 +27,23 @@
 +                i += 1;
 +            }
              "--json" => o.json = true,
-             "--full" => {
-@@ -446,5 +457,5 @@
-     }
+@@ -558,3 +569,3 @@
      sc.render.threads = sc.render.threads.min(256);
 -    if sc.render.width.saturating_mul(sc.render.height) > 1 << 25 {
 +    if sc.render.width.max(8).saturating_mul(sc.render.height.max(8)) > 1 << 25 {
          return Err(st("render: size is at most 8192x4096 pixels in all"));
+@@ -567,2 +578,5 @@
+         check_uv_materials(sc, &chk)?;
++        if o.metal && !sc.render.transparent && chk.iter().any(|m| m.mat.uv) {
++            return Err(st("uv=true is not supported on Metal yet; use --cpu"));
++        }
      }
-@@ -465,5 +476,5 @@
-     }
+@@ -573,3 +587,3 @@
      let start = std::time::Instant::now();
 -    let img = render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0);
 +    let img = render::render(sc, &all, o.metal, || rl(start.elapsed().as_secs_f64()) * 1000.0)?;
      for path in &o.renders {
-         let (w, h, px) = (img.w, img.h, &img.rgb);
-@@ -752,4 +763,9 @@
-             cmd_run(o)
+@@ -1039,2 +1053,7 @@
          }
 +        "devices" => {
 +            say(&format!("cpu    {} threads\n", std::thread::available_parallelism().map_or(1, |x| x.get())));
@@ -56,31 +51,25 @@
 +            Ok(())
 +        }
          "spec" => {
-             let t = if args.len() > 2 { args[2].as_str() } else { "" };
-@@ -758,9 +774,9 @@
-                 return Err(cat!("no spec topic '", t, "' (see `bob spec`)"));
+@@ -1045,3 +1064,3 @@
              }
 -            say(&cat!(out, '\n'));
 +            say(&cat!(out.replace("bob ", "bob-metal "), '\n'));
              Ok(())
-         }
+@@ -1049,3 +1068,3 @@
          "version" | "--version" | "-V" => {
 -            say(&cat!("bob ", VERSION, '\n'));
 +            say(&cat!("bob-metal ", VERSION, '\n'));
              Ok(())
-         }
 --- render.rs
 +++ render.rs
-@@ -8,4 +8,7 @@
- use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
+@@ -9,2 +9,5 @@
  use crate::export::shade;
 +
 +mod gpu;
 +pub use gpu::device;
  use crate::lang::*;
- use crate::math::*;
-@@ -2049,6 +2052,8 @@
- /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
+@@ -2252,4 +2255,6 @@
  /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
 -pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
 +pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, metal: bool, clock: C) -> Result<Image, String> {
@@ -88,29 +77,29 @@
 +    // Metal computes no alpha coverage: transparent frames use the CPU path.
 +    let metal = metal && !rs.transparent;
      let w = if rs.width < 8 { 8 } else { rs.width };
-     let h = if rs.height < 8 { 8 } else { rs.height };
-@@ -2114,4 +2119,7 @@
-         mats.push(mt);
+@@ -2267,2 +2272,5 @@
+     let any_uv = parts.iter().any(|m| m.mat.uv);
++    if metal && any_uv {
++        return Err(st("uv=true is not supported on Metal yet; use --cpu"));
++    }
+     let all_uv = any_uv && parts.iter().all(|m| m.mat.uv);
+@@ -2322,2 +2330,5 @@
          let (plo, phi) = m.bbox();
 +        if metal {
 +            gpu::check_bounds(plo, phi)?;
 +        }
          tex.push((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
-         let mut k = 0;
-@@ -2133,5 +2141,10 @@
-     }
+@@ -2356,3 +2367,8 @@
      let ntris = tris.len();
--    let bvh = Bvh::build(tris, attrs);
+-    let bvh = Bvh::build(tris, attrs, uv_tris, uv_idx);
 +    // Metal builds a native acceleration structure from the original triangle order.
 +    let bvh = if metal {
-+        Bvh { pairs: Vec::new(), quads: Vec::new(), root: (0, 0), tris, attrs }
++        Bvh { pairs: Vec::new(), quads: Vec::new(), root: (0, 0), tris, attrs, uvs: Vec::new(), uv_idx: Vec::new() }
 +    } else {
-+        Bvh::build(tris, attrs)
++        Bvh::build(tris, attrs, uv_tris, uv_idx)
 +    };
      let t_bvh = clock() - t_start;
-     let ground = if rs.ground && !rs.transparent {
-@@ -2194,4 +2207,10 @@
-     }
+@@ -2417,2 +2433,8 @@
      let spp = if rs.spp < 1 { 1 } else { rs.spp };
 +    let exp = (2.0f64).powf(rs.exposure.get());
 +    // Bloom: auto turns on at night (a dark world with no sun).
@@ -119,19 +108,14 @@
 +        return gpu::render(&ctx, &cam, rs, [w, h, spp], exp, bl, nlights);
 +    }
      let threads = if rs.threads > 0 { rs.threads } else { 1 };
-     let aspect = rl(w.f64()) / h.f64();
-@@ -2230,7 +2249,4 @@
-     }
+@@ -2453,5 +2475,2 @@
      let t_dn = clock() - t_start;
 -    let exp = (2.0f64).powf(rs.exposure.get());
 -    // Bloom: auto turns on at night (a dark world with no sun).
 -    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
      // Transparent: no glow or lens, which would spread colour over pixels with alpha 0.
-     if bl > rl(0.0) && !rs.transparent {
-@@ -2253,5 +2269,5 @@
-     let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
+@@ -2480,3 +2499,3 @@
      let a = if rs.transparent { cov.iter().map(|v| (*v * 255.0 + 0.5).to_usize().min(255) as u8).collect() } else { Vec::new() };
 -    Image { w, h, rgb, a, stats }
 +    Ok(Image { w, h, rgb, a, stats: cat!(stats, " backend=cpu") })
  }
- 

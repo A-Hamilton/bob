@@ -475,6 +475,70 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
     Some((w, h, px))
 }
 
+#[inline(never)]
+fn check_uv_materials(sc: &Scene, parts: &Vec<&Mesh>) -> Result<(), String> {
+    if sc.render.ground && !sc.render.transparent && sc.render.ground_mat.uv {
+        return Err(st("uv=true: ground plane has no UV coordinates"));
+    }
+    for m in parts {
+        if !m.mat.uv {
+            continue;
+        }
+        if m.mat.ti[2] > 0 {
+            return Err(st("uv=true does not support bump_tex yet"));
+        }
+        if m.uv_state == UV_PARTIAL {
+            return Err(st("uv=true requires UV coordinates on every face corner (missing or partial OBJ vt)"));
+        }
+        if m.uv_state == UV_INVALID {
+            return Err(st("uv=true: OBJ contains invalid, non-finite, or out-of-range vt coordinates/indices"));
+        }
+        if m.uv_state == UV_LOST {
+            return Err(st("uv=true: UV coordinates were lost by a mesh operation"));
+        }
+        if m.uv_state != UV_COMPLETE || m.uvs.is_none() {
+            return Err(st("uv=true requires UV coordinates (load an OBJ with vt on every face corner)"));
+        }
+        if let Some(uv) = &m.uvs {
+            if uv.faces.len() != m.faces.len() {
+                return Err(st("uv=true: UV face count does not match mesh faces"));
+            }
+            let mut fi = 0;
+            while fi < m.faces.len() {
+                let uf = uv.faces.at(fi);
+                if uf.len() != m.faces.at(fi).len() {
+                    return Err(st("uv=true: UV corner count does not match mesh face corners"));
+                }
+                for &ti in uf {
+                    if ti == u32::MAX || ti as usize >= uv.coords.len() {
+                        return Err(st("uv=true: UV index is out of range"));
+                    }
+                }
+                fi = fi.plus(1);
+            }
+            for tc in &uv.coords {
+                if !(tc[0].is_finite() && tc[1].is_finite()) {
+                    return Err(st("uv=true: OBJ contains invalid, non-finite, or out-of-range vt coordinates/indices"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_parts(sc: &Scene, scene_all: bool) -> Vec<&Mesh> {
+    let mut out: Vec<&Mesh> = Vec::new();
+    for (n, m) in &sc.parts {
+        if scene_all || sc.shown(n) {
+            out.push(m);
+        }
+    }
+    if out.is_empty() {
+        out = sc.parts.iter().map(|p| &p.1).collect();
+    }
+    out
+}
+
 /// Renders frame `k` of `n` (evaluating the script again for it when there are several) and
 /// writes it to every picture and video the command line names; gives the render's statistics.
 #[unconfined]
@@ -497,18 +561,14 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     if sc.render.spp > 1 << 16 {
         return Err(st("render: spp is at most 65536"));
     }
+    {
+        let chk = render_parts(sc, o.scene);
+        check_uv_materials(sc, &chk)?;
+    }
     load_images(sc)?;
     // Renders show every finished part. Parts that only fed another
     // part (helpers) are left out, unless --scene asks for everything.
-    let mut all: Vec<&Mesh> = Vec::new();
-    for (n, m) in &sc.parts {
-        if o.scene || sc.shown(n) {
-            all.push(m);
-        }
-    }
-    if all.is_empty() {
-        all = sc.parts.iter().map(|p| &p.1).collect();
-    }
+    let all = render_parts(sc, o.scene);
     let start = std::time::Instant::now();
     let img = render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0);
     for path in &o.renders {
@@ -615,7 +675,10 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         render_stats = render_frame(&mut it, &src, o, k, n, fps, &mut written)?;
         k += 1;
     }
-    let found = std::mem::take(&mut it.scene.warn);
+    let mut found = std::mem::take(&mut it.scene.warn);
+    if !o.outs.is_empty() && chosen.iter().any(|(_, m)| m.mat.uv) {
+        found.push(st("uv=true is CPU-render only; exported files omit UVs"));
+    }
     let sc = &it.scene;
     let total = (rl(t0.elapsed().as_secs_f64()) * 1000.0).0;
     if o.quiet {
@@ -735,9 +798,15 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
         }
     } else if is_obj(path) {
         let text = String::from_utf8_lossy(&data).to_string();
+        let mut vt_coords: Vec<[Real; 2]> = Vec::new();
+        let mut vt_valid: Vec<bool> = Vec::new();
+        let mut uv_faces: Vec<Vec<u32>> = Vec::new();
+        let mut saw_vt_ref = false;
+        let mut missing_vt_ref = false;
+        let mut invalid_vt = false;
         for line in text.lines() {
             let w: Vec<&str> = line.split_whitespace().collect();
-            if w.len() < 2 {
+            if w.is_empty() {
                 continue;
             }
             if is(w[0], "v") {
@@ -745,24 +814,83 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
                 if xs.len() >= 3 {
                     m.add_vert(v3(xs[0], xs[1], xs[2]));
                 }
+            } else if is(w[0], "vt") || w[0].starts_with("vt#") {
+                // Strip inline comments on vt lines only; keep an invalid slot even for empty `vt`
+                // or `vt#comment` so later 1-based and negative vt indices never shift.
+                let clean = line.split('#').next().unwrap_or("");
+                let tw: Vec<&str> = clean.split_whitespace().collect();
+                let u = if tw.len() >= 2 { parse_f64(tw[1]) } else { None };
+                let v = if tw.len() >= 3 { parse_f64(tw[2]) } else { Some(0.0) };
+                match (u, v) {
+                    (Some(ux), Some(vy)) if ux.is_finite() && vy.is_finite() => {
+                        vt_coords.push([rl(ux), rl(vy)]);
+                        vt_valid.push(true);
+                    }
+                    _ => {
+                        vt_coords.push([rl(0.0), rl(0.0)]);
+                        vt_valid.push(false);
+                    }
+                }
             } else if is(w[0], "f") {
                 let mut f = Vec::new();
+                let mut uf: Vec<u32> = Vec::new();
+                let mut track_uv = !missing_vt_ref && !invalid_vt;
+                let mut face_vt_valid = true;
                 for tok in &w[1..] {
-                    let first = match tok.find('/') {
-                        Some(p) => &tok[..p],
-                        None => tok,
-                    };
+                    let mut sp = tok.split('/');
+                    let first = sp.next().unwrap_or(tok);
                     if let Ok(i) = first.parse::<i64>() {
                         let idx = if i < 0 { m.verts.len() as i64 + i } else { i - 1 };
                         if idx >= 0 && idx <= u32::MAX as i64 {
                             f.push(idx as u32);
+                            match sp.next() {
+                                None | Some("") => {
+                                    missing_vt_ref = true;
+                                    track_uv = false;
+                                }
+                                Some(vt_tok) => {
+                                    saw_vt_ref = true;
+                                    if let Ok(ti) = vt_tok.parse::<i64>() {
+                                        let tidx = if ti < 0 { vt_coords.len() as i64 + ti } else if ti > 0 { ti - 1 } else { -1 };
+                                        if tidx >= 0 && tidx < vt_coords.len() as i64 && tidx <= u32::MAX as i64 {
+                                            if !(*vt_valid.at(tidx as usize)) {
+                                                face_vt_valid = false;
+                                            } else if track_uv && face_vt_valid {
+                                                uf.push(tidx as u32);
+                                            }
+                                        } else {
+                                            invalid_vt = true;
+                                            track_uv = false;
+                                        }
+                                    } else {
+                                        invalid_vt = true;
+                                        track_uv = false;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 if f.len() >= 3 {
+                    if !face_vt_valid {
+                        invalid_vt = true;
+                    }
                     m.faces.push(f);
+                    if !missing_vt_ref && !invalid_vt && track_uv {
+                        uv_faces.push(uf);
+                    } else if !uv_faces.is_empty() {
+                        uv_faces = Vec::new();
+                    }
                 }
             }
+        }
+        if invalid_vt {
+            m.uv_state = UV_INVALID;
+        } else if saw_vt_ref && missing_vt_ref {
+            m.uv_state = UV_PARTIAL;
+        } else if saw_vt_ref {
+            m.uv_state = UV_COMPLETE;
+            m.uvs = Some(std::sync::Arc::new(UvMap { coords: vt_coords, faces: uv_faces }));
         }
     } else {
         return Err(cat!("unsupported mesh format: ", path));
