@@ -905,6 +905,8 @@ pub struct Scene {
     /// Likely mistakes found while running: `line N: ...`, one each.
     pub warn: Vec<String>,
     pub default_smooth: Real,
+    /// Default GLB node origin for parts without their own pivot: 0 = none, 3 = center, 4 = base.
+    pub pivot_default: u8,
     /// GLB nodes from group(): (part, its group path "a/b", zero), or ("", a group path, its
     /// origin) from `pivot=`.
     pub tags: Vec<(String, String, V3)>,
@@ -985,6 +987,7 @@ impl Scene {
             log: Vec::new(),
             warn: Vec::new(),
             default_smooth: rl(0.0),
+            pivot_default: 0,
             tags: Vec::new(),
         }
     }
@@ -1365,6 +1368,16 @@ fn is_true(s: &str) -> bool {
 #[inline(never)]
 fn is_false(s: &str) -> bool {
     is(s, bool_word(false)) || is(s, "False")
+}
+
+#[inline(never)]
+fn pivot_mode(s: &str) -> Result<u8, String> {
+    match s {
+        "origin" => Ok(2),
+        "center" => Ok(3),
+        "base" => Ok(4),
+        _ => Err(cat!("pivot: unknown pivot '", s, "' (origin center base)")),
+    }
 }
 
 #[inline(never)]
@@ -2137,6 +2150,37 @@ impl Interp {
                 let tool = self.tool(&a)?;
                 Ok(mesh_val(boolean_in(base, &tool, Op::Intersect)))
             }
+            "pivot" => {
+                if a.pos.is_empty() || !matches!(a.pos[0], Value::Mesh(_)) {
+                    let v = match a.get(0, "pivot") {
+                        Some(v) => v,
+                        None => return Err(st("pivot: give origin, center or base (or part | pivot(origin|center|base|(x, y, z)))")),
+                    };
+                    match v {
+                        Value::Str(s) | Value::Sym(s) => {
+                            self.scene.pivot_default = pivot_mode(s.as_str())?;
+                            return Ok(Value::None);
+                        }
+                        _ => return Err(st("pivot: a point pivot applies to one part: part | pivot((x, y, z))")),
+                    }
+                }
+                let mut m = a.mesh(0, "part")?;
+                let v = match a.get(1, "pivot") {
+                    Some(Value::Str(s)) | Some(Value::Sym(s)) => {
+                        m.pivot_mode = pivot_mode(s.as_str())?;
+                        m.pivot_pt = V3::zero();
+                    }
+                    Some(v) => match to_v3(v) {
+                        Some(p) => {
+                            m.pivot_mode = 1;
+                            m.pivot_pt = p;
+                        }
+                        None => return Err(st("pivot: expected origin, center, base or (x, y, z)")),
+                    },
+                    None => return Err(st("pivot: expected origin, center, base or (x, y, z)")),
+                };
+                Ok(mesh_val(m))
+            }
             "smooth" => {
                 if a.pos.is_empty() || !matches!(a.pos[0], Value::Mesh(_) | Value::List(_)) {
                     self.scene.default_smooth = a.num(0, "angle", rl(35.0))?;
@@ -2236,12 +2280,14 @@ impl Interp {
                 let stretch = |s: V3| s.x != s.y || s.y != s.z;
                 let bake = group.is_some() && sc.iter().any(|s| stretch(*s))
                     && (p.smooth > rl(0.0) || p.faces.iter().any(|f| warped_quad(&p, f) != 0));
+                // A node pivot gives each copy its own transformed origin and node.
+                let bake_pivot = p.pivot_mode > 0 || self.scene.pivot_default > 0;
                 let source = std::sync::Arc::new(p);
                 let mut i = 0;
                 while i < n {
                     let s = *sc.at(i);
                     let t = Mat::translate(*at.at(i)).mul(&Mat::euler_deg(*rot.at(i))).mul(&Mat::scale(s));
-                    let placement = if bake && stretch(s) { None } else {
+                    let placement = if bake_pivot || (bake && stretch(s)) { None } else {
                         group.map(|id| GlbPlacement { group: id, source: source.clone(), transform: t })
                     };
                     self.scene.set_part(&cat!(base, '_', i), source.transformed(&t), placement);
@@ -3825,6 +3871,7 @@ Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) array(n,s
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
  bevel(vertical|horizontal|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
  shell(t,open_top=true) solidify(t) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
+ pivot("origin"|"center"|"base") sets the scene GLB default; part | pivot("origin"|"center"|"base"|(x,y,z)) sets one part's node origin
  More: gear thread text3d loft sheet bezier deform inst group join (sculta); terrain (scene); volume bbox section clearance print (cli)
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=) (more: materials), presets:
  steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon
@@ -3883,6 +3930,7 @@ resample(pts,segs=24,cubic=true,smooth=0): an open path as segs+1 points, evenly
 bezier(pts,segs=24) spline(pts,n=8,closed=false): smooth 2D/3D curves for paths and profiles
 inst(part,at=[...],rot=,scale=,name=): copies as parts name_0 name_1 ... (name: the part's)
 group("a/b",["part",...],pivot=(x,y,z)): GLB parent nodes a > b over the parts (a name takes its inst copies); pivot= is the node origin (hinge, joint)
+pivot("origin"|"center"|"base") as a statement sets the scene GLB node-origin default; part | pivot("origin"|"center"|"base"|(x,y,z)) sets one part's node origin without moving its world geometry
 join(part,[parts],...): one part of meshes as they are, no boolean: fast for many overlapping pieces (branches)
 tube(...,segs=12) arc_tube(...,segs=24): ring segments
 deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[(x,y,z),...],axis=z) deform(lattice,corners=[8 absolute pts in (x,y,z) bit order]); subdivs= refines (not lattice)
