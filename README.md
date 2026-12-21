@@ -71,7 +71,11 @@ The agent reads that, attaches the handle, and runs it again:
 One solid part with one hole through it (`g=1`, the handle loop). Then Bob renders the scene.
 
 **4. Get your files.** Pictures as PNG, animations as GIF or video, and models as GLB, STL or OBJ
-for Blender, a 3D printer, a game engine or a web page.
+for Blender, a 3D printer, a game engine or a web page. Export named, separate print parts not fused
+into one mesh with `bob eval --scene --out model.3mf script.pipe`. This writes millimetres using
+`units("mm")` (or the default metres), with the original Z-up placement and base display colours.
+It does not assign printer materials, repair self-intersections, place parts on a bed, or slice
+the model.
 
 **5. Change it by asking.** "Make the mug blue and the handle thicker." The agent edits the script
 and Bob rebuilds it, usually in well under a second. To edit by hand, open the GLB in Blender; Bob's add-on
