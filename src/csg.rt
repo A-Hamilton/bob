@@ -1359,26 +1359,17 @@ fn merge_fragments(ps: Vec<Poly>, originals: &Vec<(Poly, usize)>, general: bool)
         out.push(p);
     }
     // Partially kept polygons: merge their fragments into one outline.
-    for g in groups {
-        if g.is_empty() {
-            discard(g);
-            continue;
-        }
-        if g.len() == 1 {
-            out.extend(g);
-            continue;
-        }
-        match merge_group(&g, general) {
-            Some(polys) => {
-                let n0 = g[0].n;
-                let w0 = g[0].w;
+    for g in groups.iter_mut() {
+        if g.len() > 1 {
+            if let Some(polys) = merge_group(g, general) {
+                let (n, w, id) = (g[0].n, g[0].w, g[0].id);
+                g.clear();
                 for v in polys {
-                    out.push(Poly { v, n: n0, w: w0, id: g[0].id, tag: 0 });
+                    g.push(Poly { v, n, w, id, tag: 0 });
                 }
-                discard(g);
             }
-            None => out.extend(g),
         }
+        pour(g, &mut out);
     }
     out
 }
@@ -1617,9 +1608,10 @@ fn convex_merge(tris: Vec<Vec<usize>>, pts: &Vec<(Real, Real)>) -> Vec<Vec<usize
             cross2(pv, c, nx) >= -tol * scale
         };
         if !(ok_at(ia) && ok_at(ib)) {
+            discard(merged);
             continue;
         }
-        (*polys.at_mut(p)) = merged;
+        discard(std::mem::replace(polys.at_mut(p), merged));
         (*alive.at_mut(q)) = false;
         (*owner.at_mut(q)) = p;
     }
@@ -1627,7 +1619,7 @@ fn convex_merge(tris: Vec<Vec<usize>>, pts: &Vec<(Real, Real)>) -> Vec<Vec<usize
     let mut i = 0;
     while i < np {
         if (*alive.at(i)) {
-            out.push((*polys.at(i)).clone());
+            out.push(std::mem::take(polys.at_mut(i)));
         }
         i += 1;
     }
@@ -1849,11 +1841,7 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
             i += 1;
         }
         discard(l);
-        if o.len() >= 3 {
-            loops3.push(o);
-        } else {
-            discard(o);
-        }
+        if o.len() >= 3 { loops3.push(o) } else { discard(o) }
     }
     let loops2: Vec<Vec<(Real, Real)>> = loops3.iter().map(|l| l.iter().map(|p| proj2(*p, n)).collect()).collect();
     let mut outers: Vec<usize> = Vec::new();
@@ -1868,6 +1856,7 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
         i += 1;
     }
     let mut result: Vec<Vec<V3>> = Vec::new();
+    let mut ok = true;
     let mut assigned = vec![usize::MAX; loops2.len()];
     for h in &holes {
         for o in &outers {
@@ -1879,11 +1868,12 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
                 }
             }
         }
-        if (*assigned.at(*h)) == usize::MAX {
-            return None;
-        }
+        ok = ok && (*assigned.at(*h)) != usize::MAX;
     }
     for o in &outers {
+        if !ok {
+            break;
+        }
         let mut ring3: Vec<V3> = (*loops3.at(*o)).clone();
         let mut ring2: Vec<(Real, Real)> = (*loops2.at(*o)).clone();
         let mut hs: Vec<usize> = holes.iter().cloned().filter(|h| (*assigned.at(*h)) == *o).collect();
@@ -1919,7 +1909,7 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
             hs = s;
         }
         let mut hi = 0;
-        while hi < hs.len() {
+        while ok && hi < hs.len() {
             let h = hs[hi];
             let (hv, _) = maxx(&(*loops2.at(h)));
             let hp = (*(*loops2.at(h)).at(hv));
@@ -1946,7 +1936,8 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
             }
             let pick = bridge_pick(&order, &ring2, hp, &loops2, &hs[hi..]);
             if pick == usize::MAX {
-                return None;
+                ok = false;
+                break;
             }
             // Splice: ring[..=pick], hole from hv around back to hv, ring[pick..].
             let hl2 = &(*loops2.at(h));
@@ -1977,15 +1968,13 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
             hi += 1;
         }
         // Ear clipping on the (possibly bridged) ring.
-        let tris = match ear_clip(&ring2) {
-            Some(t) => t,
-            None => return None,
-        };
-        for p in convex_merge(tris, &ring2) {
+        let tris = if ok { ear_clip(&ring2) } else { None };
+        ok = tris.is_some();
+        for p in &convex_merge(tris.unwrap_or(Vec::new()), &ring2) {
             result.push(p.iter().map(|i| (*ring3.at(*i))).collect());
         }
     }
-    Some(result)
+    if ok { Some(result) } else { None }
 }
 
 /// Weld, repair T-junctions and drop slivers.
