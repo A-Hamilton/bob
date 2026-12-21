@@ -66,7 +66,7 @@ def main():
     if not os.path.isfile(BOB) or not os.access(BOB, os.X_OK):
         print("SKIP: no bob binary at", BOB)
         return 0
-    # Dist 1.0.1 has no displace_cyl; skip rather than fail the suite on an old binary.
+    # Release binaries through 1.0.2 have no displace_cyl; skip rather than fail the suite.
     probe = subprocess.run([BOB, "eval", "-"], input='p = cyl(1,1) | displace_cyl("x.pgm")\n', text=True, capture_output=True)
     if probe.returncode != 0 and "unknown function" in (probe.stderr + probe.stdout):
         print("SKIP: this bob binary has no displace_cyl")
