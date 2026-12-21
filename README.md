@@ -195,10 +195,11 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 ## Using Bob's files in other tools
 
 - **Blender, three.js, Unity, Unreal, Godot:** use GLB. It carries meshes, PBR materials, lights
-  and the camera. In Blender: File > Import > glTF.
-- **3D printing and slicers:** use STL. Run `bob inspect --json part.stl` to read
-  the exported mesh's bounds, volume and watertightness as JSON (OBJ works too).
-  This checks the mesh, not printability or physical units.
+  and the camera. In Blender: File > Import > glTF. The GLB has no UVs (Bob boxes textures on in
+  world space); for an engine that needs them, `python3 tools/glb_uv.py in.glb out.glb` adds them
+  with the same box projection.
+- **3D printing and slicers:** use STL. `bob inspect --json part.stl` reports the exported mesh's
+  bounds, volume and watertightness (OBJ works too).
 - **Everything else:** OBJ.
 
 For a small, reproducible STL-to-slicer check, see the [3D printing handoff](docs/3d-printing.md).
