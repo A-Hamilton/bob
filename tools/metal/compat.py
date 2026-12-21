@@ -6,22 +6,6 @@ not run Rattle's prover. The original .rt files remain the source of truth.
 import re
 
 
-def float_helpers() -> str:
-    """Rust's formatter gives the same text as Rattle's `print_float` for Bob's use."""
-    return '''/// `x` as `{}` writes it: shortest round-trip digits, `inf` / `-inf` / `NaN`.
-#[inline(never)]
-pub fn put_f64(x: f64, out: &mut String) {
-    let _ = std::fmt::Write::write_fmt(out, format_args!("{}", x));
-}
-
-/// `x` with exactly `prec` digits after the point, as `{:.prec}` writes it.
-#[inline(never)]
-pub fn put_fixed(x: f64, prec: usize, out: &mut String) {
-    let _ = std::fmt::Write::write_fmt(out, format_args!("{:.*}", prec, x));
-}
-'''
-
-
 def convert(name: str, source: str) -> str:
     """Adapt one module by stem, using 'kernel' for kernel/src/lib.rt."""
     def edit(old: str, new: str, expected: int = 1) -> None:
@@ -74,14 +58,6 @@ def convert(name: str, source: str) -> str:
              "pub fn to_usize_in(self) -> usize {\n        self.0 as usize")
         edit("pub fn to_f32(self) -> f32 {\n        std::num::casts::FloatCast::cast(self.0)",
              "pub fn to_f32(self) -> f32 {\n        self.0 as f32")
-    elif name == "text":
-        # `core::str::print_float` is internal to Rattle's std. The formatter below gives the
-        # same `{}` and `{:.prec}` text. `ErrorKind::Uncategorized` is unstable in Rust.
-        edit('std::io::ErrorKind::Uncategorized => "uncategorized error",', '_ => "uncategorized error",')
-        edit("use core::str::print_float::{f64_digits, Magnitude, MOST_DIGITS, ONES};\n", "")
-        start = source.index("/// The `{}` layout of a finite float's shortest digits")
-        end = source.index("/// Linux `strerror` text for `code`")
-        source = source[:start] + float_helpers() + "\n" + source[end:]
 
     # Keep rustc style allowances local to translated modules.
     if name != "main":
