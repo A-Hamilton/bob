@@ -22,8 +22,12 @@ Usage:
   fuzz.py show SEED               print the script for one seed
 Exit status is nonzero if any case fails (run) or any repro passes/fails (check, see --expect).
 """
-import argparse, copy, json, math, os, random, re, resource, shutil, struct, subprocess, sys, tempfile
+import argparse, copy, json, math, os, random, re, shutil, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+try:
+    import resource  # POSIX only: caps a runaway engine's memory
+except ImportError:
+    resource = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BOB = os.environ.get("BOB", os.path.join(HERE, "..", "bazel-bin", "bob"))
@@ -37,7 +41,12 @@ MEM_LIMIT = int(os.environ.get("FUZZ_MEM_MB", "800")) << 20
 
 def _limit():
     # Runaway booleans can allocate gigabytes; cap each engine process.
-    resource.setrlimit(resource.RLIMIT_AS, (MEM_LIMIT, MEM_LIMIT))
+    if resource is not None:
+        resource.setrlimit(resource.RLIMIT_AS, (MEM_LIMIT, MEM_LIMIT))
+
+
+# preexec_fn is POSIX-only; Windows rejects anything but None.
+LIMIT = {"preexec_fn": _limit} if resource is not None else {}
 
 VOL_TOL_SCULTA = 0.01   # relative, vs reference engine
 VOL_TOL_IDENT = 1e-5    # relative to vol(A)+vol(B)
@@ -335,7 +344,7 @@ def run_engine(binary, path):
     try:
         # Bob's --full keeps every number exact, for the invariance checks.
         p = subprocess.run([binary, "eval", "--full" if binary == BOB else "--json", path], capture_output=True,
-                           text=True, timeout=TIMEOUT, preexec_fn=_limit)
+                           text=True, timeout=TIMEOUT, **LIMIT)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "timeout", "crash": True}
     except OSError as e:
@@ -674,7 +683,7 @@ def check_cli(src, how, ok=False):
     if how == "render":
         cmd[2:2] = ["--render", path + ".png"]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, preexec_fn=_limit)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, **LIMIT)
         out = (p.returncode, (p.stderr + p.stdout).strip()[-200:])
     except subprocess.TimeoutExpired:
         out = ("timeout", "")
@@ -694,7 +703,7 @@ def check_warns(src, want):
         path = f.name
     try:
         p = subprocess.run([BOB, "eval", "--json", path], capture_output=True, text=True, timeout=TIMEOUT,
-                           preexec_fn=_limit)
+                           **LIMIT)
         try:
             warns = json.loads(p.stdout).get("warnings", [])
         except ValueError:
@@ -721,7 +730,7 @@ def check_glb_tree(src, want):
         open(sf, "w").write(src)
         try:
             p = subprocess.run([BOB, "eval", "--scene", "--out", gf, sf], capture_output=True, text=True,
-                               timeout=TIMEOUT, preexec_fn=_limit)
+                               timeout=TIMEOUT, **LIMIT)
         except subprocess.TimeoutExpired:
             return [("glb", want, "timeout")]
         if p.returncode != 0 or not os.path.exists(gf):
@@ -768,7 +777,7 @@ def check_y4m(src, size):
         path = os.path.join(d, "a.pipe")
         open(path, "w").write(src)
         try:
-            p = subprocess.run([BOB, "render", "-q", "--out", path + ".y4m", path], capture_output=True, text=True, timeout=TIMEOUT, preexec_fn=_limit)
+            p = subprocess.run([BOB, "render", "-q", "--out", path + ".y4m", path], capture_output=True, text=True, timeout=TIMEOUT, **LIMIT)
         except subprocess.TimeoutExpired:
             return [("y4m", str(size), "timeout")]
         got = os.path.getsize(path + ".y4m") if os.path.exists(path + ".y4m") else -1
@@ -784,7 +793,7 @@ def check_luma(src, spec):
         path = os.path.join(d, "a.pipe")
         open(path, "w").write(src)
         try:
-            p = subprocess.run([BOB, "render", "-q", "--out", path + ".y4m", path], capture_output=True, text=True, timeout=TIMEOUT, preexec_fn=_limit)
+            p = subprocess.run([BOB, "render", "-q", "--out", path + ".y4m", path], capture_output=True, text=True, timeout=TIMEOUT, **LIMIT)
         except subprocess.TimeoutExpired:
             return [("luma", spec, "timeout")]
         raw = open(path + ".y4m", "rb").read() if os.path.exists(path + ".y4m") else b""
@@ -807,7 +816,7 @@ def check_normals(src):
         path = f.name
     try:
         p = subprocess.run([BOB, "eval", "--out", path + ".glb", path], capture_output=True, timeout=TIMEOUT,
-                           preexec_fn=_limit)
+                           **LIMIT)
         if p.returncode != 0:
             return [("normals", "*", f"exit {p.returncode}")]
         d = open(path + ".glb", "rb").read()
