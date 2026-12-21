@@ -34,6 +34,27 @@ target/bob-metal eval --json --scene --out target/scene.glb --render target/scen
 target/bob-metal render --out target/swing.gif examples/animation.pipe
 ```
 
+## Live view
+
+```sh
+target/bob-metal view examples/material_spheres.pipe
+```
+
+`view` opens a window that renders the script with the same Metal path tracer, so it shows
+what a final render gives. Saving the script, or a `.hdr`, `.obj` or `.stl` file it names,
+evaluates it again within about 30 ms and keeps the camera where it was. Errors and warnings
+appear over the image. While the camera moves, the window lowers resolution and samples to
+hold about 30 fps on the current machine and scene. When it stops, short passes at full
+resolution add up to at least 256 samples, so a new gesture waits for one pass at most.
+
+By default a left drag orbits around the point under the cursor, the middle or right button
+or shift with a left drag pans, and the scroll wheel or a pinch zooms toward the cursor.
+`c` returns to the script's camera, `f` frames every part and `r` reloads. The bindings,
+speeds and directions live in `~/.config/bob/view.conf`, written with the defaults on first
+run and read again when saved. When the camera goes below the ground plane, the ground is
+left out so the model can be seen from below. [view.rs](view.rs) holds the loop and camera,
+[View.m](View.m) the AppKit window, and [view.patch](view.patch) adds the command to the CLI.
+
 ## What runs where
 
 Bob evaluates the original `.pipe` script on the CPU. The CPU handles modeling, mesh checks,

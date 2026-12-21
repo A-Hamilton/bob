@@ -42,6 +42,13 @@ required. Details: [tools/mcp/README.md](../tools/mcp/README.md).
 Codex and other shell agents can run `bob` directly. After install, `bob spec` is the language
 and `bob eval --json scene.pipe` is the check.
 
+## Can I watch the model change while I or my agent edit the script?
+
+Yes, on any system: `bob-live scene.pipe` opens it in 3D in a live window and updates it on every
+save, with script errors shown over the last good model. `bob-live scene.pipe --lan` also prints a
+link and a QR code for a phone or tablet on the same network. Agents can open it with the MCP tool
+`live_preview`. Details: [tools/live/README.md](../tools/live/README.md).
+
 ## Can Bob make video and animation?
 
 Yes. `render(frames=48, fps=24)` reruns the script for every frame with `t` (seconds), `frame`,

@@ -73,6 +73,10 @@ One solid part with one hole through it (`g=1`, the handle loop). Then Bob rende
 **4. Get your files.** Pictures as PNG, animations as GIF or video, and models as GLB, STL, OBJ
 or 3MF for Blender, a 3D printer, a game engine or a web page.
 
+**See it live.** `bob-live scene.pipe` opens the scene in a live window on Windows, Linux and macOS
+and updates it on every save;
+`--lan` shows it on your phone too ([live preview](tools/live/README.md)).
+
 **5. Change it by asking.** "Make the mug blue and the handle thicker." The agent edits the script
 and Bob rebuilds it, usually in well under a second. To edit by hand, open the GLB in Blender; Bob's add-on
 brings in its materials, camera and lights ([details](#using-bobs-files-in-other-tools)).

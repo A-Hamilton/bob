@@ -17,6 +17,7 @@ Environment:
 """
 
 import base64
+import http.client
 import json
 import os
 import re
@@ -29,6 +30,7 @@ import threading
 import time
 import zlib
 from itertools import accumulate
+from urllib.parse import urlsplit
 
 SERVER_VERSION = "0.1.0"
 MODERN = ["2026-07-28"]
@@ -89,6 +91,22 @@ TOOLS = [
                 "cwd": CWD,
             },
             "required": ["script", "out"],
+        },
+    },
+    {
+        "name": "live_preview",
+        "description": "Show path (.pipe) live in 3D in the user's browser, updated on every save; returns the link. "
+        "script: write it to path first. lan: also a phone link.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "script": SCRIPT,
+                "lan": {"type": "boolean"},
+                "stop": {"type": "boolean"},
+                "cwd": CWD,
+            },
+            "required": ["path"],
         },
     },
     {
@@ -770,7 +788,100 @@ def tool_inspect(args, job):
     return [text(msg)], failed
 
 
-HANDLERS = {"spec": tool_spec, "eval": tool_eval, "render": tool_render, "inspect": tool_inspect}
+_previews = {}  # script path: (bob-live process, the links it printed)
+_previews_lock = threading.Lock()
+
+
+def close_preview(full):
+    proc, _ = _previews.pop(full, (None, None))
+    if proc is None or proc.poll() is not None:
+        return False
+    try:
+        proc.stdin.close()  # bob-live --stdin cleans up and stops
+        proc.wait(5)
+    except (OSError, subprocess.TimeoutExpired):
+        stop(proc)
+    return True
+
+
+def preview_state(link):
+    u = urlsplit(link)
+    c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+    try:
+        c.request("GET", "/state" + ("?" + u.query if u.query else ""))
+        return json.loads(c.getresponse().read())
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        raise ToolError("the live preview does not answer: %s" % e)
+    finally:
+        c.close()
+
+
+def tool_live(args, job):
+    cwd = work_dir(args)
+    full = os.path.normpath(os.path.join(cwd, os.path.expanduser(get_str(args, "path", True))))
+    if args.get("stop"):
+        with _previews_lock:
+            return [text("closed" if close_preview(full) else "it was not open")], False
+    if not full.lower().endswith(".pipe"):
+        raise ToolError("path must be a .pipe file")
+    here = os.path.dirname(os.path.realpath(__file__))
+    live = next((p for p in (os.path.join(here, "bob-live.py"), os.path.join(here, "..", "live", "bob-live.py")) if os.path.isfile(p)), None)
+    if live is None:
+        raise ToolError("bob-live.py is not beside bob-mcp.py; run Bob's installer again")
+    script = get_str(args, "script")
+    lan = bool(args.get("lan"))
+    with _previews_lock:
+        proc, info = _previews.get(full, (None, None))
+        if proc is not None and (proc.poll() is not None or (lan and "lan" not in info)):
+            close_preview(full)
+            proc = None
+        before = preview_state(info["url"])["v"] if proc else None
+        if script is not None:
+            try:
+                old = None
+                if os.path.isfile(full):
+                    with open(full, "r", encoding="utf-8", errors="replace") as f:
+                        old = f.read()
+                if old == script:
+                    before = None
+                else:
+                    os.makedirs(os.path.dirname(full), exist_ok=True)
+                    with open(full, "w", encoding="utf-8") as f:
+                        f.write(script)
+            except OSError as e:
+                raise ToolError("cannot write %s: %s" % (full, e))
+        elif not os.path.isfile(full):
+            raise ToolError("%s: no such file" % full)
+        if proc is None:
+            proc = subprocess.Popen(
+                [sys.executable, live, full, "--json", "--stdin", "--cwd", cwd] + (["--lan"] if lan else []),
+                cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=0x08000000 if WINDOWS else 0,
+            )
+            try:
+                info = json.loads(proc.stdout.readline())
+            except ValueError:
+                raise ToolError("the live preview did not start: " + proc.stderr.read().decode("utf-8", "replace").strip()[-500:])
+            _previews[full] = (proc, info)
+    end = time.monotonic() + 30
+    seen = time.monotonic() + (1 if script is not None and before is not None else 0)
+    while True:
+        s = preview_state(info["url"])
+        noticed = before is None or s["v"] != before or time.monotonic() > seen
+        if noticed and s["status"] != "building" or time.monotonic() > end:
+            break
+        if job.cancelled:
+            raise Cancelled()
+        time.sleep(0.03)
+    msg = info["url"] + ("\non a phone: " + info["lan"] if "lan" in info else "") + "\nupdates on every save of " + full + "\n"
+    if s["status"] == "error":
+        return [text(msg + "error: " + s["error"]["message"])], True
+    if s["status"] == "building":
+        return [text(msg + "still building")], False
+    return [text(msg + "\n".join(["ok, %d parts" % len(s["parts"])] + s["warnings"]))], False
+
+
+HANDLERS = {"spec": tool_spec, "eval": tool_eval, "render": tool_render, "live_preview": tool_live, "inspect": tool_inspect}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1020,6 +1131,8 @@ def main():
         job.cancelled = True
         if job.proc and job.proc.poll() is None:
             stop(job.proc)
+    for full in list(_previews):
+        close_preview(full)
 
 
 if __name__ == "__main__":
