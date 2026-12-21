@@ -699,6 +699,68 @@ fn flip_all(ps: Vec<Poly>) -> Vec<Poly> {
     out
 }
 
+/// Keep n.p <= w. The cut edges of the retained faces run backwards around the
+/// cap. chain_region cancels opposite pairs (including coplanar seams) and
+/// triangulates the remaining loops together, so a bore stays open.
+#[inline(never)]
+pub fn bisect(m: &Mesh, n: V3, w: Real) -> Option<Mesh> {
+    let (lo, hi) = m.bbox();
+    let size = hi.sub(lo).len();
+    let eps = size * 1e-9;
+    if !m.verts.iter().any(|v| n.dot(*v) > w + eps) {
+        return Some(m.clone());
+    }
+    if !m.verts.iter().any(|v| n.dot(*v) < w - eps) {
+        return Some(Mesh::new());
+    }
+    let plane = Plane { n, w };
+    let mut back = Vec::new();
+    let mut same = Vec::new();
+    let mut front = Vec::new();
+    for (p, _) in to_polys(&split_warped(m)) {
+        split(&plane, p, &mut same, &mut Vec::new(), &mut front, &mut back, eps);
+        front.clear();
+    }
+    back.extend(same);
+    let mut edges = Vec::new();
+    let mut touches = Vec::new();
+    for p in &back {
+        let mut i = 0;
+        while i < p.v.len() {
+            let a = p.v[i];
+            let b = p.v[(i + 1) % p.v.len()];
+            if (n.dot(a) - w).abs() <= eps {
+                touches.push(a);
+                if (n.dot(b) - w).abs() <= eps {
+                    edges.push((b, a));
+                    touches.push(a.lerp(b, rl(0.5)));
+                }
+            }
+            i += 1;
+        }
+    }
+    if !edges.is_empty() {
+        match chain_region(edges, n, eps, size * 1e-7) {
+            Some(cap) => {
+                for v in cap {
+                    // A bore tangent to the plane can touch the cap's interior
+                    // even though every edge still has two incident faces.
+                    if touches.iter().any(|q| pt_in_convex(*q, &v, n, -eps)) {
+                        return None;
+                    }
+                    if let Some(p) = Poly::from_pts(v) {
+                        back.push(p);
+                    }
+                }
+            }
+            None if is_watertight(m) => return None,
+            None => {}
+        }
+    }
+    let out = from_polys(back, &m.mat, m.smooth);
+    if !is_watertight(&out) && is_watertight(m) { None } else { Some(out) }
+}
+
 #[inline(never)]
 pub fn boolean(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
     boolean_in(a.clone(), b, op)
@@ -2879,6 +2941,7 @@ impl Grid {
 }
 
 
+#[inline(never)]
 fn pt_in_convex(c: V3, v: &Vec<V3>, n: V3, tol: Real) -> bool {
     let k = v.len();
     let mut i = 0;
