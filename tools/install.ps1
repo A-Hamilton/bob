@@ -60,6 +60,8 @@ if (-not ($entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_
 $skillDir = if ($env:BOB_SKILL_DIR) { $env:BOB_SKILL_DIR } else { Join-Path $env:USERPROFILE '.claude\skills\bob' }
 New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
 Invoke-WebRequest -UseBasicParsing -Uri $skillUrl -OutFile (Join-Path $skillDir 'SKILL.md')
+try { Invoke-WebRequest -UseBasicParsing -Uri ($skillUrl -replace '[^/]*$', 'scenes.md') -OutFile (Join-Path $skillDir 'scenes.md') }
+catch { Write-Host 'scenes.md of the skill was not downloaded' }
 
 $v = (& (Join-Path $bin 'bob.cmd') version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or -not $v) { throw 'Installed Bob failed to run in WSL.' }
