@@ -144,7 +144,7 @@ More scenes are in [examples/](examples).
 
 - **Modeling:** boxes, cylinders, cones, spheres, tori, revolve, extrude, tubes, terrain,
   involute spur gears and screw threads, with sweeps along 3D paths, lofts through cross-sections,
-  thickened sheets and spline and Bezier curves (with `resample` for even spacing) for organic parts, bend, twist, taper, curve and
+  thickened sheets and spline, Bezier and NURBS curves (with `resample` for even spacing) for organic parts, bend, twist, taper, curve and
   lattice deforms, instanced copies and 3D text. `join()` merges meshes without a boolean (fast for
   trees and foliage), and `group("arm/hand", [...], pivot=(x,y,z))` names a hierarchy with joint
   origins, so a character's arm turns at the shoulder in Blender or three.js. OBJ and STL meshes load with `load()`. Union,
@@ -260,8 +260,8 @@ Prerequisites are in [bench/README.md](bench/README.md).
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop. `BOB_NATIVE=1` installs a native,
   unproved build instead.
-- **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate`, `bisect` or a separate `pivot`
-  operation yet (`group()` takes `pivot=`). On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
+- **Not all of Sculta:** no `unwrap`, `remesh`, `decimate`, `bisect` or a separate `pivot`
+  operation yet (`group()` takes `pivot=`). On Sculta's own scripts, docs and tests, 662 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
 - **Import:** OBJ and STL meshes load with `load("file.obj")` (and `import()`), with
   `yup=true` to rotate Y-up files; GLB/3MF/STEP import is not implemented yet.

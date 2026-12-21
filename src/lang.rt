@@ -1100,7 +1100,7 @@ const WORDS: &str = " vertical horizontal top_rim bottom_rim outer_rim rim rims 
 const UNITS: &str = " m meter meters metre metres mm millimeter millimeters millimetre millimetres cm centimeter centimeters centimetre centimetres um micron microns micrometer micrometers micrometre micrometres in inch inches ft foot feet ";
 
 /// Sculta's other names for keywords, as " alias:name " pairs.
-const ALIASES: &str = " radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u z:teeth n:teeth m:module pa:pressure_angle bore_r:bore r_min:r_minor r_in:r_minor r0:r_minor r:r_minor r_maj:r_major r_out:r_major r1:r_major p:pitch n:turns p:part tag:name ";
+const ALIASES: &str = " radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u z:teeth n:teeth m:module pa:pressure_angle bore_r:bore r_min:r_minor r_in:r_minor r0:r_minor r:r_minor r_maj:r_major r_out:r_major r1:r_major p:pitch n:turns p:part tag:name deg:degree pts:points ";
 
 impl Args {
     /// mesh(0, "base"), moved out of the call rather than copied when it is a mesh.
@@ -3110,6 +3110,46 @@ fn unit_arg(name: &str, x: Real) -> Result<Real, String> {
     Ok(clamp(x, rl(-1.0), rl(1.0)))
 }
 
+/// `segs` + 1 points, evenly spaced in the parameter, on the NURBS curve of the control points
+/// `c` with weights `w` (all positive). Its knots are uniform and clamped, so it starts at the
+/// first point and ends at the last. `degree` is from 1 to one less than the number of points.
+#[inline(never)]
+fn nurbs(c: &Vec<V3>, w: &Vec<Real>, degree: usize, segs: usize) -> Vec<V3> {
+    // The knots are 0 (degree + 1 times), 1, 2, ..., spans (degree + 1 times).
+    let spans = c.len().minus(degree);
+    let knot = |i: usize| clamp(rl(i.f64()) - degree.f64(), rl(0.0), rl(spans.f64()));
+    let mut out = Vec::with_capacity(segs.plus(1));
+    let mut i = 0;
+    while i <= segs {
+        let u = rl(i.f64()) * spans.f64() / segs.f64();
+        // The control points that shape the span u is in, blended by de Boor's algorithm.
+        let first = u.to_usize().min(spans.minus(1));
+        let mut p = Vec::new();
+        let mut j = 0;
+        while j <= degree {
+            p.push((*c.at(first.plus(j)), *w.at(first.plus(j))));
+            j = j.plus(1);
+        }
+        let mut left = degree;
+        while left > 0 {
+            let mut j = 0;
+            while j < left {
+                let (a, wa) = *p.at(j);
+                let (b, wb) = *p.at(j.plus(1));
+                let lo = knot(first.plus(j).plus(degree.minus(left)).plus(1));
+                let t = (u - lo) / (knot(first.plus(j).plus(degree).plus(1)) - lo);
+                let wt = wa + (wb - wa) * t;
+                *p.at_mut(j) = (a.lerp(b, t * wb / wt), wt);
+                j = j.plus(1);
+            }
+            left -= 1;
+        }
+        out.push(p.at(0).0);
+        i = i.plus(1);
+    }
+    out
+}
+
 fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
     let f1 = |a: &Args| -> Result<Real, String> { a.req(0, "x") };
     let r = match name {
@@ -3267,26 +3307,22 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
             }
             return Ok(Some(Value::List(out)));
         }
-        "bezier" => {
-            let c = match a.get(0, "points").and_then(to_pts3) { Some(x) if x.len() > 1 => x, _ => return Err(st("bezier: needs 2 or more control points")) };
-            let n = count_of(a, 1, "segs", rl(24.0), 4.0, 128.0)?;
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i <= n {
-                let mut w = c.clone();
-                let mut k = w.len();
-                while k > 1 {
-                    let mut j = 0;
-                    while j.plus(1) < k {
-                        *w.at_mut(j) = w.at(j).lerp(*w.at(j.plus(1)), rl(i.f64()) / n.f64());
-                        j = j.plus(1);
-                    }
-                    k -= 1;
-                }
-                out.push(v3val(*w.at(0)));
-                i = i.plus(1);
-            }
-            return Ok(Some(Value::List(out)));
+        "bezier" | "nurbs" | "bspline" => {
+            let c = match a.get(0, "points").and_then(to_pts3) { Some(x) if x.len() > 1 => x, _ => return Err(cat!(a.fname, ": needs 2 or more control points")) };
+            let most = c.len().minus(1);
+            // A Bezier curve is the B-spline of the highest degree its points allow.
+            let (degree, w, n) = if is(name, "bezier") {
+                (most, vec![rl(1.0); c.len()], count_of(a, 1, "segs", rl(24.0), 4.0, 128.0)?)
+            } else {
+                let w = match a.kw("weights") { None => Some(vec![rl(1.0); c.len()]), v => nums(v, rl(1.0)) };
+                let w = match w {
+                    Some(w) if w.len() == c.len() && w.iter().all(|x| x.is_finite() && *x > rl(0.0)) => w,
+                    _ => return Err(cat!(a.fname, ": weights must be a list of positive numbers, one for each of the ", c.len(), " points")),
+                };
+                // Sculta's range of degrees.
+                (count_of(a, 1, "degree", rl(3.0), 1.0, most.min(5).f64())?, w, count_of(a, 2, "segs", rl(32.0), 4.0, 128.0)?)
+            };
+            return Ok(Some(Value::List(nurbs(&c, &w, degree, n).iter().map(|q| v3val(*q)).collect())));
         }
         "str" => return Ok(Some(Value::Str(show(a.pos.get(0).unwrap_or(&Value::None))))),
         "zip" => {
@@ -3825,7 +3861,7 @@ Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) array(n,s
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
  bevel(vertical|horizontal|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
  shell(t,open_top=true) solidify(t) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
- More: gear thread text3d loft sheet bezier deform inst group join (sculta); terrain (scene); volume bbox section clearance print (cli)
+ More: gear thread text3d loft sheet bezier nurbs deform inst group join (sculta); terrain (scene); volume bbox section clearance print (cli)
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=) (more: materials), presets:
  steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon
  light("area"|"point"|"spot"|"sun",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32) (more: scene)
@@ -3881,6 +3917,7 @@ text3d("TEXT",size=0.5,depth=0.1): block letters A-Z 0-9 - . _ : on z=0
 load("file.obj|.stl",yup=): import an OBJ or STL mesh (alias import; yup turns Y-up into Z-up)
 resample(pts,segs=24,cubic=true,smooth=0): an open path as segs+1 points, evenly spaced by point index; smooth (0 to 1) relaxes corners first
 bezier(pts,segs=24) spline(pts,n=8,closed=false): smooth 2D/3D curves for paths and profiles
+nurbs(pts,degree=3,segs=32,weights=[...]) (alias bspline; degree 1 to 5): a curve from the first point to the last, pulled toward the others; a larger weight pulls harder
 inst(part,at=[...],rot=,scale=,name=): copies as parts name_0 name_1 ... (name: the part's)
 group("a/b",["part",...],pivot=(x,y,z)): GLB parent nodes a > b over the parts (a name takes its inst copies); pivot= is the node origin (hinge, joint)
 join(part,[parts],...): one part of meshes as they are, no boolean: fast for many overlapping pieces (branches)
