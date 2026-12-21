@@ -9,6 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 BOB = Path(os.environ.get("BOB", Path(__file__).resolve().parents[1] / "bazel-bin/bob")).resolve()
 CORE = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
+CUBE = 'units("mm"); cube = box(2)'
 MODEL = "3D/3dmodel.model"
 
 
@@ -83,6 +84,61 @@ class Core3MF(unittest.TestCase):
                 x = [float(v.get("x")) for v in model.findall(".//" + CORE + "vertex")]
                 self.assertAlmostEqual(max(x) - min(x), 2 * scale)
 
+    def extent(self, obj):
+        """Lowest and highest corner of an object, in millimetres."""
+        pts = [[float(v.get(k)) for k in "xyz"] for v in obj.findall(".//" + CORE + "vertex")]
+        return [min(c) for c in zip(*pts)], [max(c) for c in zip(*pts)]
+
+    def test_metres_and_millimetres_give_the_same_file(self):
+        self.export("p = box(0.03, 0.02, 0.004) | cut(cyl(0.002, 0.01)) | color(1, 0, 0)")
+        metres = self.path.read_bytes()
+        self.export('units("mm"); p = box(30, 20, 4) | cut(cyl(2, 10)) | color(1, 0, 0)')
+        self.assertEqual(self.path.read_bytes(), metres)
+
+    def test_instances_are_named_solids_in_place(self):
+        script = ('units("mm"); peg = cyl(1, 4, z0=0) | color(0, 1, 0)\n'
+                  'inst(peg, at=[(0, 0, 0), (10, 0, 0), (0, 20, 5)], rot=[(0, 0, 0), (0, 90, 0), (0, 0, 0)], scale=2)\n'
+                  'del("peg")')
+        model = self.export(script, "--scene")
+        objects = {o.get("name"): o for o in model.findall(".//" + CORE + "object")}
+        self.assertEqual(sorted(objects), ["peg_0", "peg_1", "peg_2"])
+        self.assertEqual(len(model.findall(CORE + "build/" + CORE + "item")), 3)
+        for name, want in (("peg_0", ([-2, -2, 0], [2, 2, 8])), ("peg_1", ([10, -2, -2], [18, 2, 2])),
+                           ("peg_2", ([-2, 18, 5], [2, 22, 13]))):
+            for got, exp in zip(self.extent(objects[name]), want):
+                for g, e in zip(got, exp):
+                    self.assertAlmostEqual(g, e, places=5)
+
+    def test_names_are_escaped(self):
+        name = 'a<b & "c"'
+        model = self.export("p = box(1) | mat(name='" + name + "', color=(1, 1, 1))\n"
+                            "inst(p, at=[(0, 0, 0), (3, 0, 0)], name='" + name + "')", "--scene")
+        self.assertIn(name + "_1", [o.get("name") for o in model.findall(".//" + CORE + "object")])
+        self.assertIn(name, [b.get("name") for b in model.findall(".//" + CORE + "base")])
+
+    def test_open_part_in_a_scene_is_named(self):
+        mesh = self.path.with_suffix(".obj")
+        mesh.write_text("v 0 0 0\nv 0 1 0\nv 1 0 0\nf 1 2 3\n", encoding="utf-8")
+        run = evaluate(f'good = box(1); sheet = load("{mesh.as_posix()}")', self.path, "--scene")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("3MF: part 'sheet' is not watertight", run.stderr)
+        self.assertFalse(self.path.exists())
+
+    def test_an_empty_part_is_an_error(self):
+        run = evaluate("a = box(1); b = a | intersect(box(1, at=(5, 0, 0)))", self.path)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("3MF: part 'b' is empty, flat or inside out", run.stderr)
+
+    def test_format_overrides_the_suffix(self):
+        self.export(CUBE)
+        other = self.path.with_name("model.3mf.tmp")
+        run = evaluate(CUBE, other, "--format", "3mf")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(other.read_bytes(), self.path.read_bytes())
+        run = evaluate(CUBE, self.path, "--format", "stl")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.path.read_bytes()[:14], b"bob binary stl")
+
     def test_rejects_unknown_units_without_truncating_destination(self):
         self.path.write_text("previous")
         run = evaluate('units("invalid"); cube=box(1)', self.path)
@@ -93,7 +149,7 @@ class Core3MF(unittest.TestCase):
     def test_empty_scene_does_not_create_a_file(self):
         run = evaluate("a=1", self.path, "--scene")
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn("3MF: no parts", run.stderr)
+        self.assertIn("3MF: no parts to write", run.stderr)
         self.assertFalse(self.path.exists())
 
     def test_rejects_an_open_mesh_without_truncating_destination(self):
@@ -102,7 +158,7 @@ class Core3MF(unittest.TestCase):
         self.path.write_bytes(b"previous")
         run = evaluate(f'units("mm"); sheet=load("{triangle.as_posix()}")', self.path)
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn("3MF: need a closed mesh for sheet", run.stderr)
+        self.assertIn("3MF: part 'sheet' is not watertight (3 open and 0 non-manifold edges)", run.stderr)
         self.assertEqual(self.path.read_bytes(), b"previous")
 
     def test_rejects_inside_out_and_flat_closed_meshes(self):
@@ -114,7 +170,7 @@ class Core3MF(unittest.TestCase):
                                 encoding="utf-8")
                 run = evaluate(f'units("mm"); solid=load("{mesh.as_posix()}")', self.path)
                 self.assertNotEqual(run.returncode, 0)
-                self.assertIn("3MF: need positive volume for solid", run.stderr)
+                self.assertIn("3MF: part 'solid' is empty, flat or inside out", run.stderr)
                 self.assertFalse(self.path.exists())
 
     def test_rejects_inconsistent_winding(self):
@@ -123,7 +179,7 @@ class Core3MF(unittest.TestCase):
                         "f 1 2 3\nf 1 2 4\nf 1 4 3\nf 2 3 4\n", encoding="utf-8")
         run = evaluate(f'units("mm"); solid=load("{mesh.as_posix()}")', self.path)
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn("3MF: need a closed mesh for solid", run.stderr)
+        self.assertIn("3MF: part 'solid' is not watertight", run.stderr)
         self.assertFalse(self.path.exists())
 
     def test_retains_a_cavity_and_a_disjoint_positive_shell(self):
