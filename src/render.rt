@@ -5,7 +5,7 @@
 
 use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
 use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
-use crate::export::shade;
+use crate::export::{shade, Shaded};
 use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
@@ -2092,6 +2092,18 @@ pub struct Cam {
     ortho_h: Real,
 }
 
+impl Cam {
+    /// The ray through (px, py), each -1 to 1 across the frame, from the middle of the lens.
+    #[inline(never)]
+    fn ray(&self, px: Real, py: Real, aspect: Real) -> (V3, V3) {
+        let across = |k: Real| self.right.mul(px * k * aspect);
+        if self.ortho {
+            return (self.pos.add(across(self.ortho_h)).add(self.up.mul(py * self.ortho_h)), self.fwd);
+        }
+        (self.pos, self.fwd.add(across(self.tan_half)).add(self.up.mul(py * self.tan_half)).norm_in())
+    }
+}
+
 #[inline(never)]
 fn frame_camera(sc: &Scene, lo: V3, hi: V3, aspect: Real) -> Cam {
     let c = &sc.camera;
@@ -2195,6 +2207,24 @@ fn studio_rig(lo: V3, hi: V3) -> Vec<Light> {
     ]
 }
 
+/// Adds the triangles of a part, material `mi`, to the scene and its box. `eb` is the
+/// rounded-edge record of the first, u32::MAX for none.
+#[inline(never)]
+fn add_tris(sh: &Shaded, mi: u32, eb: u32, tris: &mut Vec<Tri>, attrs: &mut Vec<TriAttr>, lo: &mut V3, hi: &mut V3) {
+    let mut k = 0;
+    while k.plus(2) < sh.idx.len() {
+        let a = (*sh.idx.at(k)) as usize;
+        let b = (*sh.idx.at(k.plus(1))) as usize;
+        let cc = (*sh.idx.at(k.plus(2))) as usize;
+        let (p0, p1, p2) = ((*sh.pos.at(a)), (*sh.pos.at(b)), (*sh.pos.at(cc)));
+        *lo = lo.min(p0).min(p1).min(p2);
+        *hi = hi.max(p0).max(p1).max(p2);
+        tris.push(Tri { p0, e1: p1.sub(p0), e2: p2.sub(p0) });
+        attrs.push(TriAttr { n0: (*sh.nrm.at(a)), n1: (*sh.nrm.at(b)), n2: (*sh.nrm.at(cc)), mat: mi, edge: if eb == u32::MAX { eb } else { eb.plus((k / 3).u32_in()) } });
+        k = k.plus(3);
+    }
+}
+
 /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
 /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
 pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
@@ -2263,18 +2293,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         mats.push(mt);
         let (plo, phi) = m.bbox();
         tex.push((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
-        let mut k = 0;
-        while k.plus(2) < sh.idx.len() {
-            let a = (*sh.idx.at(k)) as usize;
-            let b = (*sh.idx.at(k.plus(1))) as usize;
-            let cc = (*sh.idx.at(k.plus(2))) as usize;
-            let p0 = (*sh.pos.at(a));
-            lo = lo.min(p0).min((*sh.pos.at(b))).min((*sh.pos.at(cc)));
-            hi = hi.max(p0).max((*sh.pos.at(b))).max((*sh.pos.at(cc)));
-            tris.push(Tri { p0, e1: (*sh.pos.at(b)).sub(p0), e2: (*sh.pos.at(cc)).sub(p0) });
-            attrs.push(TriAttr { n0: (*sh.nrm.at(a)), n1: (*sh.nrm.at(b)), n2: (*sh.nrm.at(cc)), mat: mi, edge: if eb == u32::MAX { eb } else { eb.plus((k / 3).u32_in()) } });
-            k = k.plus(3);
-        }
+        add_tris(&sh, mi, eb, &mut tris, &mut attrs, &mut lo, &mut hi);
     }
     if tris.is_empty() {
         lo = V3::splat(rl(-1.0));
@@ -2345,38 +2364,48 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
     let aspect = rl(w.f64_in()) / h.f64_in();
     // Render rows interleaved across threads.
-    let mut color = vec![V3::zero(); w.times(h)];
-    let mut alb = vec![V3::zero(); w.times(h)];
-    let mut nrm = vec![V3::zero(); w.times(h)];
-    let mut var = vec![rl(0.0); w.times(h)];
-    let mut cov = vec![rl(0.0); w.times(h)];
+    let mut color = Vec::with_capacity(w.times(h));
+    let mut alb = Vec::with_capacity(w.times(h));
+    let mut nrm = Vec::with_capacity(w.times(h));
+    let mut var = Vec::with_capacity(w.times(h));
+    let mut cov = Vec::with_capacity(if rs.transparent { w.times(h) } else { 0 });
     {
         let ctx_ref = &ctx;
         let cam_ref = &cam;
         // One row: colour, albedo, normal and (variance, 0, 0) per pixel.
         let seed = sc.render.seed;
         let row = |y: usize| render_row(ctx_ref, cam_ref, seed, w, h, spp, aspect, y);
-        let rows = par_rows(h, threads, &row);
+        let mut rows = par_rows(h, threads, &row);
+        // Each row is freed once it is copied, so the frame is never held twice.
         let mut y = 0;
         while y < h {
-            let r = &(*rows.at(y));
-            let mut x = 0;
-            while x < w {
-                let i = y.times(w).plus(x);
-                (*color.at_mut(i)) = (*r.at(x));
-                (*alb.at_mut(i)) = (*r.at(w.plus(x)));
-                (*nrm.at_mut(i)) = (*r.at(w.times(2).plus(x)));
-                (*var.at_mut(i)) = (*r.at(w.times(3).plus(x / 3))).axis(x % 3);
-                (*cov.at_mut(i)) = (*r.at(w.times(3).plus(w.plus(2) / 3).plus(x / 3))).axis(x % 3);
-                x += 1;
+            let r = std::mem::take(rows.at_mut(y));
+            append(&mut color, &r, 0, w);
+            append(&mut alb, &r, w, w);
+            append(&mut nrm, &r, w.times(2), w);
+            unpack(&mut var, &r, w.times(3), w);
+            if rs.transparent {
+                unpack(&mut cov, &r, w.times(3).plus(w.plus(2) / 3), w);
             }
             y += 1;
         }
     }
+    discard(ctx);
+    discard(env);
+    discard(bvh);
+    discard(edges);
+    discard(mats);
+    discard(tex);
+    discard(opaque);
+    discard(rlights);
     let t_trace = clock() - t_start;
     if rs.denoise && spp < 4096 {
-        color = denoise(&color, &alb, &nrm, &var, w, h, threads);
+        color = denoise(color, &alb, &nrm, var, w, h, threads);
+    } else {
+        discard(var);
     }
+    discard(alb);
+    discard(nrm);
     let t_dn = clock() - t_start;
     let exp = (2.0f64).powf(rs.exposure.get());
     // Bloom: auto turns on at night (a dark world with no sun).
@@ -2405,6 +2434,9 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     }
     let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
     let a = if rs.transparent { cov.iter().map(|v| (*v * 255.0 + 0.5).to_usize_in().min(255) as u8).collect() } else { Vec::new() };
+    discard(rows);
+    discard(color);
+    discard(cov);
     Image { w, h, rgb, a, stats }
 }
 
@@ -2443,19 +2475,7 @@ pub fn visibility(sc: &Scene) -> Visibility {
     while i < n {
         if (*show.at(i)) {
             let m = &sc.parts[i].1;
-            let sh = shade(m);
-            let mut k = 0;
-            while k.plus(2) < sh.idx.len() {
-                let a = (*sh.idx.at(k)) as usize;
-                let b = (*sh.idx.at(k.plus(1))) as usize;
-                let cc = (*sh.idx.at(k.plus(2))) as usize;
-                let p0 = (*sh.pos.at(a));
-                lo = lo.min(p0).min((*sh.pos.at(b))).min((*sh.pos.at(cc)));
-                hi = hi.max(p0).max((*sh.pos.at(b))).max((*sh.pos.at(cc)));
-                tris.push(Tri { p0, e1: (*sh.pos.at(b)).sub(p0), e2: (*sh.pos.at(cc)).sub(p0) });
-                attrs.push(TriAttr { n0: V3::zero(), n1: V3::zero(), n2: V3::zero(), mat: i.u32_in(), edge: u32::MAX });
-                k = k.plus(3);
-            }
+            add_tris(&shade(m), i.u32_in(), u32::MAX, &mut tris, &mut attrs, &mut lo, &mut hi);
         }
         i += 1;
     }
@@ -2466,11 +2486,8 @@ pub fn visibility(sc: &Scene) -> Visibility {
     let bvh = Bvh::build(tris, attrs);
     let cam = frame_camera(sc, lo, hi, rl(w.f64_in()) / h.f64_in());
     let ground_z = if rs.ground && !rs.transparent { Some(lo.z) } else { None };
-    let mut pixels: Vec<usize> = vec![0; n];
-    let mut minx: Vec<usize> = vec![usize::MAX; n];
-    let mut miny: Vec<usize> = vec![usize::MAX; n];
-    let mut maxx: Vec<usize> = vec![0; n];
-    let mut maxy: Vec<usize> = vec![0; n];
+    // Each part's pixels, and their bounds: left, top, right, bottom.
+    let mut found: Vec<(usize, [usize; 4])> = vec![(0, [usize::MAX, usize::MAX, 0, 0]); n];
     let mut dummy = V3::zero();
     let mut st: Stack = [(0, 0, rl(0.0)); 64];
     let mut y = 0;
@@ -2479,20 +2496,7 @@ pub fn visibility(sc: &Scene) -> Visibility {
         let mut x = 0;
         while x < w {
             let px = (rl(x.f64_in()) + 0.5) / w.f64_in() * 2.0 - 1.0;
-            let (o, d) = if cam.ortho {
-                let o = cam
-                    .pos
-                    .add(cam.right.mul(px * cam.ortho_h * (rl(w.f64_in()) / h.f64_in())))
-                    .add(cam.up.mul(py * cam.ortho_h));
-                (o, cam.fwd)
-            } else {
-                let dir = cam
-                    .fwd
-                    .add(cam.right.mul(px * cam.tan_half * (rl(w.f64_in()) / h.f64_in())))
-                    .add(cam.up.mul(py * cam.tan_half))
-                    .norm_in();
-                (cam.pos, dir)
-            };
+            let (o, d) = cam.ray(px, py, rl(w.f64_in()) / h.f64_in());
             if let Some(hit) = bvh.traverse(o, d, rl(1e30), None, &mut dummy, &mut st) {
                 let mut seen = true;
                 if let Some(gz) = ground_z {
@@ -2506,19 +2510,8 @@ pub fn visibility(sc: &Scene) -> Visibility {
                 if seen {
                     let si = (*bvh.attrs.at(hit.tri)).mat as usize;
                     if si < n {
-                        (*pixels.at_mut(si)) = (*pixels.at(si)).plus(1);
-                        if x < (*minx.at(si)) {
-                            (*minx.at_mut(si)) = x;
-                        }
-                        if y < (*miny.at(si)) {
-                            (*miny.at_mut(si)) = y;
-                        }
-                        if x.plus(1) > (*maxx.at(si)) {
-                            (*maxx.at_mut(si)) = x.plus(1);
-                        }
-                        if y.plus(1) > (*maxy.at(si)) {
-                            (*maxy.at_mut(si)) = y.plus(1);
-                        }
+                        let (k, [l, t, r, b]) = (*found.at(si));
+                        (*found.at_mut(si)) = (k.plus(1), [l.min(x), t.min(y), r.max(x.plus(1)), b.max(y.plus(1))]);
                     }
                 }
             }
@@ -2526,14 +2519,8 @@ pub fn visibility(sc: &Scene) -> Visibility {
         }
         y += 1;
     }
-    let mut bbox: Vec<Option<[usize; 4]>> = vec![None; n];
-    i = 0;
-    while i < n {
-        if (*pixels.at(i)) > 0 {
-            (*bbox.at_mut(i)) = Some([(*minx.at(i)), (*miny.at(i)), (*maxx.at(i)), (*maxy.at(i))]);
-        }
-        i += 1;
-    }
+    let pixels = found.iter().map(|f| f.0).collect();
+    let bbox = found.iter().map(|f| if f.0 > 0 { Some(f.1) } else { None }).collect();
     Visibility { w, h, pixels, bbox }
 }
 
@@ -2646,12 +2633,12 @@ fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
     out
 }
 
-/// Row y of the denoiser's input: the demodulated irradiance of each pixel, then (its standard
-/// error, 0, 0). Firefly rejection: a pixel far brighter than all 8 neighbours is pulled down to
+/// Row y of the denoiser's input: the demodulated irradiance of each pixel, then the standard
+/// errors, three to a V3. Firefly rejection: a pixel far brighter than all 8 neighbours is pulled down to
 /// the brightest neighbour.
 #[inline(never)]
 fn denoise_prep(c: &Vec<V3>, alb: &Vec<V3>, var: &Vec<Real>, w: usize, h: usize, y: usize) -> Vec<V3> {
-    let mut out = vec![V3::zero(); w.times(2)];
+    let mut out = vec![V3::zero(); w.plus(w.plus(2) / 3)];
     let mut x = 0;
     while x < w {
         let i = y.times(w).plus(x);
@@ -2682,7 +2669,13 @@ fn denoise_prep(c: &Vec<V3>, alb: &Vec<V3>, var: &Vec<Real>, w: usize, h: usize,
         let a = (*alb.at(i));
         (*out.at_mut(x)) = v3(ci.x / fmax(a.x, rl(0.01)), ci.y / fmax(a.y, rl(0.01)), ci.z / fmax(a.z, rl(0.01)));
         // Standard error of the demodulated pixel, from the 3x3 mean variance.
-        (*out.at_mut(w.plus(x))).x = (vs / 9.0).sqrt() / fmax(a.lum(), rl(0.01));
+        let e = (vs / 9.0).sqrt() / fmax(a.lum(), rl(0.01));
+        let c = out.at_mut(w.plus(x / 3));
+        match x % 3 {
+            0 => c.x = e,
+            1 => c.y = e,
+            _ => c.z = e,
+        }
         x += 1;
     }
     out
@@ -2690,35 +2683,38 @@ fn denoise_prep(c: &Vec<V3>, alb: &Vec<V3>, var: &Vec<Real>, w: usize, h: usize,
 
 /// Edge-aware a-trous wavelet filter guided by albedo and normals. Lighting
 /// is filtered on demodulated irradiance so textures stay sharp.
-fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize, h: usize, threads: usize) -> Vec<V3> {
+fn denoise(c: Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: Vec<Real>, w: usize, h: usize, threads: usize) -> Vec<V3> {
     let n = w.times(h);
     // Demodulated irradiance and its standard error, rows in parallel.
-    let f = |y: usize| denoise_prep(c, alb, var, w, h, y);
-    let rows = par_rows(h, threads, &f);
+    let (cr, vr) = (&c, &var);
+    let f = |y: usize| denoise_prep(cr, alb, vr, w, h, y);
+    let mut rows = par_rows(h, threads, &f);
+    discard(c);
+    discard(var);
     let mut irr: Vec<V3> = Vec::with_capacity(n);
     let mut sd: Vec<Real> = Vec::with_capacity(n);
-    for r in &rows {
-        let mut x = 0;
-        while x < w {
-            irr.push((*r.at(x)));
-            sd.push((*r.at(w.plus(x))).x);
-            x += 1;
-        }
+    let mut y = 0;
+    while y < h {
+        let r = std::mem::take(rows.at_mut(y));
+        append(&mut irr, &r, 0, w);
+        unpack(&mut sd, &r, w, w);
+        y += 1;
     }
     let mut cur = irr;
     let iters = 4;
     let mut it = 0;
     while it < iters {
         let step = 1usize.lsh(it.u32_in());
-        let mut next = vec![V3::zero(); n];
+        let mut next = Vec::with_capacity(n);
         {
             let cr = &cur;
             let sr = &sd;
             let f = |y: usize| atrous_row(cr, sr, nrm, alb, w, h, y, step);
-            let rows = par_rows(h, threads, &f);
+            let mut rows = par_rows(h, threads, &f);
             let mut y = 0;
             while y < h {
-                next.span_mut(y.times(w), (y.plus(1)).times(w)).copy_from_slice(&(*rows.at(y)));
+                let r = std::mem::take(rows.at_mut(y));
+                append(&mut next, &r, 0, w);
                 y += 1;
             }
         }
@@ -2729,14 +2725,30 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
         }
         it += 1;
     }
-    let mut out = Vec::with_capacity(n);
     let mut i = 0;
     while i < n {
         let a = (*alb.at(i));
-        out.push(v3((*cur.at(i)).x * fmax(a.x, rl(0.01)), (*cur.at(i)).y * fmax(a.y, rl(0.01)), (*cur.at(i)).z * fmax(a.z, rl(0.01))));
+        let c = cur.at_mut(i);
+        *c = v3(c.x * fmax(a.x, rl(0.01)), c.y * fmax(a.y, rl(0.01)), c.z * fmax(a.z, rl(0.01)));
         i += 1;
     }
-    out
+    cur
+}
+
+/// Appends the n values of `row` from i to `out`.
+#[inline(never)]
+fn append(out: &mut Vec<V3>, row: &Vec<V3>, i: usize, n: usize) {
+    out.extend_from_slice(row.span(i, i.plus(n)));
+}
+
+/// Appends n numbers, packed three to a V3 in `row` from i, to `out`.
+#[inline(never)]
+fn unpack(out: &mut Vec<Real>, row: &Vec<V3>, i: usize, n: usize) {
+    let mut x = 0;
+    while x < n {
+        out.push((*row.at(i.plus(x / 3))).axis(x % 3));
+        x += 1;
+    }
 }
 
 /// One row of the image: colour, albedo, normal and (variance, 0, 0) per pixel.
@@ -2760,28 +2772,14 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
             rng.start((s & 0xffff_ffff) as u32);
             let px = (x.f64_in() + rng.f()) / (w.f64_in()) * 2.0 - 1.0;
             let py = 1.0 - (y.f64_in() + rng.f()) / (h.f64_in()) * 2.0;
-            let (o, d) = if cam_ref.ortho {
-                let o = cam_ref
-                    .pos
-                    .add(cam_ref.right.mul(px * cam_ref.ortho_h * aspect))
-                    .add(cam_ref.up.mul(py * cam_ref.ortho_h));
-                (o, cam_ref.fwd)
-            } else {
-                let dir = cam_ref
-                    .fwd
-                    .add(cam_ref.right.mul(px * cam_ref.tan_half * aspect))
-                    .add(cam_ref.up.mul(py * cam_ref.tan_half))
-                    .norm_in();
-                if cam_ref.aperture > rl(0.0) {
-                    let fp = cam_ref.pos.add(dir.mul(cam_ref.focus / dir.dot(cam_ref.fwd)));
-                    let r = cam_ref.aperture * 0.5 * rng.f().sqrt();
-                    let phi = 2.0 * PI * rng.f();
-                    let o = cam_ref.pos.add(cam_ref.right.mul(r * phi.cos())).add(cam_ref.up.mul(r * phi.sin()));
-                    (o, fp.sub(o).norm_in())
-                } else {
-                    (cam_ref.pos, dir)
-                }
-            };
+            let (mut o, mut d) = cam_ref.ray(px, py, aspect);
+            if cam_ref.aperture > rl(0.0) && !cam_ref.ortho {
+                let fp = cam_ref.pos.add(d.mul(cam_ref.focus / d.dot(cam_ref.fwd)));
+                let r = cam_ref.aperture * 0.5 * rng.f().sqrt();
+                let phi = 2.0 * PI * rng.f();
+                o = cam_ref.pos.add(cam_ref.right.mul(r * phi.cos())).add(cam_ref.up.mul(r * phi.sin()));
+                d = fp.sub(o).norm_in();
+            }
             let (c, a, n, miss) = trace(ctx_ref, o, d, &mut rng, &mut st);
             // Transparent: the colour is the mean of the rays that hit (straight alpha).
             if !(miss && ctx_ref.clear) {
