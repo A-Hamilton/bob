@@ -44,7 +44,7 @@ and `bob eval --json scene.pipe` is the check.
 
 ## Can I watch the model change while I or my agent edit the script?
 
-Yes, on any system: `bob-live scene.pipe` opens it in 3D in your browser and updates it on every
+Yes, on any system: `bob-live scene.pipe` opens it in 3D in a live window and updates it on every
 save, with script errors shown over the last good model. `bob-live scene.pipe --lan` also prints a
 link and a QR code for a phone or tablet on the same network. Agents can open it with the MCP tool
 `live_preview`. Details: [tools/live/README.md](../tools/live/README.md).

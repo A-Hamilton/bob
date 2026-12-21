@@ -418,5 +418,21 @@ class Browser(Case):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
+class Window(unittest.TestCase):
+    def test_app_window_and_fallback(self):
+        spec = importlib.util.spec_from_file_location("bob_live_w", LIVE)
+        live = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(live)
+        with tempfile.TemporaryDirectory() as d:
+            log, app, bad = Path(d, "log"), Path(d, "app"), Path(d, "bad")
+            app.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > ' + str(log) + "\n")
+            bad.write_text("#!/bin/sh\nexit 3\n")
+            app.chmod(0o755), bad.chmod(0o755)
+            live.window_apps = lambda: [str(bad), str(app)]  # one that fails is passed over
+            self.assertTrue(live.open_window("http://127.0.0.1:1/"))
+            self.assertIn("--app=http://127.0.0.1:1/", log.read_text().split("\n"))
+            live.window_apps = lambda: [str(bad)]
+            self.assertFalse(live.open_window("http://127.0.0.1:1/"))
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

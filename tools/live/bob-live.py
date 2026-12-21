@@ -609,7 +609,48 @@ def already_open(port, preview_id):
         return False
 
 
-def open_browser(link):
+def window_apps():
+    """Installed browsers that can show a page as a window of its own, without tabs or an address bar."""
+    env, found = os.environ, []
+    if mcp.WINDOWS:
+        roots = [env.get(k) for k in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
+        tails = ("Microsoft\\Edge\\Application\\msedge.exe", "Google\\Chrome\\Application\\chrome.exe",
+                 "BraveSoftware\\Brave-Browser\\Application\\brave.exe")
+        found = [os.path.join(r, t) for t in tails for r in roots if r]
+    elif sys.platform == "darwin":
+        found = [os.path.join(r, "%s.app/Contents/MacOS/%s" % (n, n)) for n in
+                 ("Google Chrome", "Microsoft Edge", "Brave Browser", "Chromium")
+                 for r in ("/Applications", os.path.expanduser("~/Applications"))]
+    else:
+        if env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"):
+            found = [shutil.which(n) for n in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+                                               "microsoft-edge", "microsoft-edge-stable", "brave-browser")]
+        if "WSL_DISTRO_NAME" in env:
+            found += ["/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+                      "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe"]
+    return [f for f in found if f and os.path.isfile(f)]
+
+
+def open_window(link):
+    """Show the link in a window of its own. False if no installed browser can."""
+    for app in window_apps():
+        try:
+            p = subprocess.Popen([app, "--app=" + link, "--window-size=1280,860"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=not mcp.WINDOWS)
+        except OSError:
+            continue
+        # A running browser takes the link over and this process ends at once with 0.
+        try:
+            if p.wait(0.8) == 0:
+                return True
+        except subprocess.TimeoutExpired:
+            return True
+    return False
+
+
+def open_browser(link, tab=False):
+    if not tab and open_window(link):
+        return
     # Without a desktop, webbrowser may start a text browser in this terminal.
     if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         if not shutil.which("wslview") or "WSL_DISTRO_NAME" not in os.environ:
@@ -638,12 +679,13 @@ class Flag:
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="bob-live", description="Live 3D preview of a Bob script in the browser.")
+    ap = argparse.ArgumentParser(prog="bob-live", description="Live 3D preview of a Bob script in a window or browser.")
     ap.add_argument("script", help="the .pipe file to watch")
     ap.add_argument("--lan", action="store_true", help="let phones and tablets on this network open it, with a key in the link")
     ap.add_argument("--port", type=int, help="port to use (default %d, or a free one)" % PORT)
     ap.add_argument("--cwd", default=".", help="folder that relative paths in the script start from (default: this one)")
-    ap.add_argument("--no-open", action="store_true", help="do not open the browser")
+    ap.add_argument("--no-open", action="store_true", help="do not open a window")
+    ap.add_argument("--tab", action="store_true", help="open a browser tab instead of a window of its own")
     ap.add_argument("--json", action="store_true", help="print one JSON line with the link")
     ap.add_argument("--stdin", action="store_true", help="stop when standard input closes (for programs that start this one)")
     a = ap.parse_args()
@@ -677,7 +719,7 @@ def main():
                     link = "http://127.0.0.1:%d/" % port
                     print(json.dumps({"url": link, "already_open": True}) if a.json else "Already open: " + link, flush=True)
                     if not a.no_open:
-                        open_browser(link)
+                        open_browser(link, a.tab)
                     return
                 if a.port is not None:
                     sys.exit("cannot use port %d: %s" % (port, e))
@@ -710,7 +752,7 @@ def main():
                 print("  No network address was found, so only this computer can open it.")
             print("  Save the script to update the view. Ctrl+C stops.", flush=True)
         if not a.no_open:
-            open_browser(link)
+            open_browser(link, a.tab)
         preview.watch(stop)
         server.shutdown()
         server.server_close()
