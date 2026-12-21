@@ -2,7 +2,7 @@
 // vertex welding and T-junction repair so results are watertight manifolds.
 
 use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
-use crate::at::{At, AtMut};
+use crate::at::{At, AtMut, Span};
 use crate::math::*;
 use crate::mesh::*;
 
@@ -486,44 +486,36 @@ pub fn boxes_overlap(alo: V3, ahi: V3, blo: V3, bhi: V3, pad: Real) -> bool {
     !(ahi.x < blo.x - pad || bhi.x < alo.x - pad || ahi.y < blo.y - pad || bhi.y < alo.y - pad || ahi.z < blo.z - pad || bhi.z < alo.z - pad)
 }
 
-/// Uniform grid over polygon boxes, for overlap queries.
-#[derive(Drop)]
-struct Grid {
-    lo: V3,
-    cell: V3,
-    n: usize,
-    cells: Vec<Vec<u32>>,
-    boxes: Vec<(V3, V3)>,
-}
+/// A range of grid cells, both ends included.
+type Cells = ((usize, usize, usize), (usize, usize, usize));
 
-impl Grid {
-    fn new(boxes: Vec<(V3, V3)>) -> Grid {
-        let mut lo = V3::splat(rl(1e300));
-        let mut hi = V3::splat(rl(-1e300));
-        for (a, b) in &boxes {
-            lo = lo.min(*a);
-            hi = hi.max(*b);
-        }
-        let count = boxes.len();
-        let mut n = 1;
-        while n.times(n).times(n) < count && n < 48 {
-            n += 1;
-        }
-        let ext = hi.sub(lo).max(V3::splat(rl(1e-9)));
-        let cell = v3(ext.x / n.f64_in(), ext.y / n.f64_in(), ext.z / n.f64_in());
-        let mut g = Grid { lo, cell, n, cells: lists(n.times(n).times(n)), boxes };
+/// The items of each of `nn` cells of a grid `n` by `m` cells wide, as one list: those of cell c are
+/// idx[start[c]..start[c + 1]], in order. `r` holds the cells each item covers.
+#[inline(never)]
+fn buckets((n, m): (usize, usize), nn: usize, r: &Vec<Cells>) -> (Vec<usize>, Vec<u32>) {
+    let mut start: Vec<usize> = vec![0; nn.plus(1)];
+    let mut idx: Vec<u32> = Vec::new();
+    // Two passes: count each cell's items, then place them.
+    let mut pass = 0;
+    while pass < 2 {
         let mut i = 0;
-        while i < g.boxes.len() {
-            let (a, b) = g.boxes[i];
-            let (x0, y0, z0) = g.coord(a);
-            let (x1, y1, z1) = g.coord(b);
+        while i < r.len() {
+            let ((x0, y0, z0), (x1, y1, z1)) = (*r.at(i));
             let mut z = z0;
             while z <= z1 {
                 let mut y = y0;
                 while y <= y1 {
+                    let row = (z.times(m).plus(y)).times(n);
                     let mut x = x0;
                     while x <= x1 {
-                        (*g.cells.at_mut((z.times(n).plus(y)).times(n).plus(x))).push(i.u32_in());
+                        let c = row.plus(x);
+                        if pass == 0 {
+                            (*start.at_mut(c.plus(1))) = (*start.at(c.plus(1))).plus(1);
+                        } else {
+                            let at = (*start.at(c));
+                            (*idx.at_mut(at)) = i.u32_in();
+                            (*start.at_mut(c)) = at.plus(1);
+                        }
                         x = x.plus(1);
                     }
                     y = y.plus(1);
@@ -532,25 +524,87 @@ impl Grid {
             }
             i += 1;
         }
+        if pass == 0 {
+            let mut c = 0;
+            while c < nn {
+                (*start.at_mut(c.plus(1))) = (*start.at(c.plus(1))).plus((*start.at(c)));
+                c += 1;
+            }
+            idx = vec![0; (*start.at(nn))];
+        } else {
+            // Each start moved to its cell's end; shift back.
+            let mut c = nn;
+            while c > 0 {
+                (*start.at_mut(c)) = (*start.at(c.minus(1)));
+                c -= 1;
+            }
+            (*start.at_mut(0)) = 0;
+        }
+        pass += 1;
+    }
+    (start, idx)
+}
+
+/// Uniform grid over polygon boxes, for overlap queries.
+#[derive(Drop)]
+pub struct Grid {
+    lo: V3,
+    size: V3,
+    /// Cells along x, y and z.
+    n: (usize, usize, usize),
+    /// Boxes that meet cell c: idx[start[c]..start[c + 1]].
+    start: Vec<usize>,
+    idx: Vec<u32>,
+    boxes: Vec<(V3, V3)>,
+    /// The last query that looked at each box, and that query's number.
+    seen: Vec<u32>,
+    turn: u32,
+}
+
+impl Grid {
+    pub fn new(boxes: Vec<(V3, V3)>) -> Grid {
+        let mut lo = V3::splat(rl(1e300));
+        let mut hi = V3::splat(rl(-1e300));
+        for (a, b) in &boxes {
+            lo = lo.min(*a);
+            hi = hi.max(*b);
+        }
+        let count = boxes.len();
+        let size = hi.sub(lo).max(V3::splat(rl(1e-9)));
+        // The longest side of the cells is halved until there is a cell for each box, so a flat
+        // part gets no layers of cells across its thickness.
+        let mut n = (1, 1, 1);
+        let mut c = size;
+        while n.0.times(n.1).times(n.2) < count.min(65536) {
+            if c.x >= c.y && c.x >= c.z {
+                n.0 = n.0.times(2);
+                c.x = c.x * 0.5;
+            } else if c.y >= c.z {
+                n.1 = n.1.times(2);
+                c.y = c.y * 0.5;
+            } else {
+                n.2 = n.2.times(2);
+                c.z = c.z * 0.5;
+            }
+        }
+        let mut g = Grid { lo, size, n, start: Vec::new(), idx: Vec::new(), boxes, seen: vec![0; count], turn: 0 };
+        let mut r: Vec<Cells> = Vec::with_capacity(count);
+        for (a, b) in &g.boxes {
+            r.push((g.coord(*a), g.coord(*b)));
+        }
+        let (start, idx) = buckets((n.0, n.1), n.0.times(n.1).times(n.2), &r);
+        g.start = start;
+        g.idx = idx;
         g
     }
     #[inline(never)]
     fn coord(&self, p: V3) -> (usize, usize, usize) {
-        let f = |v: Real, lo: Real, c: Real| -> usize {
-            let k = ((v - lo) / c).floor();
-            if k < rl(0.0) {
-                0
-            } else if k >= rl(self.n.f64_in()) {
-                self.n.minus(1)
-            } else {
-                k.to_usize_in()
-            }
-        };
-        (f(p.x, self.lo.x, self.cell.x), f(p.y, self.lo.y, self.cell.y), f(p.z, self.lo.z, self.cell.z))
+        let (n, c) = (self.n, self.size);
+        (cell_of(p.x, self.lo.x, c.x / n.0.f64_in(), n.0), cell_of(p.y, self.lo.y, c.y / n.1.f64_in(), n.1), cell_of(p.z, self.lo.z, c.z / n.2.f64_in(), n.2))
     }
     #[inline(never)]
     fn any_overlap(&self, lo: V3, hi: V3, pad: Real) -> bool {
-        if !boxes_overlap(lo, hi, self.lo, self.lo.add(self.cell.mul(rl(self.n.f64_in()))), pad) {
+        if !boxes_overlap(lo, hi, self.lo, self.lo.add(self.size), pad) {
             return false;
         }
         let (x0, y0, z0) = self.coord(lo.sub(V3::splat(pad)));
@@ -562,7 +616,8 @@ impl Grid {
             while y <= y1 {
                 let mut x = x0;
                 while x <= x1 {
-                    for i in &(*self.cells.at((z.times(n).plus(y)).times(n).plus(x))) {
+                    let c = (z.times(n.1).plus(y)).times(n.0).plus(x);
+                    for i in self.idx.span((*self.start.at(c)), (*self.start.at(c.plus(1)))) {
                         let (a, b) = (*self.boxes.at(*i as usize));
                         if boxes_overlap(lo, hi, a, b, pad) {
                             return true;
@@ -692,7 +747,7 @@ pub fn pierced(m: &Mesh) -> bool {
     for (a, b, c) in &tris {
         boxes.push((a.min(*b).min(*c), a.max(*b).max(*c)));
     }
-    let grid = Grid::new(boxes);
+    let mut grid = Grid::new(boxes);
     let mut near = Vec::new();
     let mut hit = false;
     for (a, b, c) in &tris {
@@ -1735,99 +1790,156 @@ fn ring_shape(r: &Vec<V3>) -> (V3, bool) {
     (n, true)
 }
 
+/// Whether q, unless it is one of the corners, is inside triangle a, b, c or on its edge.
+#[inline]
+fn in_ear(q: (Real, Real), a: (Real, Real), b: (Real, Real), c: (Real, Real)) -> bool {
+    let same = |p: (Real, Real)| p.0 == q.0 && p.1 == q.1;
+    cross2(a, b, q) >= rl(0.0) && cross2(b, c, q) >= rl(0.0) && cross2(c, a, q) >= rl(0.0) && !(same(a) || same(b) || same(c))
+}
+
+/// A point of the ring that keeps corner b from being an ear, as Ears::found takes it. `g` holds
+/// the points, and is as wide as `size`.
+#[inline(never)]
+fn ear_block(ring2: &Vec<(Real, Real)>, e: &Ears, g: &mut Grid, size: Real, near: &mut Vec<u32>, ib: usize) -> usize {
+    let (ia, ic) = ((*e.prev.at(ib)), (*e.next.at(ib)));
+    let (a, b, c) = ((*ring2.at(ia)), (*ring2.at(ib)), (*ring2.at(ic)));
+    let area = cross2(a, b, c);
+    if !(area > rl(0.0)) {
+        return ib;
+    }
+    let (p, q, r) = (flat(a), flat(b), flat(c));
+    if area > 1e-6 * fmax(p.sub(q).len2(), fmax(q.sub(r).len2(), r.sub(p).len2())) {
+        // No angle is under 1e-6, so rounding cannot put a point more than 1e-6 of the ring's
+        // size outside the triangle's box inside the triangle: only points in the box matter.
+        g.query(p.min(q).min(r), p.max(q).max(r), 1e-6 * size, near);
+        for j in near.iter() {
+            let j = *j as usize;
+            if (*e.next.at(j)) != usize::MAX && in_ear((*ring2.at(j)), a, b, c) {
+                return j;
+            }
+        }
+        return usize::MAX;
+    }
+    let mut j = (*e.next.at(ic));
+    while j != ia {
+        if in_ear((*ring2.at(j)), a, b, c) {
+            return j;
+        }
+        j = (*e.next.at(j));
+    }
+    usize::MAX
+}
+
+fn flat(p: (Real, Real)) -> V3 {
+    v3(p.0, p.1, rl(0.0))
+}
+
 /// Ear clipping of a simple ring; triangles as ring indices.
 #[inline(never)]
 fn ear_clip(ring2: &Vec<(Real, Real)>) -> Option<Vec<Vec<usize>>> {
-    let mut tris: Vec<Vec<usize>> = Vec::new();
-    let mut idx: Vec<usize> = iota(ring2.len());
-    let mut guard = 0;
-    while idx.len() > 3 {
-        guard = guard.plus(1);
-        if guard > 100000 {
-            return None;
-        }
-        let k = idx.len();
-        let mut found = false;
-        let mut i = 0;
-        while i < k {
-            let ia = idx[(i + k - 1) % k];
-            let ib = idx[i];
-            let ic = idx[(i + 1) % k];
-            let a = (*ring2.at(ia));
-            let b = (*ring2.at(ib));
-            let c = (*ring2.at(ic));
-            if cross2(a, b, c) > rl(0.0) {
-                let mut inside = false;
-                let mut j = 0;
-                while j < k {
-                    let q = (*ring2.at((*idx.at(j))));
-                    let same = |p: (Real, Real)| p.0 == q.0 && p.1 == q.1;
-                    if !(same(a) || same(b) || same(c)) && cross2(a, b, q) >= rl(0.0) && cross2(b, c, q) >= rl(0.0) && cross2(c, a, q) >= rl(0.0) {
-                        inside = true;
-                        break;
-                    }
-                    j += 1;
-                }
-                if !inside {
-                    tris.push(vec![ia, ib, ic]);
-                    idx.remove(i);
-                    found = true;
-                    break;
-                }
-            }
-            i += 1;
-        }
-        if !found {
-            return None;
-        }
+    let n = ring2.len();
+    if n > 100003 {
+        return None;
     }
-    if idx.len() == 3 {
-        tris.push(vec![idx[0], idx[1], idx[2]]);
+    let mut boxes: Vec<(V3, V3)> = Vec::with_capacity(n);
+    for p in ring2 {
+        boxes.push((flat(*p), flat(*p)));
+    }
+    let mut g = Grid::new(boxes);
+    let size = g.size.x + g.size.y;
+    let mut near: Vec<u32> = Vec::new();
+    let mut e = Ears::new(n);
+    let mut tris: Vec<Vec<usize>> = Vec::with_capacity(n);
+    while e.left > 3 {
+        let ib = e.pick()?;
+        let q = ear_block(ring2, &e, &mut g, size, &mut near, ib);
+        if q == usize::MAX {
+            tris.push(vec![(*e.prev.at(ib)), ib, (*e.next.at(ib))]);
+        }
+        e.found(ib, q);
+    }
+    if e.left == 3 {
+        tris.push(e.rest());
     }
     Some(tris)
+}
+
+/// Whether the segment from p to q crosses an edge of loop l: seg_cross for each, with the side
+/// of each corner worked out once.
+#[inline(never)]
+fn loop_blocks(p: (Real, Real), q: (Real, Real), l: &Vec<(Real, Real)>) -> bool {
+    let mut c = match l.last() { Some(x) => *x, None => return false };
+    let mut d1 = cross2(p, q, c);
+    for d in l {
+        let d = *d;
+        let d2 = cross2(p, q, d);
+        if (d1 > rl(0.0) && d2 < rl(0.0)) || (d1 < rl(0.0) && d2 > rl(0.0)) {
+            let d3 = cross2(c, d, p);
+            let d4 = cross2(c, d, q);
+            if (d3 > rl(0.0) && d4 < rl(0.0)) || (d3 < rl(0.0) && d4 > rl(0.0)) {
+                return true;
+            }
+        }
+        c = d;
+        d1 = d2;
+    }
+    false
 }
 
 /// First ring vertex, nearest first, that a bridge from hole point hp can
 /// reach inside the ring's cone without crossing the ring or a remaining
 /// hole; usize::MAX if none.
 #[inline(never)]
-fn bridge_pick(order: &Vec<(Real, usize)>, ring2: &Vec<(Real, Real)>, hp: (Real, Real), loops2: &Vec<Vec<(Real, Real)>>, rest: &[usize]) -> usize {
-    let mut pick = usize::MAX;
-    for (_, j) in order {
-        let q = (*ring2.at(*j));
+fn bridge_pick(ring2: &Vec<(Real, Real)>, hp: (Real, Real), loops2: &Vec<Vec<(Real, Real)>>, rest: &[usize]) -> usize {
+    let k = ring2.len();
+    let mut ks: Vec<u64> = Vec::with_capacity(k);
+    for q in ring2 {
+        ks.push(fkey((q.0 - hp.0) * (q.0 - hp.0) + (q.1 - hp.1) * (q.1 - hp.1)));
+    }
+    // One of the first few nearly always does: those are looked for one at a time, and all are
+    // sorted only if they fail.
+    let mut ord: Vec<usize> = Vec::new();
+    let mut last = (0, 0);
+    let mut t = 0;
+    while t < k {
+        let j = if t < 12 {
+            let mut m = (u64::MAX, usize::MAX);
+            let mut i = 0;
+            while i < k {
+                let x = (*ks.at(i));
+                if x < m.0 && (t == 0 || x > last.0 || (x == last.0 && i > last.1)) {
+                    m = (x, i);
+                }
+                i += 1;
+            }
+            last = m;
+            if m.1 == usize::MAX {
+                break;
+            }
+            m.1
+        } else {
+            if t == 12 {
+                ord = sort_order(&ks);
+            }
+            (*ord.at(t))
+        };
+        t += 1;
+        let q = (*ring2.at(j));
         // Bridge must point into the ring's interior at q.
-        let k = ring2.len();
-        let pv = (*ring2.at(((*j).plus(k).minus(1)).modulo(k)));
-        let nx = (*ring2.at(((*j).plus(1)).modulo(k)));
+        let pv = (*ring2.at((j.plus(k).minus(1)).modulo(k)));
+        let nx = (*ring2.at((j.plus(1)).modulo(k)));
         let convex_q = cross2(pv, q, nx) > rl(0.0);
         let inside_cone = if convex_q {
             cross2(pv, q, hp) > rl(0.0) && cross2(q, nx, hp) > rl(0.0)
         } else {
             !(cross2(pv, q, hp) <= rl(0.0) && cross2(q, nx, hp) <= rl(0.0))
         };
-        if !inside_cone {
+        if !inside_cone || loop_blocks(hp, q, ring2) || rest.iter().any(|h| loop_blocks(hp, q, loops2.at(*h))) {
             continue;
         }
-        let mut blocked = false;
-        let mut e = 0;
-        while e < k && !blocked {
-            blocked = seg_cross(hp, q, ring2[e], ring2[(e + 1) % k]);
-            e += 1;
-        }
-        for h2 in rest {
-            let l = &(*loops2.at(*h2));
-            let mut e = 0;
-            while e < l.len() && !blocked {
-                blocked = seg_cross(hp, q, l[e], l[(e + 1) % l.len()]);
-                e += 1;
-            }
-        }
-        if !blocked {
-            pick = *j;
-            break;
-        }
+        return j;
     }
-    pick
+    usize::MAX
 }
 
 pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<Vec<V3>>> {
@@ -1923,27 +2035,7 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
             let (hv, _) = maxx(&(*loops2.at(h)));
             let hp = (*(*loops2.at(h)).at(hv));
             // Closest ring vertex visible from hp.
-            let mut order: Vec<(Real, usize)> = Vec::new();
-            let mut j = 0;
-            while j < ring2.len() {
-                let q = ring2[j];
-                let d = (q.0 - hp.0) * (q.0 - hp.0) + (q.1 - hp.1) * (q.1 - hp.1);
-                order.push((d, j));
-                j += 1;
-            }
-            {
-                let mut ks: Vec<u64> = Vec::with_capacity(order.len());
-                for o in &order {
-                    ks.push(fkey(o.0));
-                }
-                let ord = sort_order(&ks);
-                let mut s: Vec<(Real, usize)> = Vec::with_capacity(order.len());
-                for i in &ord {
-                    s.push((*order.at(*i)));
-                }
-                order = s;
-            }
-            let pick = bridge_pick(&order, &ring2, hp, &loops2, &hs[hi..]);
+            let pick = bridge_pick(&ring2, hp, &loops2, &hs[hi..]);
             if pick == usize::MAX {
                 return None;
             }
@@ -2542,15 +2634,17 @@ pub fn union_all(mut parts: Vec<Mesh>) -> Mesh {
         return Mesh::new();
     }
     while parts.len() > 1 {
-        let mut next = Vec::new();
-        let mut i = 0;
-        while i < parts.len() {
-            if i + 1 < parts.len() {
-                next.push(boolean(&parts[i], &parts[i + 1], Op::Union));
-            } else {
-                next.push(parts[i].clone());
-            }
-            i += 2;
+        let mut next = Vec::with_capacity(parts.len() / 2 + 1);
+        parts.reverse();
+        while let Some(a) = parts.pop() {
+            next.push(match parts.pop() {
+                Some(b) => {
+                    let r = boolean_in(a, &b, Op::Union);
+                    discard(b);
+                    r
+                }
+                None => a,
+            });
         }
         parts = next;
     }
@@ -2566,7 +2660,7 @@ pub fn union_all(mut parts: Vec<Mesh>) -> Mesh {
 
 /// Point-in-solid with rays along +x, bucketed by a (y, z) grid.
 #[derive(Drop)]
-struct RayGrid {
+pub struct RayGrid {
     tris: Vec<(V3, V3, V3)>,
     lo: V3,
     cy: Real,
@@ -2574,13 +2668,13 @@ struct RayGrid {
     n: usize,
     /// Triangles of cell c: idx[start[c]..start[c + 1]].
     start: Vec<usize>,
-    idx: Vec<usize>,
+    idx: Vec<u32>,
     off: (Real, Real),
 }
 
 impl RayGrid {
     #[inline(never)]
-    fn new(m: &Mesh) -> RayGrid {
+    pub fn new(m: &Mesh) -> RayGrid {
         let (lo, hi) = m.bbox();
         RayGrid::of(tri_list(m), lo, hi, hi.sub(lo).max(V3::splat(rl(1e-9))).len())
     }
@@ -2594,65 +2688,19 @@ impl RayGrid {
         let ext = hi.sub(lo).max(V3::splat(rl(1e-9)));
         let cy = ext.y / n.f64_in();
         let cz = ext.z / n.f64_in();
-        // Two passes: count each cell's triangles, then place them.
-        let nn = n.times(n);
-        let mut start: Vec<usize> = vec![0; nn.plus(1)];
-        let mut idx: Vec<usize> = Vec::new();
-        // Each triangle's cells are worked out once: the placing pass must visit exactly the
-        // cells the counting pass counted, even if a float result came out differently twice.
-        let mut cells: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(tris.len());
+        let mut cells: Vec<Cells> = Vec::with_capacity(tris.len());
         for (a, b, c) in &tris {
             let ylo = fmin(a.y, fmin(b.y, c.y));
             let yhi = fmax(a.y, fmax(b.y, c.y));
             let zlo = fmin(a.z, fmin(b.z, c.z));
             let zhi = fmax(a.z, fmax(b.z, c.z));
-            cells.push((cell_of(ylo, lo.y, cy, n), cell_of(yhi, lo.y, cy, n), cell_of(zlo, lo.z, cz, n), cell_of(zhi, lo.z, cz, n)));
+            cells.push(((cell_of(ylo, lo.y, cy, n), cell_of(zlo, lo.z, cz, n), 0), (cell_of(yhi, lo.y, cy, n), cell_of(zhi, lo.z, cz, n), 0)));
         }
-        let mut pass = 0;
-        while pass < 2 {
-            let mut i = 0;
-            while i < tris.len() {
-                let (y0, y1, z0, z1) = (*cells.at(i));
-                let mut z = z0;
-                while z <= z1 {
-                    let mut y = y0;
-                    while y <= y1 {
-                        let c = z.times(n).plus(y);
-                        if pass == 0 {
-                            (*start.at_mut(c.plus(1))) = (*start.at(c.plus(1))).plus(1);
-                        } else {
-                            let at = (*start.at(c));
-                            (*idx.at_mut(at)) = i;
-                            (*start.at_mut(c)) = at.plus(1);
-                        }
-                        y = y.plus(1);
-                    }
-                    z = z.plus(1);
-                }
-                i += 1;
-            }
-            if pass == 0 {
-                let mut c = 0;
-                while c < nn {
-                    (*start.at_mut(c.plus(1))) = (*start.at(c.plus(1))).plus((*start.at(c)));
-                    c += 1;
-                }
-                idx = vec![0; (*start.at(nn))];
-            } else {
-                // Each start moved to its cell's end; shift back.
-                let mut c = nn;
-                while c > 0 {
-                    (*start.at_mut(c)) = (*start.at(c.minus(1)));
-                    c -= 1;
-                }
-                (*start.at_mut(0)) = 0;
-            }
-            pass += 1;
-        }
+        let (start, idx) = buckets((n, n), n.times(n), &cells);
         RayGrid { tris, lo, cy, cz, n, start, idx, off: (3.1415926e-10 * s, 2.7182818e-10 * s) }
     }
 
-    fn inside(&self, p0: V3) -> bool {
+    pub fn inside(&self, p0: V3) -> bool {
         // Symbolic-ish perturbation keeps the ray off edges and vertices.
         let p = v3(p0.x, p0.y + self.off.0, p0.z + self.off.1);
         let y = cell_of(p.y, self.lo.y, self.cy, self.n);
@@ -2662,7 +2710,7 @@ impl RayGrid {
         let mut k = (*self.start.at(cell));
         let end = (*self.start.at(cell.plus(1)));
         while k < end {
-            let ti = (*self.idx.at(k));
+            let ti = (*self.idx.at(k)) as usize;
             k = k.plus(1);
             let (a, b, c) = (*self.tris.at(ti));
             // 2D point in triangle in (y, z).
@@ -2688,6 +2736,7 @@ impl RayGrid {
     }
 }
 
+#[inline(never)]
 fn cell_of(v: Real, lo: Real, c: Real, n: usize) -> usize {
     let k = ((v - lo) / c).floor();
     if k < rl(0.0) {
@@ -2893,8 +2942,8 @@ fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relativ
     }
     let boxes_a: Vec<(V3, V3)> = pa.iter().map(|p| poly_box(&p.0)).collect();
     let boxes_b: Vec<(V3, V3)> = pb.iter().map(|p| poly_box(&p.0)).collect();
-    let grid_b = Grid::new(boxes_b.clone());
-    let grid_a = Grid::new(boxes_a.clone());
+    let mut grid_b = Grid::new(boxes_b.clone());
+    let mut grid_a = Grid::new(boxes_a.clone());
     let ray_b = RayGrid::new(b);
     // A's polygons then B's, which merge_fragments looks up by id.
     let na = pa.len();
@@ -3025,9 +3074,15 @@ fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relativ
 }
 
 impl Grid {
-    fn query(&self, lo: V3, hi: V3, pad: Real, out: &mut Vec<u32>) {
+    /// Puts in `out`, in order, the boxes that meet lo..hi grown by `pad`.
+    pub fn query(&mut self, lo: V3, hi: V3, pad: Real, out: &mut Vec<u32>) {
         out.clear();
-        if !boxes_overlap(lo, hi, self.lo, self.lo.add(self.cell.mul(rl(self.n.f64_in()))), pad) {
+        if self.turn == u32::MAX {
+            self.turn = 0;
+            self.seen = vec![0; self.boxes.len()];
+        }
+        self.turn = self.turn.plus(1);
+        if !boxes_overlap(lo, hi, self.lo, self.lo.add(self.size), pad) {
             return;
         }
         let (x0, y0, z0) = self.coord(lo.sub(V3::splat(pad)));
@@ -3039,10 +3094,20 @@ impl Grid {
             while y <= y1 {
                 let mut x = x0;
                 while x <= x1 {
-                    for i in &(*self.cells.at((z.times(n).plus(y)).times(n).plus(x))) {
-                        let (a, b) = (*self.boxes.at(*i as usize));
+                    let c = (z.times(n.1).plus(y)).times(n.0).plus(x);
+                    let mut k = (*self.start.at(c));
+                    let end = (*self.start.at(c.plus(1)));
+                    while k < end {
+                        let i = (*self.idx.at(k));
+                        k = k.plus(1);
+                        // A box in several cells is looked at once.
+                        if (*self.seen.at(i as usize)) == self.turn {
+                            continue;
+                        }
+                        (*self.seen.at_mut(i as usize)) = self.turn;
+                        let (a, b) = (*self.boxes.at(i as usize));
                         if boxes_overlap(lo, hi, a, b, pad) {
-                            out.push(*i);
+                            out.push(i);
                         }
                     }
                     x = x.plus(1);

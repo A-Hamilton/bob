@@ -625,58 +625,141 @@ fn faces_forward(m: &Mesh, t: [u32; 3], n: V3) -> bool {
     b.sub(a).cross(c.sub(a)).dot(n) > rl(0.0)
 }
 
-#[inline(never)]
-fn ear_clip(m: &Mesh, f: &Vec<u32>, out: &mut Vec<[u32; 3]>) {
-    let n = m.face_normal(f);
-    let mut idx: Vec<u32> = f.clone();
-    let mut guard = 0;
-    while idx.len() > 3 && guard < 10000 {
-        guard += 1;
-        let k = idx.len();
-        let mut found = false;
+/// Clips the ears of a ring of corners 0..n, always the one with the lowest index. A corner that
+/// is no ear stays so until one of its neighbours goes, or the point found in its triangle does,
+/// so only then is it picked again.
+#[derive(Drop)]
+pub struct Ears {
+    /// The corners on each side; next is usize::MAX once a corner is clipped.
+    pub prev: Vec<usize>,
+    pub next: Vec<usize>,
+    /// How many corners are left.
+    pub left: usize,
+    /// Corners to look at, a bit each, none of them before word `at`.
+    todo: Vec<u64>,
+    at: usize,
+    /// The point found in each corner's triangle. The corners a point was found for hang on it
+    /// (`head`) as a list of (corner, next entry).
+    blocked: Vec<usize>,
+    head: Vec<usize>,
+    list: Vec<(usize, usize)>,
+}
+
+impl Ears {
+    #[inline(never)]
+    pub fn new(n: usize) -> Ears {
+        let mut e = Ears { prev: iota(n), next: iota(n), left: n, todo: vec![0; n.plus(63) / 64], at: 0, blocked: vec![usize::MAX; n], head: vec![usize::MAX; n], list: Vec::new() };
         let mut i = 0;
-        while i < k {
-            let ia = idx[(i + k - 1) % k];
-            let ib = idx[i];
-            let ic = idx[(i + 1) % k];
-            let a = (*m.verts.at(ia as usize));
-            let b = (*m.verts.at(ib as usize));
-            let c = (*m.verts.at(ic as usize));
-            if b.sub(a).cross(c.sub(b)).dot(n) > rl(1e-14) {
-                let mut inside = false;
-                let mut j = 0;
-                while j < k {
-                    let q = idx[j];
-                    if q != ia && q != ib && q != ic {
-                        let p = (*m.verts.at(q as usize));
-                        if point_in_tri(p, a, b, c, n) {
-                            inside = true;
-                            break;
-                        }
-                    }
-                    j += 1;
-                }
-                if !inside {
-                    out.push([ia, ib, ic]);
-                    idx.remove(i);
-                    found = true;
-                    break;
-                }
+        while i < n {
+            let j = (i + 1) % n;
+            (*e.next.at_mut(i)) = j;
+            (*e.prev.at_mut(j)) = i;
+            e.mark(i);
+            i += 1;
+        }
+        e.at = 0;
+        e
+    }
+    #[inline(never)]
+    fn mark(&mut self, i: usize) {
+        (*self.todo.at_mut(i / 64)) |= 1u64 << ((i % 64) as u32);
+        self.at = self.at.min(i / 64);
+    }
+    /// The next corner to look at, or None if no corner is an ear.
+    #[inline(never)]
+    pub fn pick(&mut self) -> Option<usize> {
+        while self.at < self.todo.len() {
+            let w = (*self.todo.at(self.at));
+            if w != 0 {
+                (*self.todo.at_mut(self.at)) = w & w.wrapping_sub(1);
+                return Some(self.at.times(64).plus(w.trailing_zeros() as usize));
+            }
+            self.at = self.at.plus(1);
+        }
+        None
+    }
+    /// What keeps picked corner i from being an ear: itself if it is not convex, a point in its
+    /// triangle, or usize::MAX for nothing, and then it is clipped.
+    #[inline(never)]
+    pub fn found(&mut self, i: usize, q: usize) {
+        (*self.blocked.at_mut(i)) = q;
+        if q == i {
+            return;
+        }
+        if q != usize::MAX {
+            self.list.push((i, (*self.head.at(q))));
+            (*self.head.at_mut(q)) = self.list.len().minus(1);
+            return;
+        }
+        let (a, c) = ((*self.prev.at(i)), (*self.next.at(i)));
+        (*self.next.at_mut(a)) = c;
+        (*self.prev.at_mut(c)) = a;
+        (*self.next.at_mut(i)) = usize::MAX;
+        self.left = self.left.minus(1);
+        self.mark(a);
+        self.mark(c);
+        let mut e = (*self.head.at(i));
+        while e != usize::MAX {
+            let (j, more) = (*self.list.at(e));
+            if (*self.blocked.at(j)) == i && (*self.next.at(j)) != usize::MAX {
+                self.mark(j);
+            }
+            e = more;
+        }
+    }
+    /// The corners left, in order.
+    #[inline(never)]
+    pub fn rest(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.left);
+        let mut i = 0;
+        while i < self.next.len() {
+            if (*self.next.at(i)) != usize::MAX {
+                out.push(i);
             }
             i += 1;
         }
-        if !found {
-            // Degenerate: fall back to a fan.
-            let mut j = 1;
-            while j.plus(1) < idx.len() {
-                out.push([(*idx.at(0)), (*idx.at(j)), (*idx.at(j.plus(1)))]);
-                j = j.plus(1);
-            }
-            return;
-        }
+        out
     }
-    if idx.len() == 3 {
-        out.push([idx[0], idx[1], idx[2]]);
+}
+
+#[inline(never)]
+fn ear_clip(m: &Mesh, f: &Vec<u32>, out: &mut Vec<[u32; 3]>) {
+    let n = m.face_normal(f);
+    let mut e = Ears::new(f.len());
+    let mut guard = 0;
+    while e.left > 3 && guard < 10000 {
+        let ib = match e.pick() { Some(x) => x, None => break };
+        let (ia, ic) = ((*e.prev.at(ib)), (*e.next.at(ib)));
+        let t = [(*f.at(ia)), (*f.at(ib)), (*f.at(ic))];
+        let a = (*m.verts.at(t[0] as usize));
+        let b = (*m.verts.at(t[1] as usize));
+        let c = (*m.verts.at(t[2] as usize));
+        let mut q = ib;
+        if b.sub(a).cross(c.sub(b)).dot(n) > rl(1e-14) {
+            q = usize::MAX;
+            let mut j = (*e.next.at(ic));
+            while j != ia && q == usize::MAX {
+                let v = (*f.at(j));
+                if v != t[0] && v != t[1] && v != t[2] && point_in_tri((*m.verts.at(v as usize)), a, b, c, n) {
+                    q = j;
+                }
+                j = (*e.next.at(j));
+            }
+        }
+        if q == usize::MAX {
+            out.push(t);
+            guard = guard.plus(1);
+        }
+        e.found(ib, q);
+    }
+    if guard < 10000 || e.left == 3 {
+        // Any corners left past three have no ear: they become a fan.
+        let r = e.rest();
+        let mut j = 1;
+        while j.plus(1) < r.len() {
+            out.push([(*f.at((*r.at(0)))), (*f.at((*r.at(j)))), (*f.at((*r.at(j.plus(1)))))]);
+            j = j.plus(1);
+        }
     }
 }
 
