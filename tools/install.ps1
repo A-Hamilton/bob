@@ -89,7 +89,7 @@ if ($mcp) {
         Invoke-WebRequest -UseBasicParsing -Uri "$liveUrl/bob-live.html" -OutFile $live[1]
         Set-Content -Encoding ascii -Path $live[2] -Value ('@' + ($py -join ' ') + ' "%~dp0bob-live.py" %*')
         Set-Content -Encoding ascii -NoNewline -Path $live[3] -Value ("#!/bin/sh`nexec " + ($py -join ' ') + " `"`$(dirname `"`$0`")/bob-live.py`" `"`$@`"`n")
-        Write-Host 'Live 3D preview in your browser: bob-live scene.pipe'
+        Write-Host 'Live 3D preview: bob-live scene.pipe'
     }
     catch { Remove-Item $live -ErrorAction SilentlyContinue }
     Write-Host "MCP (optional): claude mcp add -s user bob -- $($py -join ' ') `"$mcp`""

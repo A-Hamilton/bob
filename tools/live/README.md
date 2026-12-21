@@ -1,10 +1,12 @@
 # Live preview
 
-`bob-live` shows a Bob script in 3D in your browser and rebuilds it on every save. It works on
-Linux, macOS and Windows, with any current browser, phones and tablets included.
+`bob-live` shows a Bob script in 3D in a window of its own and rebuilds it on every save. It works
+on Windows, Linux and macOS. The window needs Edge, Chrome, Chromium or Brave (Windows comes with
+Edge); with any other browser it opens a tab. Phones and tablets can watch too.
 
 ```sh
-bob-live scene.pipe          # opens http://127.0.0.1:8420/
+bob-live scene.pipe          # opens a window (http://127.0.0.1:8420/)
+bob-live scene.pipe --tab    # opens a browser tab instead
 bob-live scene.pipe --lan    # also prints a link and a QR code for a phone or tablet
 ```
 

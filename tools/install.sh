@@ -137,4 +137,4 @@ if [ -f "$BIN/bob-mcp.py" ]; then
     echo "MCP (optional): claude mcp add -s user bob -e BOB=\"$BIN/bob\" -- \"$PY\" \"$BIN/bob-mcp.py\""
     echo "  other clients: https://github.com/bndrwe/bob/blob/main/tools/mcp/README.md"
 fi
-if [ -f "$BIN/bob-live" ]; then echo "Live 3D preview in your browser: bob-live scene.pipe"; fi
+if [ -f "$BIN/bob-live" ]; then echo "Live 3D preview: bob-live scene.pipe"; fi
