@@ -198,7 +198,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="rocm-", dir=OUT.parent) as tmp:
         work = Path(tmp)
         prepare(work)
-        subprocess.run(["hipcc", "-O3", "-fPIC", "-std=c++17",
+        subprocess.run(["hipcc", "-O3", "-funsafe-math-optimizations", "-fPIC", "-std=c++17",
                         *[f"--offload-arch={a}" for a in arches],
                         "-c", str(HERE / "bridge.hip"), "-o", str(work / "bridge.o")],
                        cwd=work, check=True)
