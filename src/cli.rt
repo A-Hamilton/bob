@@ -343,13 +343,13 @@ fn write_file(path: &str, data: &Vec<u8>) -> Result<(), String> {
 /// Evaluates the script as frame `f` of `n` at `fps` frames a second, with the command line's
 /// size and samples.
 #[inline(never)]
-fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize) -> Result<(), String> {
+fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usize) -> Result<(), String> {
     it.reset();
     it.strict = o.strict;
-    if f == 0 && o.scene {
+    if f == rl(0.0) && o.scene {
         it.scene.glb_instances = Some(GlbInstances { groups: 0, placements: Vec::new() });
     }
-    it.time = [rl(f.f64()), rl(n.f64()), rl(fps.f64())];
+    it.time = [f, rl(n.f64()), rl(fps.f64())];
     let mut prog = parse(src)?;
     for s in &o.sets {
         set_var(&mut prog, s)?;
@@ -506,37 +506,54 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
 #[unconfined]
 #[inline(never)]
 fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, String> {
-    if n > 1 {
-        eval_loaded(it, src, o, k, n, fps).map_err(|e| cat!("frame ", k, ": ", e))?;
-    }
-    let sc = &mut it.scene;
-    if sc.render.threads == 0 {
-        sc.render.threads = match std::thread::available_parallelism() {
-            Ok(n) => n.get(),
-            Err(_) => 4,
-        };
-    }
-    sc.render.threads = sc.render.threads.min(256);
-    if sc.render.width.saturating_mul(sc.render.height) > 1 << 25 {
-        return Err(st("render: size is at most 8192x4096 pixels in all"));
-    }
-    if sc.render.spp > 1 << 16 {
-        return Err(st("render: spp is at most 65536"));
-    }
-    load_images(sc)?;
-    // Renders show every finished part. Parts that only fed another
-    // part (helpers) are left out, unless --scene asks for everything.
-    let mut all: Vec<&Mesh> = Vec::new();
-    for (n, m) in &sc.parts {
-        if o.scene || sc.shown(n) {
-            all.push(m);
-        }
-    }
-    if all.is_empty() {
-        all = sc.parts.iter().map(|p| &p.1).collect();
-    }
     let start = std::time::Instant::now();
-    let img = render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0);
+    let mut sum = render::Layers { color: Vec::new(), alb: Vec::new(), nrm: Vec::new(), var: Vec::new(), cov: Vec::new(), n: 0 };
+    // With shutter=, the frame is the mean of moments spread over the time that the shutter is open.
+    let (mut j, mut moments, mut open) = (0, 1, rl(0.0));
+    let img = loop {
+        if n > 1 || open > rl(0.0) {
+            eval_loaded(it, src, o, open * (rl(j.f64()) + 0.5) / moments.f64() + k.f64(), n, fps).map_err(|e| cat!("frame ", k, ": ", e))?;
+        }
+        let sc = &mut it.scene;
+        if sc.render.threads == 0 {
+            sc.render.threads = match std::thread::available_parallelism() {
+                Ok(n) => n.get(),
+                Err(_) => 4,
+            };
+        }
+        sc.render.threads = sc.render.threads.min(256);
+        if sc.render.width.saturating_mul(sc.render.height) > 1 << 25 {
+            return Err(st("render: size is at most 8192x4096 pixels in all"));
+        }
+        if sc.render.spp > 1 << 16 {
+            return Err(st("render: spp is at most 65536"));
+        }
+        if j == 0 && open == rl(0.0) && sc.render.shutter > rl(0.0) && sc.render.spp > 3 {
+            open = fmin(sc.render.shutter, rl(1.0));
+            moments = (sc.render.spp / 2).min(32);
+            continue;
+        }
+        if moments > 1 {
+            sc.render.spp = sc.render.spp.plus(moments).minus(1) / moments.max(1);
+        }
+        load_images(sc)?;
+        // Renders show every finished part. Parts that only fed another
+        // part (helpers) are left out, unless --scene asks for everything.
+        let mut all: Vec<&Mesh> = Vec::new();
+        for (n, m) in &sc.parts {
+            if o.scene || sc.shown(n) {
+                all.push(m);
+            }
+        }
+        if all.is_empty() {
+            all = sc.parts.iter().map(|p| &p.1).collect();
+        }
+        j = j.plus(1);
+        let img = render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0, &mut sum, j == moments);
+        if j == moments {
+            break img;
+        }
+    };
     for path in &o.renders {
         let (w, h, px) = (img.w, img.h, &img.rgb);
         let mut f = st(path);
@@ -611,7 +628,7 @@ fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: us
     let mut k = 0;
     while k <= last && bad.is_ok() {
         if k > 0 {
-            if let Err(e) = eval_loaded(it, src, o, k, n, fps) {
+            if let Err(e) = eval_loaded(it, src, o, rl(k.f64()), n, fps) {
                 if k < n {
                     bad = Err(cat!("frame ", k, ": ", e));
                 }
@@ -663,7 +680,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
     let src = src.as_ref().map_err(|e| st(e))?;
     let fps0 = if o.fps > 0 { o.fps } else { 30 };
     let mut it = Interp::new();
-    let res = eval_loaded(&mut it, &src, o, 0, o.frames.max(1), fps0);
+    let res = eval_loaded(&mut it, &src, o, rl(0.0), o.frames.max(1), fps0);
     let t_eval = t0.elapsed().as_secs_f64() * 1000.0;
     if let Err(e) = res {
         if o.json {
@@ -925,7 +942,7 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
 /// every requested mesh is loaded.
 #[unconfined]
 #[inline(never)]
-fn eval_loaded(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize) -> Result<(), String> {
+fn eval_loaded(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usize) -> Result<(), String> {
     let mut rounds = 0;
     let mut res = eval_at(it, src, o, f, n, fps);
     while !it.missing_assets.is_empty() && rounds < 1000 {

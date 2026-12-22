@@ -1488,6 +1488,18 @@ impl<'a> Env<'a> {
 
 // ------------------------------------------------------------------ tracer
 
+/// What rendering adds up over the moments that a shutter is open: per pixel the colour, albedo,
+/// normal, variance and coverage, and the number of moments.
+#[derive(Drop)]
+pub struct Layers {
+    pub color: Vec<V3>,
+    pub alb: Vec<V3>,
+    pub nrm: Vec<V3>,
+    pub var: Vec<Real>,
+    pub cov: Vec<Real>,
+    pub n: usize,
+}
+
 #[derive(Drop)]
 pub struct Image {
     pub w: usize,
@@ -2197,7 +2209,7 @@ fn studio_rig(lo: V3, hi: V3) -> Vec<Light> {
 
 /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
 /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
-pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
+pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C, sum: &mut Layers, last: bool) -> Image {
     let rs = &sc.render;
     let w = if rs.width < 8 { 8 } else { rs.width };
     let h = if rs.height < 8 { 8 } else { rs.height };
@@ -2345,16 +2357,21 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
     let aspect = rl(w.f64_in()) / h.f64_in();
     // Render rows interleaved across threads.
-    let mut color = vec![V3::zero(); w.times(h)];
-    let mut alb = vec![V3::zero(); w.times(h)];
-    let mut nrm = vec![V3::zero(); w.times(h)];
-    let mut var = vec![rl(0.0); w.times(h)];
-    let mut cov = vec![rl(0.0); w.times(h)];
+    let n = w.times(h);
+    if sum.color.len() != n {
+        for v in [&mut sum.color, &mut sum.alb, &mut sum.nrm] {
+            *v = vec![V3::zero(); n];
+        }
+        for v in [&mut sum.var, &mut sum.cov] {
+            *v = vec![rl(0.0); n];
+        }
+        sum.n = 0;
+    }
     {
         let ctx_ref = &ctx;
         let cam_ref = &cam;
         // One row: colour, albedo, normal and (variance, 0, 0) per pixel.
-        let seed = sc.render.seed;
+        let seed = sc.render.seed.wrapping_add((sum.n as u64).wrapping_mul(0x5851_F42D_4C95_7F2D));
         let row = |y: usize| render_row(ctx_ref, cam_ref, seed, w, h, spp, aspect, y);
         let rows = par_rows(h, threads, &row);
         let mut y = 0;
@@ -2363,19 +2380,39 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             let mut x = 0;
             while x < w {
                 let i = y.times(w).plus(x);
-                (*color.at_mut(i)) = (*r.at(x));
-                (*alb.at_mut(i)) = (*r.at(w.plus(x)));
-                (*nrm.at_mut(i)) = (*r.at(w.times(2).plus(x)));
-                (*var.at_mut(i)) = (*r.at(w.times(3).plus(x / 3))).axis(x % 3);
-                (*cov.at_mut(i)) = (*r.at(w.times(3).plus(w.plus(2) / 3).plus(x / 3))).axis(x % 3);
+                (*sum.color.at_mut(i)) = sum.color.at(i).add(*r.at(x));
+                (*sum.alb.at_mut(i)) = sum.alb.at(i).add(*r.at(w.plus(x)));
+                (*sum.nrm.at_mut(i)) = sum.nrm.at(i).add(*r.at(w.times(2).plus(x)));
+                (*sum.var.at_mut(i)) += (*r.at(w.times(3).plus(x / 3))).axis(x % 3);
+                (*sum.cov.at_mut(i)) += (*r.at(w.times(3).plus(w.plus(2) / 3).plus(x / 3))).axis(x % 3);
                 x += 1;
             }
             y += 1;
         }
     }
     let t_trace = clock() - t_start;
+    sum.n = sum.n.plus(1);
+    if !last {
+        return Image { w, h, rgb: Vec::new(), a: Vec::new(), stats: String::new() };
+    }
+    if sum.n > 1 {
+        let k = rl(1.0) / sum.n.f64();
+        for v in [&mut sum.color, &mut sum.alb, &mut sum.nrm] {
+            for p in v.iter_mut() {
+                *p = p.mul(k);
+            }
+        }
+        for (v, k) in [(&mut sum.var, k * k), (&mut sum.cov, k)] {
+            for p in v.iter_mut() {
+                *p *= k;
+            }
+        }
+    }
+    let spp = spp.times(sum.n);
+    let Layers { color, alb, nrm, var, cov, n: _ } = sum;
+    let (mut color, alb, nrm, var, cov) = (std::mem::take(color), &*alb, &*nrm, &*var, &*cov);
     if rs.denoise && spp < 4096 {
-        color = denoise(&color, &alb, &nrm, &var, w, h, threads);
+        color = denoise(&color, alb, nrm, var, w, h, threads);
     }
     let t_dn = clock() - t_start;
     let exp = (2.0f64).powf(rs.exposure.get());
