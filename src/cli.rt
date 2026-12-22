@@ -6,7 +6,7 @@ use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::num::parse_f64;
-use crate::text::{find, has, is, parse_i64, parse_usize, st, Fixed, Piece, Quoted, Sep};
+use crate::text::{find, has, is, parse_i64, parse_usize, st, Fixed, Piece, Quoted, Sep, which};
 use crate::{export, render};
 use crate::conv::{Strict, ToF64, ToUsize};
 use crate::at::cold::{At, AtMut, StrSpan};
@@ -381,6 +381,7 @@ fn line_of(name: &str, m: &Mesh) -> Line {
 /// leaf_0..93, with the box of all. Copies differ only in place; the line says when the size
 /// does too (they are turned, or other parts).
 #[inline(never)]
+#[unconfined]
 fn say_parts(ls: &Vec<Line>) {
     let mut i = 0;
     while i < ls.len() {
@@ -804,6 +805,10 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
     let sc = &it.scene;
     let total = (rl(t0.elapsed().as_secs_f64()) * 1000.0).0;
     if o.quiet {
+        // What went wrong while building and writing; the checks of the parts are left out.
+        for w in &found {
+            complain_as("warning: ", w);
+        }
         return Ok(());
     }
     let mut warns = warnings(sc, found);
@@ -817,7 +822,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
             put!(pj, Sep);
             put!(pj, part_json(n, m, o.full, false).0);
         } else {
-            lines.push(line_of(n, m));
+            lines.put(line_of(n, m));
         }
     }
     if o.json {
@@ -929,56 +934,52 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
     let data = std::fs::read(path).map_err(|e| read_failed(path, &e))?;
     let mut m = Mesh::new();
     let mut cut = false;
-    if is_stl(path) {
-        if data.len() >= 84 && !data.starts_with(b"solid") || (data.len() >= 84 && 84 + 50 * read_u32(&data, 80) as usize == data.len()) {
-            let claimed = read_u32(&data, 80) as usize;
-            let n = claimed.min((data.len() - 84) / 50);
-            cut = n < claimed;
-            let mut i = 0;
-            while i < n {
-                let base = 84 + i * 50 + 12;
-                let mut f = Vec::new();
-                let mut k = 0;
-                while k < 3 {
-                    let o = base + k * 12;
-                    let x = wide_f32(read_u32(&data, o));
-                    let y = wide_f32(read_u32(&data, o + 4));
-                    let z = wide_f32(read_u32(&data, o + 8));
-                    f.put(m.add_vert(v3(rl(x), rl(y), rl(z))));
-                    k += 1;
-                }
-                m.faces.put(f);
-                i += 1;
-            }
-        } else {
-            let text = String::from_utf8_lossy(&data);
+    let stl = is_stl(path);
+    if stl && (data.len() >= 84 && !data.starts_with(b"solid") || (data.len() >= 84 && 84 + 50 * read_u32(&data, 80) as usize == data.len())) {
+        let claimed = read_u32(&data, 80) as usize;
+        let n = claimed.min((data.len() - 84) / 50);
+        cut = n < claimed;
+        let mut i = 0;
+        while i < n {
+            let base = 84 + i * 50 + 12;
             let mut f = Vec::new();
-            for line in text.lines() {
-                if line.trim_start().starts_with("vertex") {
-                    if let Some(p) = line_point(line, false) {
-                        f.put(m.add_vert(p));
-                    }
-                } else if line.trim_start().starts_with("endloop") {
-                    m.faces.put(std::mem::take(&mut f));
-                }
+            let mut k = 0;
+            while k < 3 {
+                let o = base + k * 12;
+                let x = wide_f32(read_u32(&data, o));
+                let y = wide_f32(read_u32(&data, o + 4));
+                let z = wide_f32(read_u32(&data, o + 8));
+                f.put(m.add_vert(v3(rl(x), rl(y), rl(z))));
+                k += 1;
             }
-            cut = !has(&text, "endsolid");
+            m.faces.put(f);
+            i += 1;
         }
-    } else if is_obj(path) {
+    } else if stl || is_obj(path) {
         let text = String::from_utf8_lossy(&data);
+        let mut f = Vec::new();
         for line in text.lines() {
             let w = line.split_whitespace().next().unwrap_or("");
-            if is(w, "v") {
-                if let Some(p) = line_point(line, true) {
-                    m.add_vert(p);
+            if if stl { w.starts_with("vertex") } else { is(w, "v") } {
+                if let Some(p) = line_point(line, !stl) {
+                    let i = m.add_vert(p);
+                    if stl {
+                        f.put(i);
+                    }
                 }
-            } else if is(w, "f") {
+            } else if stl && w.starts_with("endloop") {
+                m.faces.put(std::mem::take(&mut f));
+            } else if !stl && is(w, "f") {
                 let f = line_face(line, m.verts.len());
                 if f.len() >= 3 {
                     m.faces.put(f);
+                } else {
+                    discard(f);
                 }
             }
         }
+        discard(f);
+        cut = stl && !has(&text, "endsolid");
     } else {
         return Err(cat!("unsupported mesh format: ", path));
     }
@@ -1140,8 +1141,8 @@ fn real_main(args: &Vec<String>) -> Result<(), String> {
         say_s(cat!(usage(), '\n'));
         return Ok(());
     }
-    match args[1].as_str() {
-        "eval" | "render" => {
+    match which(args[1].as_str(), "eval render spec version --version -V inspect help --help -h") {
+        /* eval render */ 0 | 1 => {
             let mut i = 2;
             while i < args.len() {
                 if is(&args[i], "--help") || is(&args[i], "-h") {
@@ -1156,7 +1157,7 @@ fn real_main(args: &Vec<String>) -> Result<(), String> {
             }
             cmd_run(o)
         }
-        "spec" => {
+        /* spec */ 2 => {
             let t = if args.len() > 2 { args[2].as_str() } else { "" };
             let out = spec_text(t);
             if out.is_empty() {
@@ -1165,12 +1166,12 @@ fn real_main(args: &Vec<String>) -> Result<(), String> {
             say_s(cat!(out, '\n'));
             Ok(())
         }
-        "version" | "--version" | "-V" => {
+        /* version --version -V */ 3 | 4 | 5 => {
             say_s(cat!("bob ", VERSION, '\n', PROJECT_URL, '\n'));
             Ok(())
         }
-        "inspect" if args.len() > 2 && is(&args[2], "--json") => inspect_json(args),
-        "inspect" => {
+        /* inspect */ 6 if args.len() > 2 && is(&args[2], "--json") => inspect_json(args),
+        /* inspect */ 6 => {
             if args.len() < 3 {
                 return Err(st("inspect needs a file"));
             }
@@ -1179,7 +1180,7 @@ fn real_main(args: &Vec<String>) -> Result<(), String> {
             say_s(cat!(t, '\n'));
             Ok(())
         }
-        "help" | "--help" | "-h" => {
+        /* help --help -h */ 7 | 8 | 9 => {
             say_s(cat!(usage(), '\n'));
             Ok(())
         }

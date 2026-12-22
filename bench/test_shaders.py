@@ -12,7 +12,7 @@ BOB = os.environ.get("BOB", Path(__file__).resolve().parents[1] / "bazel-bin" / 
 LOOK = 'color=(0.9,0.8,0.7), color2=(0.02,0.02,0.02)'
 
 
-def dark(source, w=48, h=48):
+def dark(source, w=160, h=160):
     """The share of dark pixels in a render from straight above or ahead."""
     with TemporaryDirectory() as d:
         path = Path(d) / "a.png"
@@ -37,7 +37,7 @@ def dark(source, w=48, h=48):
             paeth = min((a, b, c), key=lambda v: abs(p - v))
             row[i] = (row[i] + (0, a, b, (a + b) // 2, paeth)[kind]) & 255
         line = bytes(row)
-        count += sum(max(row[i:i + 3]) < 70 for i in range(0, len(row), step))
+        count += sum(max(row[i:i + 3]) < 100 for i in range(0, len(row), step))
     return count / (w * h)
 
 
