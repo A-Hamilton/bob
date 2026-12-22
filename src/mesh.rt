@@ -88,6 +88,8 @@ pub struct Material {
 pub struct More {
     pub bind: Option<Arc<Bind>>,
     pub uv: Vec<V3>,
+    /// Where rot() took the axes since the part was made, so that patterns turn with it.
+    pub axes: [V3; 3],
 }
 
 impl Clone for Material {
@@ -199,8 +201,40 @@ impl Material {
     /// Sets the UVs, and with some `bind` how bind() bent the part.
     #[inline(never)]
     pub fn set(&mut self, bind: Option<Arc<Bind>>, uv: Vec<V3>) {
+        self.keep(bind, Some(uv), self.axes());
+    }
+
+    #[inline(never)]
+    fn keep(&mut self, bind: Option<Arc<Bind>>, uv: Option<Vec<V3>>, axes: [V3; 3]) {
         let bind = bind.or(self.bind().cloned());
-        self.more = Some(Arc::new(More { bind, uv }));
+        let uv = uv.unwrap_or_else(|| self.uv().to_vec());
+        self.more = Some(Arc::new(More { bind, uv, axes }));
+    }
+
+    /// Notes the turn `m`, for the patterns.
+    #[inline(never)]
+    pub fn turn(&mut self, m: &Mat) {
+        let [x, y, z] = self.axes();
+        let axes = [m.vector(x), m.vector(y), m.vector(z)];
+        if axes != AXES {
+            self.keep(None, None, axes);
+        }
+    }
+
+    /// Whether the look turns with the part. What tells up from down (bricks, windows, land, water,
+    /// a gradient) and boxed pictures do not.
+    #[inline(never)]
+    pub fn turns(&self) -> bool {
+        self.ti == [0; 5] && match self.sk {
+            0 => self.fin > FN_NONE || self.brush > 0 || self.fx.y > rl(0.0) || self.rough_var > rl(0.0),
+            SH_GRADIENT | SH_BRICK | SH_ALPINE | SH_WINDOWS | SH_RIPPLE => false,
+            _ => true,
+        }
+    }
+
+    #[inline(never)]
+    pub fn axes(&self) -> [V3; 3] {
+        self.more.as_ref().map_or(AXES, |m| m.axes)
     }
 
     /// Fits what the script left open to a part `size` across, in units of `unit` metres. A preset's
@@ -228,7 +262,7 @@ impl Material {
     /// The kind of unevenness that suits the material as it stands.
     #[inline(never)]
     pub fn finish_kind(&self) -> u8 {
-        if self.transmission > rl(0.0) || self.emissive.max_comp() > rl(0.0) || self.alpha < rl(1.0) || !(self.sk == 0 || self.sk == SH_WOOD || self.sk == SH_MARBLE) {
+        if self.transmission > rl(0.0) || self.emissive.max_comp() > rl(0.0) || self.alpha < rl(1.0) || !(self.sk == 0 || self.sk == SH_MARBLE) {
             0
         } else if self.sheen >= rl(1.0) {
             FN_CLOTH
@@ -311,6 +345,22 @@ pub struct Pivot {
     pub mode: u8,
     /// The point, for mode 1.
     pub at: V3,
+}
+
+/// The corners of the box around `vs`.
+#[inline(never)]
+pub fn extent(vs: &Vec<V3>) -> (V3, V3) {
+    let mut lo = V3::splat(rl(1e300));
+    let mut hi = V3::splat(rl(-1e300));
+    for p in vs {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    if vs.is_empty() {
+        (V3::zero(), V3::zero())
+    } else {
+        (lo, hi)
+    }
 }
 
 impl Clone for Mesh {
@@ -403,6 +453,13 @@ impl Mesh {
         }
     }
 
+    /// `transform` with the turn `m`, which the patterns on the part take too.
+    #[inline(never)]
+    pub fn turn(&mut self, m: &Mat) {
+        self.transform(m);
+        self.mat.turn(m);
+    }
+
     #[inline(never)]
     pub fn transformed(&self, m: &Mat) -> Mesh {
         let mut c = self.clone();
@@ -411,17 +468,7 @@ impl Mesh {
     }
 
     pub fn bbox(&self) -> (V3, V3) {
-        let mut lo = V3::splat(rl(1e300));
-        let mut hi = V3::splat(rl(-1e300));
-        for p in &self.verts {
-            lo = lo.min(*p);
-            hi = hi.max(*p);
-        }
-        if self.verts.is_empty() {
-            (V3::zero(), V3::zero())
-        } else {
-            (lo, hi)
-        }
+        extent(&self.verts)
     }
 
     #[inline(never)]
@@ -762,7 +809,7 @@ pub struct Ears {
 impl Ears {
     #[inline(never)]
     pub fn new(n: usize) -> Ears {
-        let mut e = Ears { prev: iota(n), next: iota(n), left: n, todo: vec![0; n.plus(63) / 64], at: 0, blocked: vec![usize::MAX; n], head: vec![usize::MAX; n], list: Vec::new() };
+        let mut e = Ears { prev: iota(n), next: iota(n), left: n, todo: filled(n.plus(63) / 64, 0), at: 0, blocked: filled(n, usize::MAX), head: filled(n, usize::MAX), list: Vec::new() };
         let mut i = 0;
         while i < n {
             let j = (i + 1) % n;
@@ -1632,7 +1679,7 @@ fn loft_ring(p: &Vec<(Real, Real)>, n: usize) -> Vec<V3> {
         q.put(v3(x, y, rl(0.0)));
         i += 1;
     }
-    let mut cnt = vec![1usize; m];
+    let mut cnt = filled(m, 1usize);
     let mut extra = m;
     while extra < n {
         let mut best = 0;
@@ -1925,7 +1972,7 @@ impl PGrid {
         while cap < n.times(2) {
             cap = cap.times(2);
         }
-        PGrid { h: if h > rl(0.0) { h } else { rl(1.0) }, keys: Vec::new(), slot: vec![u32::MAX; cap], ends: Vec::new(), pts: Vec::with_capacity(n), mask: cap.minus(1) }
+        PGrid { h: if h > rl(0.0) { h } else { rl(1.0) }, keys: Vec::new(), slot: filled32(cap, u32::MAX), ends: Vec::new(), pts: Vec::with_capacity(n), mask: cap.minus(1) }
     }
     #[inline(never)]
     pub fn key(&self, p: V3) -> (i64, i64, i64) {
@@ -1986,7 +2033,7 @@ impl PGrid {
         self.ends.push((e, e));
         if self.keys.len() * 2 > self.slot.len() {
             let cap = self.slot.len() * 2;
-            self.slot = vec![u32::MAX; cap];
+            self.slot = filled32(cap, u32::MAX);
             self.mask = cap.minus(1);
             let mut j = 0;
             while j < self.keys.len() {
@@ -2026,7 +2073,7 @@ pub fn drop_spikes(nf: &mut Vec<u32>) {
 pub fn weld(m: &mut Mesh, eps: Real) {
     let n = m.verts.len();
     let mut grid = PGrid::with_capacity(eps * 4.0, n);
-    let mut remap: Vec<u32> = vec![u32::MAX; n];
+    let mut remap: Vec<u32> = filled32(n, u32::MAX);
     let mut newv: Vec<V3> = Vec::with_capacity(n);
     let mut i = 0;
     while i < n {
@@ -2163,7 +2210,7 @@ pub fn report(m: &Mesh) -> Report {
         }
     }
     let mut parent = shells_of(tris.as_flattened(), nverts);
-    let mut used = flags(nverts, false);
+    let mut used = filled(nverts, false);
     for t in &tris {
         (*used.at_mut((*t.at(0)) as usize)) = true;
         (*used.at_mut((*t.at(1)) as usize)) = true;
@@ -2202,7 +2249,7 @@ pub fn report(m: &Mesh) -> Report {
 #[inline(never)]
 pub fn shells(m: &Mesh) -> usize {
     let mut p = iota(m.verts.len());
-    let mut used = flags(m.verts.len(), false);
+    let mut used = filled(m.verts.len(), false);
     for f in &m.faces {
         for v in f {
             let (a, b) = (find(&mut p, *v as usize), find(&mut p, *f.at(0) as usize));
@@ -2235,7 +2282,7 @@ pub fn closed_shape(m: &Mesh) -> Option<(usize, i64)> {
     if !paired(&tris, tv.len()) {
         return None;
     }
-    let mut used = flags(tv.len(), false);
+    let mut used = filled(tv.len(), false);
     let mut nv = 0i64;
     for t in &tris {
         for v in t {
@@ -2256,7 +2303,7 @@ pub fn closed_shape(m: &Mesh) -> Option<(usize, i64)> {
 /// there once.
 #[inline(never)]
 fn paired(tris: &Vec<[u32; 3]>, nv: usize) -> bool {
-    let mut end: Vec<usize> = vec![0; nv.plus(1)];
+    let mut end: Vec<usize> = filled(nv.plus(1), 0);
     for t in tris {
         if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] || t[0].max(t[1]).max(t[2]) as usize >= nv {
             return false;
@@ -2273,7 +2320,7 @@ fn paired(tris: &Vec<[u32; 3]>, nv: usize) -> bool {
     }
     // The vertex each corner's edge runs to, and the one its other edge comes from; end[v] moves
     // from the start of v's corners to their end.
-    let mut at: Vec<(u32, u32)> = vec![(0, 0); tris.len().times(3)];
+    let mut at: Vec<(u32, u32)> = filled(tris.len().times(3), (0, 0));
     for t in tris {
         for (v, x) in [(t[0], (t[1], t[2])), (t[1], (t[2], t[0])), (t[2], (t[0], t[1]))] {
             let e = (*end.at(v as usize));
@@ -2282,7 +2329,7 @@ fn paired(tris: &Vec<[u32; 3]>, nv: usize) -> bool {
         }
     }
     // seen[x]: 2v + 1 if v has an edge to x, 2v + 2 once the edge back is found.
-    let mut seen: Vec<usize> = vec![0; nv];
+    let mut seen: Vec<usize> = filled(nv, 0);
     let mut lo = 0;
     let mut v = 0;
     while v < nv {
