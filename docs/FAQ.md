@@ -223,7 +223,7 @@ Blender's editor. From the README Limits, and from the language:
   [Metal on Apple Silicon](../tools/metal/README.md) and
   [CUDA/OptiX](../tools/optix/README.md).
 - Linux binary; macOS and Windows use Docker or WSL. Apple Silicon Rosetta is wrong for Bob.
-- Not all of Sculta: no `nurbs`, `unwrap`, `remesh`, `decimate` or `bisect` operation yet.
+- Not all of Sculta: no `nurbs` or `unwrap` operation yet.
   GLB node origins work with `pivot(...)` on a part or scene, or `group(..., pivot=)`.
 - Import is OBJ and STL. GLB, 3MF and STEP import are not implemented.
 - One material per part.
