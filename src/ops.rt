@@ -5,7 +5,7 @@ use crate::at::{At, AtMut};
 use crate::csg::*;
 use crate::math::*;
 use crate::mesh::*;
-use crate::text::st;
+use crate::text::{st, Fixed};
 
 #[derive(Drop)]
 pub struct EdgeInfo {
@@ -2609,8 +2609,9 @@ fn surface_net(dims: [usize; 3], step: [usize; 3], votes: &Vec<u8>, dist: &Vec<R
     out
 }
 
-/// Surface Nets in voxel coordinates. Cap the longest axis at 128 samples.
-pub fn remesh(m: &Mesh, size: Real) -> Result<Mesh, String> {
+/// Surface Nets in voxel coordinates. Cap the longest axis at 128 samples. Also gives what to
+/// warn of: a voxel size that was raised to that cap, and parts too thin for it.
+pub fn remesh(m: &Mesh, size: Real) -> Result<(Mesh, String), String> {
     let (lo, hi) = m.bbox();
     let span = hi.sub(lo);
     let diag = span.len();
@@ -2634,6 +2635,7 @@ pub fn remesh(m: &Mesh, size: Real) -> Result<Mesh, String> {
     let mut tris = tri_list(m);
     let closed = is_watertight(m) || cap_openings(m, &mut tris);
     for t in tris.iter_mut() { *t = (grid(t.0), grid(t.1), grid(t.2)); }
+    let mut thin = false;
     // Majority vote keeps a hole parallel to one ray from extending a whole row.
     let mut simple = true;
     for a in [0usize, 1, 2] {
@@ -2641,6 +2643,15 @@ pub fn remesh(m: &Mesh, size: Real) -> Result<Mesh, String> {
     }
     if !separate_cells(step, &mut votes, &dist) {
         return Err(st("remesh: ambiguous cells, try a smaller voxel_size"));
+    }
+    // A corner of the part with no sample inside the solid within two voxels was on something
+    // thinner than one.
+    if closed {
+        for t in &tris {
+            for p in [t.0, t.1, t.2] {
+                thin = thin || !sampled(p, dims, step, &votes);
+            }
+        }
     }
     let mut out = surface_net(dims, step, &votes, &dist);
     if out.faces.is_empty() || !is_watertight(&out) {
@@ -2656,6 +2667,9 @@ pub fn remesh(m: &Mesh, size: Real) -> Result<Mesh, String> {
             target += a.sub(shift).dot(b.sub(shift).cross(c.sub(shift)));
         }
         let target = target.abs() / 6.0;
+        let (vs, ts) = out.tri_mesh();
+        // Or it swelled to the width of a voxel.
+        thin = thin || tri_volume(&vs, &ts) > target * 2.0;
         let mut normals = vec![V3::zero(); out.verts.len()];
         for f in &out.faces {
             let unit = out.face_normal(f);
@@ -2680,5 +2694,29 @@ pub fn remesh(m: &Mesh, size: Real) -> Result<Mesh, String> {
     }
     out.look_of(m);
     for p in out.verts.iter_mut() { *p = p.mul(h).add(center); }
-    Ok(out)
+    let mut warn = String::new();
+    if size > rl(0.0) && size < h {
+        put!(warn, "voxel_size ", Fixed(size, 6), " is too fine for this part, ", Fixed(h, 6), " is used");
+    }
+    if thin {
+        let sep = if warn.is_empty() { "" } else { "; " };
+        put!(warn, sep, "parts thinner than a voxel (", Fixed(h, 6), ") are lost or swollen", if h > span.max_comp() / 127.0 { ": use a smaller voxel_size" } else { "" });
+    }
+    Ok((out, warn))
+}
+
+/// Whether a sample within two voxels of p, in voxel coordinates, is inside the solid.
+#[inline(never)]
+fn sampled(p: V3, dims: [usize; 3], step: [usize; 3], votes: &Vec<u8>) -> bool {
+    let near = |x: Real, i: usize| fmax(x.round() - 2.0, rl(0.0)).to_usize()..(x.round() + 3.0).to_usize().min(dims[i]);
+    for z in near(p.z, 2) {
+        for y in near(p.y, 1) {
+            for x in near(p.x, 0) {
+                if *votes.at(x.plus(y.times(step[1])).plus(z.times(step[2]))) >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
