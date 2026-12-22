@@ -282,7 +282,7 @@ class Preview:
         if self.job:
             threading.Thread(target=self.job.stop, daemon=True).start()
         self.job = job = Run()
-        self.put(status="building")
+        self.put(status="building", src=mcp.script_id(src))
         threading.Thread(target=self.build, args=(job, src), daemon=True).start()
 
     def build(self, job, src):
