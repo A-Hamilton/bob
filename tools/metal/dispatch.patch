@@ -55,8 +55,8 @@
  /// Renders the scene as one of the moments of a frame, which `sum` adds up until the `last`.
  
  #[inline(never)]
--fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, last: bool) -> render::Image {
-+fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, last: bool) -> Result<render::Image, String> {
+-fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, last: bool, held: &mut Held) -> render::Image {
++fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, last: bool, held: &mut Held) -> Result<render::Image, String> {
      // Renders show every finished part. Parts that only fed another
      // part (helpers) are left out, unless --scene asks for everything.
      let mut all: Vec<&Mesh> = Vec::new();
@@ -64,8 +64,8 @@
          all = sc.parts.iter().map(|p| &p.1).collect();
      }
      let start = std::time::Instant::now();
--    render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last)
-+    render::render(sc, &all, o.metal, || rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last)
+-    render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held)
++    render::render(sc, &all, o.metal, || rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held)
  }
  
  /// Renders frame `k` of `n` (evaluating the script again for it when there are several) and
@@ -73,10 +73,10 @@
              it.scene.render.spp = it.scene.render.spp.plus(moments).minus(1) / moments;
          }
          j = j.plus(1);
--        let img = render_image(&it.scene, o, &mut sum, j.minus(1), j == moments);
-+        let img = render_image(&it.scene, o, &mut sum, j.minus(1), j == moments)?;
+-        let img = render_image(&it.scene, o, &mut sum, j.minus(1), j == moments, &mut it.held);
++        let img = render_image(&it.scene, o, &mut sum, j.minus(1), j == moments, &mut it.held)?;
          if j == moments {
-             break img;
+             return write_frame(img, o, k, n, fps, written);
          }
 @@ -1311,17 +1323,22 @@
              }
@@ -108,7 +108,7 @@
 @@ -7,6 +7,9 @@
  use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
  use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
- use crate::export::{shade, Shaded};
+ use crate::export::{shade, unit_mm, Shaded};
 +
 +mod gpu;
 +pub use gpu::{device, program};
@@ -116,33 +116,33 @@
  use crate::math::*;
  use crate::mesh::*;
 @@ -2303,7 +2306,9 @@
- /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock. `sum` holds the
  /// rows of the moments of a frame before this one; the image is empty until the `last`.
+ /// `held` is what the pictures of a film share, filled in by the first.
  #[inline(never)]
--pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, clock: C, sum: &mut Rows, moment: usize, last: bool) -> Image {
-+pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, metal: bool, clock: C, sum: &mut Rows, moment: usize, last: bool) -> Result<Image, String> {
+-pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, clock: C, sum: &mut Rows, moment: usize, last: bool, held: &mut Held) -> Image {
++pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, metal: bool, clock: C, sum: &mut Rows, moment: usize, last: bool, held: &mut Held) -> Result<Image, String> {
 +    // The CPU adds up the moments of motion blur.
 +    let metal = metal && last && moment == 0;
      let rs = &sc.render;
      let w = if rs.width < 8 { 8 } else { rs.width };
      let h = if rs.height < 8 { 8 } else { rs.height };
 @@ -2369,6 +2374,9 @@
+         }
          eb = uv_records(&mut mt, &sh.uv, eb, &mut edges);
-         mats.put(mt);
          let (plo, phi) = m.bbox();
 +        if metal {
 +            gpu::check_bounds(plo, phi)?;
 +        }
+         mt.fit(phi.sub(plo).len(), unit);
+         mats.put(mt);
          tex.put((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
-         add_tris(&sh, mi, eb, &mut tris, &mut attrs, &mut lo, &mut hi);
-     }
 @@ -2377,7 +2385,12 @@
-         hi = V3::splat(rl(1.0));
      }
+     (lo, hi) = (held.lo, held.hi);
      let ntris = tris.len();
 -    let bvh = Bvh::build(tris, attrs);
-+    // Metal builds a native acceleration structure from the original triangle order.
-+    let bvh = if metal {
++    // Metal builds a native acceleration structure. Bob's own is just for measuring the light.
++    let bvh = if metal && (held.gain > rl(0.0) || !rs.meter || rs.tonemap > 2) {
 +        Bvh { pairs: Vec::new(), quads: Vec::new(), root: (0, 0), tris, attrs }
 +    } else {
 +        Bvh::build(tris, attrs)
@@ -150,24 +150,22 @@
      let t_bvh = clock() - t_start;
      let ground = if rs.ground && !rs.transparent {
          mats.put(rs.ground_mat.clone());
-@@ -2438,6 +2451,12 @@
-         k += 1;
+@@ -2540,6 +2553,11 @@
+         held.gain = clamp((clamp(lev, low, rl(0.4)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5));
      }
-     let spp = if rs.spp < 1 { 1 } else { rs.spp };
-+    let exp = (2.0f64).powf(rs.exposure.get());
+     let exp = (rl(2.0).powf(rs.exposure) * held.gain).get();
 +    // Bloom: auto turns on at night (a dark world with no sun).
 +    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
 +    if metal {
 +        return gpu::render(&ctx, &cam, rs, [w, h, spp], exp, bl, nlights);
 +    }
-     let threads = if rs.threads > 0 { rs.threads } else { 1 };
-     let aspect = rl(w.f64_in()) / h.f64_in();
      // Render rows interleaved across threads.
-@@ -2489,9 +2508,6 @@
+     let mut rows = {
+         let ctx_ref = &ctx;
+@@ -2589,8 +2607,6 @@
          }
      }
      let t_dn = clock() - t_start;
--    let exp = (2.0f64).powf(rs.exposure.get());
 -    // Bloom: auto turns on at night (a dark world with no sun).
 -    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
      // Transparent: no glow or lens, which would spread colour over pixels with alpha 0.

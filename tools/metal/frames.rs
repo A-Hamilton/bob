@@ -28,12 +28,13 @@ pub(super) fn run(
     thread::scope(|scope| {
         let (send_scene, scenes) = sync_channel(0);
         let (send_image, images) = sync_channel(0);
+        let mut held = it.held;
         let mut next = mem::replace(it, Interp::new());
         let last = &mut it.scene;
         let renderer = scope.spawn(move || -> Result<(), String> {
             for scene in scenes {
                 *last = scene?;
-                let image = render_image(last, o, &mut Vec::new(), 0, true)?;
+                let image = render_image(last, o, &mut Vec::new(), 0, true, &mut held)?;
                 if send_image.send(image).is_err() {
                     break;
                 }

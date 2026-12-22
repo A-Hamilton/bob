@@ -770,6 +770,23 @@ impl Light {
     }
 }
 
+/// What all pictures of a film share, so that nothing jumps or breathes between them.
+#[derive(Drop, Copy, Clone, Debug)]
+pub struct Held {
+    /// The box round all it shows, for the automatic camera, the studio and the ground. Upside down: none yet.
+    pub lo: V3,
+    pub hi: V3,
+    /// What the light is multiplied by, besides exposure=. 0: not measured yet.
+    pub gain: Real,
+}
+
+impl Held {
+    #[inline(never)]
+    pub fn new() -> Held {
+        Held { lo: V3::splat(rl(1e300)), hi: V3::splat(rl(-1e300)), gain: rl(0.0) }
+    }
+}
+
 #[derive(Drop, Clone, Debug)]
 pub struct Camera {
     pub pos: V3,
@@ -806,6 +823,9 @@ pub struct World {
     /// Equirectangular environment image (Radiance .hdr) lighting the scene, and its turn about z in degrees.
     pub hdri: String,
     pub hdri_rot: Real,
+    /// The studio's backdrop: far from (x, y), counted in lengths z, the ground turns into the
+    /// horizon's colour, so there is no edge. z = 0: none.
+    pub sweep: V3,
 }
 
 #[derive(Drop, Clone, Debug)]
@@ -816,6 +836,8 @@ pub struct RenderSettings {
     pub bounces: usize,
     pub denoise: bool,
     pub exposure: Real,
+    /// No exposure= given: a picture lit far too brightly is exposed for its light.
+    pub meter: bool,
     /// The part of a frame's time that motion blurs over.
     pub shutter: Real,
     pub ground: bool,
@@ -959,6 +981,7 @@ impl Scene {
                 glow_height: rl(0.12),
                 hdri: String::new(),
                 hdri_rot: rl(0.0),
+                sweep: V3::zero(),
             },
             render: RenderSettings {
                 width: 640,
@@ -967,6 +990,7 @@ impl Scene {
                 bounces: 6,
                 denoise: true,
                 exposure: rl(0.0),
+                meter: true,
                 shutter: rl(0.0),
                 ground: true,
                 ground_mat: gm,
@@ -1088,6 +1112,7 @@ pub struct Interp {
     pub time: [Real; 3],
     /// Weights that bind() worked out, by what they were for: kept from frame to frame.
     pub binds: Vec<Arc<rig::Bind>>,
+    pub held: Held,
     /// The functions of `anim::TEXT`, once cycle() has read them, and whether one is running.
     moves: Vec<std::rc::Rc<Func>>,
     moving: bool,
@@ -1816,7 +1841,7 @@ pub fn once(warn: &mut Vec<String>, w: String) {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), done: Vec::new(), moves: Vec::new(), moving: false, swings: Vec::new(), pick: 0, clip: 0, again: 0, asked: None, inst: false }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), moving: false, swings: Vec::new(), pick: 0, clip: 0, again: 0, asked: None, inst: false }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -1829,6 +1854,7 @@ impl Interp {
         std::mem::swap(&mut self.swings, &mut old.swings);
         std::mem::swap(&mut self.moves, &mut old.moves);
         self.pick = old.pick;
+        self.held = old.held;
     }
 
     /// Forgets the parts used since `n` were.
@@ -1927,7 +1953,7 @@ impl Interp {
                     }
                     if let Value::Mesh(m) = v {
                         let mut mm = *m;
-                        if mm.smooth == rl(0.0) && self.scene.default_smooth > rl(0.0) {
+                        if mm.smooth == rl(0.0) {
                             mm.smooth = self.scene.default_smooth;
                         }
                         if !name.starts_with('_') {
@@ -2821,16 +2847,16 @@ impl Interp {
             }
             /* smooth */ 7 => {
                 if a.pos.is_empty() || !matches!(a.pos[0], Value::Mesh(_) | Value::List(_)) {
-                    self.scene.default_smooth = a.num(0, "angle", rl(35.0));
+                    self.scene.default_smooth = crease_of(a.num(0, "angle", rl(35.0)));
                     return Ok(Value::None);
                 }
                 let mut m = a.base("part")?;
-                m.smooth = a.num(1, "angle", rl(35.0));
+                m.smooth = crease_of(a.num(1, "angle", rl(35.0)));
                 Ok(mesh_val(m))
             }
             /* flat */ 8 => {
                 if a.pos.is_empty() {
-                    self.scene.default_smooth = rl(0.0);
+                    self.scene.default_smooth = rl(-1.0);
                     return Ok(Value::None);
                 }
                 let mut m = a.base("part")?;
@@ -3082,6 +3108,7 @@ impl Interp {
                 r.bounces = (a.num(99, "bounces", rl(r.bounces.f64()))).to_usize();
                 r.denoise = a.boolean(99, "denoise", r.denoise);
                 r.exposure = a.num(99, "exposure", r.exposure);
+                r.meter = r.meter && a.kw("exposure").is_none();
                 r.shutter = a.num(99, "shutter", r.shutter);
                 r.ground = a.boolean(99, "ground", r.ground);
                 r.view = a.choice(99, "view", r.view, "iso front back left right top");
@@ -3530,6 +3557,12 @@ pub fn show(v: &Value) -> String {
     }
 }
 
+/// The `Mesh::smooth` of an angle that smooth() is given: 0 is flat.
+#[inline(never)]
+fn crease_of(x: Real) -> Real {
+    if x > rl(0.0) { x } else { rl(-1.0) }
+}
+
 /// Applies mat()'s arguments; false when a name that is no preset is all it gives.
 fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String>) -> Result<bool, String> {
     let mut preset_emit = false;
@@ -3538,6 +3571,22 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         Some(Value::Str(n) | Value::Sym(n)) => {
             m.name = st(n);
             known = preset(m, &n);
+            // Without color= the name says more: "leather", "red_plastic", "dark blue paint".
+            if a.kw("color").is_none() && m.metallic <= rl(0.0) {
+                known = known || look(m, &n);
+                if let Some(c) = hue(n, m.color, known) {
+                    // The second colour, but mortar, stays as dark next to the first.
+                    if m.sk != SH_BRICK {
+                        m.color2 = c.mul(fmin(m.color2.lum() / fmax(m.color.lum(), rl(0.01)), rl(1.0)));
+                    }
+                    // Glass takes its colour twice, going in and out.
+                    m.color = if m.transmission > rl(0.0) { v3(c.x.sqrt(), c.y.sqrt(), c.z.sqrt()) } else { c };
+                    if m.emissive.max_comp() > rl(0.0) {
+                        m.emissive = c;
+                    }
+                    known = true;
+                }
+            }
             preset_emit = m.emissive.max_comp() > rl(0.0);
         }
         Some(_) => return Err(bad_arg(&a.fname, "name", "a preset in quotes (or give color=)", if first == 0 { "; render(ground=false) hides the ground" } else { "" })),
@@ -3655,6 +3704,71 @@ fn tex_arg(a: &Args, name: &str, tex: &mut Vec<String>, old: u8) -> u8 {
     old
 }
 
+/// Looks for names that used to say nothing, for a mat() that gives no colour; false for others.
+#[inline(never)]
+fn look(m: &mut Material, name: &str) -> bool {
+    let n = lower(name);
+    if has(&n, "skin") {
+        m.roughness = rl(0.45);
+        m.color = vf(0.66, 0.37, 0.25);
+        m.sss = rl(1.0);
+        m.sss_radius = vf(0.0025, 0.0017, 0.0014);
+    } else if has(&n, "leaf") || has(&n, "leaves") {
+        m.set_shader_kind(SH_NOISE);
+        m.roughness = rl(0.5);
+        m.color = vf(0.1, 0.2, 0.03);
+        m.color2 = vf(0.05, 0.12, 0.02);
+    } else if has(&n, "leather") {
+        m.set_shader_kind(SH_NOISE);
+        m.roughness = rl(0.45);
+        m.color = vf(0.17, 0.075, 0.035);
+        m.color2 = m.color.mul(rl(0.6));
+        m.shader_scale = rl(-60.0);
+        m.bump = rl(0.5);
+    } else if has(&n, "brick") {
+        m.set_shader_kind(SH_BRICK);
+        m.roughness = rl(0.85);
+        m.color = vf(0.36, 0.11, 0.065);
+        m.color2 = vf(0.42, 0.39, 0.35);
+        m.shader_scale = rl(-9.0);
+        m.bump = rl(0.3);
+    } else if has(&n, "clay") {
+        m.roughness = rl(0.85);
+        m.color = vf(0.5, 0.2, 0.11);
+    } else {
+        return false;
+    }
+    true
+}
+
+/// The colour that the words of `name` give a material of colour `c`, if any does. "dark" and
+/// "light" shade a colour or, with `known`, a preset.
+#[inline(never)]
+fn hue(name: &str, c: V3, known: bool) -> Option<V3> {
+    let name = lower(name);
+    let b = name.as_bytes();
+    let (mut out, mut k, mut hit) = (c, rl(1.0), false);
+    let (mut from, mut to) = (0, 0);
+    while to <= b.len() {
+        if to < b.len() && (*b.at(to)).is_ascii_lowercase() {
+            to = to.plus(1);
+            continue;
+        }
+        let i = which(name.as_str().span(from, to), "red orange yellow green blue purple pink white black gray grey brown beige navy teal dark light");
+        to = to.plus(1);
+        from = to;
+        if i < 15 {
+            let rgb: u32 = *[0xb3261e, 0xe0701a, 0xf0bc1e, 0x35803a, 0x2459b5, 0x6b3a9c, 0xe58aa6, 0xeeeeec, 0x18181a, 0x808284, 0x808284, 0x6b4226, 0xd9c7a3, 0x1c2b52, 0x1b7f7d].at(i);
+            // Squares are near enough to sRGB.
+            let c = v3(rl((rgb >> 16).f64()), rl((rgb >> 8 & 255).f64()), rl((rgb & 255).f64())).mul(rl(1.0 / 255.0));
+            (out, hit) = (c.hadamard(c), true);
+        } else if i < 17 {
+            (k, hit) = (rl(if i == 15 { 0.35 } else { 1.6 }), hit || known);
+        }
+    }
+    if hit { Some(out.mul(k).min(V3::splat(rl(0.9)))) } else { None }
+}
+
 /// Named material presets, applied before explicit parameters.
 /// Sets up the preset that `name` names; false when it names none.
 fn preset(m: &mut Material, name: &str) -> bool {
@@ -3701,15 +3815,16 @@ fn preset(m: &mut Material, name: &str) -> bool {
         m.roughness = rl(0.15);
         m.clearcoat = rl(0.8);
         m.color = vf(0.92, 0.91, 0.88);
-        // Porcelain lets light a millimetre or two in: soft, slightly warm thin edges.
+        // Porcelain lets light a millimetre or so in: soft thin edges. One length for all colours, as
+        // three make coloured noise.
         m.sss = rl(1.0);
-        m.sss_radius = vf(0.002, 0.0013, 0.0009);
-    } else if has(&n, "wood") || has(&n, "oak") || has(&n, "walnut") {
+        m.sss_radius = V3::splat(rl(0.0013));
+    } else if has(&n, "wood") || has(&n, "oak") || has(&n, "walnut") || n.starts_with("pine") {
         m.set_shader_kind(SH_WOOD);
         m.roughness = rl(0.55);
-        m.color = if has(&n, "walnut") { vf(0.33, 0.2, 0.12) } else { vf(0.62, 0.43, 0.25) };
-        m.color2 = m.color.mul(rl(0.6));
-        m.shader_scale = rl(6.0);
+        m.color = if has(&n, "walnut") { vf(0.15, 0.075, 0.038) } else if n.starts_with("pine") { vf(0.62, 0.43, 0.25) } else { vf(0.5, 0.31, 0.16) };
+        m.color2 = m.color.mul(rl(0.5));
+        m.shader_scale = rl(-6.0);
     } else if has(&n, "marble") {
         m.set_shader_kind(SH_MARBLE);
         m.roughness = rl(0.12);
@@ -3718,12 +3833,12 @@ fn preset(m: &mut Material, name: &str) -> bool {
         m.color2 = vf(0.35, 0.36, 0.4);
         // Light goes a millimetre or so in: cast shadows stay crisp, only their edges soften.
         m.sss = rl(0.6);
-        m.sss_radius = vf(0.0015, 0.0013, 0.0011);
+        m.sss_radius = V3::splat(rl(0.0013));
     } else if has(&n, "concrete") || has(&n, "stone") {
         m.set_shader_kind(SH_NOISE);
         m.roughness = rl(0.85);
-        m.color = vf(0.55, 0.54, 0.52);
-        m.color2 = vf(0.42, 0.41, 0.4);
+        m.color = vf(0.46, 0.45, 0.43);
+        m.color2 = vf(0.27, 0.265, 0.255);
         m.bump = rl(0.3);
     } else if has(&n, "fabric") || has(&n, "velvet") || has(&n, "cloth") {
         m.roughness = rl(0.95);
@@ -3733,7 +3848,7 @@ fn preset(m: &mut Material, name: &str) -> bool {
         m.roughness = rl(0.9);
         m.color = vf(0.14, 0.19, 0.07);
         m.color2 = vf(0.34, 0.31, 0.28);
-        m.shader_scale = rl(0.5);
+        m.shader_scale = rl(-0.5);
         m.bump = rl(0.4);
     } else if has(&n, "windows") {
         m.set_shader_kind(SH_WINDOWS);
@@ -3742,7 +3857,7 @@ fn preset(m: &mut Material, name: &str) -> bool {
         m.color2 = vf(0.1, 0.13, 0.17);
         m.emissive = vf(1.0, 0.85, 0.62);
         m.emission_strength = rl(2.5);
-        m.shader_scale = rl(0.3);
+        m.shader_scale = rl(-0.3);
     } else if has(&n, "emit") || has(&n, "neon") || has(&n, "lamp") {
         m.emissive = m.color;
         m.emission_strength = rl(5.0);
@@ -4110,7 +4225,7 @@ fn keys(a: &Args) -> Result<Value, String> {
     let t = t + t0;
     let mut i = 0;
     while i.plus(1) < end && at(i.plus(1)) <= t {
-        i += 1;
+        i = i.plus(1);
     }
     let j = i.plus(1).min(end);
     let (from, to) = (items(ks.at(i)), items(ks.at(j)));
@@ -4521,10 +4636,12 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &m
             let t = a.word(0, "text", "");
             let h = a.num(1, "size", a.num(99, "h", rl(0.5)));
             let d = a.num(2, "depth", a.num(99, "d", a.num(99, "t", rl(0.1))));
-            if t.is_empty() || t.len() > 64 || !(h > rl(1e-5) && d > rl(1e-5)) || t.bytes().any(|c| c != b' ' && glyph(c) == 99) {
-                return Err(st("text3d: needs 1 to 64 characters of A-Z, 0-9, space and - . _ : and size and depth above 0"));
+            let tr = a.choice(99, "lang", 0, "en tr") == 1;
+            let n = text_len(&t, tr);
+            if n == 0 || n > 64 || !(h > rl(1e-5) && d > rl(1e-5)) {
+                return Err(st("text3d: needs 1 to 64 characters of A-Z, Turkish letters, 0-9, space and - . _ : and size and depth above 0"));
             }
-            text3d(&t, h, d)
+            text3d(&t, h, d, tr)
         }
         /* plane */ 25 => {
             let sx = a.num(0, "sx", rl(1.0));
@@ -4892,14 +5009,13 @@ Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) (keeps th
  shell(t,open_top=true) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
  More: solidify gear thread text3d loft sheet bezier deform inst group pivot join inset bisect remesh decimate (sculta); terrain (scene); volume bbox section clearance print (cli)
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=), presets:
- steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon
+ steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon leather skin brick clay leaf; colours in names count: red_plastic
  light("area"|"point"|"spot"|"sun",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32)
  Defaults: studio lights, a camera framing the parts, ground under them.
 Check: bob eval f.pipe: per part F faces, WT watertight, pieces if not 1, g genus if not 0, vol, bbox; warnings. bob-live f.pipe: live view
  Look: -q (no report) --preview --render f.png. Final: -q --render f.png --out f.glb|.stl|.obj|.3mf (only the last part; --scene: all)
 Pitfalls: cyl(1,2) spans z -1..1. A cutter must pass right through or it leaves a skin.
  Solids touching only along an edge are not watertight: overlap them. Cut a hollow body's cavity after adding a handle.
- After add or cut, round shapes can shade faceted: end with | smooth().
 Example:
  _leg = cyl(0.03, 0.72, z0=0)
  table = box(1.2, 0.8, 0.04, z0=0.7) | bevel(vertical, 0.05, segs=6)
@@ -4910,15 +5026,15 @@ Example:
 @materials
 mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=, clearcoat=, sheen=, emissive=(r,g,b), emission=strength, alpha=)
  Colours (color=, color2=, emissive=, light and world colours) are sRGB as in CSS: (r,g,b) from 0 to 1, or a hex string, #rrggbb in quotes.
- A name containing a preset uses it (dark_steel is steel); others are plain. color(r,g,b,a) sets only the colour.
- shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple, color2=, scale=, bump= (ripple: water streaks, bump=8)
+ A name containing a preset uses it (old_steel is steel); without color= a colour word tints it: red green navy beige ..., dark or light. Others are plain. color(r,g,b,a) sets only the colour.
+ shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple, color2=, scale= (without it, set by the size of the part), bump= (ripple: water streaks, bump=8)
  mat("water"): ior 1.33, color= is what 1 m of it lets through (depth=m); add shader="ripple", scale=3, bump=8 for waves; sink it into its basin so no faces coincide
  clearcoat_tex= replaces clearcoat with boxed linear luminance (0..1, CPU only)
- texture="f.hdr"|"f.png", rough_tex=, bump_tex=, tscale=tile m: photo maps boxed on in world space (tools/totex.py makes them); color= tints
+ texture="f.hdr"|"f.png", rough_tex=, bump_tex=, tscale=tile m: photo maps boxed on in world space (tools/totex.py makes them); color= tints, emissive= lights the picture (signs, screens)
   An OBJ with UVs has them on by its UVs, and in the GLB, also normal_tex= (OpenGL, bump= strength); tscale= or uv=false boxes them on. PNG colour is sRGB, the rest linear
  round=m: edges shade as if rounded by m (render(round=) for all)
  wear=0..1 smudges; dirt=0..1 grime in crevices; aniso=0..1 brushed metal, brush=spun|sunburst grooves round|out from the vertical axis; rough_var=0..1 uneven gloss; edge=(r,g,b) metal grazing tint; plank=m wood boards m wide
- subsurface=0..1, sss_radius=m|(r,g,b), sss_color=: light scatters inside (wax, skin; ceramic and marble have it)
+ subsurface=0..1, sss_radius=m|(r,g,b), sss_color=: light scatters inside (wax; skin, ceramic and marble have it)
  mat("windows", scale=bays/m, lit=0.5): lit office floors (glass color2, slabs color); lit=1 on another shader makes its light parts glow
  mat("alpine", snow=z): grass (color), rock (color2) on steep faces, snow above z
 @scene
@@ -4929,7 +5045,7 @@ world(top=, horizon=, bottom=, color=, strength=, sun=(x,y,z), sun_strength=, su
  world(physical=haze 1..10, sun=(x,y,z)): physical sky (day, sunset, twilight); with fog=, fog_height= blue aerial haze
  world(hdri="f.hdr", rotation=deg, strength=): light and backdrop from an equirectangular .hdr
 render(size=(w,h), spp=32, bounces=6, denoise=true, exposure=0, ground=true, view=iso|front|back|left|right|top, tonemap=aces|filmic|agx|none, studio=false, clamp=10, bloom=auto|0..1, round=m, lens=0..1, transparent=false, seed=, threads=)
- lens: vignetting, fringes, grain. transparent: RGBA PNG without ground or sky (sky still lights). ground(color=, roughness=, shader=...)
+ Without exposure=, a far too bright picture is darkened. lens: vignetting, fringes, grain. transparent: RGBA PNG without ground or sky (sky still lights). ground(color=, roughness=, shader=...)
 terrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=feature size,flat=(x,y,r) lake basin): solid heightfield, flat ground at z=0
 @anim
 render(frames=1, fps=30, shutter=0) reruns the script per frame with t (seconds), frame (0..frames-1), frames, fps set (a still has t=0)
@@ -4991,7 +5107,7 @@ sweep(profile2d,path3d,scale_end=1|scale=[...],twist=deg,closed=false): profile 
 gear(teeth,module=1,h=1,pressure_angle=20,bore=0): involute spur gear centred on z=0, tooth 0 on +x; two mesh at module*(z1+z2)/2, the second (z2 even) turned 180/z2
  bore gives a 32-sided hole; it must not touch or cross the tooth-root outline
 thread(r_minor,r_major=1.15*r_minor,pitch=0.3*r_minor,turns=4,segs=28): screw thread from z=0 to pitch*turns; a nut or lid that fits: cut(rod_and_thread | offset(0.3)), in mm
-text3d("TEXT",size=0.5,depth=0.1): block letters A-Z 0-9 - . _ : on z=0
+text3d("TEXT",size=0.5,depth=0.1,lang=en): block letters A-Z 0-9 - . _ : and Turkish ones on z=0; lang=tr draws i with its dot
 load("file.obj|.stl",yup=): import an OBJ or STL mesh (alias import; yup turns Y-up into Z-up)
 resample(pts,segs=24,cubic=true,smooth=0): an open path as segs+1 points, evenly spaced by point index; smooth (0 to 1) relaxes corners first
 bezier(pts,segs=24) spline(pts,n=8,closed=false): smooth 2D/3D curves for paths and profiles

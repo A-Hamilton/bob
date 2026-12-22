@@ -113,7 +113,10 @@ inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi) {
         spec *= 1.0f + f0 * (1.0f / e - 1.0f);
     }
     float3 kd = (1.0f - f) * (1.0f - m.metallic);
-    float3 diff = m.base * (kd + fw * m.sheen) / PI;
+    // Fuzz: Estevez and Kulla's distribution, alpha 0.5.
+    float nh = saturate(dot(n, h));
+    float fuzz = 0.45f * m.sheen * (1.0f - nh * nh) / (nl + nv - nl * nv);
+    float3 diff = (m.base * kd + mix(m.base, float3(1.0f), 0.1f) * fuzz) / PI;
     float3 result = (diff + spec) * nl;
     if (m.clearcoat > 0.0f) {
         float ac = m.cc_a;

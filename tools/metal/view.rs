@@ -572,7 +572,8 @@ fn render_view(it: &mut Interp, o: &Opts, orb: Orbit, ground: Option<f64>, w: us
     sc.render.seed = seed;
     // From below, the opaque ground would hide everything behind its unlit back face.
     sc.render.ground = ground.is_some_and(|z| p[2] >= z);
-    render_image(sc, o, &mut Vec::new(), 0, true)
+    // Every view of a script keeps the exposure of its first one.
+    render_image(sc, o, &mut Vec::new(), 0, true, &mut it.held)
 }
 
 fn present(rgb: &[u8], w: usize, h: usize) {
