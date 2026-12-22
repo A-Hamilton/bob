@@ -57,6 +57,12 @@ pub struct Material {
     pub aniso: Real,
     /// Uneven gloss 0..1: patches of higher roughness (smudges, prints) from smooth noise.
     pub rough_var: Real,
+    /// How a real surface of the kind differs from a perfect one (see `finish` in render.rt): 0 = not
+    /// said, FN_NONE, FN_SOLID, FN_CLOTH or FN_MATTE; and its lumps to a unit of length, set by `fit`.
+    pub fin: u8,
+    pub fin_k: Real,
+    /// How much pieces that are alike differ in colour and gloss, 0..1; below 0: as the kind does.
+    pub vary: Real,
     /// Brush grooves: 0 along the height, 1 spun round the vertical axis, 2 sunburst out from it.
     pub brush: u8,
     /// Photo textures: colour, roughness, height, clearcoat and normal maps, each 1 + its
@@ -109,6 +115,9 @@ impl Clone for Material {
             edge: self.edge,
             aniso: self.aniso,
             rough_var: self.rough_var,
+            fin: self.fin,
+            fin_k: self.fin_k,
+            vary: self.vary,
             brush: self.brush,
             tscale: self.tscale,
             ti: self.ti,
@@ -119,6 +128,11 @@ impl Clone for Material {
         }
     }
 }
+
+pub const FN_NONE: u8 = 1;
+pub const FN_SOLID: u8 = 2;
+pub const FN_CLOTH: u8 = 3;
+pub const FN_MATTE: u8 = 4;
 
 pub const SH_CHECKER: u8 = 1;
 pub const SH_NOISE: u8 = 2;
@@ -199,9 +213,25 @@ impl Material {
             // The slopes stay as they were.
             self.bump = self.bump / f;
         }
+        // Lumps of a fifth of the part, from 2 to 30 cm for real things.
+        self.fin_k = unit * clamp(5.0 / s, rl(3.0), rl(50.0)) * fmin(4.0 / s, rl(1.0));
         // Light that goes in less than 1/10000 of the part comes out where it went in.
         if self.sss_radius.max_comp() < size * 1e-4 {
             self.sss = rl(0.0);
+        }
+    }
+
+    /// The kind of unevenness that suits the material as it stands.
+    #[inline(never)]
+    pub fn finish_kind(&self) -> u8 {
+        if self.transmission > rl(0.0) || self.emissive.max_comp() > rl(0.0) || self.alpha < rl(1.0) || !(self.sk == 0 || self.sk == SH_WOOD || self.sk == SH_MARBLE) {
+            0
+        } else if self.sheen >= rl(1.0) {
+            FN_CLOTH
+        } else if self.roughness > rl(0.75) {
+            FN_MATTE
+        } else {
+            FN_SOLID
         }
     }
 
@@ -245,6 +275,9 @@ impl Material {
             edge: V3::zero(),
             aniso: rl(0.0),
             rough_var: rl(0.0),
+            fin: 0,
+            fin_k: rl(0.0),
+            vary: rl(-1.0),
             brush: 0,
             tscale: rl(1.0),
             ti: [0; 5],
@@ -2097,28 +2130,12 @@ pub fn report(m: &Mesh) -> Report {
             open_at = tv.at((key >> 32) as usize).lerp(*tv.at((key & 0xffff_ffff) as usize), rl(0.5));
         }
     }
-    // Shells via union-find on triangle vertices.
-    let mut parent: Vec<usize> = Vec::with_capacity(nverts);
-    let mut i = 0;
-    while i < nverts {
-        parent.put(i);
-        i += 1;
-    }
+    let mut parent = shells_of(&tris, nverts);
     let mut used = flags(nverts, false);
     for t in &tris {
         (*used.at_mut((*t.at(0)) as usize)) = true;
         (*used.at_mut((*t.at(1)) as usize)) = true;
         (*used.at_mut((*t.at(2)) as usize)) = true;
-        let a = find(&mut parent, t[0] as usize);
-        let b = find(&mut parent, t[1] as usize);
-        if a != b {
-            (*parent.at_mut(a)) = b;
-        }
-        let a = find(&mut parent, t[1] as usize);
-        let c = find(&mut parent, t[2] as usize);
-        if a != c {
-            (*parent.at_mut(a)) = c;
-        }
     }
     let mut shells = 0;
     let mut nv = 0i64;
@@ -2268,8 +2285,24 @@ fn closed(tris: &Vec<[u32; 3]>, nverts: usize, counted: bool) -> bool {
     counted && nverts <= u32::MAX as usize && kernel::is_closed(tris, nverts as u32)
 }
 
+/// Which of `n` vertices hang together by the triangles `ts`, for `find`: each points to another of
+/// its piece, one of each piece to itself.
+#[inline(never)]
+pub fn shells_of(ts: &Vec<[u32; 3]>, n: usize) -> Vec<usize> {
+    let mut parent = iota(n);
+    for t in ts {
+        for k in [0, 1] {
+            let (a, b) = (find(&mut parent, t[k] as usize), find(&mut parent, t[k + 1] as usize));
+            if a != b {
+                (*parent.at_mut(a)) = b;
+            }
+        }
+    }
+    parent
+}
+
 #[inline]
-fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
+pub fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
     while (*p.at(x)) != x {
         let g = (*p.at((*p.at(x))));
         (*p.at_mut(x)) = g;
