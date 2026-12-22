@@ -1322,12 +1322,43 @@ fn add_sides(e: &Vec<Rim>, norm: &Vec<V3>, pos: &Vec<(V3, V3)>, o: &mut Mesh, ba
     discard(starts);
 }
 
-/// Offsets every vertex inward by t along its face planes.
-pub fn offset_inward(m: &Mesh, t: Real) -> Mesh {
+/// Offsets every vertex inward by t along its face planes; false when that turns the solid or some
+/// of its faces inside out.
+pub fn offset_inward(m: &Mesh, t: Real) -> (Mesh, bool) {
     let mut out = offset_raw(m, t, rl(0.0), rl(-1.0));
     let (lo, hi) = out.bbox();
-    weld(&mut out, 1e-6 * fmax(rl(1.0), hi.sub(lo).len()));
-    out
+    let tol = 1e-6 * fmax(rl(1.0), hi.sub(lo).len());
+    let ok = turned(m, &out, tol) < rl(0.02);
+    weld(&mut out, tol);
+    (out, ok)
+}
+
+/// The share of the surface of `o`, an offset of `m` with the same faces, that is turned over: 0 when
+/// none is, and 1 when the solid is inside out.
+#[inline(never)]
+fn turned(m: &Mesh, o: &Mesh, tol: Real) -> Real {
+    if m.volume() * o.volume() < rl(0.0) {
+        return rl(1.0);
+    }
+    let (mut bad, mut all) = (rl(0.0), rl(1e-300));
+    for f in &m.faces {
+        // The area along the original normal (corners that shrink to a point are welded later).
+        let n = m.face_normal(f);
+        let p = (*o.verts.at((*f.at(0)) as usize));
+        let mut s = rl(0.0);
+        let mut i = 1;
+        while i.plus(1) < f.len() {
+            let a = (*o.verts.at((*f.at(i)) as usize));
+            let b = (*o.verts.at((*f.at(i.plus(1))) as usize));
+            s += a.sub(p).cross(b.sub(p)).dot(n);
+            i = i.plus(1);
+        }
+        all += s.abs();
+        if s < -tol * tol {
+            bad -= s;
+        }
+    }
+    bad / all
 }
 
 /// Like offset_inward, but keeps the vertex order of `m`. A flat top face at
@@ -1714,8 +1745,8 @@ fn erode_convex(m: &Mesh, planes: Vec<(V3, Real)>, t: Real, open_top: bool) -> M
 }
 
 /// Hollows a solid, leaving walls of thickness t; open_top removes the top cap.
-/// None when a face is narrower than the wall: its offset turns over, and the
-/// inner surface passes through itself.
+/// None when a convex solid has no room inside the walls, or a face is narrower
+/// than the wall: its offset turns over, and the inner surface passes through itself.
 pub fn shell(m0: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
     // Warped quads are offset as the two triangles they are drawn as, so the
     // inner surface is split the same way as the outer one.
@@ -1723,7 +1754,7 @@ pub fn shell(m0: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
     if let Some(planes) = convex_planes(m) {
         let inner = erode_convex(m, planes, t, open_top);
         if inner.faces.is_empty() {
-            return Some(m.clone());
+            return None;
         }
         return Some(boolean(m, &inner, Op::Subtract));
     }
@@ -1731,28 +1762,8 @@ pub fn shell(m0: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
     let tol = 1e-6 * fmax(hi.sub(lo).len(), rl(1.0));
     let mut inner = offset_raw(m, t, hi.z, if open_top { tol } else { rl(-1.0) });
     // The boolean can still close such a surface, with folds of zero
-    // thickness that break the next boolean, so look at the faces themselves:
-    // their area along the original normal (corners that shrink to a point
-    // are welded below).
-    let mut folded = false;
-    for f in &m.faces {
-        let n = m.face_normal(f);
-        let p = (*inner.verts.at((*f.at(0)) as usize));
-        let mut s = rl(0.0);
-        let mut i = 1;
-        while i.plus(1) < f.len() {
-            let a = (*inner.verts.at((*f.at(i)) as usize));
-            let b = (*inner.verts.at((*f.at(i.plus(1))) as usize));
-            s += a.sub(p).cross(b.sub(p)).dot(n);
-            i = i.plus(1);
-        }
-        if s < -tol * tol {
-            folded = true;
-            break;
-        }
-    }
-    // Out of the loop: a part dropped in one inlines the allocator's free.
-    if folded {
+    // thickness that break the next boolean, so look at the faces themselves.
+    if turned(m, &inner, tol) > rl(0.0) {
         return None;
     }
     if open_top {
@@ -2033,6 +2044,7 @@ pub fn deform(m: &Mesh, md: usize, ax: usize, ang: Real, k: Real, steps: usize, 
     let span = fmax(len, rl(1e-6));
     let g = deg(ang);
     let (ia, ja, bx) = ((ax + 1) % 3, (ax + 2) % 3, if ax == 2 { 0 } else { 2 });
+    o.hold();
     for v in o.verts.iter_mut() {
         let p = *v;
         let r = p.sub(c);
@@ -2056,6 +2068,7 @@ pub fn deform(m: &Mesh, md: usize, ax: usize, ang: Real, k: Real, steps: usize, 
             e(0).lerp(e(4), h(2))
         };
     }
+    o.drape(None);
     o.orient();
     o
 }
@@ -2147,6 +2160,7 @@ pub fn deform_curve(m: &Mesh, path: &Vec<V3>, ax: usize, steps: usize) -> Result
     } else {
         (vf(1.0, 0.0, 0.0), vf(0.0, 1.0, 0.0))
     };
+    o.hold();
     for v in o.verts.iter_mut() {
         let p = *v;
         let rel = p.sub(c);
@@ -2167,6 +2181,7 @@ pub fn deform_curve(m: &Mesh, path: &Vec<V3>, ax: usize, steps: usize) -> Result
         let nb = f0.1.lerp(f1.1, frac).norm();
         *v = pp.add(nn.mul(lx)).add(nb.mul(ly));
     }
+    o.drape(None);
     o.orient();
     Ok(o)
 }

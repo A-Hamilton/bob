@@ -168,7 +168,7 @@ colour, and its size in millimetres, converted from `units()` (metres unless the
 otherwise). Every part in it must be watertight.
 
 `--out` writes the last part, or, when parts are bound to a skeleton, all of the bound parts, in any
-format. `--scene` writes every part.
+format, and a warning names the parts it left out. `--scene` writes every part.
 
 Bob does not write FBX or STEP, and it does not write UV maps. Photo textures are
 projected in world space, so Bob's own renders need no UVs; other tools get the base colour
