@@ -30,7 +30,7 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
     float pdf = e.lum * dsq / (total * co);
     const device RawMat &raw = sc.materials[as_type<uint>(sc.attrs[e.tri].n0.w)];
     float3 le = raw.emission.xyz;
-    if (raw.pattern.x != 0.0f) {
+    if (raw.pattern.x != 0.0f || raw.images.x > 0) {
         float3 n = ng;
         le = eval_material(raw, q, n, ng, 0.0f, sc.info, sc.pixels).emit;
     }

@@ -134,6 +134,41 @@ ball = sphere(0.3) | move(0.2*frame,1.2,0.3+(%s)) | mat("neon", color=(0,0,1))
                     self.assertAlmostEqual(p[0], places[4][0], delta=0.6)
                     self.assertAlmostEqual(p[1], places[4][1], delta=0.6)
 
+    def test_a_picture_that_shines(self):
+        # Left half red, right half blue: as light, in its reflection, and in the GLB.
+        with TemporaryDirectory() as directory:
+            d = Path(directory)
+            raw = b"".join(b"\0" + b"\xff\0\0" * 8 + b"\0\0\xff" * 8 for _ in range(16))
+            chunk = lambda k, x: struct.pack(">I", len(x)) + k + x + struct.pack(">I", zlib.crc32(k + x))
+            (d / "sign.png").write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0))
+                                         + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+            (d / "quad.obj").write_text("v -1 0 0\nv 1 0 0\nv 1 0 1\nv -1 0 1\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n")
+            # On the box one tile of the picture starts at x = 0, so there blue is on the left.
+            for part, tile in (("box(2,0.1,1) | move(0,0,0.5)", ", tscale=2"), ('load("quad.obj")', "")):
+                with self.subTest(part=part):
+                    script = d / "a.pipe"
+                    script.write_text("sign = " + part + ' | mat("sign", texture="sign.png", emissive=(1,1,1), emission=2%s)' % tile + """
+floor = box(9,9,0.1) | move(0,0,-0.06) | mat("gloss", color=(0,0,0), roughness=0.02)
+camera(at=(0,-6,1), look=(0,0,0), fov=30)
+world(top=(0,0,0), horizon=(0,0,0))
+render(size=(80,60), spp=16, seed=3, bloom=0)
+""")
+                    subprocess.run([str(BOB), "eval", "-q", "--scene", "--render", str(d / "a.png"), "--out", str(d / "a.glb"),
+                                    str(script)], cwd=d, capture_output=True, timeout=60, check=True)
+                    rows = pixels((d / "a.png").read_bytes())
+                    for y in (22, 38):  # the sign, and the floor in front of it
+                        left, right = rows[y][28], rows[y][52]
+                        if tile:
+                            left, right = right, left
+                        self.assertGreater(left[0], 4 * left[2] + 20, y)
+                        self.assertGreater(right[2], 4 * right[0] + 20, y)
+                    data = (d / "a.glb").read_bytes()
+                    j = json.loads(data[20:20 + struct.unpack_from("<I", data, 12)[0]])
+                    sign = [m for m in j["materials"] if m["name"] == "sign"][0]
+                    self.assertEqual(sign.get("emissiveTexture"), sign["pbrMetallicRoughness"].get("baseColorTexture"))
+                    self.assertEqual("emissiveTexture" in sign, not tile)
+                    self.assertLessEqual(len(j.get("images", [])), 1)
+
     def test_too_much_light_is_exposed_for(self):
         def mean(end):
             rows = picture('a = box(1)\ncamera((3,-3,2),(0,0,0))\nworld(color=(1,1,1),strength=4)\n' + end)

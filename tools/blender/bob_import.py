@@ -688,9 +688,11 @@ def build_material(mat, info, centre, half_h, hints=None, origin=None):
         g.set(n.inputs["Vector"], tex_vec)
         return n
 
+    glow = None
     if info.get("texture"):
         n = photo("texture", True)
         if n:
+            glow = n.outputs["Color"]
             base = g.vmath("MULTIPLY", n.outputs["Color"], c1)
     if info.get("rough_tex"):
         n = photo("rough_tex", False)
@@ -801,6 +803,9 @@ def build_material(mat, info, centre, half_h, hints=None, origin=None):
     elif max(emis) > 0:
         if lit > 0 and s is not None:
             g.set(I["Emission Color"], g.vmath("SCALE", emis, scale=s))
+        elif glow is not None:
+            # A lit sign shows its picture.
+            g.set(I["Emission Color"], g.vmath("MULTIPLY", glow, emis))
         else:
             g.set(I["Emission Color"], emis)
         I["Emission Strength"].default_value = estr

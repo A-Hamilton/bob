@@ -881,7 +881,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
     }
     let mut coat = m.clearcoat;
     if m.ti != [0; 5] {
-        (base, rough, nn, coat) = photo(m, imgs, pw, nn, base, rough, uv);
+        (base, rough, nn, coat) = photo(m, imgs, pw, nn, base, rough, uv, &mut emit);
     }
     (
         Mat {
@@ -911,12 +911,15 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
 /// Photo textures on material m at world point p with normal n: colour times `color`,
 /// roughness, clearcoat weight, and heights one texel apart along the two tangents or a normal map
 /// tilting the normal. They lie by `uv` (see `Ctx::uv`) if the surface has it, else boxed.
+/// The light the surface gives off, `emit`, shows the picture too.
 #[inline(never)]
-fn photo(m: &Material, imgs: &Vec<Img>, p: V3, n: V3, base: V3, rough: Real, uv: &[V3; 3]) -> (V3, Real, V3, Real) {
+fn photo(m: &Material, imgs: &Vec<Img>, p: V3, n: V3, base: V3, rough: Real, uv: &[V3; 3], emit: &mut V3) -> (V3, Real, V3, Real) {
     let t = |k: usize, off: V3| tri(imgs, (*m.ti.at(k)) as usize, p, off, n, if m.tscale < rl(0.0) { rl(1.0) } else { m.tscale }, uv);
     let mut r = (base, rough, n, m.clearcoat);
     if m.ti[0] > 0 {
-        r.0 = t(0, V3::zero()).hadamard(m.color);
+        let c = t(0, V3::zero());
+        r.0 = c.hadamard(m.color);
+        *emit = emit.hadamard(c);
     }
     if m.ti[1] > 0 {
         r.1 = t(1, V3::zero()).lum();
@@ -1557,16 +1560,16 @@ impl<'a> Ctx<'a> {
     /// The (u, v) where a ray `fp` metres wide met a surface, with how much of the picture that
     /// covers, and the directions of u and v on the surface; zeros where it has no UVs.
     #[inline(never)]
-    fn uv(&self, s: &Surf, fp: Real) -> [V3; 3] {
-        let n = self.mats.at(s.mat).tscale;
+    fn uv(&self, mat: usize, on: (usize, Real, Real), fp: Real) -> [V3; 3] {
+        let n = self.mats.at(mat).tscale;
         if n < rl(0.0) {
-            let k = (self.bvh.attrs.at(s.on.0).edge as usize).times(3).plus((-n).to_usize());
-            let ([a, b, c], t) = (three(self.edges, k), self.bvh.tris.at(s.on.0));
+            let k = (self.bvh.attrs.at(on.0).edge as usize).times(3).plus((-n).to_usize());
+            let ([a, b, c], t) = (three(self.edges, k), self.bvh.tris.at(on.0));
             if a.z * b.z * c.z > rl(0.0) {
                 let (p, q) = (b.sub(a), c.sub(a));
                 let d = p.x * q.y - q.x * p.y;
                 let (u, v) = (t.e1.mul(q.y).sub(t.e2.mul(p.y)), t.e2.mul(p.x).sub(t.e1.mul(q.x)));
-                let mut o = a.add(p.mul(s.on.1)).add(q.mul(s.on.2));
+                let mut o = a.add(p.mul(on.1)).add(q.mul(on.2));
                 // Where all of a triangle has one colour, `d` is 0.
                 o.z = fmax(fp * d.abs() / fmax(fmin(u.len(), v.len()), rl(1e-30)), rl(1e-9));
                 let d = d.signum();
@@ -1696,7 +1699,7 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let pdf = (*c.emit_lum.at(lo)) * dist2 / (c.emit_total * cos_l);
     let mi = (*c.bvh.attrs.at(k)).mat as usize;
     let mt = &(*c.mats.at(mi));
-    let le = if mt.sk == 0 { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs, &[V3::zero(); 3]).0.emit };
+    let le = if mt.sk == 0 && mt.ti[0] == 0 { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs, &c.uv(mi, (k, r1 * (1.0 - r2), r1 * r2), rl(0.0))).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
@@ -1860,7 +1863,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         };
         travel += th;
         let raw = &(*c.mats.at(s.mat));
-        let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)), d, travel * c.pix * (1.0 + 30.0 * blur), c.imgs, &c.uv(&s, travel * c.pix));
+        let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)), d, travel * c.pix * (1.0 + 30.0 * blur), c.imgs, &c.uv(s.mat, s.on, travel * c.pix));
         if blur > rl(0.0) && m.transmission <= rl(0.0) {
             // Path regularisation (like Cycles' Filter Glossy): glossy
             // lobes seen after a diffuse bounce are blurred, which removes
