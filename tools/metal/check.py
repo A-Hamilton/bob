@@ -87,6 +87,15 @@ sun((0,0,-1), strength=3)
 camera((0,-3,1), (0,0,0.05), fov=20)
 render(ground=false, denoise=false, bounces=1, bloom=0)
 """
+# The camera ray enters the glass once. The shadow ray leaves it toward a low sun.
+GLASS_INSERT = """
+slab = box(8,8,1) | mat("glass", color=(0.7,0.9,1), depth=1, ior=1.5, roughness=0.01)
+card = box(6,6,0.1) | mat(color=(0.8,0.8,0.8), roughness=1)
+world(color=(0,0,0))
+sun((1,0,-0.6), strength=3)
+camera((0,0,6), (0,0,0), fov=30)
+render(ground=false, denoise=false, bounces=2, bloom=0)
+"""
 # A low sun reaches a floor under water through the refracting surface, past the critical
 # angle of a straight shadow ray.
 WATER = """
@@ -298,6 +307,10 @@ def main():
         render(layers, "gpu", "64x64", 4)
         row = rgb(tmp / "gpu.png", "64x64")[32*64*3:33*64*3]
         check(min(row[12*3:20*3]) > 120 and max(row[44*3:52*3]) < 10, "shadow after 64 crossings")
+        insert = tmp / "glass_insert.pipe"
+        insert.write_text(GLASS_INSERT)
+        compare(insert, "64x64", 16)
+        check(any(rgb(tmp / "cpu.png", "64x64")), "unlit glass insert")
         water = tmp / "water.pipe"
         water.write_text(WATER)
         compare(water, "64x64", 16)
