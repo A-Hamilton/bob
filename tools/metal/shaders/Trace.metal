@@ -277,7 +277,7 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
                 continue;
             }
 
-            if (guide) tint *= mix(float3(0.04f), m.base, m.metallic);
+            if (guide) tint *= mix(float3(m.f0), m.base, m.metallic);
             if (raw.fx.w > 0.0f && s.front && max3(raw.sssRadius.xyz) > travel * cfg.params.z * 4.0f && !scatter(sc,raw,m,s,n,wo,beta,rng)) break;
             float3 probs = lobe_probs(m,dot(n,wo));
             float3 po = s.p + s.ng * epsilon_at(s.p);
