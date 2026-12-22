@@ -2,7 +2,7 @@
 // around that differ from it by no more than their noise explains. Two images are filtered the
 // same way: the albedo, then the light, which is the colour over the filtered albedo plus 0.2.
 // Both hold values (RGB) and their variance (A); `guides` holds the variances of the albedo (X)
-// and the normal (Y), and how many times the light's variance its first and last passes allow (Z).
+// and the normal (Y), and how many times the light's variance its second and last passes allow (Z).
 inline float3 pixel_variances(const device Output &p) {
     float inv = p.albedo.w;
     if (p.normal.w <= 1.0f) return 0.0f;
@@ -45,7 +45,7 @@ kernel void denoise_prepare(constant Config &cfg [[buffer(0)]],
     paint[i] = float4(pixels[i].albedo.xyz * inv, v.y);
     float share = sum.x / 9.0f;
     share /= share + dot(mean,mean) / 81.0f + 1e-4f;
-    guides[i] = float4(v.yz, 1.0f + 4.0f * max(share - 0.05f, 0.0f) / (1.0f + 2000.0f * (v.y + v.z)), 0.0f);
+    guides[i] = float4(v.yz, 1.0f + 2.5f * saturate((share - 0.07f) * 20.0f) / (1.0f + 20000.0f * (v.y + v.z)), 0.0f);
 }
 
 // Divides the light by the filtered albedo, or multiplies it back with coverage in the alpha lane.

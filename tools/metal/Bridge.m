@@ -239,8 +239,8 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings, BOOL d
             [enc setBuffer:(pass & 1) ? b : image offset:0 atIndex:2];
             [enc setBuffer:(pass & 1) ? image : b offset:0 atIndex:3];
             [enc setBytes:&step length:sizeof(step) atIndex:5];
-            // The first and last passes over the light allow for more noise.
-            uint32_t more = pass == 2 || pass == 5;
+            // The second and last passes over the light allow for more noise.
+            uint32_t more = pass == 3 || pass == 5;
             [enc setBytes:&more length:sizeof(more) atIndex:6];
             [enc dispatchThreads:grid threadsPerThreadgroup:group];
         }
