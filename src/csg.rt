@@ -47,12 +47,7 @@ impl Poly {
             return None;
         }
         let n = n.norm_in();
-        let mut c = V3::zero();
-        for p in &v {
-            c = c.add(*p);
-        }
-        c = c.mul(rl(1.0) / k.f64_in());
-        Some(Poly { w: n.dot(c), n, v, id: u32::MAX, tag: 0 })
+        Some(Poly { w: n.dot(middle(&v)), n, v, id: u32::MAX, tag: 0 })
     }
     #[inline(never)]
     fn flip(&mut self) {
@@ -72,6 +67,16 @@ const COPLANAR: u8 = 0;
 const FRONT: u8 = 1;
 const BACK: u8 = 2;
 const SPANNING: u8 = 3;
+
+/// The mean of the points.
+#[inline(never)]
+fn middle(v: &Vec<V3>) -> V3 {
+    let mut c = V3::zero();
+    for p in v {
+        c = c.add(*p);
+    }
+    c.mul(rl(1.0) / v.len().f64_in())
+}
 
 /// Splits `p` by the plane, pushing pieces into the four lists.
 fn split(
@@ -324,12 +329,7 @@ impl Bsp {
                 // inside or outside it: classify it by one point.
                 let (plo, phi) = poly_box(&p);
                 if !boxes_overlap(plo, phi, blo, bhi, pad) {
-                    let mut c = V3::zero();
-                    for v in &p.v {
-                        c = c.add(*v);
-                    }
-                    c = c.mul(rl(1.0) / p.v.len().f64_in());
-                    if self.point_outside(nid, c) {
+                    if self.point_outside(nid, middle(&p.v)) {
                         out.put(p);
                     } else {
                         discard(p);
@@ -650,7 +650,7 @@ fn pierces(u: V3, v: V3, t: &(V3, V3, V3), eps: Real) -> bool {
 
 /// Whether an edge of triangle a passes through triangle b.
 #[inline(never)]
-fn enters(a: &(V3, V3, V3), b: &(V3, V3, V3), eps: Real) -> bool {
+pub fn enters(a: &(V3, V3, V3), b: &(V3, V3, V3), eps: Real) -> bool {
     pierces(a.0, a.1, b, eps) || pierces(a.1, a.2, b, eps) || pierces(a.2, a.0, b, eps)
 }
 
@@ -785,7 +785,7 @@ pub fn pierced(m: &Mesh) -> bool {
 /// Splits the polygons of `m` into those near the other solid (candidates
 /// for exact clipping) and those whole inside or outside it.
 /// Returns (all polys, candidate flags, inside flags).
-fn classify(m: &Mesh, polys: &Vec<(Poly, usize)>, other_grid: &Grid, other_tris: &Vec<(V3, V3, V3)>, pad: Real) -> (Vec<bool>, Vec<bool>) {
+fn classify(m: &Mesh, polys: &[(Poly, usize)], other_grid: &Grid, other_tris: &Vec<(V3, V3, V3)>, pad: Real) -> (Vec<bool>, Vec<bool>) {
     let n = polys.len();
     let mut cand = flags(n, false);
     let mut face_cand = flags(m.faces.len(), false);
@@ -823,13 +823,7 @@ fn classify(m: &Mesh, polys: &Vec<(Poly, usize)>, other_grid: &Grid, other_tris:
             let f = &(*m.faces.at((*polys.at(i)).1));
             let r = uf_find(&mut parent, (*f.at(0)) as usize);
             if (*comp_state.at(r)) == 0 {
-                let p = &polys[i].0;
-                let mut c = V3::zero();
-                for v in &p.v {
-                    c = c.add(*v);
-                }
-                c = c.mul(rl(1.0) / p.v.len().f64_in());
-                (*comp_state.at_mut(r)) = if inside(c, other_tris) { 1 } else { 2 };
+                (*comp_state.at_mut(r)) = if inside(middle(&polys[i].0.v), other_tris) { 1 } else { 2 };
             }
             (*ins.at_mut(i)) = (*comp_state.at(r)) == 1;
         }
@@ -1250,6 +1244,45 @@ fn open_edges(m: &Mesh) -> usize {
     rp.boundary_edges.plus(rp.nonmanifold_edges)
 }
 
+/// A's polygons then B's, with their places as ids, the number of A's, and the boxes of all.
+#[inline(never)]
+fn both(a: &Mesh, b: &Mesh) -> (Vec<(Poly, usize)>, usize, Vec<(V3, V3)>) {
+    let mut ps = to_polys(a);
+    let na = ps.len();
+    ps.extend(to_polys(b));
+    let mut boxes: Vec<(V3, V3)> = Vec::with_capacity(ps.len());
+    for p in ps.iter_mut() {
+        p.0.id = boxes.len().u32_in();
+        boxes.put(poly_box(&p.0));
+    }
+    (ps, na, boxes)
+}
+
+/// A copy of all the polygons, and the candidates. Of the others, those that are inside, or
+/// outside if not `inner`, go to `out`, turned over if `flip`.
+#[inline(never)]
+fn sort_out(ps: &[(Poly, usize)], cand: &Vec<bool>, ins: &Vec<bool>, inner: bool, flip: bool, out: &mut Vec<Poly>) -> (Vec<Poly>, Vec<Poly>) {
+    let mut all: Vec<Poly> = Vec::with_capacity(ps.len());
+    let mut c: Vec<Poly> = Vec::new();
+    let mut i = 0;
+    for (p, _) in ps {
+        let mut p = p.clone();
+        all.put(p.clone());
+        if (*cand.at(i)) {
+            c.put(p);
+        } else if (*ins.at(i)) == inner {
+            if flip {
+                p.flip();
+            }
+            out.put(p);
+        } else {
+            discard(p);
+        }
+        i = i.plus(1);
+    }
+    (all, c)
+}
+
 fn boolean_impl(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
     if a.faces.is_empty() {
         return if op == Op::Union { b.clone() } else { a.clone() };
@@ -1274,110 +1307,31 @@ fn boolean_impl(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
     let (blo, bhi) = b.bbox();
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
     let pad = 1e-6 * scale;
-    let mut pa = to_polys(a);
-    let mut pb = to_polys(b);
-    let na = pa.len().u32_in();
-    let mut i = 0;
-    while i < pa.len() {
-        pa[i].0.id = i.u32_in();
-        i += 1;
-    }
-    let mut i = 0;
-    while i < pb.len() {
-        pb[i].0.id = na.plus(i.u32_in());
-        i += 1;
-    }
-    let grid_a = Grid::new(pa.iter().map(|p| poly_box(&p.0)).collect());
-    let grid_b = Grid::new(pb.iter().map(|p| poly_box(&p.0)).collect());
+    let (mut originals, na, boxes) = both(a, b);
+    let grid_a = Grid::new(boxes.span(0, na).to_vec());
+    let grid_b = Grid::new(boxes.span(na, boxes.len()).to_vec());
+    let (pa, pb) = (originals.span(0, na), originals.span(na, originals.len()));
     let tris_a = tri_list(a);
     let tris_b = tri_list(b);
-    let (cand_a, in_a) = classify(a, &pa, &grid_b, &tris_b, pad);
-    let (cand_b, in_b) = classify(b, &pb, &grid_a, &tris_a, pad);
-    let mut originals: Vec<(Poly, usize)> = Vec::with_capacity(pa.len() + pb.len());
-    for p in &pa {
-        originals.put(p.clone());
-    }
-    for p in &pb {
-        originals.put(p.clone());
-    }
-    let mut ca: Vec<Poly> = Vec::new();
-    let mut cb: Vec<Poly> = Vec::new();
+    let (cand_a, in_a) = classify(a, pa, &grid_b, &tris_b, pad);
+    let (cand_b, in_b) = classify(b, pb, &grid_a, &tris_a, pad);
     let mut out: Vec<Poly> = Vec::new();
-    let mut all_a: Vec<Poly> = Vec::with_capacity(pa.len());
-    let mut all_b: Vec<Poly> = Vec::with_capacity(pb.len());
-    let mut i = 0;
-    for (p, _) in pa {
-        all_a.put(p.clone());
-        if (*cand_a.at(i)) {
-            ca.put(p);
-        } else {
-            let keep = match op {
-                Op::Union | Op::Subtract => !(*in_a.at(i)),
-                Op::Intersect => (*in_a.at(i)),
-            };
-            if keep {
-                out.put(p);
-            }
-        }
-        i = i.plus(1);
-    }
-    let mut i = 0;
-    for (p, _) in pb {
-        all_b.put(p.clone());
-        if (*cand_b.at(i)) {
-            cb.put(p);
-        } else {
-            match op {
-                Op::Union => {
-                    if !(*in_b.at(i)) {
-                        out.put(p);
-                    }
-                }
-                Op::Subtract => {
-                    if (*in_b.at(i)) {
-                        let mut q = p;
-                        q.flip();
-                        out.put(q);
-                    }
-                }
-                Op::Intersect => {
-                    if (*in_b.at(i)) {
-                        out.put(p);
-                    }
-                }
-            }
-        }
-        i = i.plus(1);
-    }
+    let (all_a, ca) = sort_out(pa, &cand_a, &in_a, op == Op::Intersect, false, &mut out);
+    let (all_b, cb) = sort_out(pb, &cand_b, &in_b, op != Op::Union, op == Op::Subtract, &mut out);
     if !ca.is_empty() || !cb.is_empty() {
         let mut ta = Bsp::new(all_a);
         let mut tb = Bsp::new(all_b);
-        match op {
-            Op::Union => {
-                let a1 = tb.clip_polys(0, ca);
-                let b1 = ta.clip_polys(0, cb);
-                let b2 = flip_all(ta.clip_polys(0, flip_all(b1)));
-                out.extend(a1);
-                out.extend(b2);
-            }
-            Op::Subtract => {
-                ta.invert();
-                let a1 = tb.clip_polys(0, flip_all(ca));
-                let b1 = ta.clip_polys(0, cb);
-                let b2 = flip_all(ta.clip_polys(0, flip_all(b1)));
-                out.extend(flip_all(a1));
-                out.extend(flip_all(b2));
-            }
-            Op::Intersect => {
-                ta.invert();
-                let b1 = ta.clip_polys(0, cb);
-                tb.invert();
-                let a1 = tb.clip_polys(0, flip_all(ca));
-                let b2 = ta.clip_polys(0, flip_all(b1));
-                out.extend(flip_all(a1));
-                out.extend(flip_all(b2));
-            }
+        if op != Op::Union {
+            ta.invert();
         }
+        if op == Op::Intersect {
+            tb.invert();
+        }
+        let a1 = tb.clip_polys(0, if op == Op::Union { ca } else { flip_all(ca) });
+        out.extend(if op == Op::Union { a1 } else { flip_all(a1) });
+        let b1 = ta.clip_polys(0, cb);
+        let b2 = ta.clip_polys(0, flip_all(b1));
+        out.extend(if op == Op::Subtract { b2 } else { flip_all(b2) });
     }
     let merged = merge_fragments(out, &mut originals, false);
     let mut r = from_polys(merged, &a.mat, a.smooth, rl(0.0), Vec::new());
@@ -2777,7 +2731,7 @@ impl RayGrid {
 }
 
 #[inline(never)]
-fn cell_of(v: Real, lo: Real, c: Real, n: usize) -> usize {
+pub fn cell_of(v: Real, lo: Real, c: Real, n: usize) -> usize {
     // No floor: the cast below rounds down what is not negative.
     let k = (v - lo) / c;
     if k < rl(0.0) {
@@ -3012,15 +2966,8 @@ fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relativ
     // Splitting snaps points within EPS of a plane onto it; below a metre that is scaled down
     // with the parts, or small parts (a 3 cm tube) leave cracks where they cross.
     let seps = EPS * fmin(rl(1.0), scale - 1.0);
-    // A's polygons then B's, which merge_fragments looks up by id.
-    let mut ps = to_polys(a);
-    let na = ps.len();
-    ps.extend(to_polys(b));
-    let mut boxes: Vec<(V3, V3)> = Vec::with_capacity(ps.len());
-    for p in ps.iter_mut() {
-        p.0.id = boxes.len().u32_in();
-        boxes.put(poly_box(&p.0));
-    }
+    // merge_fragments looks the polygons up by id.
+    let (mut ps, na, boxes) = both(a, b);
     // a's vertices may be those of a much larger mesh.
     let (abox, bbox) = (a.bbox(), b.bbox());
     let ray_b = RayGrid::new(b, abox.0, abox.1);
@@ -3079,9 +3026,14 @@ fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relativ
                     f.flip();
                 }
             }
-            out.append(&mut parts);
+            pour(&mut parts, &mut out);
         }
+        discard(grid);
+        discard(ids);
     }
+    discard(near);
+    discard(boxes);
+    discard(ray_b);
     merge_fragments(out, &mut ps, true)
 }
 
