@@ -1276,6 +1276,8 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
         if mi is None or mi >= len(mats):
             continue
         gm = mats[mi]
+        if "baseColorTexture" in gm.get("pbrMetallicRoughness", {}) or "metallicRoughnessTexture" in gm.get("pbrMetallicRoughness", {}) or "normalTexture" in gm:
+            continue  # Pictures on by UVs: Blender's own importer has set them up.
         info = material_info(gm)
         hk = hints["mats"].get(base, {}) if hints else {}
         for kk, vv in hk.items():

@@ -169,7 +169,9 @@ More scenes are in [examples/](examples).
   porcelain, marble and wax. Water and rough glass conserve energy, let sunlight reach the floor
   beneath them and show ripples. Procedural shaders
   (wood and floor planks, marble, brick, noise, voronoi, water ripples, wear and dirt, and more)
-  and photo textures mapped onto any mesh with no UVs (`tools/totex.py` converts photos).
+  and photo textures, HDR or PNG: colour, roughness, normal and bump maps on a loaded OBJ by its own
+  UVs, through cuts, joins and poses and into the GLB, or boxed onto any mesh with none
+  (`tools/totex.py` converts photos).
 - **Light and rendering:** point, spot, round or rectangular area and sun lights, rows of lights
   from one call (`light(at=[...])`), HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone

@@ -997,6 +997,12 @@ impl Scene {
         }
     }
 
+    /// Whether a part has pictures on it by its own UVs.
+    #[inline(never)]
+    pub fn uv_maps(&self) -> bool {
+        self.parts.iter().any(|p| !p.1.mat.uv.is_empty() && p.1.mat.ti != [0; 5])
+    }
+
     pub fn has_coat_map(&self) -> bool {
         self.parts.iter().any(|p| p.1.mat.ti[3] > 0) || self.render.ground_mat.ti[3] > 0
     }
@@ -1298,7 +1304,10 @@ fn named(p: &str, w: &str) -> bool {
 fn gather(v: &Value, r: &mut Mesh) {
     match v {
         Value::Mesh(m) if r.verts.is_empty() => *r = (**m).clone(),
-        Value::Mesh(m) => r.append(m),
+        Value::Mesh(m) => {
+            r.uv_with(m);
+            r.append(m);
+        }
         Value::List(xs) => {
             for x in xs {
                 gather(x, r);
@@ -1416,7 +1425,7 @@ fn to_v3(v: &Value) -> Option<V3> {
 
 /// sRGB to linear light, the exact curve, per channel.
 #[inline(never)]
-fn lin(c: V3) -> V3 {
+pub fn lin(c: V3) -> V3 {
     let f = |x: Real| if x <= rl(0.04045) { x / 12.92 } else { ((x + 0.055) / 1.055).powf(rl(2.4)) };
     v3(f(c.x), f(c.y), f(c.z))
 }
@@ -2240,6 +2249,7 @@ impl Interp {
             m.verts = vs;
             m.faces = ts.iter().map(|t| t.to_vec()).collect();
         }
+        m.hold();
         // Weights depend on the rest shape alone: the next frame takes them from here.
         let mut key = rig::key(&v, rig::mark(&m.verts, 0), false);
         for f in &m.faces {
@@ -2259,6 +2269,7 @@ impl Interp {
             rest = Arc::new(rig_of(&v).map_or(Vec::new(), |r| rig::weights(m, r)));
         }
         let b = rig::bend(m, key, rest, v);
+        m.drape();
         if new {
             self.binds.truncate(63);
             self.binds.push(b);
@@ -3136,7 +3147,7 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
     };
     m.sss_color = a.col(99, "sss_color", m.sss_color)?;
     // A photo replaces the procedural pattern, untinted unless color= is given.
-    let ti = [tex_arg(a, "texture", tex, m.ti[0]), tex_arg(a, "rough_tex", tex, m.ti[1]), tex_arg(a, "bump_tex", tex, m.ti[2]), m.ti[3]];
+    let ti = [tex_arg(a, "texture", tex, m.ti[0]), tex_arg(a, "rough_tex", tex, m.ti[1]), tex_arg(a, "bump_tex", tex, m.ti[2]), m.ti[3], m.ti[4]];
     if ti != m.ti {
         m.set_shader("");
         if a.kw("color").is_none() {
@@ -3144,9 +3155,18 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         }
         m.ti = ti;
     }
-    // A coat mask leaves the underlying colour and procedural shader intact.
+    // A coat mask or a normal map leaves the underlying colour and procedural shader intact.
     m.ti[3] = tex_arg(a, "clearcoat_tex", tex, m.ti[3]);
+    m.ti[4] = tex_arg(a, "normal_tex", tex, m.ti[4]);
     m.tscale = fmax(a.num(99, "tscale", m.tscale)?, rl(1e-3));
+    // Pictures go on by the part's UVs, if it has them, unless told otherwise.
+    let uv = a.boolean(99, "uv", a.kw("tscale").is_none());
+    if !uv {
+        m.uv = Vec::new();
+    }
+    if m.uv.is_empty() && (m.ti[4] > 0 || (uv && a.kw("uv").is_some())) {
+        return Err(st("mat: normal_tex= and uv=true need a part with UVs: load an OBJ that has vt lines"));
+    }
     Ok(known || !a.kw.is_empty())
 }
 
@@ -3902,10 +3922,12 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &m
             match found {
                 Some(mut m) => {
                     if up {
+                        m.hold();
                         for v in m.verts.iter_mut() {
                             let p = *v;
                             *v = v3(p.x, -p.z, p.y);
                         }
+                        m.drape();
                     }
                     m
                 }
@@ -4260,7 +4282,8 @@ mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=,
  shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple, color2=, scale=, bump= (ripple: water streaks, bump=8)
  mat("water"): ior 1.33, color= is what 1 m of it lets through (depth=m); add shader="ripple", scale=3, bump=8 for waves; sink it into its basin so no faces coincide
  clearcoat_tex= replaces clearcoat with boxed linear luminance (0..1, CPU only)
- texture="f.hdr", rough_tex=, bump_tex=, tscale=tile m: photo maps boxed on in world space (tools/totex.py makes them); color= tints
+ texture="f.hdr"|"f.png", rough_tex=, bump_tex=, tscale=tile m: photo maps boxed on in world space (tools/totex.py makes them); color= tints
+  An OBJ with UVs has them on by its UVs, and in the GLB, also normal_tex= (OpenGL, bump= strength); tscale= or uv=false boxes them on. PNG colour is sRGB, the rest linear
  round=m: edges shade as if rounded by m (render(round=) for all)
  wear=0..1 smudges; dirt=0..1 grime in crevices; aniso=0..1 brushed metal, brush=spun|sunburst grooves round|out from the vertical axis; rough_var=0..1 uneven gloss; edge=(r,g,b) metal grazing tint; plank=m wood boards m wide
  subsurface=0..1, sss_radius=m|(r,g,b), sss_color=: light scatters inside (wax, skin; ceramic and marble have it)
