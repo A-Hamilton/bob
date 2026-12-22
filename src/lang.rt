@@ -11,7 +11,7 @@ use crate::ops;
 use crate::rig::{self, Rig};
 use std::sync::Arc;
 use crate::num::parse_f64;
-use crate::text::{bool_word, find, has, is, lower, st, Fixed, which};
+use crate::text::{among, bool_word, find, has, is, lower, st, Fixed, which};
 
 // ------------------------------------------------------------------ lexer
 
@@ -1096,7 +1096,7 @@ impl Args {
             return None;
         }
         let mut asked = self.asked.take();
-        if !has_pair(&asked, name, "") {
+        if !among(name, &asked) {
             put!(asked, name, ' ');
         }
         self.asked.set(asked);
@@ -1116,7 +1116,7 @@ impl Args {
     #[inline(never)]
     fn unknown(&self) -> Result<(), String> {
         let (n, k) = (self.pos.len(), self.npos.get());
-        if n > k && !has_pair(" print min max sum len str range zip ", &self.fname, "") {
+        if n > k && !among(&self.fname, " print min max sum len str range zip ") {
             // The part before | is the first argument; count only those written in the call.
             let off = if k > 0 && matches!(self.pos.first(), Some(Value::Mesh(_))) { 1 } else { 0 };
             return Err(cat!(self.fname, ": takes ", k.minus(off), " positional arguments, got ", n.minus(off), "; name the others"));
@@ -1269,10 +1269,10 @@ fn bad_arg(fname: &str, name: &str, what: &str, tail: &str) -> String {
     cat!(fname, ": argument '", name, "' must be ", what, tail)
 }
 
-/// Whether `list` holds " a:b " (or " a " when b is empty), its words split by spaces.
+/// Whether `list` holds " a:b ", its words split by spaces.
 #[inline(never)]
 fn has_pair(list: &str, a: &str, b: &str) -> bool {
-    has(list, &cat!(' ', a, if b.is_empty() { "" } else { ":" }, b, ' '))
+    has(list, &cat!(' ', a, ':', b, ' '))
 }
 
 /// `pre` + the word of the space-separated `words` closest to `w` + `post`, or nothing when
@@ -1740,7 +1740,7 @@ impl Interp {
         let msg = match self.eval(e) {
             Err(m) => m,
             Ok(v) => match (e, &v) {
-                (Expr::Name(_), Value::Sym(w)) if assign && !has_pair(WORDS, w, "") => self.unknown_name(w),
+                (Expr::Name(_), Value::Sym(w)) if assign && !among(w, WORDS) => self.unknown_name(w),
                 (Expr::Name(_), _) => return Ok(v),
                 (_, Value::Num(x)) if assign && !x.is_finite() => cat!("non-finite numeric result (", *x, ')'),
                 // As in Sculta, a lone part before any other is kept, as "result" (see run).
@@ -2004,7 +2004,7 @@ impl Interp {
                     if has(&e, "got a name") || has(&e, "must be a mesh") {
                         for x in args {
                             if let Expr::Name(n) = x {
-                                if self.lookup(n).is_none() && !has_pair(WORDS, n, "") {
+                                if self.lookup(n).is_none() && !among(n, WORDS) {
                                     return Err(self.unknown_name(n));
                                 }
                             }
@@ -2156,7 +2156,7 @@ impl Interp {
             self.skeleton(r, a)?;
         } else if k == 1 {
             for (w, _, v) in &a.kw {
-                if !has_pair(" rig turns ", w, "") {
+                if !among(w, " rig turns ") {
                     set_bone(r, name, w, v)?;
                 }
             }
@@ -2207,7 +2207,7 @@ impl Interp {
             }
         }
         for (w, _, v) in &a.kw {
-            if !has_pair(" bones size add ", w, "") {
+            if !among(w, " bones size add ") {
                 set_bone(r, &a.fname, w, v)?;
             }
         }
@@ -2396,7 +2396,7 @@ impl Interp {
             }
             /* units unit */ 9 | 10 => {
                 let u = a.word(0, "unit", "m");
-                if !has_pair(UNITS, lower(u.trim()).as_str(), "") {
+                if !among(lower(u.trim()).as_str(), UNITS) {
                     return Err(cat!("units: unknown unit '", u, "' (valid: m, cm, mm, um, in, ft)"));
                 }
                 self.scene.units = u;
@@ -3501,8 +3501,13 @@ fn unit_arg(name: &str, x: Real) -> Result<Real, String> {
 
 /// The functions of one number.
 #[inline(never)]
-fn fn_of_x(name: &str, x: Real) -> Result<Real, String> {
-    Ok(match which(name, "sqrt sin cos tan asin acos atan abs floor ceil round radians rad degrees deg exp log int ease") {
+fn fn_of_x(name: &str, a: &Args) -> Result<Option<Real>, String> {
+    let k = which(name, "sqrt sin cos tan asin acos atan abs floor ceil round radians rad degrees deg exp log int ease float");
+    if k == usize::MAX {
+        return Ok(None);
+    }
+    let x = a.req(0, "x");
+    Ok(Some(match k {
         /* sqrt */ 0 => {
             if x < rl(0.0) {
                 return Err(st("sqrt of a negative number"));
@@ -3530,8 +3535,8 @@ fn fn_of_x(name: &str, x: Real) -> Result<Real, String> {
             let x = clamp(x, rl(0.0), rl(1.0));
             x * x * (rl(3.0) - x * 2.0)
         }
-        _ => x,
-    })
+        /* float */ _ => x,
+    }))
 }
 
 /// A list of points as a value.
@@ -3545,8 +3550,8 @@ fn pts_val(ps: &Vec<V3>) -> Value {
 }
 
 fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
-    if has_pair(" sqrt sin cos tan asin acos atan abs floor ceil round radians rad degrees deg exp log int float ease ", name, "") {
-        return fn_of_x(name, a.req(0, "x")).map(|x| Some(Value::Num(x)));
+    if let Some(x) = fn_of_x(name, a)? {
+        return Ok(Some(Value::Num(x)));
     }
     let r = match which(name, "atan2 pow rand lerp clamp min max len sum range linspace resample spline bezier str zip") {
         /* atan2 */ 0 => a.req(0, "y").atan2(a.req(1, "x")),
