@@ -87,16 +87,55 @@ struct Hit {
 }
 
 #[inline(never)]
-fn tri_bounds(t: &Tri) -> (V3, V3) {
-    let p1 = t.p0.add(t.e1);
-    let p2 = t.p0.add(t.e2);
-    (t.p0.min(p1).min(p2), t.p0.max(p1).max(p2))
+fn tri_bounds(t: &Tri) -> (f64x4, f64x4) {
+    let f = |p: V3| f64x4::from_array([p.x.get(), p.y.get(), p.z.get(), 0.0]);
+    let (a, b, c) = (f(t.p0), f(t.p0.add(t.e1)), f(t.p0.add(t.e2)));
+    (low(low(a, b), c), high(high(a, b), c))
+}
+
+/// A box, as lanes x, y, z and one unused, and how many are in it.
+type Bin = (f64x4, f64x4, usize);
+
+fn low(a: f64x4, b: f64x4) -> f64x4 {
+    a.simd_lt(b).select(a, b)
+}
+
+fn high(a: f64x4, b: f64x4) -> f64x4 {
+    a.simd_gt(b).select(a, b)
+}
+
+/// No box.
+#[inline(always)]
+fn none() -> Bin {
+    (f64x4::splat(1e300), f64x4::splat(-1e300), 0)
+}
+
+#[inline(always)]
+fn middle(b: &(f64x4, f64x4)) -> f64x4 {
+    (b.0 + b.1) * f64x4::splat(0.5)
+}
+
+/// The box around boxes s to e, and the one around their middles.
+#[inline(never)]
+fn around(boxes: &Vec<(f64x4, f64x4)>, s: usize, e: usize) -> (Bin, Bin) {
+    let (mut a, mut m) = (none(), none());
+    for b in boxes.span(s, e) {
+        let c = middle(b);
+        a = (low(a.0, b.0), high(a.1, b.1), 0);
+        m = (low(m.0, c), high(m.1, c), 0);
+    }
+    (a, m)
 }
 
 /// The box and count of two boxes.
 #[inline(always)]
-fn both(a: &(V3, V3, usize), b: &(V3, V3, usize)) -> (V3, V3, usize) {
-    if b.2 > 0 { (a.0.min(b.0), a.1.max(b.1), a.2.plus(b.2)) } else { *a }
+fn both(a: &Bin, b: &Bin) -> Bin {
+    (low(a.0, b.0), high(a.1, b.1), a.2.plus(b.2))
+}
+
+fn area(b: &Bin) -> Real {
+    let [x, y, z, _] = (b.1 - b.0).to_array();
+    area_of(V3::zero(), v3(rl(x), rl(y), rl(z)))
 }
 
 fn area_of(lo: V3, hi: V3) -> Real {
@@ -105,6 +144,16 @@ fn area_of(lo: V3, hi: V3) -> Real {
         return rl(0.0);
     }
     2.0 * (d.x * d.y + d.y * d.z + d.z * d.x)
+}
+
+/// A node with box `b`.
+#[inline(never)]
+fn node(b: &Bin) -> Node {
+    let f = |a: f64x4| {
+        let [x, y, z, _] = a.to_array();
+        v3(rl(x), rl(y), rl(z))
+    };
+    Node { lo: f(b.0), hi: f(b.1), start: 0, count: 0 }
 }
 
 /// The ray (o, d) against the triangles of a quad, as lanes: a bit for each that it meets before
@@ -170,137 +219,109 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
 impl Bvh {
     fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>) -> Bvh {
         let n = tris.len();
-        let mut boxes: Vec<(V3, V3)> = room(n);
+        let mut boxes: Vec<(f64x4, f64x4)> = room(n);
         for t in &tris {
             boxes.put(tri_bounds(t));
         }
         let mut idx = iota(n);
-        // Boxes and counts of the bins, and of each bin with those after it. Vectors, as the
-        // compiler unrolls loops over an array of known length.
+        // Boxes and counts of the bins of each axis, and of each bin with those after it. Vectors,
+        // as the compiler unrolls loops over an array of known length.
         const B: usize = 12;
-        let none = (V3::splat(rl(1e300)), V3::splat(rl(-1e300)), 0usize);
-        let mut bins = filled(B, none);
-        let mut tail = filled(B, none);
+        let mut bins = filled(B * 3, none());
+        let mut tail = filled(B, none());
         let mut nodes: Vec<Node> = room(n);
-        nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-        // Work stack: (node index, start, end)
-        let mut stack: Vec<(usize, usize, usize)> = vec![(0, 0, n)];
-        while let Some((ni, s, e)) = stack.pop() {
-            let mut lo = V3::splat(rl(1e300));
-            let mut hi = V3::splat(rl(-1e300));
-            let mut clo = V3::splat(rl(1e300));
-            let mut chi = V3::splat(rl(-1e300));
-            let mut k = s;
-            while k < e {
-                let bx = (*boxes.at((*idx.at(k))));
-                lo = lo.min(bx.0);
-                hi = hi.max(bx.1);
-                let c = bx.0.add(bx.1).mul(rl(0.5));
-                clo = clo.min(c);
-                chi = chi.max(c);
-                k += 1;
-            }
-            (*nodes.at_mut(ni)).lo = lo;
-            (*nodes.at_mut(ni)).hi = hi;
+        // Work stack: node index, start, end and the box around the middles.
+        let mut stack: Vec<(usize, usize, usize, Bin)> = Vec::new();
+        let (all, mids) = around(&boxes, 0, n);
+        nodes.put(node(&all));
+        stack.put((0, 0, n, mids));
+        while let Some((ni, s, e, (clo, chi, _))) = stack.pop() {
+            let nd = nodes.at_mut(ni);
             let count = e.minus(s);
             if count <= 4 {
-                (*nodes.at_mut(ni)).start = s.u32_in();
-                (*nodes.at_mut(ni)).count = count as u32;
+                nd.start = s.u32_in();
+                nd.count = count.u32_in();
                 continue;
             }
-            // Binned SAH.
+            // Binned SAH. Along an axis without length all are in the first bin.
+            let (size, zero) = (chi - clo, f64x4::splat(0.0));
+            let scale = size.simd_gt(f64x4::splat(1e-12)).select(f64x4::splat(B as f64) / size, zero);
+            let place = |bx: &(f64x4, f64x4)| ((middle(bx) - clo) * scale).to_array();
+            for b in &mut bins {
+                *b = none();
+            }
+            let mut k = s;
+            while k < e {
+                let bx = *boxes.at(k);
+                let at = place(&bx);
+                for axis in [0, 1, 2] {
+                    let b: u32 = std::num::casts::FloatCast::cast(at[axis]);
+                    let b = bins.at_mut((b as usize).min(B - 1).plus(axis.times(B)));
+                    *b = (low(b.0, bx.0), high(b.1, bx.1), b.2.plus(1));
+                }
+                k = k.plus(1);
+            }
             let mut best_cost = rl(1e300);
-            let mut best_axis = 0usize;
-            let mut best_split = 0usize;
-            let mut axis = 0;
+            let (mut best_axis, mut best_split) = (0usize, 0.0);
+            let mut axis = 0usize;
             while axis < 3 {
-                let cl = clo.axis(axis);
-                let ch = chi.axis(axis);
-                if ch - cl > rl(1e-12) {
-                    for b in &mut bins {
-                        *b = none;
-                    }
-                    let scale = (B as f64) / (ch - cl);
-                    let mut k = s;
-                    while k < e {
-                        let bx = (*boxes.at((*idx.at(k))));
-                        let c = bx.0.add(bx.1).mul(rl(0.5));
-                        let mut b = (((c.axis(axis) - cl) * scale).to_usize_in());
-                        if b >= B {
-                            b = B - 1;
-                        }
-                        let b = bins.at_mut(b);
-                        *b = (b.0.min(bx.0), b.1.max(bx.1), b.2.plus(1));
-                        k += 1;
-                    }
-                    let mut all = none;
-                    let mut b = tail.len();
-                    while b > 0 {
-                        b = b.minus(1);
-                        all = both(&all, bins.at(b));
-                        *tail.at_mut(b) = all;
-                    }
-                    all = none;
-                    let mut split = 1;
-                    while split < B {
-                        all = both(&all, bins.at(split.minus(1)));
-                        let rest = tail.at(split);
-                        if all.2 > 0 && rest.2 > 0 {
-                            let cost = area_of(all.0, all.1) * (all.2.f64_in()) + area_of(rest.0, rest.1) * (rest.2.f64_in());
-                            if cost < best_cost {
-                                best_cost = cost;
-                                best_axis = axis;
-                                best_split = split;
-                            }
-                        }
-                        split = split.up();
-                    }
+                let first = axis.times(B);
+                let mut all = none();
+                let mut b = B;
+                while b > 0 {
+                    b = b.minus(1);
+                    all = both(&all, bins.at(first.plus(b)));
+                    *tail.at_mut(b) = all;
                 }
-                axis += 1;
+                all = none();
+                let mut split = 1usize;
+                while split < B {
+                    let b = bins.at(first.plus(split).minus(1));
+                    let rest = tail.at(split);
+                    // Past an empty bin the parts are those of the split before.
+                    if b.2 > 0 && rest.2 > 0 {
+                        all = both(&all, b);
+                        let cost = area(&all) * (all.2.f64_in()) + area(rest) * (rest.2.f64_in());
+                        if cost < best_cost {
+                            best_cost = cost;
+                            (best_axis, best_split) = (axis, split.f64_in());
+                        }
+                    }
+                    split = split.up();
+                }
+                axis = axis.up();
             }
-            let leaf_cost = area_of(lo, hi) * (count.f64_in());
-            if best_cost >= leaf_cost * 1.2 && count <= 16 || best_cost >= rl(1e299) {
-                if best_cost >= rl(1e299) && count > 16 {
-                    // All centroids coincide: split in the middle.
-                    let mid = (s.plus(e)) / 2;
-                    let l = nodes.len();
-                    nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-                    nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-                    (*nodes.at_mut(ni)).start = l.u32_in();
-                    stack.put((l, s, mid));
-                    stack.put((l + 1, mid, e));
-                    continue;
-                }
-                (*nodes.at_mut(ni)).start = s.u32_in();
-                (*nodes.at_mut(ni)).count = count.u32_in();
+            let leaf_cost = area_of(nd.lo, nd.hi) * (count.f64_in());
+            let same = best_cost >= rl(1e299);
+            if (same || best_cost >= leaf_cost * 1.2) && count <= 16 {
+                nd.start = s.u32_in();
+                nd.count = count.u32_in();
                 continue;
             }
-            let cl = clo.axis(best_axis);
-            let scale = (B as f64) / (chi.axis(best_axis) - cl);
-            // Partition.
-            let mut a = s;
-            let mut b = e;
-            while a < b {
-                let bx = (*boxes.at((*idx.at(a))));
-                let c = bx.0.add(bx.1).mul(rl(0.5));
-                let mut bin = (((c.axis(best_axis) - cl) * scale).to_usize_in());
-                if bin >= B {
-                    bin = B - 1;
-                }
-                if bin < best_split {
-                    a += 1;
-                } else {
-                    b -= 1;
-                    idx.swap(a, b);
+            let mut mid = s;
+            if same {
+                // All middles coincide: split halfway.
+                mid = (s.plus(e)) / 2;
+            } else {
+                let mut b = e;
+                while mid < b {
+                    // As its bin is below the split.
+                    if !(place(boxes.at(mid))[best_axis % 4] >= best_split) {
+                        mid = mid.plus(1);
+                    } else {
+                        b = b.minus(1);
+                        idx.swap(mid, b);
+                        boxes.swap(mid, b);
+                    }
                 }
             }
-            let mid = a;
             let l = nodes.len();
-            nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-            nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-            (*nodes.at_mut(ni)).start = l.u32_in();
-            stack.put((l, s, mid));
-            stack.put((l + 1, mid, e));
+            nodes.at_mut(ni).start = l.u32_in();
+            for (i, s, e) in [(l, s, mid), (l.plus(1), mid, e)] {
+                let (all, mids) = around(&boxes, s, e);
+                nodes.put(node(&all));
+                stack.put((i, s, e, mids));
+            }
         }
         // Free the build temporaries before reordering the triangles in place.
         boxes = Vec::new();
@@ -2523,8 +2544,9 @@ fn pieces(m: &Mesh, vs: &Vec<V3>, ts: &Vec<u32>, tris: &Vec<Tri>, first: usize, 
         let n = like.at_mut(k);
         *n = n.wrapping_add(1);
         // For now the corners of the box, and the longest edge.
-        let (p, b) = (tex.at_mut(k), tri_bounds(tris.at(first.plus(i))));
-        (p.0, p.3) = (p.0.min(b.0), p.3.max(b.1));
+        let b = tri_bounds(tris.at(first.plus(i)));
+        let (p, b) = (tex.at_mut(k), node(&(b.0, b.1, 0)));
+        (p.0, p.3) = (p.0.min(b.lo), p.3.max(b.hi));
         i = i.plus(1);
     }
     let grain = mt.sk == SH_WOOD || mt.sk == SH_MARBLE || mt.fin == FN_CLOTH;
