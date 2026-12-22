@@ -558,7 +558,7 @@ mod heat {
     /// thick, however fine the mesh, and never cross the air between two limbs.
     #[inline(never)]
     pub fn weights(m: &Mesh, rig: &Rig) -> Vec<Rest> {
-        let mut v = vec![Rest { p: V3::zero(), n: V3::zero(), own: (0, rl(0.0)), hot: true, s: NONE }; m.verts.len()];
+        let mut v = vec![Rest { p: V3::zero(), n: V3::zero(), own: (0, rl(0.0)), hot: false, s: NONE }; m.verts.len()];
         // Normals, the enclosed volume (to tell inside out meshes) and, for each corner of a face,
         // the next vertex around it: on a closed mesh, each vertex's neighbours, once each.
         let mut near = lists(v.len());
@@ -580,15 +580,17 @@ mod heat {
                 last = *i;
             }
         }
+        let face = rig.find("head", false).unwrap_or(ROOT);
         let flip = if vol < rl(0.0) { rl(-4.0) } else { rl(4.0) };
         let mut i = 0;
         while i < v.len() {
             let r = v.at_mut(i);
             r.p = *m.verts.at(i);
             r.n = r.n.norm().mul(flip);
-            r.owned(rig, near.at(i).len());
+            r.owned(rig, face);
             i += 1;
         }
+        islands(&mut v, &near, rig.bones.len());
         // Sweeps over the vertices, forth and back, until nothing moves much.
         let mut heat = vec![rl(0.0); rig.bones.len()];
         let mut round = 0;
@@ -630,15 +632,20 @@ mod heat {
             o
         }
 
-        /// Gives the vertex, with `k` neighbours, to the bone it is nearest to.
+        /// Gives the vertex to the bone it is nearest to; `face` is the head.
         #[inline(never)]
-        fn owned(&mut self, rig: &Rig, k: usize) {
+        fn owned(&mut self, rig: &Rig, face: usize) {
             let mut best = (0, rl(1e300), rl(1.0));
             let mut i = 0;
-            while i < rig.bones.len().times(2) {
-                let b = rig.get(i / 2);
-                let (mut n, mut a, mut d) = (i / 2, b.head, b.tail.sub(b.head));
-                if i % 2 == 1 {
+            let all = rig.bones.len().times(2);
+            while i < all || (i == all && face != ROOT) {
+                let j = if i < all { i / 2 } else { face };
+                let b = rig.get(j);
+                let (mut n, mut a, mut d) = (j, b.head, b.tail.sub(b.head));
+                if i == all {
+                    // An upright head has a jaw in front of the neck.
+                    d = v3(rl(0.0), d.z * -0.7, d.z * -0.3);
+                } else if i % 2 == 1 {
                     // What joins a bone to a child that starts away from it: a hip, a shoulder.
                     n = b.up;
                     if n != ROOT {
@@ -658,9 +665,51 @@ mod heat {
                 }
                 i += 1;
             }
-            self.own = (best.0, rl(k.f64()) * 0.5 / (best.2 + 1e-18));
+            self.own = (best.0, best.2);
             self.s.b[0] = best.0;
             self.s.w[0] = rl(1.0);
+        }
+    }
+
+    /// Turns the squared distance of each vertex to its bone into the heat that it gets from it. In a
+    /// fold (a mouth, between toes) every bone near is in front of the surface, so one far off has it,
+    /// as a patch cut off from the rest that this bone has: there the skin around it counts instead.
+    #[inline(never)]
+    fn islands(v: &mut Vec<Rest>, near: &Vec<Vec<u32>>, bones: usize) {
+        let mut best = vec![rl(1e300); bones];
+        for r in v.iter() {
+            let b = best.at_mut(r.own.0 as usize);
+            *b = fmin(*b, r.own.1);
+        }
+        for i in 0..v.len() {
+            if v.at(i).hot {
+                continue;
+            }
+            let own = v.at(i).own.0;
+            let mut patch = vec![i as u32];
+            v.at_mut(i).hot = true;
+            let mut d = v.at(i).own.1;
+            let mut k = 0;
+            while k < patch.len() {
+                for j in near.at(*patch.at(k) as usize) {
+                    let r = v.at_mut(*j as usize);
+                    if !r.hot && r.own.0 == own {
+                        r.hot = true;
+                        d = fmin(d, r.own.1);
+                        patch.put(*j);
+                    }
+                }
+                k = k.plus(1);
+            }
+            let far = d > *best.at(own as usize) * 2.0;
+            let heat = if far { rl(0.0005) } else { rl(0.5) };
+            for j in &patch {
+                let r = v.at_mut(*j as usize);
+                r.own.1 = rl(near.at(*j as usize).len().f64()) * heat / (r.own.1 + 1e-18);
+                if far {
+                    r.s = NONE;
+                }
+            }
         }
     }
 

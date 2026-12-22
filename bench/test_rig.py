@@ -258,6 +258,27 @@ print(bone(rig, "forearm_r"), bone(rig, "arm_r", 1), bone(rig, "head", 1), bone(
         self.assertEqual(out[0].split("] ")[0], "[-0.3, 0.02, 1.2")
         self.assertIn("[-0.3, 0.02, 1.2] [-0.3, 0.02, 1.2]", out[0])
 
+        # Added points are where they are, whatever the size.
+        self.assertIn("[0.6, -0.1, 0.88]", logs('print(bone(skeleton("biped", 1.8, add=[("thumb_l",(0.6,-0.05,0.9),(0.6,-0.1,0.88),"hand_l")]), "thumb_l", 1))\n')[0])
+
+    def test_the_inside_of_a_mouth_goes_with_the_face(self):
+        head = '''rig = skeleton("biped", 1.7, forearm_l=(0.3,-0.12,1.2), hand_l=(0.12,-0.32,1.45))
+_face = join(sphere(0.12, at=(0,-0.02,1.6)), cyl(0.06,0.25,z0=1.33)) | remesh(0.012)
+_mouth = _face | cut(box(0.08,0.05,0.05, at=(0,-0.085,1.56))) | cut(box(0.05,0.1,0.016, at=(0,-0.13,1.56)))
+_b = join(tube([(0,0,1.1),(0,0,1.36)], 0.13), limb([(0,0,1.36),(0.18,0,1.37),(0.3,-0.12,1.2), (0.12,-0.32,1.45)], 0.05) | mirror(x), _mouth) | remesh(0.007)
+b = _b | bind(%s)
+'''
+        rest, faces = obj(BODY + head % "rig")
+        # The hands are before the lips, whose inner side faces the head: the bones there are far off.
+        inside = [i for i, p in enumerate(rest) if abs(p[0]) < 0.045 and -0.115 < p[1] < -0.055 and 1.53 < p[2] < 1.59]
+        self.assertGreater(len(inside), 50)
+        inside = set(inside)
+        edges = {(a, b) for f in faces for w in [[int(x.split('/')[0]) - 1 for x in f.split()[1:]]] for a, b in zip(w, w[1:] + w[:1]) if a in inside}
+        for turn, limit in (("arm_l=(0,60,0), arm_r=(0,60,0), forearm_l=90", 1e-3), ("head=(20,0,40)", 0.7)):
+            now, _ = obj(BODY + head % ("pose(rig, %s)" % turn))
+            jump = max(math.dist([x - y for x, y in zip(now[i], rest[i])], [x - y for x, y in zip(now[j], rest[j])]) / (math.dist(rest[i], rest[j]) + 0.002) for i, j in edges)
+            self.assertLess(jump, limit, turn)
+
     def test_errors(self):
         two = '[("a",(0,0,0),(0,0,1)), ("b",(0,0,1),(0,0,2),"a")]'
         for src, want in [
