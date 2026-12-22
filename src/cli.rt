@@ -139,6 +139,15 @@ fn complain_as(pre: &str, e: &str) {
     }
 }
 
+/// Writes the JSON line of an error, with `tag` first; an empty one has been written before.
+#[unconfined]
+#[inline(never)]
+fn say_error(tag: &str, e: &str) {
+    if !e.is_empty() {
+        say_s(cat!('{', tag, "\"ok\":false,\"error\":", Quoted(e, true), "}\n"));
+    }
+}
+
 fn usage() -> String {
     // The two command lines that start the cli section.
     let cli = spec_text("cli");
@@ -185,7 +194,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
                     "--render" => o.renders.put(v),
                     "--set" => o.sets.put(v),
                     "--variant" => o.variants.put(v),
-                    "--ext" => o.exts.put(v),
+                    "--ext" => o.exts.put(st(v.as_str().span((v.as_bytes().first() == Some(&b'.')) as usize, v.len()))),
                     "--format" => {
                         if !is(&v, "glb") && !is(&v, "stl") && !is(&v, "obj") && !is(&v, "3mf") {
                             return Err(cat!("--format expects glb, stl, obj or 3mf, not '", v, "'"));
@@ -302,8 +311,10 @@ fn jv(p: V3, full: bool) -> String {
 /// A part's checks as JSON and as a text line. Compact JSON leaves out what is plain
 /// (vertex and triangle counts, area, the default material, one component, genus 0, zero leak
 /// counts); `full` keeps every field, exact.
-fn part_json(name: &str, m: &Mesh, full: bool) -> (String, String) {
-    let r = report(m);
+fn part_json(name: &str, m: &Mesh, full: bool, file: bool) -> (String, String) {
+    let mut r = report(m);
+    // A script warns of an empty part itself.
+    r.watertight = r.watertight && !(file && m.faces.is_empty());
     let (lo, hi) = m.bbox();
     let mut json = cat!(Quoted(name, true), ":{\"faces\":", r.faces, ",\"watertight\":", r.watertight);
     if full || r.shells != 1 {
@@ -367,8 +378,9 @@ fn line_of(name: &str, m: &Mesh) -> Line {
     Line { name: st(name), num, checks, lo, hi }
 }
 
-/// The parts, a line each; a run of 3 or more numbered copies that differ only in place is one
-/// line, leaf_0..93, with the box of all.
+/// The parts, a line each; a run of 3 or more numbered ones with the same checks is one line,
+/// leaf_0..93, with the box of all. Copies differ only in place; the line says when the size
+/// does too (they are turned, or other parts).
 #[inline(never)]
 #[unconfined]
 fn say_parts(ls: &Vec<Line>) {
@@ -376,18 +388,22 @@ fn say_parts(ls: &Vec<Line>) {
     while i < ls.len() {
         let a = ls.at(i);
         let (mut lo, mut hi, mut n) = (a.lo, a.hi, 1usize);
+        let mut vary = "";
         if let Some((k, first)) = a.num {
             while i.plus(n) < ls.len() {
                 let b = ls.at(i.plus(n));
                 if b.num != Some((k, first.plus(n))) || !is(b.name.as_str().span(0, k), a.name.as_str().span(0, k)) || !is(&b.checks, &a.checks) {
                     break;
                 }
+                if b.hi.sub(b.lo).sub(a.hi.sub(a.lo)).len() > 1e-6 * (b.lo.len() + b.hi.len()) {
+                    vary = " sizes vary";
+                }
                 lo = lo.min(b.lo);
                 hi = hi.max(b.hi);
                 n = n.plus(1);
             }
             if n >= 3 {
-                say_s(cat!("- ", &a.name, "..", first.plus(n).minus(1), &a.checks, jv(lo, false), "..", jv(hi, false), '\n'));
+                say_s(cat!("- ", &a.name, "..", first.plus(n).minus(1), &a.checks, jv(lo, false), "..", jv(hi, false), vary, '\n'));
                 i = i.plus(n);
                 continue;
             }
@@ -672,7 +688,7 @@ fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: us
                 rest.drape(None);
                 takes.put(export::Take { name: st(name), rest, poses: Vec::new(), key: 0 });
             } else {
-                complain_as("warning: ", &cat!(name, ": changed after bind(), so the GLB has it as a still; bind last"));
+                once(&mut it.scene.warn, cat!(name, ": changed after bind(), so the GLB has it as a still; bind last"));
             }
         }
     }
@@ -790,7 +806,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
                 load_images(&mut it.scene)?;
             }
             let takes = film(&mut it, &chosen, src, o, n, fps)?;
-            if n > 1 && takes.is_empty() { it.scene.warn.put(st("the GLB is a still of frame 0: only parts bound to a skeleton move there")); }
+            if n > 1 && takes.is_empty() { once(&mut it.scene.warn, st("the GLB is a still of frame 0: only parts bound to a skeleton move there")); }
             export::glb(&refs, Some(&it.scene), &takes, fps)
         };
         write_file(path, &data)?;
@@ -800,7 +816,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         left_out(&mut it.scene, &chosen);
     }
     // The report is about frame 0, the one that --out writes, so it comes before the renders.
-    let mut spent = t0.elapsed().as_secs_f64();
+    let spent = rl(t0.elapsed().as_secs_f64());
     let found = std::mem::take(&mut it.scene.warn);
     let log = std::mem::take(&mut it.scene.log);
     let sc = &it.scene;
@@ -815,7 +831,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
             // Only what went wrong while building and writing.
         } else if o.json {
             put!(pj, Sep);
-            put!(pj, part_json(n, m, o.full).0);
+            put!(pj, part_json(n, m, o.full, false).0);
         } else {
             lines.put(line_of(n, m));
         }
@@ -827,9 +843,9 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         render_stats = render_frame(&mut it, &src, o, k, n, fps, &mut written)?;
         k += 1;
     }
-    spent += t1.elapsed().as_secs_f64();
+    let spent = spent + rl(t1.elapsed().as_secs_f64());
     let sc = &it.scene;
-    let total = (rl(spent) * 1000.0).0;
+    let total = (spent * 1000.0).0;
     if o.quiet {
         for w in &warns {
             complain_as("warning: ", w);
@@ -940,12 +956,14 @@ pub fn wide_f32(bits: u32) -> f64 {
 fn load_mesh(path: &str) -> Result<Mesh, String> {
     let data = std::fs::read(path).map_err(|e| read_failed(path, &e))?;
     let mut m = Mesh::new();
+    let mut cut = false;
     // Its UVs, as `More::uv` has them.
     let (mut on, mut vt, mut has): (Vec<V3>, Vec<V3>, bool) = (Vec::new(), Vec::new(), false);
     let stl = is_stl(path);
     if stl && (data.len() >= 84 && !data.starts_with(b"solid") || (data.len() >= 84 && 84 + 50 * read_u32(&data, 80) as usize == data.len())) {
-        // A header may claim more faces than the file holds; read the ones it has.
-        let n = (read_u32(&data, 80) as usize).min((data.len() - 84) / 50);
+        let claimed = read_u32(&data, 80) as usize;
+        let n = claimed.min((data.len() - 84) / 50);
+        cut = n < claimed;
         let mut i = 0;
         while i < n {
             let base = 84 + i * 50 + 12;
@@ -995,8 +1013,12 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
             }
         }
         discard(f);
+        cut = stl && !crate::text::has(&text, "endsolid");
     } else {
         return Err(cat!("unsupported mesh format: ", path));
+    }
+    if cut {
+        return Err(cat!(path, ": the STL file is cut short"));
     }
     for v in &m.verts {
         if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
@@ -1123,9 +1145,7 @@ fn cmd_run(mut o: Opts) -> Result<(), String> {
                     return Err(e);
                 }
                 ok = false;
-                if !e.is_empty() {
-                    say_s(cat!('{', tag, "\"ok\":false,\"error\":", Quoted(&e, true), "}\n"));
-                }
+                say_error(&tag, &e);
             }
             k += 1;
         }
@@ -1143,7 +1163,7 @@ fn inspect_json(args: &Vec<String>) -> Result<(), String> {
         if !is_stl(path) && !is_obj(path) {
             Err(st("inspect --json accepts only STL or OBJ files"))
         } else {
-            load_mesh(path).map(|m| part_json(path, &m, true).0)
+            load_mesh(path).map(|m| part_json(path, &m, true, true).0)
         }
     };
     match report {
@@ -1151,16 +1171,12 @@ fn inspect_json(args: &Vec<String>) -> Result<(), String> {
             say(&cat!("{\"ok\":true,\"parts\":{", part, "}}\n"));
             Ok(())
         }
-        Err(error) => {
-            say(&cat!("{\"ok\":false,\"error\":", Quoted(&error, true), "}\n"));
-            Err(String::new())
-        }
+        Err(e) => Err(e),
     }
 }
 
 #[unconfined]
-fn real_main() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().collect();
+fn real_main(args: &Vec<String>) -> Result<(), String> {
     if args.len() < 2 {
         say_s(cat!(usage(), '\n'));
         return Ok(());
@@ -1175,7 +1191,7 @@ fn real_main() -> Result<(), String> {
                 }
                 i += 1;
             }
-            let o = parse_opts(&args, 2)?;
+            let o = parse_opts(args, 2)?;
             if is(&args[1], "render") && o.renders.is_empty() && o.exts.is_empty() {
                 return Err(st("render needs --out FILE.png"));
             }
@@ -1194,13 +1210,13 @@ fn real_main() -> Result<(), String> {
             say_s(cat!("bob ", VERSION, '\n', PROJECT_URL, '\n'));
             Ok(())
         }
-        /* inspect */ 6 if args.len() > 2 && is(&args[2], "--json") => inspect_json(&args),
+        /* inspect */ 6 if args.len() > 2 && is(&args[2], "--json") => inspect_json(args),
         /* inspect */ 6 => {
             if args.len() < 3 {
                 return Err(st("inspect needs a file"));
             }
             let m = load_mesh(&args[2])?;
-            let (_, t) = part_json(&args[2], &m, false);
+            let (_, t) = part_json(&args[2], &m, false, true);
             say_s(cat!(t, '\n'));
             Ok(())
         }
@@ -1214,10 +1230,17 @@ fn real_main() -> Result<(), String> {
 
 #[unconfined]
 pub fn run() {
-    match real_main() {
+    let args: Vec<String> = std::env::args().collect();
+    match real_main(&args) {
         Ok(()) => {}
         Err(e) => {
-            if !e.is_empty() {
+            let mut json = false;
+            for a in &args {
+                json = json || is(a, "--json") || is(a, "--full");
+            }
+            if json {
+                say_error("", &e);
+            } else if !e.is_empty() {
                 complain(&e);
             }
             std::process::exit(1);

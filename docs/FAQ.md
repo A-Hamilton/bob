@@ -187,7 +187,8 @@ Every `bob eval` already checks each part. The text line looks like:
   first of them.
 - `pieces` is there when a part is not in one piece, and `g` (genus) when it has holes through it (a mug
   handle is 1).
-- Three or more numbered copies that differ only in place are one line: `leaf_0..93`.
+- Three or more numbered parts with the same checks are one line: `leaf_0..93`. It ends in
+  `sizes vary` when they are not mere copies: turned, or other parts.
 - `vol` and `bbox` are volume and size.
 
 `--json` always includes `watertight`, `volume` and the bounding box. A leaky part also gets

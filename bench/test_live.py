@@ -373,6 +373,25 @@ class Access(Case):
         other = self.live(ONE, "--lan")
         self.assertNotEqual(v.key, other.key)
 
+    def test_port_80_is_left_out_of_the_host(self):
+        m = module()
+
+        class Fake(m.Server):  # port 80 without the right to use it
+            port = 80
+
+            def server_bind(self):
+                self.server_address = ("127.0.0.1", self.port)
+
+            server_activate = lambda self: None
+
+        page = b"<script></script><style></style>"
+        for port, bare in ((80, True), (8420, False)):
+            Fake.port = port
+            s = Fake(("127.0.0.1", port), None, page, "", ["127.0.0.1", "localhost"])
+            s.server_close()
+            self.assertIn("localhost:%d" % port, s.hosts)
+            self.assertEqual("localhost" in s.hosts and "127.0.0.1" in s.hosts, bare)
+
     def test_not_reachable_from_the_network_by_default(self):
         v = self.live(ONE)
         ip = module().lan_address()
@@ -380,6 +399,32 @@ class Access(Case):
             self.skipTest("this machine has no network address")
         with self.assertRaises(OSError):
             http.client.HTTPConnection(ip, v.port, timeout=3).connect()
+
+
+@unittest.skipIf(os.name == "nt", "shell scripts")
+class Installed(unittest.TestCase):
+    def test_commands_work_through_links(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            for sub in ("bin", "a b", "tools"):
+                os.mkdir(os.path.join(d, sub))
+            # Stand-ins for docker and python3 that say what they were given.
+            for name in ("docker", "python3"):
+                p = Path(d, "tools", name)
+                p.write_text('#!/bin/sh\necho "$@"\n')
+                p.chmod(0o755)
+            env = dict(os.environ, PATH=os.path.join(d, "tools") + ":" + os.environ["PATH"], HOME=d)
+            env.pop("BOB", None)
+            text = (ROOT / "tools" / "install.sh").read_text()
+            for name, want in (("bob", "-v %s/bin/bob-linux-x86_64:" % d), ("bob-live", d + "/bin/bob-live.py x.pipe")):
+                shim = Path(d, "bin", name)
+                shim.write_text(text.split('cat >"$BIN/%s" <<\'SHIM\'\n' % name)[1].split("\nSHIM\n")[0] + "\n")
+                shim.chmod(0o755)
+                os.symlink(shim, os.path.join(d, "a b", name))  # a full path, then one from the link's folder
+                os.symlink(os.path.join("a b", name), os.path.join(d, name + "2"))
+                for path in (shim, os.path.join(d, "a b", name), os.path.join(d, name + "2")):
+                    r = subprocess.run([path, "x.pipe"], env=env, cwd="/", capture_output=True, text=True, timeout=20)
+                    self.assertIn(want, r.stdout, (path, r.stderr))
 
 
 class Reading(unittest.TestCase):

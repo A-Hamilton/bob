@@ -103,6 +103,21 @@ class Remesh(unittest.TestCase):
         ring = self.part("torus(1,0.25) | remesh()")
         self.assertEqual((ring["components"], ring["genus"]), (1, 1))
 
+    def test_thin_parts_and_a_capped_voxel_size_are_warned_of(self):
+        def warnings(shape):
+            r = subprocess.run([BOB, "eval", "--json", "-"], input=f"p = {shape}\n", capture_output=True,
+                               text=True, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return " ".join(json.loads(r.stdout).get("warnings", []))
+
+        self.assertIn("remesh: what is thinner than a voxel", warnings("box(2,2,0.01) | remesh(0.1)"))
+        self.assertIn("thinner", warnings("(sphere(5) + cyl(0.05,20)) | remesh(0.5)"))
+        w = warnings("sphere(1) | remesh(0.001)")
+        self.assertIn("voxel_size is too fine, 1/128 of the part is used", w)
+        self.assertNotIn("thinner", w)
+        for shape in ("box(1) | rot(30,40,50) | remesh()", "torus(1,0.2) | remesh()", "sphere(1) | remesh(0.1)"):
+            self.assertEqual(warnings(shape), "", shape)
+
 
 if __name__ == "__main__":
     unittest.main()

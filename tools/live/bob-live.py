@@ -282,7 +282,7 @@ class Preview:
         if self.job:
             threading.Thread(target=self.job.stop, daemon=True).start()
         self.job = job = Run()
-        self.put(status="building")
+        self.put(status="building", src=mcp.script_id(src))
         threading.Thread(target=self.build, args=(job, src), daemon=True).start()
 
     def build(self, job, src):
@@ -393,7 +393,8 @@ class Server(ThreadingHTTPServer):
     def __init__(self, addr, preview, page, key, hosts):
         super().__init__(addr, Handler)
         self.preview, self.page, self.key = preview, page, key
-        self.hosts = {"%s:%d" % (h, self.server_address[1]) for h in hosts}
+        port = self.server_address[1]
+        self.hosts = {"%s:%d" % (h, port) for h in hosts} | {h for h in hosts if port == 80}  # browsers leave out :80
         inline = [
             "'sha256-%s'" % base64.b64encode(hashlib.sha256(re.search(b"<%s>(.*?)</%s>" % (t, t), page, re.S).group(1)).digest()).decode()
             for t in (b"script", b"style")

@@ -1752,6 +1752,17 @@ pub fn axis_index(s: &str) -> usize {
     }
 }
 
+/// Adds the warning `w` if it is not there yet.
+#[inline(never)]
+pub fn once(warn: &mut Vec<String>, w: String) {
+    for x in warn.iter() {
+        if is(x, &w) {
+            return;
+        }
+    }
+    warn.put(w);
+}
+
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
@@ -1779,10 +1790,7 @@ impl Interp {
     /// Adds a warning about the statement being run, once.
     #[inline(never)]
     fn note(&mut self, w: String) {
-        let w = cat!(Line(self.line), ": ", w);
-        if !self.scene.warn.iter().any(|x| is(x, &w)) {
-            self.scene.warn.put(w);
-        }
+        once(&mut self.scene.warn, cat!(Line(self.line), ": ", w));
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -2288,13 +2296,16 @@ impl Interp {
     /// skeleton(bones, size=1, add=[...], NAME=(x, y, z)): fills `r`.
     #[inline(never)]
     fn skeleton(&mut self, r: &mut Rig, a: &Args) -> Result<(), String> {
-        let size = a.num(1, "size", rl(1.0));
+        // One below 0 gives the bones no length, which is an error.
+        let size = fmax(a.num(1, "size", rl(1.0)), rl(0.0));
+        let mut ok = true;
         for i in [0, 2] {
             let mut v = a.get(i, if i == 0 { "bones" } else { "add" }).unwrap_or(&Value::None).clone();
             let s = rig::preset(word(&v));
             if !s.is_empty() {
                 v = self.eval_text(s)?;
             }
+            ok = ok && matches!(v, Value::None | Value::List(_));
             for x in items(&v) {
                 grow(r, items(x), size, false)?;
                 grow(r, items(x), size, true)?;
@@ -2306,7 +2317,7 @@ impl Interp {
             }
         }
         a.used.set(!0);
-        if r.bones.is_empty() || r.bones.len() > rig::MOST {
+        if !ok || r.bones.is_empty() || r.bones.len() > rig::MOST {
             return Err(cat!("skeleton: takes biped, bird, quadruped or 1 to ", rig::MOST, " bones [(name, head, tail, parent), ...]"));
         }
         Ok(())
@@ -2325,7 +2336,7 @@ impl Interp {
     #[inline(never)]
     fn decimate(&mut self, m: &mut Mesh, a: &Args) -> Result<(), String> {
         let n = a.num(99, "target_faces", rl(f64::NAN));
-        let (ratio, n) = (a.num(1, "ratio", rl(0.5)), a.num(99, "faces", n));
+        let (ratio, n) = (a.num(1, "ratio", rl(f64::NAN)), a.num(99, "faces", n));
         let b = m.mat.bind().cloned().filter(|b| b.mark == rig::mark(&m.verts, 0));
         if let Some(b) = &b {
             m.hold();
@@ -2335,8 +2346,12 @@ impl Interp {
             m.drape(None);
         }
         let mut from = Vec::new();
-        if crate::decimate::decimate(m, ratio, n, &mut from)? {
-            self.scene.warn.put(cat!(Line(self.line), ": decimate stopped early to keep the part whole"));
+        let (stuck, lost) = crate::decimate::decimate(m, ratio, n, &mut from)?;
+        if stuck {
+            self.note(st("decimate stopped early to keep the part whole"));
+        }
+        if lost {
+            self.note(st("decimate changed the shape: use more faces"));
         }
         if let Some(b) = &b {
             rig::rebind(m, b, &from);
@@ -2590,8 +2605,6 @@ impl Interp {
                 let stretch = |s: V3| s.x != s.y || s.y != s.z;
                 let bake = group.is_some() && sc.iter().any(|s| stretch(*s))
                     && (p.smooth > rl(0.0) || p.faces.iter().any(|f| warped_quad(&p, f) != 0));
-                // A node pivot gives each copy its own transformed origin and node.
-                let bake_pivot = p.pivot.is_some() || self.scene.pivot_default > 0;
                 let source = std::sync::Arc::new(p);
                 // Without name=, a second call for the same part numbers its copies on from the first's.
                 let mut first = 0usize;
@@ -2602,7 +2615,7 @@ impl Interp {
                 while i < n {
                     let s = *sc.at(i);
                     let t = Mat::translate(*at.at(i)).mul(&Mat::euler_deg(*rot.at(i))).mul(&Mat::scale(s));
-                    let placement = if bake_pivot || (bake && stretch(s)) { None } else {
+                    let placement = if bake && stretch(s) { None } else {
                         group.map(|id| GlbPlacement { group: id, source: source.clone(), transform: t })
                     };
                     self.scene.set_part(&cat!(base, '_', first.plus(i)), source.transformed(&t), placement);
@@ -2879,10 +2892,11 @@ impl Interp {
                 }
                 let w = a.num(2, "w", rl(0.1));
                 let segs = count_of(a, 3, "segs", if k == 7 { rl(4.0) } else { rl(1.0) }, 1.0, 64.0)?;
-                let n = m.verts.len();
-                if w > rl(0.0) {
-                    m = ops::bevel(&m, &sel, w, segs);
+                if !(w >= rl(0.0)) || !w.is_finite() {
+                    return Err(bad_arg(f, "w", "0 or more", ""));
                 }
+                let n = m.verts.len();
+                m = ops::bevel(&m, &sel, w, segs);
                 if n == m.verts.len() {
                     self.note(cat!(f, " changed nothing: no such edges (rims face z), or no width"));
                 }
@@ -2909,7 +2923,7 @@ impl Interp {
             }
             20 => {
                 let sel = a.word(1, "faces", "");
-                ops::inset_faces(&mut m, &sel, a.req(2, "amt"), a.num(3, "depth", rl(0.0)))?;
+                crate::inset::inset_faces(&mut m, &sel, a.req(2, "amt"), a.num(3, "depth", rl(0.0)))?;
                 m
             }
             10 => {
@@ -2968,7 +2982,7 @@ impl Interp {
                 self.decimate(&mut m, a)?;
                 m
             }
-            21 => ops::remesh(&m, a.num(1, "voxel_size", rl(0.0)))?,
+            21 => ops::remesh(&m, a.num(1, "voxel_size", rl(0.0)), &mut self.scene.warn)?,
             18 => {
                 // Sculta's deform(mode, ...): bend, twist and taper take axis and angle or factor,
                 // lattice 8 corners; curve bends along a 3D path.
@@ -3116,7 +3130,11 @@ fn grow(r: &mut Rig, x: &[Value], size: Real, other: bool) -> Result<(), String>
             _ => None,
         }
     };
-    let up = if u.is_empty() { Some(rig::ROOT) } else { r.find(u, other).or_else(|| r.find(u, false)) };
+    let up = match x.get(3) {
+        Some(Value::Num(k)) if *k != rl(0.0) => None,
+        _ if u.is_empty() => Some(rig::ROOT),
+        _ => r.find(u, other).or_else(|| r.find(u, false)),
+    };
     let old = r.find(n, other);
     if let (Some(up), Some(tail), false) = (up, at(x.get(2)), n.is_empty() || n.contains(' ') || is(n, "move") || (old.is_some() && !n.ends_with("_r"))) {
         if let Some(head) = at(x.get(1)).or_else(|| r.bones.get(up).map(|b| b.tail)) {
@@ -4535,7 +4553,7 @@ pivot("origin"|"center"|"base"|(x,y,z)): the part's node origin in a GLB; pivot(
 inset(top|bottom|sides|left|right|front|back|all,amt,depth=0) borders each selected face (depth above 0 raises it)
 bisect(normal=(0,0,1),offset=0,clear_inner=false) keeps the side opposite the normal; offset is signed distance
 remesh(voxel_size=0) rebuilds a quad surface (0: bbox diagonal / 28)
-decimate(ratio=0.5|faces=N): fewer triangles, bind() weights stay
+decimate(ratio|faces=N): fewer triangles (without either up to half, as far as the shape stays), bind() weights stay
 join(part,[parts],...): one part of meshes as they are, no boolean: fast for many overlapping pieces (branches)
 tube(...,segs=12) arc_tube(...,segs=24): ring segments; sphere and torus take rings=
 deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[(x,y,z),...],axis=z) deform(lattice,corners=[8 absolute pts in (x,y,z) bit order]); subdivs= refines (not lattice)
@@ -4548,7 +4566,7 @@ bob eval [options] [--out-dir DIR] [--ext glb|stl|obj|3mf|png]... [--variant "a=
   material if set, boundary_edges, non_manifold_edges, open_at if leaky; then lights, warnings, log, written, render if any. Error: {"ok":false,"error":"line L col C: ..."}
  inspect --json reads one STL or OBJ and returns exact part diagnostics; on error it returns {"ok":false,"error":...} and exits 1.
  volume(p) and bbox(p) return numbers; section(part,z), clearance(a,b), print(...) write to "log"
- Without --json: a line per part (WT=NO leaks: NM, B count bad edges, open_at is one); 3 or more numbered copies that differ only in place are one line, leaf_0..93, with the box of all. -q: only errors and the warnings of the script
+ Without --json: a line per part (WT=NO leaks: NM, B count bad edges, open_at is one); 3 or more numbered parts with the same checks are one line, leaf_0..93, with the box of all (sizes vary: not mere copies). -q: only errors and the warnings of the script
  --full: every field (verts tris surface_area eval_ms), exact. --out writes the last part or all bound to a skeleton, --scene all (GLB keeps lights, camera). --preview: 400 px, 8 spp
  3MF: watertight parts only, in mm (from units()), each with its name and colour
  --no-strict builds a self-crossing extrude2d/revolve outline with a warning instead of an error

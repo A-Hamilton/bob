@@ -92,6 +92,37 @@ class UvTests(unittest.TestCase):
         _, uvs = uvs_of(self.dst)
         self.assertEqual(uvs[1], (3.0, -0.5))
 
+    def test_nodes_place_the_projection(self):
+        tiny_glb(self.src)
+        doc, binary = read_glb(self.src)
+        half = 0.5 ** 0.5
+        doc['nodes'] = [
+            {'name': 'group', 'translation': [10, 0, 0], 'children': [1]},
+            {'name': 'a', 'mesh': 0, 'translation': [0, 0, -2]},
+            {'name': 'b', 'mesh': 0, 'matrix': [0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 5, 0, 0, 1]},  # +x turned to -z
+            {'name': 'c', 'mesh': 0, 'rotation': [0, half, 0, half], 'translation': [5, 0, 0]},  # the same
+            {'name': 'd', 'mesh': 0, 'scale': [2, 1, 1]},
+            {'name': 'e', 'mesh': 0, 'translation': [9, 9, 9], 'skin': 0}]  # a skin leaves its node behind
+        doc['scenes'] = [{'nodes': [0, 2, 3, 4, 5]}]
+        self.assertGreaterEqual(add_uvs(doc, binary), 4)
+        got = {}
+        for node in doc['nodes'][1:]:
+            attrs = doc['meshes'][node['mesh']]['primitives'][0]['attributes']
+            self.assertEqual((attrs['POSITION'], attrs['NORMAL']), (0, 1))
+            start = doc['bufferViews'][doc['accessors'][attrs['TEXCOORD_0']]['bufferView']]['byteOffset']
+            got[node['name']] = [struct.unpack_from('<2f', binary, start + 8 * i) for i in (0, 3)]
+        # In glTF axes the first corner is (0.5, 2, -0.25) facing +y, the fourth (3, 0.4, -0.6) facing +x.
+        want = {
+            'a': [(10.5, -2.25), (2.6, -0.4)],
+            'b': [(4.75, -0.5), (4.4, -0.4)],
+            'c': [(4.75, -0.5), (4.4, -0.4)],
+            'd': [(1.0, -0.25), (0.6, -0.4)],
+            'e': [(0.5, -0.25), (0.6, -0.4)]}
+        for name, uvs in want.items():
+            for g, w in zip(got[name], uvs):
+                self.assertAlmostEqual(g[0], w[0], places=5, msg=name)
+                self.assertAlmostEqual(g[1], w[1], places=5, msg=name)
+
     def test_double_sided_and_existing_uvs_kept(self):
         tiny_glb(self.src, with_uv=True)
         main([self.src, self.dst, '--double-sided'])
@@ -120,6 +151,17 @@ class UvTests(unittest.TestCase):
         main([raw, self.dst])
         doc, uvs = uvs_of(self.dst)
         self.assertGreater(len(uvs), 0)
+        done = subprocess.run([sys.executable, CHECK, self.dst], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        # Copies of one mesh, with a pivot and in a group: valid, and still one set of positions.
+        with open(pipe, 'w') as f:
+            f.write('_p = box(1, 1, 1) | pivot(base)\ninst(_p, at=[(i, 0, 0) for i in range(3)])\ngroup("g", ["p_1"], pivot=(1, 2, 3))\n')
+        subprocess.run([bob, 'eval', '--scene', '--out', raw, pipe], check=True, capture_output=True)
+        main([raw, self.dst])
+        doc, _ = uvs_of(self.dst)
+        used = [doc['meshes'][n['mesh']]['primitives'][0]['attributes'] for n in doc['nodes'] if 'mesh' in n]
+        self.assertEqual(len({a['TEXCOORD_0'] for a in used}), 3)
+        self.assertEqual(len({a['POSITION'] for a in used}), 1)
         done = subprocess.run([sys.executable, CHECK, self.dst], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
