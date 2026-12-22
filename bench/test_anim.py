@@ -3,6 +3,8 @@ import itertools
 import json
 import math
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from test_rig import IDENT, Glb, local, logs, mul, run
 
@@ -306,6 +308,25 @@ class Clips(unittest.TestCase):
             for n in want:
                 self.assertIn(n, names)
 
+    def test_detail_levels_share_the_skeleton(self):
+        g = Glb(GAME % ("bob", "") + "\n_b = tube([(0,0,1),(0,0,1.4)],0.12,segs=64) | remesh(0.02)\nbody_LOD0 = _b | bind(p)\nbody_LOD1 = _b | decimate(0.3) | bind(p)")
+        n = {m["name"]: g.doc["accessors"][m["primitives"][0]["indices"]]["count"] for m in g.doc["meshes"]}
+        self.assertLess(n["body_LOD1"], 0.35 * n["body_LOD0"])
+        self.assertEqual(len({x["skin"] for x in g.doc["nodes"] if x.get("name", "").startswith("body_LOD")}), 1)
+
+    def test_motions_on_other_skeletons_and_names(self):
+        legs = 'r = skeleton([("hips",(0,0,0.9),(0,0,1.1)),("thigh_l",(0.1,0,0.9),(0.1,0,0.5),"hips"),("shin_l",0,(0.1,0,0.1),"thigh_l"),("foot_l",0,(0.1,-0.15,0.03),"shin_l")])\n'
+        self.assertGreater(far(vec(val('bone(cycle(r,"walk",0.1),"foot_l")', legs)), vec(val('bone(cycle(r,"walk",0.6),"foot_l")', legs))), 0.1)
+        own = "def ease(x) = 7\ndef _go(x) = 3\npi = 4\n"
+        for k in ("walk", "attack", "jump"):
+            e = 'bone(cycle(skeleton("biped",1.7),"%s",0.4),"hand_r")' % k
+            self.assertEqual(val(e), val(e, own))
+
+    def test_jiggle_bend_limit(self):
+        s = 'r = skeleton("biped",1,add=[("tuft",(0,0,1),(0,0,1.2),"head")])\np = jiggle(r,["tuft"],stiffness=1,gravity=200,bend=20)\n'
+        x = [v - w for v, w in zip(vec(val('bone(p,"tuft",1)', s)), vec(val('bone(p,"tuft")', s)))]
+        self.assertGreater(x[2] / sum(v * v for v in x) ** 0.5, math.cos(math.radians(20.1)))
+
     def test_open_loop_is_said(self):
         s = 'clips(spin=1%s)\nr = skeleton("biped",1.75)\nx = cyl(0.1,1) | bind(pose(r, head=30*t))'
         self.assertIn("clip spin does not end as it starts", Glb(s % "").out.stderr)
@@ -317,6 +338,36 @@ class Clips(unittest.TestCase):
             r = run(s + "\nx = box(1,1,1)", ok=False)
             self.assertNotEqual(r.returncode, 0, s)
             self.assertIn(want, r.stderr, s)
+
+
+class Blur(unittest.TestCase):
+    SCENE = """render(frames=2, fps=4, size=(96,48), spp=32, denoise=false, bloom=0%s)
+x = box(0.3,1,1) | move(4*t-0.8,0,0) | mat("b", color=(1,1,1)%s)
+world(color=(0,0,0))
+light("area", at=(0,-6,0), look=(0,0,0), power=150, size=2)
+camera((0,-4,0), (0,0,0), fov=40)
+"""
+
+    def frames(self, shutter, tex=""):
+        """The brightness of the middle row of each frame."""
+        with TemporaryDirectory() as d:
+            if tex:
+                (Path(d) / "white.hdr").write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n" + bytes([128, 128, 128, 129]))
+                tex = ', texture="%s/white.hdr"' % d
+            out = Path(d) / "a.y4m"
+            run(self.SCENE % (shutter, tex), "--render", out)
+            w = out.read_bytes().split(b"FRAME\n")[1:]
+        self.assertEqual(len(w), 2)
+        return [list(f[24 * 96:25 * 96]) for f in w]
+
+    def test_edges_of_what_moves_are_soft(self):
+        soft = lambda row: sum(min(row) + 25 < v < max(row) - 25 for v in row)
+        for tex in ("", "yes"):
+            still, blur = self.frames("", tex), self.frames(", shutter=0.5", tex)
+            self.assertEqual(still, self.frames(", shutter=0", tex))
+            for a, b in zip(still, blur):
+                self.assertLess(soft(a), 4)
+                self.assertGreater(soft(b), 6)
 
 
 if __name__ == "__main__":
