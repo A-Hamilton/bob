@@ -1,7 +1,7 @@
 // Polygon meshes, primitives and mesh diagnostics.
 
 use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
-use crate::csg::Grid;
+use crate::csg::{boxes_overlap, Grid};
 use crate::at::{At, AtMut};
 use crate::math::*;
 use crate::render::value_noise;
@@ -907,17 +907,17 @@ fn ear_clip(m: &Mesh, f: &Vec<u32>, out: &mut Vec<[u32; 3]>) {
 #[inline(never)]
 pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, out: &mut Vec<[u32; 3]>) -> Vec<usize> {
     let mut e = Ears::new(ps.len());
-    let mut boxes: Vec<(V3, V3)> = Vec::new();
     let (mut lo, mut hi) = (rl(1e300), rl(-1e300));
     for p in ps {
-        boxes.put((*p, *p));
         lo = fmin(lo, p.dot(n));
         hi = fmax(hi, p.dot(n));
     }
-    let mut g = Grid::new(boxes);
+    let (blo, bhi) = extent(ps);
+    let size = bhi.sub(blo).max(V3::splat(rl(1e-9)));
     // Rounding, and how far the outline is from flat: a corner counts wherever it is along n.
-    let pad = 1e-6 * (g.size.x + g.size.y + g.size.z) + (hi - lo) / n.len();
-    let all = iota32(ps.len().u32_in());
+    let pad = 1e-6 * (size.x + size.y + size.z) + (hi - lo) / n.len();
+    // Many corners are looked up in a grid, few one after the other.
+    let mut g = if e.left > MANY { Some(Grid::new(ps.iter().map(|p| (*p, *p)).collect())) } else { None };
     let mut near: Vec<u32> = Vec::new();
     while e.left > 3 {
         let ib = match e.pick() { Some(x) => x, None => break };
@@ -929,18 +929,29 @@ pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, out: &mut Vec<[u32; 3]>) -> V
             // Without an angle under 1e-6, rounding cannot put a point more than `pad`
             // outside the triangle's box inside the triangle: only points in the box matter.
             let wide = area > 1e-6 * n.len() * fmax(a.sub(b).len2(), fmax(b.sub(c).len2(), c.sub(a).len2()));
-            if wide {
-                g.query(a.min(b).min(c), a.max(b).max(c), pad, &mut near);
-            }
+            let (lo, hi) = (a.min(b).min(c), a.max(b).max(c));
+            let holds = |p: V3| p != a && p != b && p != c && point_in_tri(p, a, b, c, n);
             // The first one after ic, or in csg's rings the first.
             let round = !wide || least > rl(0.0);
             q = usize::MAX;
-            for i in if wide { &near } else { &all } {
-                let i = *i as usize;
-                if (q == usize::MAX || round && q < ic && i > ic) && (*e.next.at(i)) != usize::MAX {
-                    let p = (*ps.at(i));
-                    if p != a && p != b && p != c && point_in_tri(p, a, b, c, n) {
-                        q = i;
+            match &mut g {
+                Some(g) if wide && e.left > MANY => {
+                    g.query(lo, hi, pad, &mut near);
+                    for i in &near {
+                        let i = *i as usize;
+                        if (q == usize::MAX || round && q < ic && i > ic) && (*e.next.at(i)) != usize::MAX && holds((*ps.at(i))) {
+                            q = i;
+                        }
+                    }
+                }
+                _ => {
+                    let mut i = (*e.next.at(ic));
+                    while i != ia && (q == usize::MAX || !round) {
+                        let p = (*ps.at(i));
+                        if i < q && (!wide || boxes_overlap(lo, hi, p, p, pad)) && holds(p) {
+                            q = i;
+                        }
+                        i = (*e.next.at(i));
                     }
                 }
             }
@@ -952,6 +963,9 @@ pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, out: &mut Vec<[u32; 3]>) -> V
     }
     e.rest()
 }
+
+/// Corners of an outline from which on a grid finds those near a triangle sooner.
+const MANY: usize = 256;
 
 #[inline(never)]
 pub fn point_in_tri(p: V3, a: V3, b: V3, c: V3, n: V3) -> bool {
