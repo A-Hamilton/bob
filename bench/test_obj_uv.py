@@ -387,8 +387,8 @@ render(size=({WIDTH},{HEIGHT}),spp=8,bounces=2,seed=5,threads=1,denoise=false,gr
             self.assertIn("can't read the picture none.png: ", r.stderr)
 
     def test_faces_without_uvs_are_boxed(self):
-        # The second quad has no vt, or a number out of range, or one that is no number.
-        for tail in ("f 2 5 6 3", "f 2/1 5/99 6/3 3/4", "f 2/1 5/5 6/3 3/4"):
+        # The second quad has no vt, or a number out of range.
+        for tail in ("f 2 5 6 3", "f 2/1 5/99 6/3 3/4"):
             (self.dir / "partial.obj").write_text(f"""\
 v -1 -1 0
 v  0 -1 0

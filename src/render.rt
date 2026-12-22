@@ -10,7 +10,7 @@ use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::text::{is, st, Fixed};
-use crate::uv::smaller;
+use crate::uv::{sheet, three};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::simd::cmp::SimdPartialOrd;
 use std::simd::{f64x2, f64x4, mask64x4, Select};
@@ -873,7 +873,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
     }
     let mut coat = m.clearcoat;
     if m.ti != [0; 5] {
-        (base, rough, nn, coat) = photo(m, imgs, pw, nn, base, rough, uv, fp);
+        (base, rough, nn, coat) = photo(m, imgs, pw, nn, base, rough, uv);
     }
     (
         Mat {
@@ -904,8 +904,8 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
 /// roughness, clearcoat weight, and heights one texel apart along the two tangents or a normal map
 /// tilting the normal. They lie by `uv` (see `Ctx::uv`) if the surface has it, else boxed.
 #[inline(never)]
-fn photo(m: &Material, imgs: &Vec<Img>, p: V3, n: V3, base: V3, rough: Real, uv: &[V3; 3], fp: Real) -> (V3, Real, V3, Real) {
-    let t = |k: usize, off: V3| tri(imgs, (*m.ti.at(k)) as usize, p, off, n, m.tscale, uv, fp);
+fn photo(m: &Material, imgs: &Vec<Img>, p: V3, n: V3, base: V3, rough: Real, uv: &[V3; 3]) -> (V3, Real, V3, Real) {
+    let t = |k: usize, off: V3| tri(imgs, (*m.ti.at(k)) as usize, p, off, n, if m.tscale < rl(0.0) { rl(1.0) } else { m.tscale }, uv);
     let mut r = (base, rough, n, m.clearcoat);
     if m.ti[0] > 0 {
         r.0 = t(0, V3::zero()).hadamard(m.color);
@@ -918,7 +918,7 @@ fn photo(m: &Material, imgs: &Vec<Img>, p: V3, n: V3, base: V3, rough: Real, uv:
     }
     let k = if m.ti[4] > 0 { 4 } else { 2 };
     if m.ti[k] > 0 {
-        let (t1, t2) = if uv[0].z > rl(0.5) { (uv[1].norm(), uv[2].norm()) } else { onb(n) };
+        let (t1, t2) = if uv[0].z > rl(0.0) { (uv[1], uv[2]) } else { onb(n) };
         let c = t(k, V3::zero());
         // Slopes along the tangents: of a normal map (OpenGL style, v up), or of the heights.
         let g = if k == 4 {
@@ -932,39 +932,14 @@ fn photo(m: &Material, imgs: &Vec<Img>, p: V3, n: V3, base: V3, rough: Real, uv:
     r
 }
 
-/// Lookup of a repeating picture at `uv` (see `Ctx::uv`), v up, moved by `off` texels, for a ray that
-/// is `fp` metres wide there: between the two copies whose texels are about as big as it.
-#[inline(never)]
-fn sheet(im: &Img, uv: &[V3; 3], off: V3, fp: Real) -> V3 {
-    let (w, h) = (rl(im.w.f64()), rl(im.h.f64()));
-    let (u, v) = (uv[0].x + off.dot(uv[1].norm()) / w, uv[0].y + off.dot(uv[2].norm()) / h);
-    // Texels across the ray.
-    let mut n = fp * fmax(w / fmax(uv[1].len(), rl(1e-9)), h / fmax(uv[2].len(), rl(1e-9)));
-    let mut at = (0usize, im.w, im.h);
-    while n >= rl(2.0) && at.0 < im.px.len() {
-        at = smaller(at);
-        n = n * 0.5;
-    }
-    around(im, at, u, v).lerp(around(im, smaller(at), u, v), fmax(n - 1.0, rl(0.0)))
-}
-
-/// Bilinear lookup at (u, v), v up, of a repeating picture that starts at `from` in `im`.
-#[inline(never)]
-fn around(im: &Img, (from, w, h): (usize, usize, usize), u: Real, v: Real) -> V3 {
-    let (x, y) = ((u - u.floor()) * w.f64() + w.f64() - 0.5, (v.floor() + 1.0 - v) * h.f64() + h.f64() - 0.5);
-    let at = |a: Real, b: Real| *im.px.at(from.plus((y + b).to_usize().modulo(h).times(w)).plus((x + a).to_usize().modulo(w)).min(im.px.len().minus(1)));
-    let (o, i) = (rl(0.0), rl(1.0));
-    at(o, o).lerp(at(i, o), x - x.floor()).lerp(at(o, i).lerp(at(i, i), x - x.floor()), y - y.floor())
-}
-
 /// Triplanar (box) lookup of picture i (1-based) at world point p moved by `off` texels: one
 /// planar projection per axis, tiles s metres wide and as tall as the picture's aspect, blended
 /// by the normal so seams fade where faces turn. A surface with UVs has it by those.
 #[inline(never)]
-fn tri(imgs: &Vec<Img>, i: usize, p: V3, off: V3, n: V3, s: Real, uv: &[V3; 3], fp: Real) -> V3 {
+fn tri(imgs: &Vec<Img>, i: usize, p: V3, off: V3, n: V3, s: Real, uv: &[V3; 3]) -> V3 {
     let im = &(*imgs.at(i.minus(1)));
-    if uv[0].z > rl(0.5) {
-        return sheet(im, uv, off, fp);
+    if uv[0].z > rl(0.0) {
+        return sheet(im, uv, off);
     }
     let p = p.add(off.mul(s / im.w.f64_in())).mul(1.0 / s);
     let a = n.hadamard(n);
@@ -1570,32 +1545,31 @@ struct Ctx<'a> {
     pix: Real, // angle of one pixel, for ray footprints
     env: &'a Env<'a>,
     edges: &'a Vec<V3>,
-    /// Of each material on by UVs: the record of its first triangle in `edges`, and the (u, v, 1) of
-    /// every corner.
-    sheets: &'a Vec<(u32, Vec<V3>)>,
     imgs: &'a Vec<Img>,
     clear: bool, // transparent: camera rays that miss count for alpha only
 }
 
 impl<'a> Ctx<'a> {
-    /// The (u, v, 1) where a ray met a surface, and how the point moves with u and with v; zeros
-    /// where the surface has no UVs.
+    /// The (u, v) where a ray `fp` metres wide met a surface, with how much of the picture that
+    /// covers, and the directions of u and v on the surface; zeros where it has no UVs.
     #[inline(never)]
-    fn uv(&self, s: &Surf) -> [V3; 3] {
-        let mut o = [V3::zero(); 3];
-        if let Some((from, uvs)) = self.sheets.get(s.mat) {
-            if !uvs.is_empty() {
-                let k = ((*self.bvh.attrs.at(s.on.0)).edge.minus(*from) as usize).times(3);
-                let (a, b, c, t) = (*uvs.at(k), *uvs.at(k.plus(1)), *uvs.at(k.plus(2)), self.bvh.tris.at(s.on.0));
-                if a.z.min(b.z).min(c.z) > rl(0.5) {
-                    let (p, q) = (b.sub(a), c.sub(a));
-                    let d = p.x * q.y - q.x * p.y;
-                    let d = if d.abs() > rl(1e-30) { 1.0 / d } else { rl(0.0) };
-                    o = [a.add(p.mul(s.on.1)).add(q.mul(s.on.2)), t.e1.mul(q.y * d).sub(t.e2.mul(p.y * d)), t.e2.mul(p.x * d).sub(t.e1.mul(q.x * d))];
-                }
+    fn uv(&self, s: &Surf, fp: Real) -> [V3; 3] {
+        let n = self.mats.at(s.mat).tscale;
+        if n < rl(0.0) {
+            let k = (self.bvh.attrs.at(s.on.0).edge as usize).times(3).plus((-n).to_usize());
+            let ([a, b, c], t) = (three(self.edges, k), self.bvh.tris.at(s.on.0));
+            if a.z * b.z * c.z > rl(0.0) {
+                let (p, q) = (b.sub(a), c.sub(a));
+                let d = p.x * q.y - q.x * p.y;
+                let (u, v) = (t.e1.mul(q.y).sub(t.e2.mul(p.y)), t.e2.mul(p.x).sub(t.e1.mul(q.x)));
+                let mut o = a.add(p.mul(s.on.1)).add(q.mul(s.on.2));
+                // Where all of a triangle has one colour, `d` is 0.
+                o.z = fmax(fp * d.abs() / fmax(fmin(u.len(), v.len()), rl(1e-30)), rl(1e-9));
+                let d = d.signum();
+                return [o, u.mul(d).norm(), v.mul(d).norm()];
             }
         }
-        o
+        [V3::zero(); 3]
     }
 }
 
@@ -1874,7 +1848,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         };
         travel += th;
         let raw = &(*c.mats.at(s.mat));
-        let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)), d, travel * c.pix * (1.0 + 30.0 * blur), c.imgs, &c.uv(&s));
+        let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)), d, travel * c.pix * (1.0 + 30.0 * blur), c.imgs, &c.uv(&s, travel * c.pix));
         if blur > rl(0.0) && m.transmission <= rl(0.0) {
             // Path regularisation (like Cycles' Filter Glossy): glossy
             // lobes seen after a diffuse bounce are blurred, which removes
@@ -2291,6 +2265,21 @@ fn add_tris(sh: &Shaded, mi: u32, eb: u32, tris: &mut Vec<Tri>, attrs: &mut Vec<
     }
 }
 
+/// Adds the UVs `uv` of a part with pictures to `edges`, after the records of its rounded edges, which
+/// start at `eb`, or after as many empty ones. Gives where those are. `tscale` says how many.
+#[inline(never)]
+fn uv_records(mt: &mut Material, uv: &Vec<V3>, eb: u32, edges: &mut Vec<V3>) -> u32 {
+    if mt.ti == [0; 5] || uv.is_empty() {
+        return eb;
+    }
+    mt.tscale = rl(-uv.len().f64());
+    let at = (edges.len() / 3).u32();
+    for i in if eb == u32::MAX { 0 } else { uv.len() }..uv.len().times(2) {
+        edges.put(uv.get(i.wrapping_sub(uv.len())).copied().unwrap_or(V3::zero()));
+    }
+    if eb == u32::MAX { at } else { eb }
+}
+
 /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
 /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
 pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
@@ -2315,9 +2304,8 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let mut hi = V3::splat(rl(-1e300));
     // Per triangle edge of parts with rounded edges: the neighbour's face normal across a hard edge.
     let mut edges: Vec<V3> = Vec::new();
-    let mut sheets: Vec<(u32, Vec<V3>)> = Vec::new();
     for m in parts {
-        let mut sh = shade(m);
+        let sh = shade(m);
         let mi = mats.len().u32_in();
         let mut mt = (*m.mat).clone();
         if mt.fx.x <= rl(0.0) {
@@ -2357,14 +2345,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
                 }
             }
         }
-        if mt.ti == [0; 5] {
-            sh.uv.clear();
-        } else if eb == u32::MAX && !sh.uv.is_empty() {
-            // The triangles need their numbers: records of no edges.
-            eb = (edges.len() / 3).u32_in();
-            edges.resize(edges.len().plus(sh.idx.len()), V3::zero());
-        }
-        sheets.put((eb, std::mem::take(&mut sh.uv)));
+        eb = uv_records(&mut mt, &sh.uv, eb, &mut edges);
         mats.put(mt);
         let (plo, phi) = m.bbox();
         tex.put((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
@@ -2414,7 +2395,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let cam = frame_camera(sc, lo, hi, rl(w.f64_in()) / h.f64_in());
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, sheets: &sheets, imgs: &sc.images, clear: rs.transparent };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
     let mut k = 0;
     while k < bvh.tris.len() {
         let m = &(*mats.at((*bvh.attrs.at(k)).mat as usize));

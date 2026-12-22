@@ -4,7 +4,9 @@ use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
 use crate::at::{At, AtMut};
 use crate::math::*;
 use crate::render::value_noise;
+use crate::rig::Bind;
 use crate::text::{is, st};
+use std::sync::Arc;
 
 /// A picture read from a file, linear RGB, top row first.
 #[derive(Drop, Clone, Debug)]
@@ -61,15 +63,20 @@ pub struct Material {
     /// metres wide, or by the part's UVs.
     pub tscale: Real,
     pub ti: [u8; 5],
-    /// The part's UVs, on the triangles they came on (see `uv.rt`).
-    pub uv: Vec<V3>,
     /// Subsurface scattering: weight 0..1 of the random walk that replaces the diffuse lobe,
     /// mean free path per channel in metres, and colour (zero = `color`).
     pub sss: Real,
     pub sss_radius: V3,
     pub sss_color: V3,
-    /// How bind() bent the part. Kept here, a mesh is no larger for it.
-    pub rig: Option<std::sync::Arc<crate::rig::Bind>>,
+    /// What few parts have. Kept here, a mesh is no larger for it.
+    pub more: Option<Arc<More>>,
+}
+
+/// How bind() bent a part, and its UVs, on the triangles they came on (see `uv.rt`).
+#[derive(Drop, Debug)]
+pub struct More {
+    pub bind: Option<Arc<Bind>>,
+    pub uv: Vec<V3>,
 }
 
 impl Clone for Material {
@@ -104,11 +111,10 @@ impl Clone for Material {
             brush: self.brush,
             tscale: self.tscale,
             ti: self.ti,
-            uv: self.uv.clone(),
             sss: self.sss,
             sss_radius: self.sss_radius,
             sss_color: self.sss_color,
-            rig: self.rig.clone(),
+            more: self.more.clone(),
         }
     }
 }
@@ -161,6 +167,23 @@ pub fn shader_kind(s: &str) -> u8 {
 }
 
 impl Material {
+    #[inline(never)]
+    pub fn bind(&self) -> Option<&Arc<Bind>> {
+        self.more.as_ref().and_then(|m| m.bind.as_ref())
+    }
+
+    #[inline(never)]
+    pub fn uv(&self) -> &[V3] {
+        self.more.as_ref().map_or(&[], |m| &m.uv)
+    }
+
+    /// Sets the UVs, and with some `bind` how bind() bent the part.
+    #[inline(never)]
+    pub fn set(&mut self, bind: Option<Arc<Bind>>, uv: Vec<V3>) {
+        let bind = bind.or(self.bind().cloned());
+        self.more = Some(Arc::new(More { bind, uv }));
+    }
+
     /// Sets the procedural shader by name.
     #[inline(never)]
     pub fn set_shader(&mut self, s: &str) {
@@ -204,11 +227,10 @@ impl Material {
             brush: 0,
             tscale: rl(1.0),
             ti: [0; 5],
-            uv: Vec::new(),
             sss: rl(0.0),
             sss_radius: vf(0.003, 0.0015, 0.001),
             sss_color: V3::zero(),
-            rig: None,
+            more: None,
         }
     }
 }
@@ -252,17 +274,10 @@ impl Mesh {
     #[inline(never)]
     pub fn orient(&mut self) {
         if self.volume() < rl(0.0) {
-            self.flip();
+            for f in self.faces.iter_mut() {
+                f.reverse();
+            }
         }
-    }
-
-    /// Turns every face over.
-    #[inline(never)]
-    fn flip(&mut self) {
-        for f in self.faces.iter_mut() {
-            f.reverse();
-        }
-        crate::uv::flip(&mut self.mat.uv);
     }
 
     /// Adds a face of four corners.
@@ -299,18 +314,17 @@ impl Mesh {
 
     #[inline(never)]
     pub fn transform(&mut self, m: &Mat) {
+        self.hold();
         let mut i = 0;
         while i < self.verts.len() {
             self.verts[i] = m.point(self.verts[i]);
             i += 1;
         }
-        for (i, p) in self.mat.uv.iter_mut().enumerate() {
-            if i % 6 < 3 {
-                *p = m.point(*p);
-            }
-        }
+        self.drape(None);
         if m.det() < rl(0.0) {
-            self.flip();
+            for f in self.faces.iter_mut() {
+                f.reverse();
+            }
         }
         if self.pivot_mode == 1 {
             self.pivot_pt = m.point(self.pivot_pt);
