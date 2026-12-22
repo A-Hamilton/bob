@@ -44,16 +44,19 @@ pub fn placed(f: Place, p: V3) -> V3 {
 /// A curve through points, and how far along it each point is. One that ends where it starts goes round.
 #[derive(Drop)]
 pub struct Path {
-    p: Vec<V3>,
-    s: Vec<Real>,
+    /// Points with the way to them.
+    p: Vec<(V3, Real)>,
     pub len: Real,
     pub closed: bool,
 }
 
 impl Path {
-    /// None if the points are not two apart.
+    /// None if the points are not two apart. Without points the way goes straight to the front.
     #[inline(never)]
     pub fn new(points: &Vec<V3>) -> Option<Path> {
+        if points.is_empty() {
+            return Some(Path { p: Vec::new(), len: rl(0.0), closed: false });
+        }
         let mut c = points.clone();
         let closed = c.len() > 3 && c.at(0).sub(*c.at(c.len().minus(1))).len() < rl(1e-6);
         if closed {
@@ -63,17 +66,16 @@ impl Path {
         if closed {
             c.put(*points.at(0));
         }
-        let (mut p, mut s) = (Vec::new(), Vec::new());
+        let mut p: Vec<(V3, Real)> = Vec::new();
         let mut len = rl(0.0);
-        for q in c {
-            let d = p.last().map_or(rl(1.0), |l: &V3| q.sub(*l).len());
+        for q in &c {
+            let d = p.last().map_or(rl(1.0), |l| q.sub(l.0).len());
             if d > rl(0.0) {
                 len = if p.is_empty() { rl(0.0) } else { len + d };
-                p.put(q);
-                s.put(len);
+                p.put((*q, len));
             }
         }
-        if p.len() > 1 && len.is_finite() { Some(Path { p, s, len, closed }) } else { None }
+        if p.len() > 1 && len.is_finite() { Some(Path { p, len, closed }) } else { None }
     }
 
     /// The point `d` along. Past an open end the path runs straight on.
@@ -83,10 +85,10 @@ impl Path {
         let (mut lo, mut hi) = (0, self.p.len().minus(1));
         while hi.minus(lo) > 1 {
             let mid = lo.plus(hi) / 2;
-            if *self.s.at(mid) <= d { lo = mid } else { hi = mid }
+            if self.p.at(mid).1 <= d { lo = mid } else { hi = mid }
         }
-        let (a, b) = (*self.s.at(lo), *self.s.at(hi));
-        self.p.at(lo).lerp(*self.p.at(hi), (d - a) / (b - a))
+        let ((p, a), (q, b)) = (*self.p.at(lo), *self.p.at(hi));
+        p.lerp(q, (d - a) / (b - a))
     }
 
     /// The direction at `d`, over a hundredth of the path: degrees up and degrees around, from -y.
@@ -101,6 +103,9 @@ impl Path {
     /// second. What stands on the path (`level`) does not tilt with it.
     #[inline(never)]
     pub fn place(&self, d: Real, bank: Real, level: bool) -> Place {
+        if self.p.is_empty() {
+            return (Quat::one(), v3(rl(0.0), -d, rl(0.0)));
+        }
         let (up, turn) = self.heading(d);
         let h = self.len * 0.02;
         let bend = wrapped(self.heading(d + h).1 - self.heading(d - h).1) * PI / 180.0 / (h * 2.0);
@@ -127,34 +132,25 @@ pub fn kind_of(w: &str) -> Option<usize> {
     MOVES.iter().position(|m| w.starts_with(m.0))
 }
 
-/// The motions, in Bob's language: _NAME(r, n, s, L) gives [pose, turn, foot, ...] of the skeleton r after
-/// n cycles, s how large, L the length of its legs or its wingspan. A foot is [height, heel up, turn,
-/// way forward], lengths by L, and stands where that puts it. Timing and angles are those of adults
+/// The motions, in Bob's language: _NAME() gives [pose, turn, foot, ...] of the skeleton _r after
+/// _n cycles, _s how large, _L the length of its legs or its wingspan. A foot is [height, heel up, turn,
+/// way forward], lengths by _L, and stands where that puts it. Timing and angles are those of adults
 /// (Perry, Gait Analysis; Novacheck, The biomechanics of running). _go has them for one gait g: the
 /// part of a cycle a foot is down, the ground covered, degrees the toes are up as the heel lands and
 /// the heel is up as they leave, the lift; how low the hips are and go up, down and aside; twist, arms,
 /// elbow, lean; where in its cycle a front leg is when the hind leg of its side lands.
-pub const TEXT: &str = "def _ft(n,g,u=n%1,q=max(u-g[0],0)/max(1-g[0],1e-9))=[g[4]*sin(pi*q),keys(u,[(0,-g[2]),(.1,0),(.55*g[0],0),(g[0],g[3]),(.05*g[0]+.95,-g[2])]),0,g[1]*(g[0]/2-u+ease(q))]
-def _go(r,n,s,L,g,w=2*pi*n,v=w-pi*g[0],k=s*g[8],c=k*cos(w),m=k*cos(v),b=s*cos(2*v),l=g[11],A=s*g[9]*cos(w),p=bone(r,'arm_l'),q=bone(r,'forearm_l'),H=deg(atan2(q[0]-p[0],p[2]-q[2]))-13,M=(m*g[7]*L,0,(b*g[6]-g[5])*L))=[pose(r,hips=(0,-m,-2*c),spine=(0,m,1.5*c),chest=(0,0,2*c),neck=(-b/2,0,-c),tail=(0,0,6*m),move=M),0,_ft(n,g),_ft(n+.5,g),_ft(n-g[12],g),_ft(n+.5-g[12],g)] if bone(r,'hand_l')[2]<L else [pose(r,[x for d,z in (('_l',1),('_r',-1)) for x in [('shoulder'+d,(0,4*z,0)),('arm'+d,(A*z,0,0)),('arm'+d,(0,H*z,0)),('forearm'+d,(A*z/2-g[10],0,0)),('hand'+d,(-8,0,0)),('fingers'+d,(0,22*z,0))]],hips=(3*l,-3.5*m,-6*c),spine=(l,3*m,5*c),chest=(2*l+b/2,2*m,8*c),neck=(-3*l-b/2,-m,-4*c),head=(-2*l,0,-4*c),move=M),0,_ft(n,g),_ft(n+.5,g)]
-def _walk(r,n,s,L)=_go(r,n,s,L,[.6,1.25,20,48,.045,.05,.02,.027,1,27,24,1,.75])
-def _run(r,n,s,L)=_go(r,n,s,L,[.36,2.4,6,52,.26,.06,-.04,.01,1.5,38,88,4,.5])
-def _idle(r,n,s,L)=_go(r,n,s,L,[1,0,0,0,0,.012,.003,.012,.12,1,12,0,0])
-def _b(n,d,k)=k*sin(2*pi*n-rad(d))
-def _flap(r,n,k,L)=[pose(r,[x for d,z in (('_l',1),('_r',-1)) for x in [('wing'+d,(_b(n,0,9*k),-z*(36*k*cos(2*pi*n)+6),z*4*(_b(n,10,k)-k))),('forewing'+d,(_b(n,20,4*k),z*(9-_b(n,25,17*k)),z*5*(k-_b(n,20,k)))),('wingtip'+d,(_b(n,50,7*k),z*(8-_b(n,50,24*k)),z*11*(k-_b(n,40,k)))),('thigh'+d,(-60,0,0))]],body=(_b(n,30,2*k),0,0),neck=(_b(n,30,-1.5*k),0,0),tail=(_b(n,100,7*k),0,0),move=(0,0,_b(n,15,-.016*k*L))),0]
-def _glide(r,n,k,L)=_flap(r,n,.08*k,L)
-def _jump(r,n,s,L,c=s*keys(n,[(0,0),(.22,1),(.36,0),(.62,.15),(.76,.7),(1,0)]),e=s*keys(n,[(0,0),(.22,-45),(.42,125),(.64,60),(.78,-10),(1,0)]),f=[s*keys(n,[(.34,0),(.5,.46,'out'),(.66,0,'in')]),s*keys(n,[(.24,0),(.35,50),(.5,30),(.64,-6),(.7,0)]),0,0])=[pose(_idle(r,0,1,L)[0],hips=28*c,spine=12*c,chest=8*c,neck=-24*c,arm_l=e,arm_r=e,forearm_l=25*c,forearm_r=25*c,move=(0,.12*L*c,s*L*keys(n,[(0,0),(.22,-.3),(.34,.04,'in'),(.5,.4,'out'),(.66,.02,'in'),(.76,-.2,'out'),(1,0)]))),0,f,f]
-def _turn(r,n,s,L,b=s*keys(n,[(.05,0),(.35,1),(.9,0)]))=[pose(_idle(r,0,1,L)[0],chest=(0,0,10*b),head=(0,0,22*b),move=(0,0,-.03*L*b)),90*s*keys(n,[(.08,0),(.85,1)])]+[[keys(n,[(a,0),(a+.2,.09),(a+.4,0)]),0,90*s*keys(n,[(a,0),(a+.4,1)]),0] for a in (.1,.45)]
-def _wave(r,n,s,L,a=s*keys(n,[(0,0),(.22,1),(.8,1),(1,0)]),w=a*sin(6*pi*n))=[pose(_idle(r,0,1,L)[0],chest=(0,-3*a,0),head=(0,-6*a,-6*a),arm_r=(0,72*a,0),forearm_r=(0,78*a+20*w,0),hand_r=(0,10*w,0)),0,0,0]
-def _attack(r,n,s,L,a=s*keys(n,[(0,0),(.34,-1),(.5,1,'in'),(.64,1.1,'out'),(1,0)]),u=s*keys(n,[(0,0),(.32,1),(.5,.35,'in'),(.64,.2,'out'),(1,0)]),g=s*keys(n,[(.3,0),(.48,1),(.66,1),(.95,0)]))=[pose(_idle(r,0,1,L)[0],hips=(6*g,0,16*a),spine=(6*g,0,8*a),chest=(5*g,0,16*a),head=(-10*g,0,-30*a),arm_r=(50*g-20*u,95*u,0),forearm_r=(-8*g,85*u,0),hand_r=(-20*u-15*g,0,0),arm_l=-25*g,forearm_l=30*g,move=(0,-.16*L*g,-.09*L*g)),0,[keys(n,[(.28,0),(.38,.08),(.48,0),(.68,0),(.8,.07),(.94,0)]),0,0,.42*g],[0,24*g,0,0]]";
-
-/// Turns the bone `name`, if there is one, by degrees about x.
-#[inline(never)]
-fn turn(r: &mut Rig, name: &str, x: Real) {
-    if let Some(i) = r.find(name, false) {
-        let b = r.get_mut(i);
-        b.q = b.q.mul(Quat::euler(v3(x, rl(0.0), rl(0.0))));
-    }
-}
+pub const TEXT: &str = "def _ft(n,g,u=n%1,q=max(u-g[0],0)/max(1-g[0],1e-9))=[g[4]*sin(rad(180*q)),keys(u,[(0,-g[2]),(.1,0),(.55*g[0],0),(g[0],g[3]),(.05*g[0]+.95,-g[2])]),0,g[1]*(g[0]/2-u+ease(q))]
+def _go(g,w=2*rad(180)*_n,v=w-rad(180)*g[0],k=_s*g[8],c=k*cos(w),m=k*cos(v),b=_s*cos(2*v),l=g[11],A=_s*g[9]*cos(w),p=bone(_r,'arm_l'),q=bone(_r,'forearm_l'),H=deg(atan2(q[0]-p[0],p[2]-q[2]))-13,M=(m*g[7]*_L,0,(b*g[6]-g[5])*_L))=[pose(_r,hips=(0,-m,-2*c),spine=(0,m,1.5*c),chest=(0,0,2*c),neck=(-b/2,0,-c),tail=(0,0,6*m),move=M),0,_ft(_n,g),_ft(_n+.5,g),_ft(_n-g[12],g),_ft(_n+.5-g[12],g)] if bone(_r,'hand_l')[2]<_L else [pose(_r,[x for d,z in (('_l',1),('_r',-1)) for x in [('shoulder'+d,(0,4*z,0)),('arm'+d,(A*z,0,0)),('arm'+d,(0,H*z,0)),('forearm'+d,(A*z/2-g[10],0,0)),('hand'+d,(-8,0,0)),('fingers'+d,(0,22*z,0))]],hips=(3*l,-3.5*m,-6*c),spine=(l,3*m,5*c),chest=(2*l+b/2,2*m,8*c),neck=(-3*l-b/2,-m,-4*c),head=(-2*l,0,-4*c),move=M),0,_ft(_n,g),_ft(_n+.5,g)]
+def _walk()=_go([.6,1.25,20,48,.045,.05,.02,.027,1,27,24,1,.75])
+def _run()=_go([.36,2.4,6,52,.26,.06,-.04,.01,1.5,38,88,4,.5])
+def _idle(_n=_n,_s=_s)=_go([1,0,0,0,0,.012,.003,.012,.12,1,12,0,0])
+def _b(d,k)=k*sin(rad(360*_n-d))
+def _flap(k=_s)=[pose(_r,[x for d,z in (('_l',1),('_r',-1)) for x in [('wing'+d,(_b(0,9*k),-z*(36*k*cos(rad(360*_n))+6),z*4*(_b(10,k)-k))),('forewing'+d,(_b(20,4*k),z*(9-_b(25,17*k)),z*5*(k-_b(20,k)))),('wingtip'+d,(_b(50,7*k),z*(8-_b(50,24*k)),z*11*(k-_b(40,k)))),('thigh'+d,(-60,0,0))]],body=(_b(30,2*k),0,0),neck=(_b(30,-1.5*k),0,0),tail=(_b(100,7*k),0,0),move=(0,0,_b(15,-.016*k*_L))),0]
+def _glide()=_flap(.08*_s)
+def _jump(c=_s*keys(_n,[(0,0),(.22,1),(.36,0),(.62,.15),(.76,.7),(1,0)]),e=_s*keys(_n,[(0,0),(.22,-45),(.42,125),(.64,60),(.78,-10),(1,0)]),f=[_s*keys(_n,[(.34,0),(.5,.46,'out'),(.66,0,'in')]),_s*keys(_n,[(.24,0),(.35,50),(.5,30),(.64,-6),(.7,0)]),0,0])=[pose(_idle(0,1)[0],hips=28*c,spine=12*c,chest=8*c,neck=-24*c,arm_l=e,arm_r=e,forearm_l=25*c,forearm_r=25*c,move=(0,.12*_L*c,_s*_L*keys(_n,[(0,0),(.22,-.3),(.34,.04,'in'),(.5,.4,'out'),(.66,.02,'in'),(.76,-.2,'out'),(1,0)]))),0,f,f]
+def _turn(b=_s*keys(_n,[(.05,0),(.35,1),(.9,0)]))=[pose(_idle(0,1)[0],chest=(0,0,10*b),head=(0,0,22*b),move=(0,0,-.03*_L*b)),90*_s*keys(_n,[(.08,0),(.85,1)])]+[[keys(_n,[(a,0),(a+.2,.09),(a+.4,0)]),0,90*_s*keys(_n,[(a,0),(a+.4,1)]),0] for a in (.1,.45)]
+def _wave(a=_s*keys(_n,[(0,0),(.22,1),(.8,1),(1,0)]),w=a*sin(rad(1080*_n)))=[pose(_idle(0,1)[0],chest=(0,-3*a,0),head=(0,-6*a,-6*a),arm_r=(0,72*a,0),forearm_r=(0,78*a+20*w,0),hand_r=(0,10*w,0)),0,[0,0,0,0],[0,0,0,0]]
+def _attack(a=_s*keys(_n,[(0,0),(.34,-1),(.5,1,'in'),(.64,1.1,'out'),(1,0)]),u=_s*keys(_n,[(0,0),(.32,1),(.5,.35,'in'),(.64,.2,'out'),(1,0)]),g=_s*keys(_n,[(.3,0),(.48,1),(.66,1),(.95,0)]))=[pose(_idle(0,1)[0],hips=(6*g,0,16*a),spine=(6*g,0,8*a),chest=(5*g,0,16*a),head=(-10*g,0,-30*a),arm_r=(50*g-20*u,95*u,0),forearm_r=(-8*g,85*u,0),hand_r=(-20*u-15*g,0,0),arm_l=-25*g,forearm_l=30*g,move=(0,-.16*_L*g,-.09*_L*g)),0,[keys(_n,[(.28,0),(.38,.08),(.48,0),(.68,0),(.8,.07),(.94,0)]),0,0,.42*g],[0,24*g,0,0]]";
 
 /// Moves the whole skeleton to `f`.
 #[inline(never)]
@@ -168,93 +164,114 @@ pub fn moved(r: &mut Rig, f: Place) {
     r.settle();
 }
 
-/// Puts the feet of a skeleton down, each as _ft in `TEXT` gives it, for the way that the skeleton has
-/// gone being `here` and the place that each way leads to being `at`.
+/// Puts foot `k` of a skeleton with 2 or 4 down at the place `f`, as _ft in `TEXT` gives it.
 #[inline(never)]
-pub fn stand(r: &mut Rig, feet: &Vec<[Real; 4]>, size: Real, here: Real, at: &dyn Fn(Real) -> Place) {
+pub fn stand(r: &mut Rig, k: usize, four: bool, [up, tip, yaw]: [Real; 3], size: Real, f: Place) {
     let zero = rl(0.0);
-    for ([up, tip, yaw, far], (foot, toes)) in feet.iter().copied().zip([("foot_l", "toes_l"), ("foot_r", "toes_r"), ("hand_l", ""), ("hand_r", "")]) {
-        let Some(i) = r.find(foot, false) else { return };
-        // The foot rolls over the heel as it lands and over the ball as it leaves.
-        let b = *r.get(i);
-        let back = if tip < zero { (b.tail.y - b.head.y) * 0.4 } else { b.head.y - b.tail.y };
-        let (s, c) = (deg(tip).sin(), deg(tip).cos());
-        let to = v3(b.head.x, b.head.y + back * c - b.head.z * s - back, back * s + b.head.z * c + up * size);
-        let f = at(here + far * size);
-        let q = f.0.mul(Quat::euler(v3(zero, zero, yaw)));
-        let d = q.turn(vf(0.0, -1.0, 0.0));
-        let pole = if feet.len() > 2 { V3::splat(rl(f64::INFINITY)) } else { q.turn(v3(b.head.x * 0.9 / size, rl(-1.0), zero)) };
-        r.reach(i, [q.turn(to).add(f.1), pole, v3(tip, zero, d.x.atan2(-d.y) * 180.0 / PI)]);
-        // The toes stay on the ground while the heel is up.
-        turn(r, toes, fmax(tip, zero) * if up > zero { -0.5 } else { -1.0 });
-        r.settle();
+    let Some(i) = r.find(["foot_l", "foot_r", "hand_l", "hand_r"][k % 4], false) else { return };
+    // The foot rolls over the heel as it lands and over the ball as it leaves.
+    let b = *r.get(i);
+    let back = if tip < zero { (b.tail.y - b.head.y) * 0.4 } else { b.head.y - b.tail.y };
+    let (s, c) = (deg(tip).sin(), deg(tip).cos());
+    let to = v3(b.head.x, b.head.y + back * c - b.head.z * s - back, back * s + b.head.z * c + up * size);
+    let q = f.0.mul(Quat::euler(v3(zero, zero, yaw)));
+    let d = q.turn(vf(0.0, -1.0, 0.0));
+    let pole = if four { V3::splat(rl(f64::INFINITY)) } else { q.turn(v3(b.head.x * 0.9 / size, rl(-1.0), zero)) };
+    r.reach(i, [q.turn(to).add(f.1), pole, v3(tip, zero, d.x.atan2(-d.y) * 180.0 / PI)]);
+    // The toes stay on the ground while the heel is up.
+    if let Some(i) = r.find(["toes_l", "toes_r", "", ""][k % 4], false) {
+        let b = r.get_mut(i);
+        b.q = b.q.mul(Quat::euler(v3(fmax(tip, zero) * if up > zero { -0.5 } else { -1.0 }, zero, zero)));
     }
+    r.settle();
 }
 
 /// How bones swing after the body: `hz` times a second, losing the part `damp` of what would just stop
-/// them, with `sag` the place where they come to rest. Bones `off`, `radius` thick, keep them out.
-#[derive(Drop)]
+/// them, with `sag` the place where they come to rest. Bones to avoid are `radius` thick.
+#[derive(Clone, Copy)]
 pub struct Spring {
-    pub on: Vec<usize>,
-    pub off: Vec<usize>,
     pub hz: Real,
     pub damp: Real,
     pub sag: V3,
     pub radius: Real,
+    /// Whether the bones shift rather than turn.
+    pub slide: bool,
 }
 
-/// The swing that the statement at `line` gives the bones of a skeleton in a clip, after `step` steps:
-/// where the pose had each end, how far off that it is, its speed, and that of the pose.
+/// The end of a bone: whether it swings (1) or is one to avoid (2), where the pose had it, how far off
+/// that it is, its speed, and that of the pose.
+#[derive(Clone, Copy)]
+pub struct Tip {
+    pub does: usize,
+    pub was: V3,
+    pub off: V3,
+    pub v: V3,
+    pub pace: V3,
+}
+
+/// The swing that the statement at `line` gives the bones of a skeleton in a clip, after `step` steps.
 #[derive(Drop)]
 pub struct Swing {
     pub line: usize,
     pub clip: usize,
     pub step: usize,
-    pub b: Vec<[V3; 4]>,
+    pub b: Vec<Tip>,
 }
 
 impl Spring {
     /// Moves the ends of the chosen bones and of all after them on by `h` seconds, to the pose `r`.
     /// With `jump` the pose is the one a loop starts over with, and goes on as fast as before.
     #[inline(never)]
-    pub fn swing(&self, r: &mut Rig, b: &mut Vec<[V3; 4]>, step: usize, h: Real, jump: bool) {
+    pub fn swing(&self, r: &mut Rig, s: &mut Swing, h: Real, jump: bool, last: bool) {
         // Exact for a spring whose rest moves evenly, so no stiffness makes it blow up.
         let w = self.hz * 2.0 * PI;
         let (a, wd) = (self.damp * w, w * (rl(1.0) - self.damp * self.damp).sqrt());
         let (e, c, n) = ((-a * h).exp(), (wd * h).cos(), (wd * h).sin());
         for i in 0..r.bones.len() {
-            let mut j = i;
-            while j < i.plus(1) && !self.on.contains(&j) {
-                j = r.get(j).up;
-            }
-            if j == ROOT {
-                continue;
+            let mut tip = *s.b.at(i);
+            let up = r.get(i).up;
+            if tip.does != 1 {
+                if up == ROOT || s.b.at(up).does != 1 {
+                    continue;
+                }
+                s.b.at_mut(i).does = 1;
+                tip.does = 1;
             }
             let (head, to) = (r.posed(i, rl(0.0)), r.posed(i, rl(1.0)));
-            let [was, y, v, pace] = *b.at(i);
-            let pace = if step == 0 || jump || !(h > rl(0.0)) { pace } else { to.sub(was).mul(rl(1.0) / h) };
+            if s.step > 0 && !jump && h > rl(0.0) {
+                tip.pace = to.sub(tip.was).mul(rl(1.0) / h);
+            }
             // The first step starts in the motion that is under way.
-            let v = if step == 1 { V3::zero() } else { v.sub(pace) };
-            let y = y.sub(self.sag);
+            let v = if s.step == 1 { V3::zero() } else { tip.v.sub(tip.pace) };
+            let y = tip.off.sub(self.sag);
             let q = v.add(y.mul(a)).mul(rl(1.0) / wd);
             let y1 = y.mul(c).add(q.mul(n)).mul(e);
-            let v1 = q.mul(c).sub(y.mul(n)).mul(e * wd).sub(y1.mul(a));
+            tip.v = q.mul(c).sub(y.mul(n)).mul(e * wd).sub(y1.mul(a)).add(tip.pace);
             let mut x = to.add(y1).add(self.sag);
-            for o in &self.off {
-                // Out of a capsule around the bone.
-                let p = r.posed(*o, rl(0.0));
-                let l = r.posed(*o, rl(1.0)).sub(p);
-                let near = p.add(l.mul(clamp(x.sub(p).dot(l) / l.len2(), rl(0.0), rl(1.0))));
-                let d = x.sub(near);
-                if d.len() < self.radius {
-                    x = near.add(d.norm().mul(self.radius));
+            for (o, b) in s.b.iter().enumerate() {
+                if b.does == 2 {
+                    // Out of a capsule around the bone.
+                    let p = r.posed(o, rl(0.0));
+                    let l = r.posed(o, rl(1.0)).sub(p);
+                    let near = p.add(l.mul(clamp(x.sub(p).dot(l) / l.len2(), rl(0.0), rl(1.0))));
+                    let d = x.sub(near);
+                    if d.len() < self.radius {
+                        x = near.add(d.norm().mul(self.radius));
+                    }
                 }
             }
-            x = head.add(x.sub(head).norm().mul(to.sub(head).len()));
-            *b.at_mut(i) = [to, x.sub(to), v1.add(pace), pace];
-            r.aim(i, x);
+            if !self.slide {
+                x = head.add(x.sub(head).norm().mul(to.sub(head).len()));
+            }
+            tip.was = to;
+            tip.off = x.sub(to);
+            if !last {
+                *s.b.at_mut(i) = tip;
+            }
+            r.aim(i, x, self.slide);
             r.settle();
         }
+        s.step = s.step.plus(!last as usize);
     }
 }
 
@@ -266,6 +283,27 @@ pub struct Moved {
     pub by: V3,
 }
 
+/// The place in `rest` of the point farthest from `a` (`k` 0), from the line through it along `e` (1) or
+/// from the plane through it across `e` (2), and how far that is.
+#[inline(never)]
+fn farthest(rest: &Vec<V3>, a: V3, k: usize, e: V3) -> (usize, Real) {
+    let mut most = (0, rl(0.0));
+    for (i, p) in rest.iter().enumerate() {
+        let d = p.sub(a);
+        let w = if k == 0 { d.len() } else if k == 1 { d.cross(e).len() } else { d.dot(e).abs() };
+        if w > most.1 * 1.000001 {
+            most = (i, w);
+        }
+    }
+    most
+}
+
+/// x f0 + y f1 + z f2, for the numbers of f by columns.
+#[inline(never)]
+fn mixed(f: &[V3; 3], x: Real, y: Real, z: Real) -> V3 {
+    f[0].mul(x).add(f[1].mul(y)).add(f[2].mul(z))
+}
+
 /// How `now` is `rest` moved without a change of shape, if it is.
 #[inline(never)]
 pub fn motion(rest: &Vec<V3>, now: &Vec<V3>) -> Option<Moved> {
@@ -273,52 +311,36 @@ pub fn motion(rest: &Vec<V3>, now: &Vec<V3>) -> Option<Moved> {
     if rest.len() != now.len() {
         return None;
     }
-    // Four points as far from the point, the line and the plane of those before as can be.
-    let mut e = [V3::zero(); 3];
-    let mut f = [V3::zero(); 3];
-    let mut flat = false;
-    let mut size = rl(0.0);
-    for k in 0..3 {
-        let mut far = rl(0.0);
-        for (p, q) in rest.iter().zip(now.iter()) {
-            let d = p.sub(a);
-            let w = if k == 0 { d.len() } else if k == 1 { d.cross(e[0]).len() / size } else { d.dot(e[0].cross(e[1])).abs() / (size * size) };
-            if w > far * 1.000001 {
-                far = w;
-                e[k % 3] = d;
-                f[k % 3] = q.sub(fa);
-            }
-        }
-        if k == 0 {
-            size = far;
-        }
-        if !(far > size * 1e-6) {
-            // A flat part: its normal, as long as it grew, stands in for the fourth point.
-            if k < 2 {
-                return None;
-            }
-            flat = true;
-        }
+    // Three points as far from the first, from the line and from the plane of those before as can be.
+    let (i, size) = farthest(rest, a, 0, a);
+    let c = rest.at(i).sub(a);
+    let (j, far) = farthest(rest, a, 1, c.norm());
+    let e1 = rest.at(j).sub(a);
+    let normal = c.cross(e1);
+    let (k, deep) = farthest(rest, a, 2, normal.norm());
+    let (f0, f1, mut f2, mut e2) = (now.at(i).sub(fa), now.at(j).sub(fa), now.at(k).sub(fa), rest.at(k).sub(a));
+    if !(far > size * 1e-6) {
+        return None;
     }
-    if flat {
-        e[2] = e[0].cross(e[1]);
-        f[2] = f[0].cross(f[1]).mul(e[0].len() / f[0].len());
+    if !(deep > size * 1e-6) {
+        // A flat part: its normal, as long as it grew, stands in for the fourth point.
+        e2 = normal;
+        f2 = f0.cross(f1).mul(size / f0.len());
     }
-    // The matrix that takes each e to its f, by columns.
-    let vol = rl(1.0) / e[0].dot(e[1].cross(e[2]));
-    let (gx, gy, gz) = (e[1].cross(e[2]).mul(vol), e[2].cross(e[0]).mul(vol), e[0].cross(e[1]).mul(vol));
-    let col = |x: Real, y: Real, z: Real| f[0].mul(x).add(f[1].mul(y)).add(f[2].mul(z));
-    let (x, y, z) = (col(gx.x, gy.x, gz.x), col(gx.y, gy.y, gz.y), col(gx.z, gy.z, gz.z));
+    // The matrix that takes each point to where it is now, by columns.
+    let vol = rl(1.0) / e2.dot(normal);
+    let (g0, g1, g2) = (e1.cross(e2).mul(vol), e2.cross(c).mul(vol), normal.mul(vol));
+    let f = [f0, f1, f2];
+    let (x, y, z) = (mixed(&f, g0.x, g1.x, g2.x), mixed(&f, g0.y, g1.y, g2.y), mixed(&f, g0.z, g1.z, g2.z));
     let mut s = v3(x.len(), y.len(), z.len());
     if x.cross(y).dot(z) < rl(0.0) {
         s.z = -s.z;
     }
-    let (x, y, z) = (x.mul(rl(1.0) / s.x), y.mul(rl(1.0) / s.y), z.mul(rl(1.0) / s.z));
-    let [i, j, k, w] = crate::export::quat_of(x, y, z);
+    let [i, j, k, w] = crate::export::quat_of(x.mul(rl(1.0) / s.x), y.mul(rl(1.0) / s.y), z.mul(rl(1.0) / s.z));
     let q = Quat { w, v: v3(i, j, k) };
     let m = Moved { q, s, by: fa.sub(q.turn(a.hadamard(s))) };
     for (p, o) in rest.iter().zip(now.iter()) {
-        if !(m.of(*p).sub(*o).len() <= f[0].len() * 1e-5) {
+        if !(m.of(*p).sub(*o).len() <= f0.len() * 1e-5) {
             return None;
         }
     }
@@ -326,6 +348,11 @@ pub fn motion(rest: &Vec<V3>, now: &Vec<V3>) -> Option<Moved> {
 }
 
 impl Moved {
+    #[inline(never)]
+    pub fn same(&self, o: &Moved) -> bool {
+        *self == *o
+    }
+
     #[inline(never)]
     pub fn of(&self, p: V3) -> V3 {
         self.q.turn(p.hadamard(self.s)).add(self.by)

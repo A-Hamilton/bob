@@ -10,7 +10,7 @@ use crate::conv::{Strict, ToF64};
 use crate::lang::Value;
 use crate::math::*;
 use crate::mesh::*;
-use crate::text::{is, st};
+use crate::text::{is, st, which};
 use std::sync::Arc;
 
 /// A unit quaternion.
@@ -135,8 +135,8 @@ pub struct Bone {
 #[derive(Drop, Debug)]
 pub struct Rig {
     pub names: String,
-    /// Whether a GLB names the bones as those of Unity's humanoid.
-    pub like: bool,
+    /// Whose names for the bones a GLB has: 0 Bob's, 1 those of humanoid, 2 mixamo, 3 unreal.
+    pub like: usize,
     pub bones: Vec<Bone>,
 }
 
@@ -207,12 +207,15 @@ impl Rig {
     #[inline(never)]
     pub fn alias(&self, i: usize) -> String {
         let n = self.name(i);
-        let (stem, side) = if n.ends_with("_l") { (2, "Left") } else if n.ends_with("_r") { (2, "Right") } else { (0, "") };
-        let key = cat!(' ', n.span(0, n.len().saturating_sub(stem)), ':');
-        match ALIASES.find(key.as_str()) {
-            Some(k) if self.like => cat!(side, ALIASES.span(k.plus(key.len()), ALIASES.len()).split(' ').next().unwrap_or("")),
-            _ => st(n),
+        let side = which(n.span(n.len().saturating_sub(2), n.len()), "_l _r");
+        let stem = if side < 2 { n.span(0, n.len().minus(2)) } else { n };
+        let k = which(stem, ALIASES[0]);
+        if k == usize::MAX || self.like == 0 {
+            return st(n);
         }
+        let w = ALIASES[self.like % 4].split_whitespace().nth(k).unwrap_or(stem);
+        let (l, r) = if self.like == 3 { ("", ["_l", "_r", ""]) } else { (["Left", "Right", ""][side.min(2)], ["", "", ""]) };
+        cat!(if self.like == 2 { "mixamorig:" } else { "" }, l, w, r[side.min(2)])
     }
 
     /// Works out where the pose takes every bone. Gives the first bone without a length.
@@ -272,14 +275,18 @@ impl Rig {
         }
     }
 
-    /// Turns bone `i` so that its end points to `to`.
+    /// Moves the end of bone `i` to `to`: by a turn that way or, with `slide`, by a shift.
     #[inline(never)]
-    pub fn aim(&mut self, i: usize, to: V3) {
+    pub fn aim(&mut self, i: usize, to: V3, slide: bool) {
         let (h, t) = (self.posed(i, rl(0.0)), self.posed(i, rl(1.0)));
         let up = self.get(i).up;
         let q = if up == ROOT { Quat::one() } else { self.get(up).motion.q }.inv();
         let b = self.get_mut(i);
-        b.q = q.mul(Quat::between(t.sub(h), to.sub(h)).mul(b.motion.q));
+        if slide {
+            b.mv = b.mv.add(q.turn(to.sub(t)));
+        } else {
+            b.q = q.mul(Quat::between(t.sub(h), to.sub(h)).mul(b.motion.q));
+        }
     }
 
     /// Turns the two bones above bone `i` so that its head goes to `to`, the joint between them on
@@ -343,8 +350,13 @@ pub fn preset(name: &str) -> &'static str {
     }
 }
 
-/// Bob's names of bones, and those of Unity's humanoid, which Godot and VRM have too.
-const ALIASES: &str = " hips:Hips spine:Spine chest:Chest neck:Neck head:Head shoulder:Shoulder arm:UpperArm forearm:LowerArm hand:Hand thigh:UpperLeg shin:LowerLeg foot:Foot toes:Toes ";
+/// Names of bones: Bob's, those of Unity's humanoid (also Godot's and VRM's), Mixamo's and Unreal's.
+const ALIASES: [&str; 4] = [
+    "hips spine chest neck head shoulder arm forearm hand thigh shin foot toes",
+    "Hips Spine Chest Neck Head Shoulder UpperArm LowerArm Hand UpperLeg LowerLeg Foot Toes",
+    "Hips Spine Spine1 Neck Head Shoulder Arm ForeArm Hand UpLeg Leg Foot ToeBase",
+    "pelvis spine_01 spine_02 neck_01 head clavicle upperarm lowerarm hand thigh calf foot ball",
+];
 
 /// The bones and shares that move a vertex: the shares add to 1. Numbers from the bone count up are
 /// half bones.

@@ -671,35 +671,40 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
 /// Gives how each part moves, for the GLB, and last how the camera does.
 #[unconfined]
 #[inline(never)]
-fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<(Vec<export::Take>, Vec<export::Reel>), String> {
+fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<(Vec<export::Take>, Vec<Clip>), String> {
     let mut takes: Vec<export::Take> = Vec::new();
-    for (name, m) in parts {
-        let mut rest = Mesh::new();
+    for i in 0..parts.len().plus(1) {
+        takes.put(export::Take { name: parts.get(i).map_or(String::new(), |p| st(&p.0)), rest: Mesh::new(), poses: Vec::new(), key: 0, path: Vec::new() });
+    }
+    for ((name, m), t) in parts.iter().zip(takes.iter_mut()) {
         if let Some(b) = &m.mat.rig {
             if b.mark == crate::rig::mark(&m.verts, 0) {
-                rest = m.clone();
-                for (p, r) in rest.verts.iter_mut().zip(b.rest.iter()) {
+                t.rest = m.clone();
+                for (p, r) in t.rest.verts.iter_mut().zip(b.rest.iter()) {
                     *p = r.p;
                 }
             } else {
                 complain_as("warning: ", &cat!(name, ": changed after bind(), so the GLB has it as a still; bind last"));
             }
         }
-        takes.put(export::Take { name: st(name), rest, poses: Vec::new(), key: 0, path: Vec::new() });
     }
-    takes.put(export::Take { name: String::new(), rest: Mesh::new(), poses: Vec::new(), key: 0, path: Vec::new() });
     let mut bad = Ok(());
     let mut still = String::new();
-    let mut spans: Vec<export::Reel> = Vec::new();
     let mut k = 0;
-    let scene = std::mem::replace(&mut it.scene, Scene::new());
-    for c in 0..scene.clips.len().max(1) {
-        let clip = scene.clips.get(c);
-        let last = match clip { Some(c) => c.frames(rl(fps.f64())), None => if n < 2 { 0 } else { n } };
-        let mut span = export::Reel { name: String::new(), at: k, n: last.plus(1), loops: clip.is_some_and(|c| c.loops), speed: rl(0.0), open: rl(0.0) };
+    let mut scene = Scene::new();
+    std::mem::swap(&mut scene, &mut it.scene);
+    let mut spans = std::mem::take(&mut scene.clips);
+    let named = !spans.is_empty();
+    if !named {
+        spans.put(Clip::new("", rl(0.0), false));
+    }
+    for (c, span) in spans.iter_mut().enumerate() {
+        let last = if named { span.frames(rl(fps.f64())).to_usize() } else if n < 2 { 0 } else { n };
+        span.at = k;
+        span.n = last.plus(1);
+        it.pick = if named { c.plus(1) } else { 0 };
         for f in 0..last.plus(1) {
-            it.pick = if clip.is_some() { c.plus(1) } else { 0 };
-            if k > 0 || clip.is_some() {
+            if k > 0 || named {
                 if let Err(e) = eval_loaded(it, src, o, rl(f.f64()), n, fps) {
                     if f < last {
                         bad = Err(cat!("frame ", f, ": ", e));
@@ -725,7 +730,11 @@ fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: us
                         None => Some(export::seen(&now.camera)),
                     };
                     match m {
-                        Some(m) => t.path.put(m),
+                        Some(m) => {
+                            // The key of what moves without bones is whether it does.
+                            t.key |= !t.path.first().map_or(true, |a| a.same(&m)) as u64;
+                            t.path.put(m);
+                        }
                         // The frame after the last may be past the end of the script's motion.
                         None if f == last && f > 0 => t.path.put(*t.path.at(k.minus(1))),
                         None => put!(still, ' ', &t.name),
@@ -735,15 +744,11 @@ fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: us
             span.speed = now.speed;
             k = k.plus(1);
         }
-        if let Some(c) = clip {
-            span.name = st(&c.name);
-        }
-        spans.put(span);
     }
     it.pick = 0;
-    it.scene = scene;
+    std::mem::swap(&mut scene, &mut it.scene);
     for t in takes.iter_mut() {
-        if t.path.len() < k || t.path.iter().all(|m| Some(m) == t.path.first()) {
+        if t.path.len() < k || t.key == 0 {
             t.path = Vec::new();
         }
     }
@@ -777,7 +782,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
     let mut n = if o.frames > 0 { o.frames } else { sc.render.frames.to_usize() };
     let fps = if o.fps > 0 { o.fps } else { sc.render.fps.to_usize() };
     if o.frames == 0 && !sc.clips.is_empty() {
-        n = sc.clips.iter().map(|c| c.frames(rl(fps.f64()))).sum();
+        n = sc.clips.iter().map(|c| c.frames(rl(fps.f64())).to_usize()).sum();
     }
     if n < 1 || n > 10000 || fps < 1 || fps > 1000 {
         return Err(st("frames must be 1 to 10000 and fps 1 to 1000"));
@@ -829,6 +834,9 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
                 if c.open >= rl(0.002) {
                     complain_as("warning: ", &cat!("clip ", &c.name, " does not end as it starts: end it on its first pose, or tell clips(once=[\"", &c.name, "\"])"));
                 }
+            }
+            if spans.at(0).n > 0 && !spans.at(0).name.is_empty() {
+                it.scene.clips = spans;
             }
             data
         };

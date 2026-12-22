@@ -312,7 +312,7 @@ class Clips(unittest.TestCase):
         self.assertNotIn("does not end", Glb(s % ',once=["spin"]').out.stderr)
 
     def test_mistakes(self):
-        for s, want in (('clips("spin")', "needs its seconds"), ("clips()", "names of all clips"), ("clips(a=0)", "seconds"), ('clips("walk","walk")', "once"),
+        for s, want in (('clips("spin")', "seconds of those"), ("clips()", "names of all clips"), ("clips(a=0)", "seconds"), ('clips("walk","walk")', "once"),
                         ('clips("walk")\nclips("run")', "one call"), ('r = skeleton("biped",names="x")', "humanoid"), ('p = cycle(skeleton("bird"),"jump",0)', "biped")):
             r = run(s + "\nx = box(1,1,1)", ok=False)
             self.assertNotEqual(r.returncode, 0, s)

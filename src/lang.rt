@@ -7,7 +7,7 @@ use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
 use crate::csg::*;
 use crate::math::*;
 use crate::mesh::*;
-use crate::anim::{self, Path, Spring, Swing};
+use crate::anim::{self, Path, Spring, Swing, Tip};
 use crate::ops;
 use crate::rig::{self, Rig};
 use std::sync::Arc;
@@ -874,19 +874,28 @@ pub struct Scene {
     pub speed: Real,
 }
 
-/// A motion with a name, from clips(): how long it is, and whether it repeats.
+/// A motion with a name, from clips(): how long it is, and whether it repeats. Among the frames of all
+/// clips it has `n` from `at` on; it covers `speed` metres a second, and ends `open` off its start.
 #[derive(Drop)]
 pub struct Clip {
     pub name: String,
     pub secs: Real,
     pub loops: bool,
+    pub at: usize,
+    pub n: usize,
+    pub speed: Real,
+    pub open: Real,
 }
 
 impl Clip {
+    #[inline(never)]
+    pub fn new(name: &str, secs: Real, loops: bool) -> Clip {
+        Clip { name: st(name), secs, loops, at: 0, n: 0, speed: rl(0.0), open: rl(0.0) }
+    }
     /// How many frames it has.
     #[inline(never)]
-    pub fn frames(&self, fps: Real) -> usize {
-        fmax((self.secs * fps).round(), rl(1.0)).to_usize()
+    pub fn frames(&self, fps: Real) -> Real {
+        fmax((self.secs * fps).round(), rl(1.0))
     }
 }
 
@@ -2213,40 +2222,53 @@ impl Interp {
     #[inline(never)]
     fn clips(&mut self, a: &Args) -> Result<Value, String> {
         a.used.set(!0);
-        let one = a.kw("once");
-        let once = match one { Some(Value::List(xs)) => xs.as_slice(), Some(x) => std::slice::from_ref(x), None => &[] };
-        let mut all: Vec<Clip> = Vec::new();
-        let named = a.kw.iter().map(|(w, _, v)| (w.as_str(), Some(v))).filter(|(w, _)| !is(w, "once"));
-        for (w, v) in a.pos.iter().map(|v| (word(v), None)).chain(named) {
+        let once = items_or(a.kw("once"));
+        let first = self.scene.clips.is_empty();
+        let mut bad = if first { "" } else { "a second call" };
+        for i in 0..a.pos.len().plus(a.kw.len()) {
+            let (w, v) = match a.pos.get(i) {
+                Some(v) => (word(v), None),
+                None => {
+                    let (w, _, v) = a.kw.at(i.minus(a.pos.len()));
+                    if is(w, "once") {
+                        continue;
+                    }
+                    (w.as_str(), Some(v))
+                }
+            };
             let kind = anim::kind_of(w);
             let secs = match (v, kind) {
-                (Some(Value::Num(x)), _) => *x,
+                (Some(v), _) => number(v),
                 (None, Some(k)) => rl(anim::MOVES.at(k).1),
                 _ => rl(0.0),
             };
-            if !(secs > rl(0.0) && secs <= rl(300.0)) || all.iter().any(|c| is(&c.name, w)) {
-                return Err(cat!("clips: '", w, "' needs its seconds, once: clips(\"idle\", \"walk\", ", if w.is_empty() { "spin" } else { w }, "=1.5)"));
+            if !(secs > rl(0.0) && secs <= rl(300.0)) || self.scene.clips.iter().any(|c| is(&c.name, w)) {
+                bad = w;
+                break;
             }
-            all.put(Clip { name: st(w), secs, loops: kind.unwrap_or(0) < anim::ONCE && !once.iter().any(|x| is(word(x), w)) });
+            self.scene.clips.put(Clip::new(w, secs, kind.unwrap_or(0) < anim::ONCE && !once.iter().any(|x| is(word(x), w))));
         }
-        if all.is_empty() || !self.scene.clips.is_empty() {
-            return Err(st("clips: takes the names of all clips, in one call before what moves: clips(\"idle\", \"walk\", spin=1.5)"));
+        if !bad.is_empty() || self.scene.clips.is_empty() {
+            return Err(cat!("clips: takes the names of all clips, each once, in one call before what moves, with the seconds of those that cycle() does not know: clips(\"idle\", \"walk\", spin=1.5), not '", bad, '\''));
         }
         let [mut f, n, fps] = self.time;
-        let mut i = self.pick.minus(self.pick.min(1));
+        let mut i = self.pick.saturating_sub(1);
         if self.pick == 0 {
-            f = f * all.iter().map(|c| rl(c.frames(fps).f64())).fold(rl(0.0), |a, b| a + b) / n;
-            while i.plus(1) < all.len() && f >= rl(all.at(i).frames(fps).f64()) {
-                f -= all.at(i).frames(fps).f64();
+            // The frames of all, one clip after the other.
+            let mut all = rl(0.0);
+            for c in &self.scene.clips {
+                all += c.frames(fps);
+            }
+            f = f * all / n;
+            while i.plus(1) < self.scene.clips.len() && f >= self.scene.clips.at(i).frames(fps) {
+                f = f - self.scene.clips.at(i).frames(fps);
                 i = i.plus(1);
             }
         }
-        if let Some(c) = all.get(i) {
-            self.time = [f, rl(c.frames(fps).f64()), fps];
-            self.set_var("clip", Value::Str(st(&c.name)));
-        }
         self.clip = i;
-        self.scene.clips = all;
+        self.time = [f, self.scene.clips.at(i).frames(fps), fps];
+        let name = st(&self.scene.clips.at(i).name);
+        self.set_var("clip", Value::Str(name));
         Ok(Value::None)
     }
 
@@ -2254,70 +2276,58 @@ impl Interp {
     /// fast as people do it, in whole cycles over a clip.
     #[inline(never)]
     fn cycle(&mut self, r: &mut Rig, a: &Args) -> Result<(), String> {
-        let w = a.word(1, "kind", "");
-        let k = anim::kind_of(&w).unwrap_or(0);
+        let kind = anim::kind_of(&a.word(1, "kind", ""));
+        let k = kind.unwrap_or(0);
         let (name, life, far) = *anim::MOVES.at(k);
+        let bird = k == 3 || k == 4;
+        let size = match r.find(if bird { "wingtip_l" } else { "foot_l" }, false) {
+            Some(i) if kind.is_some() && (k < anim::ONCE || r.find("hips", false).is_some()) => if bird { r.get(i).tail.x * 2.0 } else { r.limb(i) },
+            _ => return Err(st("cycle: takes a skeleton and \"walk\", \"run\" or \"idle\" (biped, quadruped), \"jump\", \"turn\", \"wave\" or \"attack\" (biped), or \"flap\" or \"glide\" (bird)")),
+        };
         let [f, len, fps] = self.time;
         let secs = len / fps;
         let rate = if self.scene.clips.is_empty() { rl(1.0) / life } else { fmax((secs / life).round(), rl(1.0)) / secs };
         let n = a.num(2, "n", f / fps * rate);
-        let style = a.num(99, "style", rl(1.0));
-        let mut stride = a.num(99, "stride", rl(0.0));
-        let (bank, travel) = (a.num(99, "bank", rl(0.0)), a.boolean(99, "travel", false));
-        let path = match a.get(99, "path") { Some(_) => Some(path_arg(a, 99)?), None => None };
-        let bird = k == 3 || k == 4;
-        let size = match r.find(if bird { "wingtip_l" } else { "foot_l" }, false) {
-            Some(i) if anim::kind_of(&w).is_some() && (k < anim::ONCE || r.find("hips", false).is_some()) => if bird { r.get(i).tail.x * 2.0 } else { r.limb(i) },
-            _ => return Err(st("cycle: takes a skeleton and \"walk\", \"run\" or \"idle\" (biped, quadruped), \"jump\", \"turn\", \"wave\" or \"attack\" (biped), or \"flap\" or \"glide\" (bird)")),
-        };
-        if stride <= rl(0.0) {
-            stride = size * far;
-        }
-        if let Some(p) = &path {
+        let own = size * far;
+        let stride = a.num(99, "stride", rl(0.0));
+        let mut stride = if stride > rl(0.0) { stride } else { own };
+        let bank = a.num(99, "bank", rl(0.0));
+        let path = path_arg(a, 99)?;
+        if path.closed && stride > rl(0.0) {
             // A round trip takes whole cycles, so it loops.
-            if p.closed && stride > rl(0.0) {
-                stride = p.len / fmax((p.len / stride).round(), rl(1.0));
-            }
+            stride = path.len / fmax((path.len / stride).round(), rl(1.0));
         }
-        // The script's own names stay out of it.
-        let mut vars = Vec::new();
-        for (w, v) in [("_r", Value::Rig(Box::new(r.clone()))), ("_n", Value::Num(n)), ("_s", Value::Num(style)), ("_L", Value::Num(size))] {
-            vars.put((st(w), v));
+        let mark = self.vars.len();
+        self.vars.put((st("_r"), Value::Rig(Box::new(r.clone()))));
+        for (w, x) in [("_n", n), ("_s", a.num(99, "style", rl(1.0))), ("_L", size)] {
+            self.vars.put((st(w), Value::Num(x)));
         }
-        std::mem::swap(&mut self.vars, &mut vars);
+        // The script's own functions stay out of it.
         std::mem::swap(&mut self.funcs, &mut self.moves);
         self.moving = true;
-        let mut v = Ok(Value::None);
         if self.funcs.is_empty() {
-            v = parse(anim::TEXT).and_then(|p| self.run(p)).map(|_| Value::None);
+            self.run(parse(anim::TEXT)?)?;
         }
-        if v.is_ok() {
-            v = self.eval_text(&cat!('_', name, "(_r,_n,_s,_L)"));
-        }
+        let v = self.eval_text(&cat!('_', name, "()"));
         self.moving = false;
         std::mem::swap(&mut self.funcs, &mut self.moves);
-        std::mem::swap(&mut self.vars, &mut vars);
+        self.vars.truncate(mark);
         let v = v?;
-        let mut feet: Vec<[Real; 4]> = Vec::new();
-        for f in items(&v).iter().skip(2) {
-            let mut foot = [rl(0.0); 4];
-            for (x, v) in foot.iter_mut().zip(items(f)) {
-                *x = number(v);
+        // Standing on the spot, the ground moves.
+        let here = stride * n;
+        let there = if path.len > rl(0.0) || a.boolean(99, "travel", false) { here } else { rl(0.0) };
+        let four = items(&v).len() > 4;
+        for (k, x) in items(&v).iter().enumerate() {
+            if let Value::Rig(p) = x {
+                *r = (**p).clone();
+            } else if k == 1 {
+                let f = path.place(there, bank, !bird);
+                anim::moved(r, (f.0.mul(rig::Quat::euler(v3(rl(0.0), rl(0.0), number(x)))), f.1));
+            } else if let [up, tip, yaw, on] = items(x) {
+                // The gaits step as far as the stride has it.
+                let on = number(on) * if own > rl(0.0) { stride / far } else { size };
+                anim::stand(r, k.minus(2), four, [number(up), number(tip), number(yaw)], size, path.place(there + on, bank, true));
             }
-            // The gaits step as far as the stride has it.
-            foot[3] = if far > 0.0 { foot[3] * stride / (size * far) } else { foot[3] };
-            feet.put(foot);
-        }
-        if let [Value::Rig(p), y, ..] = items(&v) {
-            *r = (**p).clone();
-            let here = stride * n;
-            let at = |d: Real| match &path {
-                Some(p) => p.place(d, bank, !bird),
-                None => (rig::Quat::one(), v3(rl(0.0), if travel { -d } else { here - d }, rl(0.0))),
-            };
-            let f = at(here);
-            anim::moved(r, (f.0.mul(rig::Quat::euler(v3(rl(0.0), rl(0.0), number(y)))), f.1));
-            anim::stand(r, &feet, size, here, &at);
         }
         self.scene.speed = stride * rate;
         Ok(())
@@ -2337,19 +2347,12 @@ impl Interp {
             return Err(String::new());
         }
         let Value::Rig(now) = &mut v else { return Err(bad_arg("jiggle", "rig", "a pose", "")) };
-        let mut lists = [Vec::new(), Vec::new()];
-        for (k, out) in lists.iter_mut().enumerate() {
-            let v = a.get([1, 99][k % 2], ["bones", "avoid"][k % 2]).unwrap_or(&Value::None);
-            for w in if matches!(v, Value::Str(_)) { std::slice::from_ref(v) } else { items(v) } {
-                out.put(bone_at(now, "jiggle", word(w))?);
-            }
-        }
-        let [on, off] = lists;
         let hz = clamp(a.num(99, "stiffness", rl(3.0)), rl(0.05), rl(1000.0));
-        let sag = v3(rl(0.0), rl(0.0), -a.num(99, "gravity", rl(0.0)) / (hz * hz * 4.0 * PI * PI));
-        let s = Spring { on, off, hz, sag, damp: clamp(a.num(99, "damping", rl(0.2)), rl(0.0), rl(0.99)), radius: a.num(99, "radius", rl(0.05)) };
+        let push = a.vec3(99, "wind", V3::zero()).sub(v3(rl(0.0), rl(0.0), a.num(99, "gravity", rl(0.0))));
+        let s = Spring { hz, sag: push.mul(rl(1.0) / (hz * hz * 4.0 * PI * PI)), damp: clamp(a.num(99, "damping", rl(0.2)), rl(0.0), rl(0.99)), radius: a.num(99, "radius", rl(0.05)), slide: a.boolean(99, "slide", false) };
         let mut every = a.num(99, "loop", rl(0.0));
-        if s.on.is_empty() || self.depth > 0 || !(sag.z + s.radius + every).is_finite() {
+        let (bones, avoid) = (items_or(a.get(1, "bones")), items_or(a.get(99, "avoid")));
+        if bones.is_empty() || self.depth > 0 || !(push.len() + s.radius + every).is_finite() {
             return Err(st("jiggle: name the bones that swing, in a statement of its own: p = jiggle(p, [\"tail\"], stiffness=3, damping=0.2)"));
         }
         let (time, line, clip) = (self.time, self.line, self.clip);
@@ -2367,43 +2370,50 @@ impl Interp {
             t = t - (t / every).floor() * every + (rl(4.0) / every).ceil() * every;
         }
         let last = (t / h).floor().to_usize().plus(1);
-        let mut w = match self.swings.iter().position(|w| w.line == line && w.clip == clip) {
-            Some(i) => self.swings.swap_remove(i),
-            None => Swing { line, clip, step: 0, b: Vec::new() },
-        };
+        let mut i = 0;
+        while i < self.swings.len() && (self.swings.at(i).line != line || self.swings.at(i).clip != clip) {
+            i = i.plus(1);
+        }
+        if i == self.swings.len() {
+            self.swings.put(Swing { line, clip, step: 0, b: Vec::new() });
+        }
+        let w = self.swings.at_mut(i);
         if w.step > last || w.b.len() != now.bones.len() {
             w.step = 0;
-            w.b = vec![[V3::zero(); 4]; now.bones.len()];
+            w.b.clear();
+            for _ in 0..now.bones.len() {
+                w.b.put(Tip { does: 0, was: V3::zero(), off: V3::zero(), v: V3::zero(), pace: V3::zero() });
+            }
+        }
+        for (k, x) in avoid.iter().chain(bones.iter()).enumerate() {
+            w.b.at_mut(bone_at(now, "jiggle", word(x))?).does = if k < avoid.len() { 2 } else { 1 };
         }
         if w.step < last {
             let mut keep = Vec::new();
             for (n, v) in &self.vars {
-                if !is_meshes(v) {
-                    keep.put((st(n), v.clone()));
-                }
+                keep.put((st(n), v.clone()));
             }
             let warned = self.scene.warn.len();
-            while w.step < last {
-                let k = w.step.modulo(round);
+            let mut got = Ok(Value::None);
+            while got.is_ok() && self.swings.at(i).step < last {
+                let k = self.swings.at(i).step.modulo(round);
                 self.time[0] = h * k.f64() * time[2];
-                let got = self.pose_then();
+                got = self.pose_then();
                 self.time = time;
                 self.again = 0;
-                if let Value::Rig(r) = &mut got? {
-                    if r.bones.len() == w.b.len() {
-                        s.swing(r, &mut w.b, w.step, if w.step == 0 { rl(0.0) } else { h }, k == 0);
+                if let Ok(Value::Rig(r)) = &mut got {
+                    if r.bones.len() == now.bones.len() {
+                        let w = self.swings.at_mut(i);
+                        s.swing(r, w, if w.step == 0 { rl(0.0) } else { h }, k == 0, false);
                     }
                 }
-                w.step = w.step.plus(1);
             }
+            got?;
             self.scene.warn.truncate(warned);
-            for (n, v) in keep {
-                self.set_var(&n, v);
-            }
+            self.vars = keep;
         }
         // The rest of the way is one shorter step.
-        s.swing(now, &mut w.b.clone(), w.step, fmax(t - h * w.step.minus(1).f64(), rl(0.0)), false);
-        self.swings.put(w);
+        s.swing(now, self.swings.at_mut(i), fmax(t - h * last.minus(1).f64(), rl(0.0)), false, true);
         Ok(v)
     }
 
@@ -2523,7 +2533,7 @@ impl Interp {
             }
             r.get_mut(0).on = false;
         }
-        r.like = a.choice("names", 0, "bob humanoid") > 0;
+        r.like = a.choice("names", 0, "bob humanoid mixamo unreal");
         a.used.set(!0);
         if r.bones.is_empty() || r.bones.len() > rig::MOST {
             return Err(cat!("skeleton: takes biped, bird, quadruped or 1 to ", rig::MOST, " bones [(name, head, tail, parent), ...]"));
@@ -3284,10 +3294,17 @@ pub fn rig_of(v: &Value) -> Option<&Rig> {
 /// A skeleton without bones.
 #[inline(never)]
 fn new_rig() -> Value {
-    Value::Rig(Box::new(Rig { names: String::new(), like: false, bones: Vec::new() }))
+    Value::Rig(Box::new(Rig { names: String::new(), like: 0, bones: Vec::new() }))
+}
+
+/// The items of an argument, or it alone if it is a word.
+#[inline(never)]
+fn items_or(v: Option<&Value>) -> &[Value] {
+    match v { Some(x @ Value::Str(_)) => std::slice::from_ref(x), Some(v) => items(v), None => &[] }
 }
 
 /// A number, or 0.
+#[inline(never)]
 fn number(v: &Value) -> Real {
     match v { Value::Num(x) => *x, _ => rl(0.0) }
 }
@@ -3896,23 +3913,29 @@ fn between(a: &Value, b: &Value, k: Real) -> Result<Value, String> {
     })
 }
 
+/// The time of key `i`.
+#[inline(never)]
+fn key_time(ks: &[Value], i: usize) -> Real {
+    number(items(ks.at(i)).first().unwrap_or(&Value::None))
+}
+
 /// keys(t, [(time, value[, easing]), ...], ease="smooth", loop=false): the value at time t.
 #[inline(never)]
 fn keys(a: &Args) -> Result<Value, String> {
     let ks = items(a.get(1, "keys").unwrap_or(&Value::None));
-    let mut at = Vec::new();
-    for k in ks {
-        match items(k) {
-            [Value::Num(x), _] | [Value::Num(x), _, Value::Str(_)] if at.last().map_or(true, |l| *l <= *x) => at.put(*x),
-            _ => break,
+    let at = |i: usize| key_time(ks, i);
+    let end = ks.len().saturating_sub(1);
+    for (i, k) in ks.iter().enumerate() {
+        if !matches!(items(k), [Value::Num(_), _] | [Value::Num(_), _, Value::Str(_)]) || at(i) < at(i.saturating_sub(1)) {
+            return Err(cat!("keys: key ", i.plus(1), " is not (time, value) or (time, value, \"easing\") with a time no less than the last"));
         }
     }
-    if ks.is_empty() || at.len() < ks.len() {
-        return Err(cat!("keys: key ", at.len().plus(1), " is not (time, value) or (time, value, \"easing\") with a time no less than the last"));
+    if ks.is_empty() {
+        return Err(st("keys: key 1 is missing: keys(t, [(0, 1), (2, 5)])"));
     }
     let how = a.word(2, "ease", "smooth");
     let there_and_back = matches!(a.get(3, "loop"), Some(Value::Str(_)));
-    let (t0, len) = (*at.at(0), *at.at(at.len().minus(1)) - *at.at(0));
+    let (t0, len) = (at(0), at(end) - at(0));
     let mut t = a.req(0, "t") - t0;
     if a.boolean(3, "loop", there_and_back) && len > rl(0.0) {
         let all = if there_and_back { len * 2.0 } else { len };
@@ -3921,20 +3944,21 @@ fn keys(a: &Args) -> Result<Value, String> {
     }
     let t = t + t0;
     let mut i = 0;
-    while i.plus(2) < at.len() && *at.at(i.plus(1)) <= t {
+    while i.plus(1) < end && at(i.plus(1)) <= t {
         i += 1;
     }
-    let j = i.plus(1).min(at.len().minus(1));
+    let j = i.plus(1).min(end);
     let (from, to) = (items(ks.at(i)), items(ks.at(j)));
     let how = match to.get(2) { Some(Value::Str(s)) => s.as_str(), _ => how.as_str() };
-    let k = shaped(how, (t - *at.at(i)) / fmax(*at.at(j) - *at.at(i), rl(1e-12)))?;
+    let k = shaped(how, (t - at(i)) / fmax(at(j) - at(i), rl(1e-12)))?;
     if k == rl(1.0) { Ok(to.at(1).clone()) } else { between(from.at(1), to.at(1), k) }
 }
 
 /// The path that argument `i` gives.
 #[inline(never)]
 fn path_arg(a: &Args, i: usize) -> Result<Path, String> {
-    a.get(i, "path").and_then(to_pts3).and_then(|p| Path::new(&p)).ok_or_else(|| bad_arg(&a.fname, "path", "two or more points", ""))
+    let pts = match a.get(i, "path") { None if i == 99 => Some(Vec::new()), v => v.and_then(to_pts3).filter(|p| p.len() > 1) };
+    pts.and_then(|p| Path::new(&p)).ok_or_else(|| bad_arg(&a.fname, "path", "two or more points", ""))
 }
 
 /// That path, and the place a part `u` of the way along it (argument `i` + 1).
@@ -4755,10 +4779,10 @@ cycle(rig,"walk",n,style=1): the pose after n cycles; without n, as fast as life
  mix it: pose(cycle(...),head=(0,0,20)), keys(t,[(0,walk),(1,run)]) between two poses
 clips("idle","walk","jump",spin=1.5): for games: --out f.glb then has these clips by name, on one skeleton, each from t=0 with the name in `clip`. Give clips that cycle() does not know their seconds. Call it once, first
  p = cycle(rig,clip) if clip!="spin" else pose(rig,hips=(0,0,240*t)). All but jump turn wave attack repeat; once=["spin"] for others. Names that end in _loop (walk_loop) repeat by themselves in Godot
- skeleton(...,root=true) adds a bone root on the ground, which path= and travel= move; names="humanoid" names the bones as Unity, Godot and VRM do; a fifth item in add=, ("weapon",head,tail,"hand_r","socket"), makes a bone to attach things to
+ skeleton(...,root=true) adds a bone root on the ground, which path= and travel= move; names="humanoid" (Unity, Godot, VRM)|"mixamo"|"unreal" names the bones as they do; a fifth item in add=, ("weapon",head,tail,"hand_r","socket"), makes a bone to attach things to
  detail levels: body_LOD0 = _b | bind(p), body_LOD1 = _b | decimate(0.3) | bind(p) share the skeleton
 jiggle(pose,["tail","ear_l"],stiffness=3,damping=0.2): these bones and all after them swing after the body like springs (stiffness: swings a second). Use p = jiggle(p,...) before bind
- gravity=9.8 pulls them (m/s2); avoid=["chest"], radius=0.05 keeps them out of bones; loop=seconds closes a motion that repeats
+ gravity=9.8, wind=(x,y,z) push them (m/s2); avoid=["chest"], radius=0.05 keeps them out of bones; loop=seconds closes a motion that repeats; slide=true shifts instead of turning (a belly)
 bone(pose,"hand_l",along=0): the point of a posed bone, 0 its joint, 1 its end
 part | bind(pose): bends the part, modelled around the skeleton at rest, with automatic weights: best for one closed mesh (remesh() makes one). bind(pose,"head") or a list: with those bones only (eyes, hats)
  bind after every change of shape; smooth() and mat() can follow

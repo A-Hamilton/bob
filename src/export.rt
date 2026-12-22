@@ -569,7 +569,7 @@ fn part_pivot(m: &Mesh, default_mode: u8) -> V3 {
 
 /// glTF 2.0 binary, Y-up as the spec requires (our Z-up is rotated).
 /// `takes` holds the skeleton of every part that moves with one, pose by pose, at `fps` a second.
-pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>, spans: &mut Vec<Reel>, fps: usize) -> Vec<u8> {
+pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>, spans: &mut Vec<Clip>, fps: usize) -> Vec<u8> {
     let mut bin: Vec<u8> = Vec::new();
     let mut meshes = String::new();
     let mut accessors = String::new();
@@ -934,19 +934,6 @@ pub struct Take {
     pub path: Vec<Moved>,
 }
 
-/// The frames of one clip among those of all: the name (empty if the script names none), the first,
-/// how many, whether it repeats, the metres a second it covers.
-#[derive(Drop)]
-pub struct Reel {
-    pub name: String,
-    pub at: usize,
-    pub n: usize,
-    pub loops: bool,
-    pub speed: Real,
-    /// How far the end of a clip that repeats is from its start.
-    pub open: Real,
-}
-
 /// A node that moves: its number, its origin and that of the node above it, and how it moves.
 type Mover<'a> = (usize, V3, V3, &'a Vec<Moved>);
 
@@ -1017,12 +1004,12 @@ fn table(views: &mut String, accessors: &mut String, k: usize, at: usize, len: u
 /// a node `skeleton` over its bones, then their half bones `NAME_half`. All rest with the axes of the
 /// world, so an inverse bind matrix only moves the joint to the origin.
 #[inline(never)]
-fn skeletons(skins: &Vec<&Take>, movers: &Vec<Mover>, spans: &mut Vec<Reel>, fps: usize, node: usize, n_acc: &mut usize, bin: &mut Vec<u8>, views: &mut String, accessors: &mut String, nodes: &mut String, node_ids: &mut String) -> String {
+fn skeletons(skins: &Vec<&Take>, movers: &Vec<Mover>, spans: &mut Vec<Clip>, fps: usize, node: usize, n_acc: &mut usize, bin: &mut Vec<u8>, views: &mut String, accessors: &mut String, nodes: &mut String, node_ids: &mut String) -> String {
     let mut out = String::new();
     let mut top = node;
     // With named clips the nodes are at rest, as game engines want it, else in the first pose.
     let named = spans.first().is_some_and(|s| !s.name.is_empty());
-    let mut clip = Clip { fps: rl(fps.f64()), times: Vec::new(), samples: 0, channels: String::new(), samplers: String::new() };
+    let mut clip = Film { fps: rl(fps.f64()), times: Vec::new(), samples: 0, channels: String::new(), samplers: String::new() };
     for t in skins {
         let mut rig = t.pose(0).clone();
         if named {
@@ -1116,12 +1103,12 @@ fn skeletons(skins: &Vec<&Take>, movers: &Vec<Mover>, spans: &mut Vec<Reel>, fps
     out
 }
 
-/// The animations of a GLB as they are written: the accessors of times by the frames that they have,
+/// The animations of a GLB as they are written: where the times in the data are, their length and accessor,
 /// and the channels and samplers of the clip so far.
 #[derive(Drop)]
-struct Clip {
+struct Film {
     fps: Real,
-    times: Vec<(Vec<usize>, usize)>,
+    times: Vec<(usize, usize, usize)>,
     samples: usize,
     channels: String,
     samplers: String,
@@ -1130,69 +1117,69 @@ struct Clip {
 /// Animates the rotation (`path` 0), translation (1) or scale (2) of a node, which is `at` each frame
 /// and else rests at `home`, if it moves. A `free` one need not end where it starts. Keys that lie between their neighbours are left out.
 #[inline(never)]
-fn curve(c: &mut Clip, span: &mut Reel, free: bool, node: usize, path: usize, home: [Real; 4], at: &dyn Fn(usize) -> [Real; 4], n_acc: &mut usize, bin: &mut Vec<u8>, views: &mut String, accessors: &mut String) {
+fn curve(c: &mut Film, span: &mut Clip, free: bool, node: usize, path: usize, home: [Real; 4], at: &dyn Fn(usize) -> [Real; 4], n_acc: &mut usize, bin: &mut Vec<u8>, views: &mut String, accessors: &mut String) {
     let n = 4usize.minus(path.min(1));
-    let near = |a: &[Real; 4], b: &[Real; 4], by: f64| a.iter().zip(b.iter()).take(n).all(|(a, b)| (*a - *b).abs() < rl(by));
-    let mut last = home;
-    let mut q = Vec::new();
+    let mut q: Vec<[Real; 4]> = Vec::new();
     for f in 0..span.n {
         // Of the two quaternions of a turn, the one near that before.
-        let p = at(span.at.plus(f));
-        let dot = p[0] * last[0] + p[1] * last[1] + p[2] * last[2] + p[3] * last[3];
-        let s = if path == 0 && dot < rl(0.0) { rl(-1.0) } else { rl(1.0) };
-        last = [p[0] * s, p[1] * s, p[2] * s, p[3] * s];
-        q.put(last);
+        let mut p = at(span.at.plus(f));
+        if path == 0 && apart(&p, q.last().unwrap_or(&home), rl(-1.0), 4) < apart(&p, q.last().unwrap_or(&home), rl(1.0), 4) {
+            p = [-p[0], -p[1], -p[2], -p[3]];
+        }
+        q.put(p);
     }
+    let end = span.n.minus(1);
     if span.loops && !free {
         // The last key of a clip that repeats is its first.
-        let mut d = rl(0.0);
-        for (a, b) in q.at(0).iter().zip(last.iter()) {
-            d = fmax(d, (*a - *b).abs());
-        }
+        let d = apart(q.at(0), q.at(end), rl(1.0), n);
         span.open = fmax(span.open, d);
         if d < rl(0.002) {
-            *q.at_mut(span.n.minus(1)) = *q.at(0);
+            *q.at_mut(end) = *q.at(0);
         }
     }
     let mut keys = vec![0];
-    if q.iter().all(|p| near(p, q.at(0), 1e-9)) {
-        if near(q.at(0), &home, 1e-9) {
-            return;
+    let mut still = true;
+    for p in &q {
+        still = still && apart(p, q.at(0), rl(1.0), n) < rl(1e-9);
+    }
+    if still && apart(&home, q.at(0), rl(1.0), n) < rl(1e-9) {
+        return;
+    }
+    for f in 1..if still { 1 } else { span.n } {
+        // A key at f is needed if a line from the last key to f + 1 misses a frame between.
+        let k = *keys.at(keys.len().minus(1));
+        let mut ok = f < end;
+        let to = f.plus(1).min(end);
+        for m in k.plus(1)..to {
+            let x = rl(m.minus(k).f64()) / to.minus(k).f64();
+            ok = ok && apart(&mixed(q.at(k), q.at(to), x), q.at(m), rl(1.0), n) < rl(1e-4);
         }
-    } else {
-        for f in 1..span.n {
-            // A key at f - 1 is needed if a line from the last key to f misses a frame between.
-            let k = *keys.at(keys.len().minus(1));
-            let mut ok = f.plus(1) < span.n;
-            let end = f.plus(1).min(span.n.minus(1));
-            for m in k.plus(1)..end {
-                let x = rl(m.minus(k).f64()) / end.minus(k).f64();
-                let mut p = [rl(0.0); 4];
-                for (p, (a, b)) in p.iter_mut().zip(q.at(k).iter().zip(q.at(end).iter())) {
-                    *p = *a + (*b - *a) * x;
-                }
-                ok = ok && near(&p, q.at(m), 1e-4);
-            }
-            if !ok {
-                keys.put(f);
-            }
+        if !ok {
+            keys.put(f);
         }
     }
-    let times = match c.times.iter().find(|t| t.0 == keys) {
-        Some(t) => t.1,
-        None => {
-            let from = bin.len();
-            for k in &keys {
-                push_f32(bin, rl(k.f64()) / c.fps);
-            }
-            table(views, accessors, *n_acc, from, keys.len().times(4), keys.len(), "5126,\"type\":\"SCALAR\"", "");
-            // The accessor of times must give its range.
-            accessors.pop();
-            put!(*accessors, ",\"min\":[0],\"max\":[", Jf(rl(keys.at(keys.len().minus(1)).f64()) / c.fps), "]}");
-            *n_acc = n_acc.plus(1);
-            n_acc.minus(1)
+    // The accessor of times that an earlier curve has too, or a new one.
+    let from = bin.len();
+    for k in &keys {
+        push_f32(bin, rl(k.f64()) / c.fps);
+    }
+    let len = bin.len().minus(from);
+    let mut times = *n_acc;
+    for (at, had, acc) in &c.times {
+        if *had == len && bin.span(*at, at.plus(len)) == bin.span(from, bin.len()) {
+            times = *acc;
         }
-    };
+    }
+    if times == *n_acc {
+        c.times.put((from, len, times));
+        table(views, accessors, times, from, len, keys.len(), "5126,\"type\":\"SCALAR\"", "");
+        // The accessor of times must give its range.
+        accessors.pop();
+        put!(*accessors, ",\"min\":[0],\"max\":[", Jf(rl(keys.at(keys.len().minus(1)).f64()) / c.fps), "]}");
+        *n_acc = n_acc.plus(1);
+    } else {
+        bin.truncate(from);
+    }
     let from = bin.len();
     for k in &keys {
         for x in q.at(*k).iter().take(n) {
@@ -1204,9 +1191,23 @@ fn curve(c: &mut Clip, span: &mut Reel, free: bool, node: usize, path: usize, ho
     put!(c.channels, Sep, "{\"sampler\":", c.samples, ",\"target\":{\"node\":", node, ",\"path\":\"", ["rotation", "translation", "scale"][path % 3], "\"}}");
     *n_acc = n_acc.plus(1);
     c.samples = c.samples.plus(1);
-    if times == n_acc.minus(2) {
-        c.times.put((keys, times));
+}
+
+/// The numbers a part `x` of the way from `a` to `b`.
+#[inline(never)]
+fn mixed(a: &[Real; 4], b: &[Real; 4], x: Real) -> [Real; 4] {
+    let f = |i: usize| a[i % 4] + (b[i % 4] - a[i % 4]) * x;
+    [f(0), f(1), f(2), f(3)]
+}
+
+/// The most that the first `n` numbers of `a` differ from those of `b` times `s`.
+#[inline(never)]
+fn apart(a: &[Real; 4], b: &[Real; 4], s: Real, n: usize) -> Real {
+    let mut d = rl(0.0);
+    for (a, b) in a.iter().zip(b.iter()).take(n) {
+        d = fmax(d, (*a - *b * s).abs());
     }
+    d
 }
 
 /// How a camera that rests at the origin, looking down, is moved to `c`.
