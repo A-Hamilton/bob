@@ -597,31 +597,20 @@ fn voronoi(p: V3) -> Real {
     let yi = (p.y.floor()).to_i64_in() as i64;
     let zi = (p.z.floor()).to_i64_in() as i64;
     let mut best = rl(1e9);
-    let mut dx = -1;
-    while dx <= 1 {
-        let mut dy = -1;
-        while dy <= 1 {
-            let mut dz = -1;
-            while dz <= 1 {
-                let cx = xi.plus(dx);
-                let cy = yi.plus(dy);
-                let cz = zi.plus(dz);
-                let fp = v3(
-                    cx.f64_in() + hash3(cx, cy, cz),
-                    cy.f64_in() + hash3(cy, cz, cx.plus(7)),
-                    cz.f64_in() + hash3(cz, cx, cy.plus(13)),
-                );
-                let d = fp.sub(p).len();
-                if d < best {
-                    best = d;
-                }
-                dz += 1;
-            }
-            dy += 1;
-        }
-        dx += 1;
+    let mut i = 0;
+    while i < 27 {
+        let cx = xi.plus((i / 9).minus(1));
+        let cy = yi.plus((i / 3 % 3).minus(1));
+        let cz = zi.plus((i % 3).minus(1));
+        let fp = v3(
+            cx.f64_in() + hash3(cx, cy, cz),
+            cy.f64_in() + hash3(cy, cz, cx.plus(7)),
+            cz.f64_in() + hash3(cz, cx, cy.plus(13)),
+        );
+        best = fmin(best, fp.sub(p).len2());
+        i = i.plus(1);
     }
-    clamp(best, rl(0.0), rl(1.0))
+    fmin(best.sqrt(), rl(1.0))
 }
 
 /// Mortar lines of the brick pattern, in pattern space.
@@ -1008,7 +997,7 @@ fn finish(m: &Material, p: V3, at: &Place, fp: Real, base: V3, rough: Real, n: V
     let mut tone = 1.0 + 0.3 * v;
     // Threads or grains to a unit of length, and how far off a pixel can tell them apart.
     let k = m.fin_k * 40.0;
-    let near = clamp(1.5 - fp * k * 2.5, rl(0.0), rl(1.0));
+    let near = clamp(1.5 - fp * k * 4.0, rl(0.0), rl(1.0));
     if m.fin == FN_MATTE {
         let (v, h) = value_noise(q.mul(rl(40.0)));
         tone += 0.15 * near * (v - 0.5);
@@ -1295,17 +1284,26 @@ struct RLight {
     cos_max: Real, // sun: cosine of the disk's angular radius (1 = delta)
     le: V3,       // emitted radiance of area / sun disk
     camera: bool, // visible to camera rays (world sun disk)
-    soft: bool,   // area: a softbox, brightest in the middle, that fades to its edges
+    soft: u8,     // area: 1 a softbox, brightest in the middle, that fades to its edges; 2 a window with bars
 }
 
-/// How bright a softbox is at (u, v), each -1 to 1 across it; 1 on average.
-#[inline(always)]
-fn softbox(u: Real, v: Real) -> Real {
+/// How bright an area light is at (u, v), each -1 to 1 across it; 1 on average.
+#[inline(never)]
+fn glare(l: &RLight, u: Real, v: Real) -> Real {
     let f = |x: Real| 1.0 - x * x * x * x;
-    f(u) * f(v) * 1.5625
+    let k = f(u) * f(v) * 1.5625;
+    if l.soft == 0 {
+        rl(1.0)
+    } else if l.soft == 1 {
+        k
+    } else if fmin(u.abs(), v.abs()) < rl(0.05) {
+        0.05 * k
+    } else {
+        1.13 * k
+    }
 }
 
-fn prep_light(l: &Light, camera: bool, soft: bool) -> RLight {
+fn prep_light(l: &Light, camera: bool, soft: u8) -> RLight {
     let kind = l.ty();
     let dir = l.dir.norm_in();
     let (mut t, mut b) = onb(dir);
@@ -1385,7 +1383,7 @@ fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
             return None;
         }
         let pdf = dist2 / (cos_l * s * l.size2);
-        return Some(LightSample { wi, dist: dist * (1.0 - 1e-6) - 1e-6, radiance: l.le.mul(if l.soft { softbox(u * 2.0, v * 2.0) } else { rl(1.0) } / pdf), pdf });
+        return Some(LightSample { wi, dist: dist * (1.0 - 1e-6) - 1e-6, radiance: l.le.mul(glare(l, u * 2.0, v * 2.0) / pdf), pdf });
     }
     // Point or spot, optionally with a spherical radius (soft shadows).
     let mut c = l.pos;
@@ -1432,7 +1430,7 @@ fn hit_light(l: &RLight, o: V3, d: V3, tmax: Real, seg_t: Real) -> Option<(Real,
         }
         let dt = t + seg_t;
         let pdf = dt * dt / (-dn * l.size * l.size2);
-        return Some((t, if l.soft { l.le.mul(softbox(u, v)) } else { l.le }, pdf));
+        return Some((t, l.le.mul(glare(l, u, v)), pdf));
     }
     if l.kind == L_SUN && l.cos_max < rl(1.0) && tmax >= rl(1e29) {
         if d.dot(l.dir.neg()) > l.cos_max {
@@ -1486,7 +1484,15 @@ fn sky(w: &World, d: V3) -> V3 {
         let t = (-z).powf(rl(0.4));
         w.horizon.lerp(w.bottom, t)
     };
-    c.mul(w.strength).add(glow)
+    let c = c.mul(w.strength).add(glow);
+    if w.room == V3::zero() {
+        return c;
+    }
+    // A room with its window toward `room`: light and cool there, dark and warm on the far side, with
+    // things about that are too far out of focus to tell. Glass, chrome and gloss have them to reflect.
+    let t = 0.5 + 0.5 * d.dot(w.room);
+    let v = noise_v(d.hadamard(vf(2.5, 2.5, 5.0)).add(V3::splat(rl(7.3))));
+    c.hadamard(vf(0.12, 0.09, 0.07).lerp(vf(2.2, 2.15, 2.1), t * t * t)).mul(0.2 + 1.6 * v * v)
 }
 
 
@@ -1887,7 +1893,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 let k = smooth_step(rl(0.5), rl(3.25), r);
                 // A soft glow behind the part, which falls off to the horizon.
                 let far = smooth_step(rl(2.5), rl(12.0), r);
-                let glow = V3::splat(rl(0.55)).lerp(wd.horizon, far);
+                let glow = if wd.room == V3::zero() { V3::splat(rl(0.55)).lerp(wd.horizon, far) } else { sky(wd, v3(p.x, p.y, rl(0.0)).norm()) };
                 // The part is lit by the lamps: it sees less of the backdrop than the camera does.
                 let k2 = if blur > rl(0.0) { 0.5 * k } else { k };
                 l = l.add(beta.hadamard(glow).mul(k2 * wd.strength));
@@ -2417,27 +2423,37 @@ fn meter(ctx: &Ctx, cam: &Cam, seed: u64, aspect: Real, threads: usize) -> Real 
     sum / n
 }
 
-/// Default three-point studio rig, scaled to the scene.
-fn studio_rig(lo: V3, hi: V3) -> Vec<Light> {
+/// Default three-point studio rig, scaled to the scene. For a photo the lights stand by the camera,
+/// which looks along `view`: a low warm window on its left and a little cool light from behind.
+fn studio_rig(lo: V3, hi: V3, view: Option<V3>) -> Vec<Light> {
     let c = lo.add(hi).mul(rl(0.5));
     let r = fmax(hi.sub(lo).len() * 0.5, rl(0.1));
-    let mk = |kind: &str, pos: V3, power: Real, size: Real, color: V3| Light {
-        kind: st(kind),
-        pos,
-        dir: c.sub(pos).norm_in(),
-        color,
-        power,
-        radius: rl(0.0),
-        angle: rl(60.0),
-        blend: rl(0.2),
-        size,
-        size2: rl(0.0),
+    let y = view.unwrap_or(vf(0.0, 1.0, 0.0));
+    let mk = |at: V3, power: Real, size: Real, color: V3| {
+        let pos = c.add(v3(y.y * at.x + y.x * at.y, y.y * at.y - y.x * at.x, at.z).mul(r));
+        Light {
+            kind: st("area"),
+            pos,
+            dir: c.sub(pos).norm_in(),
+            color,
+            power: power * r * r,
+            radius: rl(0.0),
+            angle: rl(60.0),
+            blend: rl(0.2),
+            size: size * r,
+            size2: rl(0.0),
+        }
     };
-    let s = r * r;
+    if view.is_some() {
+        return vec![
+            mk(vf(-2.3, 0.3, 1.6), rl(110.0), rl(1.7), vf(1.0, 0.88, 0.74)),
+            mk(vf(1.8, 2.6, 1.6), rl(14.0), rl(1.4), vf(0.8, 0.9, 1.0)),
+        ];
+    }
     vec![
-        mk("area", c.add(vf(-2.6, -2.0, 2.6).mul(r)), 120.0 * s, r * 2.0, vf(1.0, 0.97, 0.92)),
-        mk("area", c.add(vf(3.0, -1.6, 1.2).mul(r)), 3.0 * s, r * 2.0, vf(0.88, 0.93, 1.0)),
-        mk("area", c.add(vf(0.6, 3.0, 2.4).mul(r)), 40.0 * s, r * 1.6, vf(1.0, 1.0, 1.0)),
+        mk(vf(-2.6, -2.0, 2.6), rl(120.0), rl(2.0), vf(1.0, 0.97, 0.92)),
+        mk(vf(3.0, -1.6, 1.2), rl(3.0), rl(2.0), vf(0.88, 0.93, 1.0)),
+        mk(vf(0.6, 3.0, 2.4), rl(40.0), rl(1.6), vf(1.0, 1.0, 1.0)),
     ]
 }
 
@@ -2701,6 +2717,10 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     } else {
         None
     };
+    let mut cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
+    if rs.photo {
+        photograph(&mut cam, sc, &bvh, rl(w.f64_in()) / h.f64_in(), unit);
+    }
     // Auto studio rig when nothing lights the scene, or on request.
     let mut world = sc.world.clone();
     // Lamps of the script's own stand in the studio too, brighter all round. A sun has the sky.
@@ -2719,14 +2739,25 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             world.sweep.z = hi.sub(lo).len() * 0.5;
             // White things stand out from the floor.
             if let (Some((_, g)), true) = (ground, rs.studio || !own) {
-                mats.at_mut(g).color = V3::splat(rl(0.42));
+                mats.at_mut(g).color = if rs.photo { vf(0.27, 0.24, 0.21) } else { V3::splat(rl(0.42)) };
             }
         }
     }
-    let rig = if rs.studio || studio && !own { studio_rig(lo, hi) } else { Vec::new() };
+    if held.view == V3::zero() {
+        held.view = v3(cam.fwd.x, cam.fwd.y + 1e-9, rl(0.0)).norm();
+    }
+    let rig = if rs.studio || studio && !own { studio_rig(lo, hi, if rs.photo { Some(held.view) } else { None }) } else { Vec::new() };
+    if let (Some(l), true) = (rig.first().or(sc.lights.first()), rs.photo && studio && world.sky) {
+        // The studio is a room, and its window is where the light comes from.
+        let d = l.pos.sub(lo.add(hi).mul(rl(0.5)));
+        world.room = v3(d.x, d.y + 1e-9, rl(0.0)).norm();
+        world.top = V3::splat(rl(0.15));
+        world.horizon = V3::splat(rl(0.35));
+        world.bottom = world.horizon;
+    }
     let mut rlights: Vec<RLight> = Vec::with_capacity(sc.lights.len() + rig.len() + 1);
     for (i, lt) in sc.lights.iter().chain(rig.iter()).enumerate() {
-        rlights.put(prep_light(lt, false, rs.photo || i >= sc.lights.len()));
+        rlights.put(prep_light(lt, false, if rs.photo { 2 } else { u8::from(i >= sc.lights.len()) }));
     }
     // The scene's lights and the rig, which the statistics count.
     let nlights = rlights.len();
@@ -2737,11 +2768,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             sc.world.sun_strength,
             sc.world.sun_size,
         );
-        rlights.put(prep_light(&ws, true, false));
-    }
-    let mut cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
-    if rs.photo {
-        photograph(&mut cam, sc, &bvh, rl(w.f64_in()) / h.f64_in(), unit);
+        rlights.put(prep_light(&ws, true, 0));
     }
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
@@ -2776,7 +2803,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         let lev = meter(&ctx, &cam, rs.seed, aspect, threads);
         // The studio's own lights are set for the part, and lamps in it may be too weak; elsewhere the
         // dark is taken as meant.
-        let (low, top) = if !studio { (0.0, 0.4) } else if own { (0.2, 0.4) } else { (0.5, 0.5) };
+        let (low, top) = if !studio { (0.0, 0.4) } else if own { (0.2, 0.4) } else if rs.photo { (0.27, 0.27) } else { (0.45, 0.45) };
         held.gain = clamp((clamp(lev, rl(low), rl(top)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5));
     }
     let exp = (rl(2.0).powf(rs.exposure) * held.gain).get();

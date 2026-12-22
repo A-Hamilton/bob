@@ -195,7 +195,7 @@ inline void mat_finish(const device RawMat &m, float3 p, float fp, thread Mat &o
     }
     float tone = 1.0f + 0.3f*v;
     float k = m.thin.w * 40.0f;
-    float near = saturate(1.5f - fp*k*2.5f);
+    float near = saturate(1.5f - fp*k*4.0f);
     if (m.grain.w == 4.0f) {
         float4 fine = mat_noise(q*40.0f);
         tone += 0.15f*near*(fine.w - 0.5f);
