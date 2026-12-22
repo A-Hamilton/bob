@@ -260,7 +260,7 @@ it is not the same job. Every engine starts, builds the part and saves a GLB.
 
 | | Bob | Sculta 0.4.8-dev | Blender 4.0.2 |
 |---|---|---|---|
-| Whole run (start, build, save GLB) | 3.36 ms | 6.16 ms (1.8x slower) | 645 ms (192x slower) |
+| Whole run (start, build, save GLB) | 3.36 ms | 6.16 ms (1.8x slower) | 644 ms (192x slower) |
 | Modeling step only | 1.13 ms | 2.66 ms (2.4x slower) | 30.0 ms (27x slower) |
 | Peak memory | 1.93 MB | 5.88 MB (3.0x more) | 219 MB (113x more) |
 | Cold start | 1.11 ms | 1.86 ms | 424 ms |
