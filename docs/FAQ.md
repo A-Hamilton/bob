@@ -199,9 +199,9 @@ otherwise). Every part in it must be watertight.
 `--out` writes the last part, or, when parts are bound to a skeleton, all of the bound parts, in any
 format, and a warning names the parts it left out. `--scene` writes every part.
 
-Bob does not write FBX or STEP, and it does not write UV maps. Photo textures are
-projected in world space, so Bob's own renders need no UVs; other tools get the base colour
-unless you rebuild the shaders with the Blender add-on.
+An OBJ with UVs keeps them, through cuts, joins and poses and into the GLB. On any other mesh Bob
+lays photo textures on from six sides, so its own renders need no UVs; `tools/glb_uv.py` adds
+matching UVs to a GLB, and the Blender add-on rebuilds the shaders.
 
 ## How do I check manifold or watertight meshes and geometry quality?
 
@@ -243,22 +243,9 @@ cap  = cyl(0.4, 0.2, z0=1) | mat("gold")
 
 Then `--scene --out scene.glb` writes both. `join()` also keeps the first mesh's material.
 
-## What is missing compared with Blender?
+## How does Bob work with Blender?
 
-Bob models, lights, path-traces and exports from a script. It is not a replacement for
-Blender's editor. From the README Limits, and from the language:
-
-- The release binary renders on the CPU. Experimental GPU builds cover a subset of scenes:
-  [Metal on Apple Silicon](../tools/metal/README.md) and
-  [CUDA/OptiX](../tools/optix/README.md).
-- Linux binary; macOS and Windows use Docker or WSL. Apple Silicon Rosetta is wrong for Bob.
-- Not all of Sculta: no `nurbs` or `unwrap` operation yet.
-  GLB node origins work with `pivot(...)` on a part or scene, or `group(..., pivot=)`.
-- Import is OBJ and STL. GLB, 3MF and STEP import are not implemented.
-- One material per part.
-- The denoiser is simple and can blotch fine surface variation; OIDN in Blender is likely
-  better for final frames.
-- No UV unwrap, no FBX/STEP export, no interactive viewport.
-
-Open Bob's GLB in Blender when you need those tools. The add-on rebuilds Bob's procedural
-shaders, camera, lights, sky and ground.
+Bob models, lights, animates, path-traces and exports from a script that an agent writes. To edit
+by hand, open Bob's GLB in Blender: the add-on rebuilds Bob's procedural shaders, camera, lights,
+sky and ground. What Bob runs on, reads and writes is under
+[Compatibility](../README.md#compatibility).

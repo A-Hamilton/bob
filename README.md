@@ -16,7 +16,10 @@ line](#how-to-use-it). If you want to support future work on Bob,
   on one big part stay fast: a 384x192 sphere with 268 overlapping crater cuts builds in about 2 s,
   every part watertight.
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
-  scattering, photo textures, depth of field and lens effects.
+  scattering, photo textures, depth of field and lens effects. One line, `photo()`, puts the subject
+  in a room with window light and a camera lens.
+- **Moving characters:** skeletons, walk cycles, hair and straps that swing, and GLB files with
+  named clips for game engines.
 - **Made for agents:** the core language fits on one screen (`bob spec`, about 1,000 tokens), and
   every part comes back with compact checks an agent can read (closed solid, holes, volume, size,
   parts that almost touch), so it can see and fix its own mistakes. Errors give the line, the
@@ -172,6 +175,9 @@ More scenes are in [examples/](examples).
   and photo textures, HDR or PNG: colour, roughness, normal and bump maps on a loaded OBJ by its own
   UVs, through cuts, joins and poses and into the GLB, or boxed onto any mesh with none
   (`tools/totex.py` converts photos).
+- **Photo look:** `photo()` sets a room with a window, a lens focused on the subject and film tone.
+  Wood grain follows each piece, copies differ a little, and edges are slightly rounded
+  ([breakfast_photo.pipe](examples/breakfast_photo.pipe)); `round=0`, `wear=0` and `vary=0` turn these off.
 - **Light and rendering:** point, spot, round or rectangular area and sun lights, rows of lights
   from one call (`light(at=[...])`), HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
@@ -275,26 +281,21 @@ To run them: `python3 bench/compare.py` checks and times every part against Scul
 `python3 bench/blender_bench.py` adds Blender, and `bench/tests.sh` runs the regression suite.
 Prerequisites are in [bench/README.md](bench/README.md).
 
-## Limits
+## Compatibility
 
-- **The release binary renders on the CPU.** A 1280x720 still takes from a few seconds to a
-  couple of minutes depending on the scene and machine. Two experimental GPU renderers can be
-  built separately and support a subset of scenes: [Metal on Apple Silicon](tools/metal/README.md)
-  and [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
-- **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL.
-  On Apple Silicon, Rosetta emulation gives wrong bevels and hangs on cuts
-  ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
-  Docker yourself, turn off "Use Rosetta" in Docker Desktop. `BOB_NATIVE=1` installs a native,
+- **Runs on:** 64-bit Linux, natively. macOS and Windows run it through Docker or WSL. On Apple
+  Silicon the installer uses QEMU; if you set up Docker yourself, turn off "Use Rosetta" in Docker
+  Desktop ([#34](https://github.com/bndrwe/bob/issues/34)). `BOB_NATIVE=1` installs a native,
   unproved build instead.
-- **Not all of Sculta:** no `nurbs` or `unwrap` operation yet.
-  GLB node origins work with `pivot(...)` on a part or scene, or `group(..., pivot=)`. On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
-  Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
-- **Import:** OBJ and STL meshes load with `load("file.obj")` (and `import()`), with
-  `yup=true` to rotate Y-up files; GLB/3MF/STEP import is not implemented yet.
-- **One material per part:** `a | add(b)` keeps `a`'s material and warns that `b`'s was lost;
-  keep differently coloured pieces as separate parts.
-- **Denoising:** Bob's denoiser is simple and can blotch fine surface variation such as
-  `rough_var` and `wear`; for final frames Blender's OIDN denoiser is likely better.
+- **Renders on:** the CPU, on every core. Experimental GPU builds cover a subset of scenes:
+  [Metal on Apple Silicon](tools/metal/README.md) and
+  [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
+- **Imports:** OBJ and STL, with `load("file.obj")` (`yup=true` turns Y-up files).
+- **Exports:** GLB, OBJ, STL and 3MF.
+- **Sculta scripts:** scripts that use only operations and options Bob has run unchanged. An
+  unknown option is an error that names it, never a silent change.
+- **Materials:** one per part. `a | add(b)` keeps `a`'s and warns; keep differently coloured
+  pieces as separate parts.
 
 ## Building
 
