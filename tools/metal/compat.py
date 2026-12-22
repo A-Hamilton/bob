@@ -29,6 +29,8 @@ def convert(name: str, source: str) -> str:
         edit("mod at;", "mod kernel;\nmod at;")
     elif name in ("mesh", "export"):
         edit("kernel::", "crate::kernel::")
+        if name == "export":
+            edit("(dyn Fn(usize) -> [Real; 4] + Unconditional)", "dyn Fn(usize) -> [Real; 4]")
     elif name == "cli":
         # Rattle's write-failure handler takes a message and a source location.
         edit("core::panicking::abort_at(", "write_failed(", 2)
@@ -38,14 +40,19 @@ def convert(name: str, source: str) -> str:
     elif name == "render":
         # Bob 1.0 uses portable SIMD, still unstable in rustc. Keep stable Rust installs working.
         edit("use std::simd::cmp::SimdPartialOrd;", "mod lanes;")
-        edit("use std::simd::{f64x2, f64x4, mask64x4, Select};", "use lanes::{f64x2, f64x4, mask64x4};")
+        edit("use std::simd::{f32x8, f64x2, f64x4, Select};", "use lanes::{f32x8, f64x2, f64x4};")
         edit("use std::simd::num::SimdFloat;", "")
-        edit("Fn() -> Real + Unconditional + Drop", "Fn() -> Real")
-        edit("Vec<V3> + Sync + Unconditional", "Vec<V3> + Sync")
+        edit("use std::simd::StdFloat;", "")
+        edit("(dyn Fn() -> Real + Unconditional)", "dyn Fn() -> Real")
+        edit("Rows + Sync + Unconditional", "Rows + Sync")
         edit("hd.join()", 'hd.join().expect("render worker panicked")')
     elif name == "math":
         # Rattle's Drop bound means "owns a destructor"; Rust's Drop trait does not.
         edit("pub fn discard<T: Drop>(x: T)", "pub fn discard<T>(x: T)")
+        # What `put` promises to the prover.
+        edit("    ghost with_last: { Self → T → Self };\n\n", "")
+        edit("    ghost with_last = { λ old x. old ++ [ x ] };\n\n", "")
+        edit("x: T)\n        ensures { self.new ≡ with_last self.old x };", "x: T);")
     elif name == "real":
         # Rust f64 already admits NaNs and float-to-integer casts saturate.
         edit("use std::num::MaybeNan;", "")
@@ -53,9 +60,10 @@ def convert(name: str, source: str) -> str:
         edit("MaybeNan::new(x)", "x")
         edit("fn narrow(x: MaybeNan<f64>)", "fn narrow(x: f64)")
         edit("std::num::casts::FloatCast::cast(x)", "x as i64")
-        for ty in ("usize", "f32"):
-            prefix = f"fn to_{ty}(self) -> {ty} {{\n        "
-            edit(prefix + "std::num::casts::FloatCast::cast(self.0)", prefix + f"self.0 as {ty}")
+        edit("pub fn to_usize_in(self) -> usize {\n        std::num::casts::FloatCast::cast(self.0)",
+             "pub fn to_usize_in(self) -> usize {\n        self.0 as usize")
+        edit("pub fn to_f32(self) -> f32 {\n        std::num::casts::FloatCast::cast(self.0)",
+             "pub fn to_f32(self) -> f32 {\n        self.0 as f32")
 
     # Keep rustc style allowances local to translated modules.
     if name != "main":
