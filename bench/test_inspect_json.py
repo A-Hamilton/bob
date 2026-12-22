@@ -62,6 +62,22 @@ class InspectJson(unittest.TestCase):
                 self.assertIs(result["ok"], False)
                 self.assertIn(error, result["error"])
 
+    def test_files_cut_short_and_empty_files(self):
+        data = self.stl.read_bytes()
+        text = "solid a\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\n"
+        for cut in (data[:-1], data[:300], data[:84], data[:50], b"", b"solid x" + data[7:200], text.encode()):
+            self.stl.write_bytes(cut)
+            proc = bob("inspect", "--json", self.stl)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("cut short", json.loads(proc.stdout)["error"])
+        self.stl.write_bytes((text + "endsolid a\n").encode())
+        self.assertEqual(json.loads(bob("inspect", "--json", self.stl).stdout)["parts"][str(self.stl)]["faces"], 1)
+        # A file of no faces is not a solid.
+        self.obj.write_text("v 0 0 0\n")
+        info = json.loads(bob("inspect", "--json", self.obj).stdout)["parts"][str(self.obj)]
+        self.assertEqual((info["faces"], info["watertight"]), (0, False))
+        self.assertIn("WT=NO", bob("inspect", self.obj).stdout)
+
     def test_json_is_discoverable_in_help(self):
         for args in (("--help",), ("spec", "cli")):
             proc = bob(*args)
