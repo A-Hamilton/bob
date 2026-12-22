@@ -593,8 +593,8 @@ render(size=({WIDTH},{HEIGHT}),spp=4,bounces=1,seed=17,threads=1,denoise=false,g
         for obj in ("slab", "fine"):
             for op in ("", " | cut(cyl(0.3, 3))", " | bevel(top_rim, 0.1)", " | add(box(0.3,0.3,0.9))", " | array(1)",
                        " | cut([box(0.2,0.2,3,at=(0.6,0.6,0)), box(0.2,0.2,3,at=(-0.6,0.6,0))])", " | bisect((1,1,0), 1.2)",
-                       " | subsurf(1, crease=30)", " | deform(twist, axis=z, angle=0)", " | rot(0,0,90) | rot(0,0,-90)"):
-                if obj == "fine" and "subsurf" in op:
+                       " | subsurf(1, crease=30)", " | decimate(0.4)", " | deform(twist, axis=z, angle=0)", " | rot(0,0,90) | rot(0,0,-90)"):
+                if (obj, op[3:11]) in (("fine", "subsurf("), ("slab", "decimate")):
                     continue
                 with self.subTest(obj=obj, op=op):
                     p = self.render_y4m(self.quad_scene('texture="split.hdr"', f"{obj}.obj", op))
@@ -632,16 +632,21 @@ r = skeleton([("a", (-1,0,0), (0,0,0)), ("b", (0,0,0), (1,0,0), "a")])
         mid = sample_region_rgb(c, WIDTH, HEIGHT, 26, 20, 28, 28)
         self.assertGreater(left[0], left[2] + 40, left)
         self.assertGreater(mid[2], mid[0] + 20, mid)
-        doc, bin_, prim = self.glb(posed)
-        at = prim["attributes"]
-        self.assertEqual({"POSITION", "NORMAL", "JOINTS_0", "WEIGHTS_0", "TEXCOORD_0"}, set(at))
-        pos, uv = (accessor(doc, bin_, at[k]) for k in ("POSITION", "TEXCOORD_0"))
-        # The rest shape is in the file, x from -1 to 1 as u from 0 to 1.
-        self.assertEqual(len(pos), len(uv))
-        for q, n, t in zip(pos, accessor(doc, bin_, at["NORMAL"]), uv):
-            if n[1] > 0.9:
-                self.assertAlmostEqual(q[0] / 2 + 0.5, t[0], places=4)
-                self.assertAlmostEqual(q[2] / 2 + 0.5, t[1], places=4)
+        counts = []
+        for tail in ("", " | decimate(0.5)"):
+            with self.subTest(tail=tail):
+                doc, bin_, prim = self.glb(posed.replace("b=(0,-70,0)))", "b=(0,-70,0)))" + tail))
+                at = prim["attributes"]
+                self.assertEqual({"POSITION", "NORMAL", "JOINTS_0", "WEIGHTS_0", "TEXCOORD_0"}, set(at))
+                pos, uv = (accessor(doc, bin_, at[k]) for k in ("POSITION", "TEXCOORD_0"))
+                # The rest shape is in the file, x from -1 to 1 as u from 0 to 1.
+                self.assertEqual(len(pos), len(uv))
+                counts.append(len(pos))
+                for q, n, t in zip(pos, accessor(doc, bin_, at["NORMAL"]), uv):
+                    if n[1] > 0.9:
+                        self.assertAlmostEqual(q[0] / 2 + 0.5, t[0], places=4)
+                        self.assertAlmostEqual(q[2] / 2 + 0.5, t[1], places=4)
+        self.assertLess(counts[1], counts[0])
 
     def test_png_of_every_kind(self):
         # sRGB 188 is about linear 0.5: colour is decoded, roughness is not.
