@@ -4,13 +4,16 @@ use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
 use crate::at::{At, AtMut};
 use crate::math::*;
 use crate::render::value_noise;
+use crate::rig::Bind;
 use crate::text::{is, st};
+use std::sync::Arc;
 
 /// A picture read from a file, linear RGB, top row first.
 #[derive(Drop, Clone, Debug)]
 pub struct Img {
     pub w: usize,
     pub h: usize,
+    /// Row by row; smaller copies of the picture may follow (see `shrink`).
     pub px: Vec<V3>,
 }
 
@@ -55,18 +58,25 @@ pub struct Material {
     pub rough_var: Real,
     /// Brush grooves: 0 along the height, 1 spun round the vertical axis, 2 sunburst out from it.
     pub brush: u8,
-    /// Photo textures: colour, roughness, height and clearcoat maps, each 1 + its index in
-    /// `Scene::tex` (0 = none), boxed onto the surface in world space in tiles `tscale` metres
-    /// wide.
+    /// Photo textures: colour, roughness, height, clearcoat and normal maps, each 1 + its
+    /// index in `Scene::tex` (0 = none), boxed onto the surface in world space in tiles `tscale`
+    /// metres wide, or by the part's UVs.
     pub tscale: Real,
-    pub ti: [u8; 4],
+    pub ti: [u8; 5],
     /// Subsurface scattering: weight 0..1 of the random walk that replaces the diffuse lobe,
     /// mean free path per channel in metres, and colour (zero = `color`).
     pub sss: Real,
     pub sss_radius: V3,
     pub sss_color: V3,
-    /// How bind() bent the part. Kept here, a mesh is no larger for it.
-    pub rig: Option<std::sync::Arc<crate::rig::Bind>>,
+    /// What few parts have. Kept here, a mesh is no larger for it.
+    pub more: Option<Arc<More>>,
+}
+
+/// How bind() bent a part, and its UVs, on the triangles they came on (see `uv.rt`).
+#[derive(Drop, Debug)]
+pub struct More {
+    pub bind: Option<Arc<Bind>>,
+    pub uv: Vec<V3>,
 }
 
 impl Clone for Material {
@@ -104,7 +114,7 @@ impl Clone for Material {
             sss: self.sss,
             sss_radius: self.sss_radius,
             sss_color: self.sss_color,
-            rig: self.rig.clone(),
+            more: self.more.clone(),
         }
     }
 }
@@ -157,6 +167,23 @@ pub fn shader_kind(s: &str) -> u8 {
 }
 
 impl Material {
+    #[inline(never)]
+    pub fn bind(&self) -> Option<&Arc<Bind>> {
+        self.more.as_ref().and_then(|m| m.bind.as_ref())
+    }
+
+    #[inline(never)]
+    pub fn uv(&self) -> &[V3] {
+        self.more.as_ref().map_or(&[], |m| &m.uv)
+    }
+
+    /// Sets the UVs, and with some `bind` how bind() bent the part.
+    #[inline(never)]
+    pub fn set(&mut self, bind: Option<Arc<Bind>>, uv: Vec<V3>) {
+        let bind = bind.or(self.bind().cloned());
+        self.more = Some(Arc::new(More { bind, uv }));
+    }
+
     /// Sets the procedural shader by name.
     #[inline(never)]
     pub fn set_shader(&mut self, s: &str) {
@@ -199,11 +226,11 @@ impl Material {
             rough_var: rl(0.0),
             brush: 0,
             tscale: rl(1.0),
-            ti: [0; 4],
+            ti: [0; 5],
             sss: rl(0.0),
             sss_radius: vf(0.003, 0.0015, 0.001),
             sss_color: V3::zero(),
-            rig: None,
+            more: None,
         }
     }
 }
@@ -295,11 +322,13 @@ impl Mesh {
 
     #[inline(never)]
     pub fn transform(&mut self, m: &Mat) {
+        self.hold();
         let mut i = 0;
         while i < self.verts.len() {
             self.verts[i] = m.point(self.verts[i]);
             i += 1;
         }
+        self.drape(None);
         if m.det() < rl(0.0) {
             for f in self.faces.iter_mut() {
                 f.reverse();
@@ -1297,9 +1326,8 @@ pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twi
         return Mesh::new();
     }
     // A closed sweep must span at least three points after cleaning. A
-    // repeated trip between the same two points is not a loop. Leave tubes
-    // (which use their own frame, !up) on their existing path.
-    if closed && up {
+    // repeated trip between the same two points is not a loop.
+    if closed {
         let a = *path.at(0);
         let b = *path.at(1);
         if !path.iter().any(|p| p.sub(a).len() > tol && p.sub(b).len() > tol) {

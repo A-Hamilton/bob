@@ -11,6 +11,8 @@ renderer uses (src/render.rt, `tri`): each vertex takes the plane its
 normal faces most, with tiles `bob_tscale` metres wide (from the
 material's extras, else --scale). Bob welds a vertex only where position
 and normal match, so every vertex has one normal and one projection.
+The places of the nodes (pivot(), group(), inst()) count: copies of one
+mesh in several places share all but their UVs in the result.
 
 It is the dominant-axis version of the renderer's blend: on flat faces
 the two match exactly; where a smooth surface turns between axes the
@@ -101,29 +103,92 @@ def material_scale(doc, index, fallback):
     return s if isinstance(s, (int, float)) and s > 0 and math.isfinite(s) else fallback
 
 
+IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+
+
+def node_matrix(node):
+    """The node's own transform as a glTF matrix (column-major)."""
+    if 'matrix' in node:
+        return tuple(node['matrix'])
+    tx, ty, tz = node.get('translation', (0, 0, 0))
+    x, y, z, w = node.get('rotation', (0, 0, 0, 1))
+    sx, sy, sz = node.get('scale', (1, 1, 1))
+    return ((1 - 2 * (y * y + z * z)) * sx, 2 * (x * y + z * w) * sx, 2 * (x * z - y * w) * sx, 0,
+            2 * (x * y - z * w) * sy, (1 - 2 * (x * x + z * z)) * sy, 2 * (y * z + x * w) * sy, 0,
+            2 * (x * z + y * w) * sz, 2 * (y * z - x * w) * sz, (1 - 2 * (x * x + y * y)) * sz, 0,
+            tx, ty, tz, 1)
+
+
+def times(a, b):
+    return tuple(sum(a[4 * k + r] * b[4 * c + k] for k in range(4)) for c in range(4) for r in range(4))
+
+
+def places(doc):
+    """For each mesh, where its nodes put it in the scene: [(world matrix, [nodes])]. A skinned
+    mesh does not move with its node; its vertices are in the scene as they are, at rest."""
+    nodes = doc.get('nodes', [])
+    world, todo = {}, [(i, IDENTITY) for i in set(range(len(nodes))) - {c for n in nodes for c in n.get('children', [])}]
+    while todo:
+        i, up = todo.pop()
+        world[i] = times(up, node_matrix(nodes[i]))
+        todo.extend((c, world[i]) for c in nodes[i].get('children', []))
+    out = [{} for _ in doc.get('meshes', [])]
+    for i, node in enumerate(nodes):
+        if 'mesh' in node:
+            m = IDENTITY if 'skin' in node else world.get(i, IDENTITY)
+            out[node['mesh']].setdefault(m, []).append(node)
+    return [list(p.items()) or [(IDENTITY, [])] for p in out]
+
+
+def placed(m, pos, nrm):
+    """Positions and normals in the scene; normals by the cofactors, right for uneven scales too."""
+    if m == IDENTITY:
+        return pos, nrm
+    a, b, c = m[0:3], m[4:7], m[8:11]
+    cross = lambda p, q: (p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0])
+    ca, cb, cc = cross(b, c), cross(c, a), cross(a, b)
+    return ([tuple(a[k] * x + b[k] * y + c[k] * z + m[12 + k] for k in range(3)) for x, y, z in pos],
+            [tuple(ca[k] * x + cb[k] * y + cc[k] * z for k in range(3)) for x, y, z in nrm])
+
+
 def add_uvs(doc, binary, scale=1.0, double_sided=False):
-    """Give every primitive without TEXCOORD_0 a box-projected one. Returns how many got one."""
+    """Give every primitive without TEXCOORD_0 a box-projected one. Returns how many got one.
+    A mesh that several nodes put in different places becomes one mesh for each, which share
+    all but their UVs."""
     done = 0
-    for mesh in doc.get('meshes', []):
-        for prim in mesh.get('primitives', []):
-            attrs = prim.get('attributes', {})
-            if 'TEXCOORD_0' in attrs or 'POSITION' not in attrs or 'NORMAL' not in attrs:
-                continue
-            pos = read_vec3(doc, binary, attrs['POSITION'])
-            nrm = read_vec3(doc, binary, attrs['NORMAL'])
-            s = material_scale(doc, prim.get('material'), scale)
-            uvs = [box_uv(bob_axes(p), bob_axes(n), s) for p, n in zip(pos, nrm)]
-            binary.extend(b'\0' * (-len(binary) % 4))
-            start = len(binary)
-            for u, v in uvs:
-                binary.extend(struct.pack('<2f', u, v))
-            doc.setdefault('bufferViews', []).append({'buffer': 0, 'byteOffset': start, 'byteLength': 8 * len(uvs), 'target': 34962})
-            doc.setdefault('accessors', []).append({
-                'bufferView': len(doc['bufferViews']) - 1, 'componentType': FLOAT, 'count': len(uvs), 'type': 'VEC2',
-                'min': [min(u for u, _ in uvs), min(v for _, v in uvs)],
-                'max': [max(u for u, _ in uvs), max(v for _, v in uvs)]})
-            attrs['TEXCOORD_0'] = len(doc['accessors']) - 1
-            done += 1
+    for index, spots in enumerate(places(doc)):
+        mesh = doc['meshes'][index]
+        wanting = [prim for prim in mesh.get('primitives', [])
+                   if 'TEXCOORD_0' not in prim.get('attributes', {}) and {'POSITION', 'NORMAL'} <= prim.get('attributes', {}).keys()]
+        if not wanting:
+            continue
+        data = [(read_vec3(doc, binary, p['attributes']['POSITION']), read_vec3(doc, binary, p['attributes']['NORMAL'])) for p in wanting]
+        made = {}
+        for m, nodes in spots:
+            packed = []
+            for prim, (pos, nrm) in zip(wanting, data):
+                s = material_scale(doc, prim.get('material'), scale)
+                packed.append(b''.join(struct.pack('<2f', *box_uv(bob_axes(p), bob_axes(n), s)) for p, n in zip(*placed(m, pos, nrm))))
+            made.setdefault(tuple(packed), []).extend(nodes)
+        for k, (packed, nodes) in enumerate(made.items()):
+            own = [dict(prim, attributes=dict(prim['attributes'])) for prim in mesh['primitives']] if k else None
+            at = [i for i, prim in enumerate(mesh['primitives']) if any(prim is w for w in wanting)]
+            for i, raw in zip(at, packed):
+                binary.extend(b'\0' * (-len(binary) % 4))
+                uvs = list(struct.iter_unpack('<2f', raw))
+                doc.setdefault('bufferViews', []).append({'buffer': 0, 'byteOffset': len(binary), 'byteLength': len(raw), 'target': 34962})
+                binary.extend(raw)
+                doc.setdefault('accessors', []).append({
+                    'bufferView': len(doc['bufferViews']) - 1, 'componentType': FLOAT, 'count': len(uvs), 'type': 'VEC2',
+                    'min': [min(u for u, _ in uvs), min(v for _, v in uvs)],
+                    'max': [max(u for u, _ in uvs), max(v for _, v in uvs)]})
+                target = own[i] if own else mesh['primitives'][i]
+                target['attributes']['TEXCOORD_0'] = len(doc['accessors']) - 1
+                done += 1
+            if own:
+                doc['meshes'].append(dict(mesh, primitives=own))
+                for node in nodes:
+                    node['mesh'] = len(doc['meshes']) - 1
     if double_sided:
         for mat in doc.get('materials', []):
             mat['doubleSided'] = True

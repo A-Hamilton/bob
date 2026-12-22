@@ -52,6 +52,17 @@ p4 = box(1,1,1, at=(6,0,0)) | mat("aluminum")
         self.assertNotEqual(mats[1], mats[2])
         self.assertNotEqual(mats[2], mats[3])
 
+    def test_names_given_by_the_user_are_kept(self):
+        doc = self.export("""
+a = cube(1) | mat("red", color=(1,0,0))
+b = cube(1, at=(2,0,0)) | mat("team_colour", color=(1,0,0))
+c = cube(1, at=(4,0,0)) | mat("red", color=(1,0,0))
+d = cube(1, at=(6,0,0)) | mat(color=(1,0,0))
+e = cube(1, at=(8,0,0)) | mat(color=(1,0,0))
+""")
+        self.assertEqual([m["name"] for m in doc["materials"]], ["red", "team_colour", "default"])
+        self.assertEqual(self.primitive_materials(doc), [[0], [1], [0], [2], [2]])
+
     def test_default_materials_share_and_honor_extensions(self):
         doc = self.export("""
 p1 = box(1,1,1)

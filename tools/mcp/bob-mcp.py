@@ -17,6 +17,7 @@ Environment:
 """
 
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -492,9 +493,11 @@ def text(s):
 
 
 def fold_copies(parts):
-    """The parts with each run of 3 or more numbered copies (leaf_0, leaf_1, ...) that differ
-    only in place as one entry, "leaf_0..93", with their count and the box around them all. A
-    scene of 100 copies would otherwise cost thousands of tokens on every run."""
+    """The parts with each run of 3 or more numbered ones (leaf_0, leaf_1, ...) that have the
+    same checks as one entry, "leaf_0..93", with their count and the box around them all. A
+    scene of 100 copies would otherwise cost thousands of tokens on every run. They are "copies"
+    when they differ only in place; parts of other sizes, turned or not alike at all, are "parts"
+    whose "sizes" vary."""
     runs = []  # [stem, first, last, stats, lo, hi]
     for name, part in parts.items():
         stem, _, num = name.rpartition("_")
@@ -512,8 +515,17 @@ def fold_copies(parts):
         if len(each) < 3:
             out.update(each)
         else:
-            out["%s_%d..%d" % (stem, first, last)] = dict({"copies": len(each)}, **rest, bbox_min=lo, bbox_max=hi)
+            sizes = [box_size(p) for _, p in each]
+            same = all(abs(a - b) <= t + u for s, t in sizes for r, u in sizes[:1] for a, b in zip(s, r))
+            head = {"copies": len(each)} if same else {"parts": len(each), "sizes": "vary"}
+            out["%s_%d..%d" % (stem, first, last)] = dict(head, **rest, bbox_min=lo, bbox_max=hi)
     return out
+
+
+def box_size(part):
+    """The size of a part's box, and how far it can be off: Bob gives 4 digits of each number."""
+    lo, hi = part["bbox_min"], part["bbox_max"]
+    return [b - a for a, b in zip(lo, hi)], 1e-3 * max(map(abs, lo + hi))
 
 
 def report(code, stdout, stderr, drop=(), brief=False):
@@ -824,6 +836,16 @@ def preview_state(link):
         c.close()
 
 
+def read_script(path):
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def script_id(script):
+    """What bob-live puts in its state to say which text of the script the state is of."""
+    return hashlib.sha256(script.encode("utf-8", "replace")).hexdigest()[:16]
+
+
 def tool_live(args, job):
     cwd = work_dir(args)
     full = os.path.normpath(os.path.join(cwd, os.path.expanduser(get_str(args, "path", True))))
@@ -843,16 +865,9 @@ def tool_live(args, job):
         if proc is not None and (proc.poll() is not None or (lan and "lan" not in info)):
             close_preview(full)
             proc = None
-        before = preview_state(info["url"])["v"] if proc else None
         if script is not None:
             try:
-                old = None
-                if os.path.isfile(full):
-                    with open(full, "r", encoding="utf-8", errors="replace") as f:
-                        old = f.read()
-                if old == script:
-                    before = None
-                else:
+                if not os.path.isfile(full) or read_script(full) != script:
                     os.makedirs(os.path.dirname(full), exist_ok=True)
                     with open(full, "w", encoding="utf-8") as f:
                         f.write(script)
@@ -872,20 +887,26 @@ def tool_live(args, job):
                 raise ToolError("the live preview did not start: " + proc.stderr.read().decode("utf-8", "replace").strip()[-500:])
             _previews[full] = (proc, info)
     end = time.monotonic() + 30
-    seen = time.monotonic() + (1 if script is not None and before is not None else 0)
+    want = None
     while True:
         s = preview_state(info["url"])
-        noticed = before is None or s["v"] != before or time.monotonic() > seen
-        if noticed and s["status"] != "building" or time.monotonic() > end:
+        # A build or a render of the text before this one can still end meanwhile: take only a
+        # state that is of the file as it is now.
+        try:
+            want = script_id(read_script(full))
+        except OSError:
+            pass
+        done = s["status"] != "building" and s.get("src", want) == want
+        if done or time.monotonic() > end:
             break
         if job.cancelled:
             raise Cancelled()
         time.sleep(0.03)
     msg = info["url"] + ("\non a phone: " + info["lan"] if "lan" in info else "") + "\nupdates on every save of " + full + "\n"
+    if not done:
+        return [text(msg + "still building")], False
     if s["status"] == "error":
         return [text(msg + "error: " + s["error"]["message"])], True
-    if s["status"] == "building":
-        return [text(msg + "still building")], False
     return [text(msg + "\n".join(["ok, %d parts" % len(s["parts"])] + s["warnings"]))], False
 
 

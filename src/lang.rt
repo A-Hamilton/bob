@@ -312,7 +312,7 @@ impl Parser {
     #[inline(never)]
     fn fail(&mut self, e: String) -> Expr {
         if self.err.is_empty() {
-            self.err = e;
+            self.err = explain(self, e);
         }
         self.pos = self.toks.len().minus(1);
         Expr::Num(rl(0.0))
@@ -663,6 +663,21 @@ impl Parser {
     }
 }
 
+/// The error `e` of a script, with more to say when its line starts as a statement of Python.
+#[inline(never)]
+fn explain(p: &Parser, e: String) -> String {
+    let mut i = p.pos.minus(1);
+    while i > 0 && !matches!(p.toks.at(i.minus(1)).t, Tok::Nl) {
+        i -= 1;
+    }
+    match &p.toks.at(i).t {
+        Tok::Id(w) if among(w, " for if while import from return def ") => {
+            cat!(e, "; there are no blocks or imports: use [f(i) for i in range(n)], a if c else b, def f(x) = expr")
+        }
+        _ => e,
+    }
+}
+
 pub fn parse(src: &str) -> Result<Vec<Stmt>, String> {
     let toks = lex(src)?;
     let mut p = Parser { toks, pos: 0, depth: 0, err: String::new() };
@@ -977,6 +992,12 @@ impl Scene {
         }
     }
 
+    /// Whether a part has pictures on it by its own UVs.
+    #[inline(never)]
+    pub fn uv_maps(&self) -> bool {
+        self.parts.iter().any(|p| !p.1.mat.uv().is_empty() && p.1.mat.ti != [0; 5])
+    }
+
     pub fn has_coat_map(&self) -> bool {
         self.parts.iter().any(|p| p.1.mat.ti[3] > 0) || self.render.ground_mat.ti[3] > 0
     }
@@ -1112,9 +1133,37 @@ const WORDS: &str = " vertical horizontal top_rim bottom_rim outer_rim rim rims 
 const UNITS: &str = " m meter meters metre metres mm millimeter millimeters millimetre millimetres cm centimeter centimeters centimetre centimetres um micron microns micrometer micrometers micrometre micrometres in inch inches ft foot feet ";
 
 /// Sculta's other names for keywords, as " alias:name " pairs.
-const ALIASES: &str = " radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u z:teeth n:teeth m:module pa:pressure_angle bore_r:bore r_min:r_minor r_in:r_minor r0:r_minor r:r_minor r_maj:r_major r_out:r_major r1:r_major p:pitch n:turns p:part tag:name amount:amt ";
+const ALIASES: &str = " radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u z:teeth n:teeth m:module pa:pressure_angle bore_r:bore r_min:r_minor r_in:r_minor r0:r_minor r:r_minor r_maj:r_major r_out:r_major r1:r_major p:pitch n:turns p:part tag:name amount:amt r:r0 r:ro rough:roughness target:look position:at pos:at energy:power intensity:power ";
+
+/// The round shapes, which take a diameter, d= or diameter=, in place of r= (or r0=, ro=).
+const ROUND: &str = " cyl cylinder cone sphere uvsphere icosphere pipe tube_cyl polygon ngon tube arc_tube ";
+
+/// Halves a number, or each one of a list.
+#[inline(never)]
+fn halve(v: &mut Value) {
+    match v {
+        Value::Num(x) => *x = *x * 0.5,
+        Value::List(xs) => {
+            for x in xs.iter_mut() {
+                halve(x);
+            }
+        }
+        _ => {}
+    }
+}
 
 impl Args {
+    /// Turns d= of a round shape into r=.
+    #[inline(never)]
+    fn diameters(&mut self) {
+        for (k, alias, v) in self.kw.iter_mut() {
+            if (is(k, "d") || is(k, "diameter")) && among(&self.fname, ROUND) {
+                *k = st("r");
+                *alias = true;
+                halve(v);
+            }
+        }
+    }
     /// mesh(0, name), moved out of the call rather than copied when it is a mesh.
     #[inline(never)]
     fn base(&mut self, name: &str) -> Result<Mesh, String> {
@@ -1181,7 +1230,9 @@ impl Args {
                 let k = &self.kw.at(j).0;
                 let asked = self.asked.take();
                 let hint = closest(k, &asked, "; did you mean '", "'?");
-                return Err(cat!(self.fname, ": unknown keyword '", k, '\'', hint, " (valid:", asked.span(0, asked.len().minus(1)), ')'));
+                // A long list only when there is nothing better to say.
+                let all = if hint.is_empty() || asked.len() < 99 { cat!(" (valid:", asked.span(0, asked.len().minus(1)), ')') } else { String::new() };
+                return Err(cat!(self.fname, ": unknown keyword '", k, '\'', hint, &all));
             }
             j += 1;
         }
@@ -1202,6 +1253,14 @@ impl Args {
             Some(Value::Sym(s)) if is_true(s) => rl(1.0),
             Some(Value::Sym(s)) if is_false(s) => rl(0.0),
             Some(v) => self.fail(not_number(&self.fname, name, v), dflt),
+        }
+    }
+    /// A point from the second argument on: (x, y, z), or its three numbers.
+    #[inline(never)]
+    fn xyz(&self, names: [&str; 3], dflt: Real) -> V3 {
+        match self.get(1, names[0]) {
+            Some(Value::List(_)) => self.vec3(1, names[0], V3::zero()),
+            _ => v3(self.num(1, names[0], dflt), self.num(2, names[1], dflt), self.num(3, names[2], dflt)),
         }
     }
     #[inline(never)]
@@ -1303,7 +1362,10 @@ fn named(p: &str, w: &str) -> bool {
 fn gather(v: &Value, r: &mut Mesh) {
     match v {
         Value::Mesh(m) if r.verts.is_empty() => *r = (**m).clone(),
-        Value::Mesh(m) => r.append(m),
+        Value::Mesh(m) => {
+            r.uv_with(m);
+            r.append(m);
+        }
         Value::List(xs) => {
             for x in xs {
                 gather(x, r);
@@ -1343,15 +1405,20 @@ fn closest(w: &str, words: &str, pre: &str, post: &str) -> String {
         }
         i = j.plus(1);
     }
-    if best.2 <= w.len() / 3 + 1 { cat!(pre, words.span(best.0, best.1), post) } else { String::new() }
+    if best.2 <= (w.len() / 3).max(1) { cat!(pre, words.span(best.0, best.1), post) } else { String::new() }
 }
 
-/// Edit distance between two words.
+/// Edit distance between two words; two letters swapped count as one edit.
 #[inline(never)]
 fn edits(a: &str, b: &str) -> usize {
     let b = b.as_bytes();
+    let mut mix = 0;
     let mut row: Vec<usize> = iota(b.len().plus(1));
     for (i, x) in a.bytes().enumerate() {
+        mix ^= x;
+        if let Some(y) = b.get(i) {
+            mix ^= *y;
+        }
         let mut diag = (*row.at(0));
         (*row.at_mut(0)) = i.plus(1);
         let mut j = 0;
@@ -1363,7 +1430,10 @@ fn edits(a: &str, b: &str) -> usize {
             j += 1;
         }
     }
-    (*row.at(b.len()))
+    match *row.at(b.len()) {
+        2 if a.len() == b.len() && mix == 0 => 1,
+        n => n,
+    }
 }
 
 #[inline(never)]
@@ -1421,7 +1491,7 @@ fn to_v3(v: &Value) -> Option<V3> {
 
 /// sRGB to linear light, the exact curve, per channel.
 #[inline(never)]
-fn lin(c: V3) -> V3 {
+pub fn lin(c: V3) -> V3 {
     let f = |x: Real| if x <= rl(0.04045) { x / 12.92 } else { ((x + 0.055) / 1.055).powf(rl(2.4)) };
     v3(f(c.x), f(c.y), f(c.z))
 }
@@ -1731,6 +1801,17 @@ pub fn axis_index(s: &str) -> usize {
     }
 }
 
+/// Adds the warning `w` if it is not there yet.
+#[inline(never)]
+pub fn once(warn: &mut Vec<String>, w: String) {
+    for x in warn.iter() {
+        if is(x, &w) {
+            return;
+        }
+    }
+    warn.put(w);
+}
+
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
@@ -1747,6 +1828,20 @@ impl Interp {
         std::mem::swap(&mut self.swings, &mut old.swings);
         std::mem::swap(&mut self.moves, &mut old.moves);
         self.pick = old.pick;
+    }
+
+    /// Forgets the parts used since `n` were.
+    #[inline(never)]
+    fn unuse(&mut self, n: usize) {
+        while self.scene.used.len() > n {
+            self.scene.used.pop();
+        }
+    }
+
+    /// Adds a warning about the statement being run, once.
+    #[inline(never)]
+    fn note(&mut self, w: String) {
+        once(&mut self.scene.warn, cat!(Line(self.line), ": ", w));
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -1839,7 +1934,7 @@ impl Interp {
                             if let Some(c) = self.loose {
                                 let n = shells(&mm);
                                 if n > 1 {
-                                    self.scene.warn.put(cat!(Line(line), ": ", &name, " is ", n, " separate pieces: what was added near (", Fixed(c.x, 3), ", ", Fixed(c.y, 3), ", ", Fixed(c.z, 3), ") does not touch the rest"));
+                                    self.note(cat!(&name, " is ", n, " separate pieces: what was added near (", Fixed(c.x, 3), ", ", Fixed(c.y, 3), ", ", Fixed(c.z, 3), ") does not touch the rest"));
                                 }
                             }
                             self.scene.set_part(&name, mm.clone(), None);
@@ -2040,6 +2135,7 @@ impl Interp {
                 binop(*op, av, bv)
             }
             Expr::Call(name, args, kwargs, at) => {
+                let mark = self.scene.used.len();
                 let mut pos = Vec::with_capacity(args.len());
                 for a in args {
                     pos.put(self.eval(a)?);
@@ -2047,6 +2143,10 @@ impl Interp {
                 let mut kw = Vec::with_capacity(kwargs.len());
                 for (k, alias, v) in kwargs {
                     kw.put((st(k), *alias, self.eval(v)?));
+                }
+                // A part that is only measured is still shown and written.
+                if among(name, " volume bbox section clearance print ") {
+                    self.unuse(mark);
                 }
                 if let (true, Some(Expr::Name(n))) = (is(name, "inst") || is(name, "instance"), args.first()) {
                     kw.put((st("_n"), false, Value::Str(st(n.trim_start_matches('_')))));
@@ -2175,6 +2275,7 @@ impl Interp {
             return Ok(v);
         }
         // Primitives.
+        a.diameters();
         let line = self.line;
         if let Some(m) = primitive(name, &a, &mut self.assets, &mut self.missing_assets, line, self.strict, &mut self.scene.warn)? {
             return Ok(mesh_val(place(m, &a)?));
@@ -2480,7 +2581,7 @@ impl Interp {
                 return Err(cat!("reach: takes a pose, a bone with two above it (foot_l has shin_l and thigh_l) and a point, not '", r.name(i), '\''));
             }
             if d > rl(1e-6) {
-                self.scene.warn.put(cat!(Line(self.line), ": reach: ", r.name(i), " is ", Fixed(d, 3), " short of its target"));
+                self.note(cat!("reach: ", r.name(i), " is ", Fixed(d, 3), " short of its target"));
             }
         }
         match r.settle() {
@@ -2492,18 +2593,21 @@ impl Interp {
     /// skeleton(bones, size=1, add=[...], NAME=(x, y, z)): fills `r`.
     #[inline(never)]
     fn skeleton(&mut self, r: &mut Rig, a: &Args) -> Result<(), String> {
-        let size = a.num(1, "size", rl(1.0));
+        // One below 0 gives the bones no length, which is an error.
+        let size = fmax(a.num(1, "size", rl(1.0)), rl(0.0));
         let root = a.boolean(99, "root", false);
         if root {
             r.names = st("root");
             r.set(rig::ROOT, V3::zero(), vf(0.0, -0.1, 0.0), rig::ROOT);
         }
+        let mut ok = true;
         for i in [0, 2] {
             let mut v = a.get(i, if i == 0 { "bones" } else { "add" }).unwrap_or(&Value::None).clone();
             let s = rig::preset(word(&v));
             if !s.is_empty() {
                 v = self.eval_text(s)?;
             }
+            ok = ok && matches!(v, Value::None | Value::List(_));
             // Points that the script adds are where they are, as named joints are.
             let size = if i == 0 { size } else { rl(1.0) };
             for x in items(&v) {
@@ -2525,7 +2629,7 @@ impl Interp {
         }
         r.like = a.choice("names", 0, "bob humanoid mixamo unreal");
         a.used.set(!0);
-        if r.bones.is_empty() || r.bones.len() > rig::MOST {
+        if !ok || r.bones.is_empty() || r.bones.len() > rig::MOST {
             return Err(cat!("skeleton: takes biped, bird, quadruped or 1 to ", rig::MOST, " bones [(name, head, tail, parent), ...]"));
         }
         Ok(())
@@ -2545,11 +2649,13 @@ impl Interp {
     fn decimate(&mut self, m: &mut Mesh, a: &Args) -> Result<(), String> {
         let n = a.num(99, "target_faces", rl(f64::NAN));
         let (ratio, n) = (a.num(1, "ratio", rl(0.5)), a.num(99, "faces", n));
-        let b = m.mat.rig.clone().filter(|b| b.mark == rig::mark(&m.verts, 0));
+        let b = m.mat.bind().cloned().filter(|b| b.mark == rig::mark(&m.verts, 0));
         if let Some(b) = &b {
+            m.hold();
             for (p, r) in m.verts.iter_mut().zip(b.rest.iter()) {
                 *p = r.p;
             }
+            m.drape(None);
         }
         let mut from = Vec::new();
         if crate::decimate::decimate(m, ratio, n, &mut from)? {
@@ -2593,6 +2699,7 @@ impl Interp {
             m.verts = vs;
             m.faces = ts.iter().map(|t| t.to_vec()).collect();
         }
+        m.hold();
         // Weights depend on the rest shape alone: the next frame takes them from here.
         let mut key = rig::key(&v, rig::mark(&m.verts, 0), false);
         for f in &m.faces {
@@ -2638,10 +2745,7 @@ impl Interp {
                 // A part has one material: say when the tool's is dropped.
                 let (tm, rm) = (&tool.mat.name, &r.mat.name);
                 if !is(tm, "default") && !is(tm, rm) {
-                    let w = cat!(Line(self.line), ": add: mat \"", tm, "\" lost, the union keeps \"", rm, '"');
-                    if !self.scene.warn.iter().any(|x| is(x, &w)) {
-                        self.scene.warn.put(w);
-                    }
+                    self.note(cat!("add: mat \"", tm, "\" lost, the union keeps \"", rm, '"'));
                 }
                 // A one-piece tool that missed the part is a common slip: say which and where. A
                 // tool in several pieces (at= a list) is a scatter, left alone. A later add that
@@ -2672,7 +2776,7 @@ impl Interp {
                     base = boolean_in(base, t, Op::Subtract);
                 }
                 if !hit {
-                    self.scene.warn.put(cat!(Line(self.line), ": cut misses the part"));
+                    self.note(cat!("cut misses the part"));
                 }
                 Ok(mesh_val(base))
             }
@@ -2809,8 +2913,6 @@ impl Interp {
                 let stretch = |s: V3| s.x != s.y || s.y != s.z;
                 let bake = group.is_some() && sc.iter().any(|s| stretch(*s))
                     && (p.smooth > rl(0.0) || p.faces.iter().any(|f| warped_quad(&p, f) != 0));
-                // A node pivot gives each copy its own transformed origin and node.
-                let bake_pivot = p.pivot.is_some() || self.scene.pivot_default > 0;
                 let source = std::sync::Arc::new(p);
                 // Without name=, a second call for the same part numbers its copies on from the first's.
                 let mut first = 0usize;
@@ -2821,7 +2923,7 @@ impl Interp {
                 while i < n {
                     let s = *sc.at(i);
                     let t = Mat::translate(*at.at(i)).mul(&Mat::euler_deg(*rot.at(i))).mul(&Mat::scale(s));
-                    let placement = if bake_pivot || (bake && stretch(s)) { None } else {
+                    let placement = if bake && stretch(s) { None } else {
                         group.map(|id| GlbPlacement { group: id, source: source.clone(), transform: t })
                     };
                     self.scene.set_part(&cat!(base, '_', first.plus(i)), source.transformed(&t), placement);
@@ -2892,10 +2994,7 @@ impl Interp {
                     None => vec![vf(3.0, -3.0, 5.0)],
                 };
                 let (dir, color, radius, angle, blend) = (a.vec3(99, "dir", vf(-0.3, 0.4, -1.0)).norm(), a.col(99, "color", vf(1.0, 1.0, 1.0)), a.num(99, "radius", if is(&kind, "sun") { rl(0.5) } else { rl(0.1) }), a.num(99, "angle", rl(45.0)), a.num(99, "blend", rl(0.15)));
-                let mut power = a.num(99, "power", if is(&kind, "sun") { rl(3.0) } else { rl(800.0) });
-                if let Some(Value::Num(s)) = a.kw("strength") {
-                    power = *s;
-                }
+                let power = a.num(99, "strength", a.num(99, "power", if is(&kind, "sun") { rl(3.0) } else { rl(800.0) }));
                 let look = a.kw("look").and_then(to_v3);
                 for pos in ats {
                     let dir = match look { Some(tv) => tv.sub(pos).norm(), None => dir };
@@ -2905,9 +3004,7 @@ impl Interp {
             }
             /* sun */ 24 => {
                 let mut l = Light::sun(a.vec3(0, "dir", vf(-0.4, 0.5, -0.75)).norm(), a.col(99, "color", vf(1.0, 0.96, 0.9)), a.num(99, "strength", rl(3.0)), a.num(99, "angle", rl(0.5)));
-                if let Some(Value::Num(p)) = a.kw("power") {
-                    l.power = *p;
-                }
+                l.power = a.num(99, "power", l.power);
                 self.scene.lights.put(l);
                 Ok(Value::None)
             }
@@ -3005,6 +3102,8 @@ impl Interp {
                 Ok(Value::None)
             }
             _ => Err(cat!("unknown function '", name, '\'', match closest(name, &spec_names(), "; did you mean '", "'?") {
+                _ if is(name, "hole") => st("; use cut(cyl(r, h))"),
+                _ if is(name, "rounded_box") => st("; use box(...) | fillet(all, r)"),
                 h if h.is_empty() => st(" (see `bob spec`)"),
                 h => h,
             })),
@@ -3041,20 +3140,14 @@ impl Interp {
             _ => return Ok(None),
         };
         let mut m = a.base("part")?;
+        misused(k, a)?;
         Ok(Some(match k {
             0 => {
-                let t = match a.get(1, "x") {
-                    Some(Value::List(_)) => a.vec3(1, "x", V3::zero()),
-                    _ => v3(a.num(1, "x", rl(0.0)), a.num(2, "y", rl(0.0)), a.num(3, "z", rl(0.0))),
-                };
-                m.transform(&Mat::translate(t));
+                m.transform(&Mat::translate(a.xyz(["x", "y", "z"], rl(0.0))));
                 m
             }
             1 => {
-                let r = match a.get(1, "rx") {
-                    Some(Value::List(_)) => a.vec3(1, "rx", V3::zero()),
-                    _ => v3(a.num(1, "rx", rl(0.0)), a.num(2, "ry", rl(0.0)), a.num(3, "rz", rl(0.0))),
-                };
+                let r = a.xyz(["rx", "ry", "rz"], rl(0.0));
                 if let Some(c) = a.kw("origin") {
                     let o = to_v3(c).unwrap_or(V3::zero());
                     let t = Mat::translate(o).mul(&Mat::euler_deg(r)).mul(&Mat::translate(o.neg()));
@@ -3065,17 +3158,8 @@ impl Interp {
                 m
             }
             2 => {
-                let s = match a.get(1, "sx") {
-                    Some(Value::List(_)) => a.vec3(1, "sx", vf(1.0, 1.0, 1.0)),
-                    _ => {
-                        let sx = a.num(1, "sx", rl(1.0));
-                        if a.pos.len() == 2 && a.kw.is_empty() {
-                            V3::splat(sx)
-                        } else {
-                            v3(sx, a.num(2, "sy", rl(1.0)), a.num(3, "sz", rl(1.0)))
-                        }
-                    }
-                };
+                // One number, by position, is for all three.
+                let s = if a.pos.len() == 2 && a.kw.is_empty() { a.vec3(1, "sx", V3::zero()) } else { a.xyz(["sx", "sy", "sz"], rl(1.0)) };
                 if !(s.x.is_finite() && s.y.is_finite() && s.z.is_finite()) || s.x == rl(0.0) || s.y == rl(0.0) || s.z == rl(0.0) {
                     return Err(st("scale: factors must be finite and non-zero"));
                 }
@@ -3117,7 +3201,15 @@ impl Interp {
                 }
                 let w = a.num(2, "w", rl(0.1));
                 let segs = count_of(a, 3, "segs", if k == 7 { rl(4.0) } else { rl(1.0) }, 1.0, 64.0)?;
-                ops::bevel(&m, &sel, w, segs)
+                if !(w >= rl(0.0)) || !w.is_finite() {
+                    return Err(bad_arg(f, "w", "0 or more", ""));
+                }
+                let n = m.verts.len();
+                m = ops::bevel(&m, &sel, w, segs);
+                if n == m.verts.len() {
+                    self.note(cat!(f, " changed nothing: no such edges (rims face z), or no width"));
+                }
+                m
             }
             8 | 9 => {
                 let t = a.num(1, "t", rl(0.1));
@@ -3133,19 +3225,23 @@ impl Interp {
                 match ops::shell(&m, t, open) {
                     Some(r) if !is_watertight(&m) || is_watertight(&r) => r,
                     _ => {
-                        self.scene.warn.put(cat!(Line(self.line), ": ", name, ": thickness ", fmt_num(t), " is more than the walls have room for (the inner surface folds through itself); part left solid"));
+                        self.note(cat!(name, ": thickness ", fmt_num(t), " is more than the walls have room for (the inner surface folds through itself); part left solid"));
                         return Ok(Some(m));
                     }
                 }
             }
             20 => {
                 let sel = a.word(1, "faces", "");
-                ops::inset_faces(&mut m, &sel, a.req(2, "amt"), a.num(3, "depth", rl(0.0)))?;
+                crate::inset::inset_faces(&mut m, &sel, a.req(2, "amt"), a.num(3, "depth", rl(0.0)))?;
                 m
             }
             10 => {
                 let t = a.num(1, "t", rl(0.1));
-                ops::offset_inward(&m, -t)
+                let (r, ok) = ops::offset_inward(&m, -t);
+                if !ok {
+                    self.note(cat!("offset: ", fmt_num(t), " is more than the part has room for: faces turn inside out"));
+                }
+                r
             }
             11 => {
                 let l = count_of(a, 1, "levels", rl(1.0), 0.0, 4.0)?;
@@ -3170,42 +3266,32 @@ impl Interp {
             }
             15 => {
                 if !apply_material(&mut m.mat, &a, 1, &mut self.scene.tex)? {
-                    self.scene.warn.put(cat!(Line(self.line), ": mat(\"", m.mat.name, "\") is no preset, so it looks plain; give color= etc. (see `bob spec materials`)"));
+                    self.note(cat!("mat(\"", m.mat.name, "\") is no preset, so it looks plain; give color= etc. (see `bob spec materials`)"));
                 }
                 // Sculta's faces= paints only some faces; Bob has one material a part.
                 if a.kw("faces").is_some() {
-                    self.scene.warn.put(cat!(Line(self.line), ": mat(faces=) is not supported: the material covers the whole part"));
+                    self.note(cat!("mat(faces=) is not supported: the material covers the whole part"));
                 }
                 m
             }
             16 => {
-                let c = match a.get(1, "r") {
-                    Some(Value::List(_)) => a.vec3(1, "r", m.mat.color),
-                    _ => v3(a.num(1, "r", rl(0.8)), a.num(2, "g", rl(0.8)), a.num(3, "b", rl(0.8))),
-                };
-                m.mat.color = lin(c);
+                m.mat.color = lin(a.xyz(["r", "g", "b"], rl(0.8)));
                 // As in Sculta, a fourth number is the alpha.
                 m.mat.alpha = a.num(4, "alpha", m.mat.alpha);
                 m
             }
             17 => {
                 m.mat.set_shader(&a.word(1, "kind", ""));
-                if let Some(v) = a.kw("color2") {
-                    m.mat.color2 = colour(v).unwrap_or(m.mat.color2);
-                }
-                if let Some(Value::Num(s)) = a.kw("scale") {
-                    m.mat.shader_scale = *s;
-                }
-                if let Some(Value::Num(s)) = a.kw("bump") {
-                    m.mat.bump = *s;
-                }
+                m.mat.color2 = a.col(99, "color2", m.mat.color2);
+                m.mat.shader_scale = a.num(99, "scale", m.mat.shader_scale);
+                m.mat.bump = a.num(99, "bump", m.mat.bump);
                 m
             }
             22 => {
                 self.decimate(&mut m, a)?;
                 m
             }
-            21 => ops::remesh(&m, a.num(1, "voxel_size", rl(0.0)))?,
+            21 => ops::remesh(&m, a.num(1, "voxel_size", rl(0.0)), &mut self.scene.warn)?,
             18 => {
                 // Sculta's deform(mode, ...): bend, twist and taper take axis and angle or factor,
                 // lattice 8 corners; curve bends along a 3D path.
@@ -3275,10 +3361,14 @@ impl Interp {
             Some(v) => match placements(v) { Some(x) => x, None => return Err(bad_at(&a.fname)) },
             None => vec![V3::zero()],
         };
-        let xs = match a.get(1, "tool") {
-            Some(Value::List(xs)) if is_meshes(a.get(1, "tool").unwrap()) => xs.clone(),
-            _ => vec![mesh_val(a.mesh(1, "tool")?)],
-        };
+        // cut(b, c) takes both, like cut([b, c]).
+        let mut xs = Vec::new();
+        for i in 1..a.pos.len().max(2) {
+            match a.get(i, "tool") {
+                Some(Value::List(ys)) if is_meshes(a.get(i, "tool").unwrap()) => xs.extend(ys.iter().cloned()),
+                _ => xs.put(mesh_val(a.mesh(i, "tool")?)),
+            }
+        }
         let mut o = Vec::new();
         for x in &xs {
             if let Value::Mesh(m) = x {
@@ -3289,6 +3379,17 @@ impl Interp {
         }
         Ok(o)
     }
+}
+
+/// The error of a number where array() (k 4) takes a vector, and of an unknown mode of align() (k 12).
+#[inline(never)]
+fn misused(k: u8, a: &Args) -> Result<(), String> {
+    let (name, what) = match k {
+        4 if matches!(a.get(2, "step"), Some(Value::Num(_))) => ("step", "(dx, dy, dz)"),
+        12 if !among(&a.word(2, "mode", "center"), " min center mid max ") => ("mode", "min, center or max"),
+        _ => return Ok(()),
+    };
+    Err(bad_arg(&a.fname, name, what, ""))
 }
 
 /// The bone called `w`.
@@ -3350,7 +3451,11 @@ fn grow(r: &mut Rig, x: &[Value], size: Real, other: bool) -> Result<(), String>
             _ => None,
         }
     };
-    let up = if u.is_empty() { Some(rig::ROOT) } else { r.find(u, other).or_else(|| r.find(u, false)) };
+    let up = match x.get(3) {
+        Some(Value::Num(k)) if *k != rl(0.0) => None,
+        _ if u.is_empty() => Some(rig::ROOT),
+        _ => r.find(u, other).or_else(|| r.find(u, false)),
+    };
     let old = r.find(n, other);
     if let (Some(up), Some(tail), false) = (up, at(x.get(2)), n.is_empty() || n.contains(' ') || is(n, "move") || (old.is_some() && !n.ends_with("_r"))) {
         if let Some(head) = at(x.get(1)).or_else(|| r.bones.get(up).map(|b| b.tail)) {
@@ -3434,10 +3539,14 @@ pub fn show(v: &Value) -> String {
 fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String>) -> Result<bool, String> {
     let mut preset_emit = false;
     let mut known = true;
-    if let Some(Value::Str(n)) = a.get(first, "name") {
-        m.name = st(n);
-        known = preset(m, &n);
-        preset_emit = m.emissive.max_comp() > rl(0.0);
+    match a.get(first, "name") {
+        Some(Value::Str(n) | Value::Sym(n)) => {
+            m.name = st(n);
+            known = preset(m, &n);
+            preset_emit = m.emissive.max_comp() > rl(0.0);
+        }
+        Some(_) => return Err(bad_arg(&a.fname, "name", "a preset in quotes (or give color=)", if first == 0 { "; render(ground=false) hides the ground" } else { "" })),
+        None => {}
     }
     let sh = a.word(99, "shader", "");
     let shk = shader_kind(&sh);
@@ -3512,7 +3621,7 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
     };
     m.sss_color = a.col(99, "sss_color", m.sss_color);
     // A photo replaces the procedural pattern, untinted unless color= is given.
-    let ti = [tex_arg(a, "texture", tex, m.ti[0]), tex_arg(a, "rough_tex", tex, m.ti[1]), tex_arg(a, "bump_tex", tex, m.ti[2]), m.ti[3]];
+    let ti = [tex_arg(a, "texture", tex, m.ti[0]), tex_arg(a, "rough_tex", tex, m.ti[1]), tex_arg(a, "bump_tex", tex, m.ti[2]), m.ti[3], m.ti[4]];
     if ti != m.ti {
         m.set_shader("");
         if a.kw("color").is_none() {
@@ -3520,9 +3629,18 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         }
         m.ti = ti;
     }
-    // A coat mask leaves the underlying colour and procedural shader intact.
+    // A coat mask or a normal map leaves the underlying colour and procedural shader intact.
     m.ti[3] = tex_arg(a, "clearcoat_tex", tex, m.ti[3]);
+    m.ti[4] = tex_arg(a, "normal_tex", tex, m.ti[4]);
     m.tscale = fmax(a.num(99, "tscale", m.tscale), rl(1e-3));
+    // Pictures go on by the part's UVs, if it has them, unless told otherwise.
+    let uv = a.boolean(99, "uv", a.kw("tscale").is_none());
+    if !uv {
+        m.set(None, Vec::new());
+    }
+    if m.uv().is_empty() && (m.ti[4] > 0 || (uv && a.kw("uv").is_some())) {
+        return Err(st("mat: normal_tex= and uv=true need a part with UVs: load an OBJ that has vt lines"));
+    }
     Ok(known || !a.kw.is_empty())
 }
 
@@ -3642,15 +3760,24 @@ fn preset(m: &mut Material, name: &str) -> bool {
 /// The warnings of a finished run: `out`, those found while running, then each shown part left
 /// empty, then each pair of shown parts (not used in another) that come within 2% of the
 /// smaller one's size without touching or overlapping, like a handle ending just off its cup:
-/// most likely a mistake. The pairs are skipped above 8 shown parts and for large meshes.
+/// most likely a mistake. The pairs share one warning, and are skipped above 8 shown parts and for
+/// large meshes. A part with faces that lie on others, the same way round, holds something twice.
 #[inline(never)]
 pub fn warnings(sc: &Scene, mut out: Vec<String>) -> Vec<String> {
     let ps = &sc.parts;
     for (n, m) in ps {
-        if m.faces.is_empty() && sc.shown(n) {
-            out.put(cat!("part \"", n, "\" is empty: its cut or intersect left nothing"));
+        let bad = if m.faces.is_empty() {
+            "empty: its cut or intersect left nothing"
+        } else if twice(m) {
+            "partly doubled, with some faces there twice (mirror() keeps the original)"
+        } else {
+            continue;
+        };
+        if sc.shown(n) {
+            out.put(cat!("part \"", n, "\" is ", bad));
         }
     }
+    let (mut near, mut pairs) = (String::new(), 0usize);
     let few = ps.iter().filter(|p| sc.shown(&p.0)).count() <= 8;
     let mut i = 0;
     while few && i < ps.len() {
@@ -3668,14 +3795,45 @@ pub fn warnings(sc: &Scene, mut out: Vec<String>) -> Vec<String> {
             {
                 let d = clearance(a, b, t, t * 1e-4);
                 if d > t * 1e-4 && d < t && !any_inside(a, b) && !any_inside(b, a) {
-                    out.put(cat!("parts \"", na, "\" and \"", nb, "\" almost touch (gap ", Fixed(d, 4), "); join them with add() or move one"));
+                    pairs = pairs.plus(1);
+                    if pairs < 4 {
+                        put!(near, if pairs > 1 { ", \"" } else { "parts \"" }, na, "\" and \"", nb, "\" almost touch (gap ", Fixed(d, 4), ')');
+                    } else if pairs == 4 {
+                        put!(near, " and more pairs");
+                    }
                 }
             }
             j = j.plus(1);
         }
         i = i.plus(1);
     }
+    if pairs > 0 {
+        out.put(cat!(near, "; join them with add() or move one"));
+    }
     out
+}
+
+/// Whether four faces, enough for a solid, have the corners of another one and face the same way.
+#[inline(never)]
+fn twice(m: &Mesh) -> bool {
+    let mut ks: Vec<u64> = Vec::with_capacity(m.faces.len());
+    for f in &m.faces {
+        let (mut h, mut j) = (0u64, f.len().minus(1));
+        for (i, v) in f.iter().enumerate() {
+            h = h.wrapping_add(rig::mix(rig::mix(0, *m.verts.at(*f.at(j) as usize)), *m.verts.at(*v as usize)));
+            j = i;
+        }
+        ks.put(h);
+    }
+    sort_keys(&mut ks);
+    let (mut n, mut i) = (0, 1);
+    while i < ks.len() && n < 4 {
+        if *ks.at(i) == *ks.at(i.minus(1)) {
+            n += 1;
+        }
+        i += 1;
+    }
+    n == 4
 }
 
 /// Whether some vertex of `p` lies inside `q`.
@@ -3697,7 +3855,7 @@ fn clearance(a: &Mesh, b: &Mesh, cap: Real, enough: Real) -> Real {
         let vs = p.tri_mesh().0;
         let mut boxes = Vec::with_capacity(ts.len());
         for (x, y, z) in &ts {
-            boxes.put((x.min(*y).min(*z), x.max(*y).max(*z)));
+            boxes.put(crate::csg::tri_box(*x, *y, *z));
         }
         let mut grid = Grid::new(boxes);
         let mut near = Vec::new();
@@ -4267,8 +4425,13 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &m
         }
         /* extrude2d prism */ 13 | 14 => {
             let pts = match a.get(0, "pts").and_then(to_pts2) { Some(x) => x, None => return Err(st("extrude2d: points must be [(x, y), ...]")) };
-            let z0 = a.num(1, "z0", rl(0.0));
-            let z1 = a.num(2, "z1", rl(1.0));
+            let (mut z0, mut z1, h) = (a.num(1, "z0", rl(0.0)), a.num(2, "z1", rl(1.0)), a.num(99, "h", rl(0.0)));
+            if h != rl(0.0) {
+                z1 = z0 + h;
+            } else if a.pos.len() == 2 && a.kw("z1").is_none() {
+                // One number is the height.
+                (z0, z1) = (rl(0.0), z0);
+            }
             if z0 == z1 {
                 return Err(st("extrude2d: z0 and z1 must differ"));
             }
@@ -4305,7 +4468,7 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &m
             let closed = a.boolean(99, "closed", false);
             let m = if rs.len() == 1 { tube(&path, *rs.at(0), segs, closed) } else { sweep(&path, &circle(rl(1.0), segs), &rs, rl(0.0), closed, false) };
             if m.faces.is_empty() {
-                return Err(st("tube: path needs at least 2 distinct points"));
+                return Err(st("tube: path needs at least 2 distinct points (3 if closed)"));
             }
             m
         }
@@ -4400,10 +4563,12 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &m
             match found {
                 Some(mut m) => {
                     if up {
+                        m.hold();
                         for v in m.verts.iter_mut() {
                             let p = *v;
                             *v = v3(p.x, -p.z, p.y);
                         }
+                        m.drape(None);
                     }
                     m
                 }
@@ -4753,7 +4918,8 @@ mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=,
  shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple, color2=, scale=, bump= (ripple: water streaks, bump=8)
  mat("water"): ior 1.33, color= is what 1 m of it lets through (depth=m); add shader="ripple", scale=3, bump=8 for waves; sink it into its basin so no faces coincide
  clearcoat_tex= replaces clearcoat with boxed linear luminance (0..1, CPU only)
- texture="f.hdr", rough_tex=, bump_tex=, tscale=tile m: photo maps boxed on in world space (tools/totex.py makes them); color= tints
+ texture="f.hdr"|"f.png", rough_tex=, bump_tex=, tscale=tile m: photo maps boxed on in world space (tools/totex.py makes them); color= tints
+  An OBJ with UVs has them on by its UVs, and in the GLB, also normal_tex= (OpenGL, bump= strength); tscale= or uv=false boxes them on. PNG colour is sRGB, the rest linear
  round=m: edges shade as if rounded by m (render(round=) for all)
  wear=0..1 smudges; dirt=0..1 grime in crevices; aniso=0..1 brushed metal, brush=spun|sunburst grooves round|out from the vertical axis; rough_var=0..1 uneven gloss; edge=(r,g,b) metal grazing tint; plank=m wood boards m wide
  subsurface=0..1, sss_radius=m|(r,g,b), sss_color=: light scatters inside (wax, skin; ceramic and marble have it)
@@ -4852,7 +5018,7 @@ bob eval [options] [--out-dir DIR] [--ext glb|stl|obj|3mf|png]... [--variant "a=
   material if set, boundary_edges, non_manifold_edges, open_at if leaky; then lights, warnings, log, written, render if any. Error: {"ok":false,"error":"line L col C: ..."}
  inspect --json reads one STL or OBJ and returns exact part diagnostics; on error it returns {"ok":false,"error":...} and exits 1.
  volume(p) and bbox(p) return numbers; section(part,z), clearance(a,b), print(...) write to "log"
- Without --json: a line per part (WT=NO leaks: NM, B count bad edges, open_at is one); 3 or more numbered copies that differ only in place are one line, leaf_0..93, with the box of all. -q: only errors and the warnings of the script
+ Without --json: a line per part (WT=NO leaks: NM, B count bad edges, open_at is one); 3 or more numbered parts with the same checks are one line, leaf_0..93, with the box of all (sizes vary: not mere copies). -q: only errors and the warnings of the script
  --full: every field (verts tris surface_area eval_ms), exact. --out writes the last part or all bound to a skeleton, --scene all (GLB keeps lights, camera). --preview: 400 px, 8 spp
  3MF: watertight parts only, in mm (from units()), each with its name and colour
  --no-strict builds a self-crossing extrude2d/revolve outline with a warning instead of an error

@@ -197,7 +197,7 @@ colour, and its size in millimetres, converted from `units()` (metres unless the
 otherwise). Every part in it must be watertight.
 
 `--out` writes the last part, or, when parts are bound to a skeleton, all of the bound parts, in any
-format. `--scene` writes every part.
+format, and a warning names the parts it left out. `--scene` writes every part.
 
 Bob does not write FBX or STEP, and it does not write UV maps. Photo textures are
 projected in world space, so Bob's own renders need no UVs; other tools get the base colour
@@ -216,7 +216,8 @@ Every `bob eval` already checks each part. The text line looks like:
   first of them.
 - `pieces` is there when a part is not in one piece, and `g` (genus) when it has holes through it (a mug
   handle is 1).
-- Three or more numbered copies that differ only in place are one line: `leaf_0..93`.
+- Three or more numbered parts with the same checks are one line: `leaf_0..93`. It ends in
+  `sizes vary` when they are not mere copies: turned, or other parts.
 - `vol` and `bbox` are volume and size.
 
 `--json` always includes `watertight`, `volume` and the bounding box. A leaky part also gets

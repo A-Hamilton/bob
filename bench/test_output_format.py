@@ -1,4 +1,5 @@
 """--format selects the mesh format written by --out regardless of its suffix."""
+import json
 import os
 from pathlib import Path
 import struct
@@ -66,6 +67,36 @@ class OutputFormat(unittest.TestCase):
             batch = self.run_bob("--ext", "glb", "--format", "glb", "--out-dir", directory)
         self.assertEqual(batch.returncode, 1)
         self.assertIn("a batch writes with --ext, not --format", batch.stderr)
+
+    def test_errors_are_json_with_json(self):
+        with TemporaryDirectory() as directory:
+            for args in (("--out", "x.tmp", "--format", "xml"), ("--nonsense",), ("--out", f"{directory}/x.foo"),
+                         ("--frames", "0"), ("--out", f"{directory}/none/x.glb"),
+                         ("--ext", "glb", "--format", "glb")):
+                for flag in ("--json", "--full"):
+                    with self.subTest(args=args, flag=flag):
+                        result = self.run_bob(flag, *args)
+                        self.assertEqual((result.returncode, result.stderr), (1, ""))
+                        reply = json.loads(result.stdout)
+                        self.assertIs(reply["ok"], False)
+                        self.assertTrue(reply["error"])
+
+    def test_ext_with_a_dot(self):
+        with TemporaryDirectory() as directory:
+            result = self.run_bob("--ext", ".3mf", "--ext", "stl", "--out-dir", directory)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["-.3mf", "-.stl"])
+
+    def test_like_parts_on_one_line(self):
+        def line(source):
+            result = self.run_bob(source=source)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.split("\n", 1)[1]
+
+        copies = line("".join(f"x_{i} = box(1,2,3,at=({i * 100.1},0,0))\n" for i in range(4)))
+        self.assertIn("- x_0..3: F=6", copies)
+        self.assertNotIn("vary", copies)
+        self.assertRegex(line("x_1 = box(1,2,3)\nx_2 = box(3,2,1)\nx_3 = box(2,1,3)\n"), r"^- x_1\.\.3: .* sizes vary\n$")
 
 
 if __name__ == "__main__":

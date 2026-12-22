@@ -3,6 +3,7 @@
 use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
 use crate::at::{At, AtMut};
 use crate::csg::*;
+use crate::inset::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::text::{st, which};
@@ -190,9 +191,26 @@ fn chain(mut es: Vec<(V3, V3, V3, V3)>, tol: Real) -> Vec<(V3, V3, V3, V3)> {
     es
 }
 
+/// The rims that es are, all the sharp edges of a prism: "all" when some are not level.
+#[inline(never)]
+fn level_rims(es: &Vec<(V3, V3, V3, V3)>, mid: Real, tol: Real) -> &'static str {
+    let (mut lo, mut hi) = (rl(f64::INFINITY), rl(-f64::INFINITY));
+    for e in es {
+        if (e.0.z - e.1.z).abs() > tol {
+            return "all";
+        }
+        lo = fmin(lo, e.0.z);
+        hi = fmax(hi, e.0.z);
+    }
+    if hi > lo + tol { "rims" } else if hi > mid { "top" } else { "bottom" }
+}
+
 /// Rounds (segs > 1) or chamfers (segs == 1) the selected convex edges by
 /// subtracting a profile prism along each edge.
 pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
+    if w == rl(0.0) {
+        return m.clone();
+    }
     let (lo, hi) = m.bbox();
     // Use the same scale as select_edges when matching neighbouring endpoints.
     let tol = 1e-5 * hi.sub(lo).len();
@@ -223,6 +241,10 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     let sharp = chain(select_edges(m, "sharp"), tol);
     let flat = |n: V3| n.z.abs() * (1.0 - n.z.abs()) < rl(1e-6);
     let flat_prism = sharp.iter().all(|e| flat(e.2) && flat(e.3));
+    let convex = !es.is_empty() && is_convex_solid(m);
+    // On a smooth convex z prism (a cylinder) all sharp edges lie on its rims, and take
+    // the rule for rims.
+    let sel = if sel == "all" && convex && flat_prism { level_rims(&es, (lo.z + hi.z) * 0.5, tol) } else { sel };
     // The z selectors (vertical, horizontal, top, bottom, outer and the rims) start with these letters.
     let prism = matches!(sel.bytes().next(), Some(b'v' | b'h' | b't' | b'b' | b'o' | b'r')) && flat_prism;
     let (top, bot) = match sel {
@@ -236,7 +258,6 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     // 0.9 for one) and to keeping a tenth of each cap edge, not to half of the next edge:
     // a 32-sided cylinder takes a chamfer wider than half of a side.
     let rim = prism && sel != "all" && (top || bot);
-    let convex = !es.is_empty() && is_convex_solid(m);
     // Convex clipping needs a scale-relative plane test too: a short
     // neighbour can otherwise appear to lie in both faces. Keep the
     // existing margin for the cutters on nearly coplanar surfaces.
@@ -619,7 +640,7 @@ fn sharp_rim_width(m: &Mesh, pts: &Vec<(Real, Real)>, z0: Real, z1: Real, mut w:
 /// Corner i of a ring: the point, unit vectors to the previous and next points, and
 /// the lengths of those two sides.
 #[inline(never)]
-fn corner(p: &Vec<(Real, Real)>, i: usize) -> ((Real, Real), (Real, Real), (Real, Real), Real, Real) {
+pub fn corner(p: &Vec<(Real, Real)>, i: usize) -> ((Real, Real), (Real, Real), (Real, Real), Real, Real) {
     let n = p.len();
     let a = (*p.at(i.plus(n).minus(1).modulo(n)));
     let b = (*p.at(i));
@@ -761,6 +782,7 @@ fn rim_width(p: &Vec<(Real, Real)>, dirs: &Vec<V3>, mut w: Real) -> Real {
     fmin(w, 0.45 * gap2.sqrt())
 }
 
+#[inline(never)]
 fn inset(p: &Vec<(Real, Real)>, dirs: &Vec<V3>, d: Real) -> Vec<(Real, Real)> {
     let mut out = Vec::with_capacity(p.len());
     let mut i = 0;
@@ -987,215 +1009,9 @@ fn cutter_profile(pa: V3, pb: V3, n1: V3, n2: V3, w1: Real, w2: Real, segs: usiz
     Some((e, prof))
 }
 
-/// Inset each selected face in its own plane. The old boundary stays in
-/// place, so two adjacent faces can both get borders without a seam.
-#[inline(never)]
-pub fn inset_faces(m: &mut Mesh, sel: &str, amt: Real, depth: Real) -> Result<(), String> {
-    if !amt.is_finite() || amt <= rl(0.0) || !depth.is_finite() {
-        return Err(st("inset: expected a positive amount and a finite depth"));
-    }
-    let count = m.verts.len();
-    let faces = std::mem::replace(&mut m.faces, Vec::new());
-    let way = which(sel, "all top bottom left right front back sides side");
-    for f in faces {
-        let n = m.face_normal(&f);
-        let pick = match way {
-            /* all */ 0 => true,
-            /* top */ 1 => n.z > rl(0.7),
-            /* bottom */ 2 => n.z < rl(-0.7),
-            /* left */ 3 => n.x < rl(-0.7),
-            /* right */ 4 => n.x > rl(0.7),
-            /* front */ 5 => n.y < rl(-0.7),
-            /* back */ 6 => n.y > rl(0.7),
-            /* sides side */ 7 | 8 => n.z.abs() < rl(0.3),
-            _ => false,
-        };
-        if !pick {
-            m.faces.put(f);
-            continue;
-        }
-        if f.len() < 3 || n.len2() == rl(0.0) {
-            return Err(st("inset: degenerate face"));
-        }
-        let x = perp(n);
-        let y = n.cross(x);
-        let origin = *m.verts.at(*f.at(0) as usize);
-        let mut ring = Vec::with_capacity(f.len());
-        for j in &f {
-            let p = m.verts.at(*j as usize).sub(origin);
-            ring.put((p.dot(x), p.dot(y)));
-        }
-        // Intersect consecutive offset lines. A doubled-back corner
-        // has no finite miter and cannot take a uniform border.
-        let mut inner = Vec::with_capacity(f.len());
-        let mut k = 0;
-        while k < ring.len() {
-            let (p, a, b, _, _) = corner(&ring, k);
-            let den = 1.0 - a.0 * b.0 - a.1 * b.1;
-            if den <= rl(0.0) { return Err(st("inset: degenerate corner")); }
-            let t = amt / den;
-            inner.put((p.0 + (a.1 - b.1) * t, p.1 + (b.0 - a.0) * t));
-            k += 1;
-        }
-        if crosses(&inner) {
-            return Err(st("inset: border crosses itself"));
-        }
-        let mut cap = Vec::with_capacity(f.len());
-        let mut i = 0;
-        while i < f.len() {
-            let j = i.plus(1) % f.len();
-            let (a, b) = (*ring.at(i), *ring.at(j));
-            let (u, v) = (*inner.at(i), *inner.at(j));
-            // Opposite sides can pass each other and leave a simple
-            // polygon again. Require every edge to keep its direction.
-            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-            let advance = (v.0 - u.0) * dx + (v.1 - u.1) * dy;
-            if !advance.is_finite() || advance <= 1e-9 * (dx * dx + dy * dy) {
-                return Err(st("inset: amount does not fit the face"));
-            }
-            let d = x.mul(u.0 - a.0).add(y.mul(u.1 - a.1)).add(n.mul(depth));
-            let p = *m.verts.at(f[i] as usize);
-            cap.put(m.add_vert(p.add(d)));
-            i += 1;
-        }
-        discard(inner);
-        discard(ring);
-        i = 0;
-        while i < f.len() {
-            let j = i.plus(1) % f.len();
-            m.quad(f[i], *f.at(j), *cap.at(j), *cap.at(i));
-            i += 1;
-        }
-        m.faces.put(cap);
-    }
-    if m.verts.len() == count { return Err(st("inset: no faces match the selector")); }
-    if depth != rl(0.0) && pierced(m) { return Err(st("inset: faces intersect at this depth")); }
-    // A deep recess can turn a closed shell inside out without a crossing.
-    if depth < rl(0.0) && m.volume() < rl(0.0) && is_watertight(m) {
-        m.orient();
-    }
-    Ok(())
-}
-
-/// A half-edge along the outline of a flat side: its start, the next one along the outline,
-/// its side, and the same edge on the side beside it. Start and side are usize::MAX if unused.
-#[derive(Drop)]
-struct Rim(usize, usize, usize, usize);
-
-/// The next half-edge that leaves the start of h, turning over h.
-#[inline(never)]
-fn around(e: &Vec<Rim>, h: usize) -> usize {
-    e.at(e.at(h).3).1
-}
-
-/// The edge from the start to the end of h.
-#[inline(never)]
-fn along(m: &Mesh, e: &Vec<Rim>, h: usize) -> V3 {
-    m.verts.at(e.at(e.at(h).1).0).sub((*m.verts.at(e.at(h).0)))
-}
-
-/// The next edge between two sides after h, along the outline of the side of h.
-#[inline(never)]
-fn next_rim(e: &Vec<Rim>, h: usize) -> usize {
-    let mut k = e.at(h).1;
-    while e.at(k).2 == e.at(e.at(k).3).2 {
-        k = around(e, k);
-    }
-    k
-}
-
-/// Whether the start of h is a point along a straight edge between two sides.
-#[inline(never)]
-fn straight(m: &Mesh, e: &Vec<Rim>, h: usize) -> bool {
-    let c = next_rim(e, e.at(h).3);
-    c != h && next_rim(e, e.at(c).3) == h && along(m, e, h).norm().dot(along(m, e, c).norm()) < rl(1e-12 - 1.0)
-}
-
-/// n zero vectors.
-#[inline(never)]
-fn zeros(n: usize) -> Vec<V3> {
-    let mut v = Vec::with_capacity(n);
-    while v.len() < n {
-        v.put(V3::zero());
-    }
-    v
-}
-
-/// The outlines of the flat sides of a closed solid, and the sides' normals. A point along a
-/// straight edge between two sides is left out.
-#[inline(never)]
-fn flat_sides(m: &Mesh) -> Option<(Vec<Rim>, Vec<V3>)> {
-    let mut e: Vec<Rim> = Vec::new();
-    let mut keys: Vec<u64> = Vec::new();
-    let mut fi = 0;
-    while fi < m.faces.len() {
-        let f = m.faces.at(fi);
-        let b = e.len();
-        let mut j = 0;
-        while j < f.len() {
-            let k = if j.plus(1) < f.len() { j.plus(1) } else { 0 };
-            let (p, q) = ((*f.at(j)), (*f.at(k)));
-            e.put(Rim(p as usize, b.plus(k), fi, 0));
-            keys.put(if p < q { pkey(p, q) } else { pkey(q, p) });
-            j = j.plus(1);
-        }
-        fi = fi.plus(1);
-    }
-    let nh = e.len();
-    let ord = sort_order(&keys);
-    let mut side: Vec<usize> = iota(fi);
-    let mut norm = zeros(fi);
-    let mut ok = nh % 2 == 0;
-    let mut i = 0;
-    while i < nh && ok {
-        // Every edge is between two faces that run along it opposite ways.
-        let (a, b) = ((*ord.at(i)), (*ord.at(i ^ 1)));
-        ok = (*keys.at(a)) == (*keys.at(b)) && e.at(a).0 != e.at(b).0 && (i < 2 || (*keys.at((*ord.at(i.minus(2))))) != (*keys.at(a)));
-        e.at_mut(a).3 = b;
-        let (f, g) = (e.at(a).2, e.at(b).2);
-        if i & 1 == 0 && m.face_normal(m.faces.at(f)).dot(m.face_normal(m.faces.at(g))) > rl(1.0 - 1e-9) {
-            let r = uf_find(&mut side, f);
-            (*side.at_mut(r)) = uf_find(&mut side, g);
-        }
-        i = i.plus(1);
-    }
-    // Each side's normal from the areas of its faces.
-    let mut h = 0;
-    while h < nh && ok {
-        let s = uf_find(&mut side, e.at(h).2);
-        e.at_mut(h).2 = s;
-        let p = m.verts.at(e.at(h).0).sub((*m.verts.at(0)));
-        (*norm.at_mut(s)) = norm.at(s).add(p.cross(along(m, &e, h)));
-        h = h.plus(1);
-    }
-    let mut out: Vec<Rim> = Vec::with_capacity(nh);
-    while out.len() < nh && ok {
-        let h = out.len();
-        let mut r = Rim(usize::MAX, 0, usize::MAX, 0);
-        if e.at(h).2 != e.at(e.at(h).3).2 && !straight(m, &e, h) {
-            let mut j = h;
-            r = Rim(e.at(h).0, next_rim(&e, h), e.at(h).2, 0);
-            while straight(m, &e, r.1) {
-                j = r.1;
-                r.1 = next_rim(&e, j);
-            }
-            r.3 = e.at(j).3;
-        }
-        out.put(r);
-    }
-    for n in norm.iter_mut() {
-        *n = n.norm();
-    }
-    discard(side);
-    discard(ord);
-    discard(keys);
-    discard(e);
-    if ok { Some((out, norm)) } else { None }
-}
-
 /// Makes a face of the last n points of o.
 #[inline(never)]
-fn close(o: &mut Mesh, n: usize) {
+pub fn close(o: &mut Mesh, n: usize) {
     let mut l = iota32(n.u32());
     for i in l.iter_mut() {
         *i = (*i).plus(o.verts.len().minus(n).u32());
@@ -1506,12 +1322,43 @@ fn add_sides(e: &Vec<Rim>, norm: &Vec<V3>, pos: &Vec<(V3, V3)>, o: &mut Mesh, ba
     discard(starts);
 }
 
-/// Offsets every vertex inward by t along its face planes.
-pub fn offset_inward(m: &Mesh, t: Real) -> Mesh {
+/// Offsets every vertex inward by t along its face planes; false when that turns the solid or some
+/// of its faces inside out.
+pub fn offset_inward(m: &Mesh, t: Real) -> (Mesh, bool) {
     let mut out = offset_raw(m, t, rl(0.0), rl(-1.0));
     let (lo, hi) = out.bbox();
-    weld(&mut out, 1e-6 * fmax(rl(1.0), hi.sub(lo).len()));
-    out
+    let tol = 1e-6 * fmax(rl(1.0), hi.sub(lo).len());
+    let ok = turned(m, &out, tol) < rl(0.02);
+    weld(&mut out, tol);
+    (out, ok)
+}
+
+/// The share of the surface of `o`, an offset of `m` with the same faces, that is turned over: 0 when
+/// none is, and 1 when the solid is inside out.
+#[inline(never)]
+fn turned(m: &Mesh, o: &Mesh, tol: Real) -> Real {
+    if m.volume() * o.volume() < rl(0.0) {
+        return rl(1.0);
+    }
+    let (mut bad, mut all) = (rl(0.0), rl(1e-300));
+    for f in &m.faces {
+        // The area along the original normal (corners that shrink to a point are welded later).
+        let n = m.face_normal(f);
+        let p = (*o.verts.at((*f.at(0)) as usize));
+        let mut s = rl(0.0);
+        let mut i = 1;
+        while i.plus(1) < f.len() {
+            let a = (*o.verts.at((*f.at(i)) as usize));
+            let b = (*o.verts.at((*f.at(i.plus(1))) as usize));
+            s += a.sub(p).cross(b.sub(p)).dot(n);
+            i = i.plus(1);
+        }
+        all += s.abs();
+        if s < -tol * tol {
+            bad -= s;
+        }
+    }
+    bad / all
 }
 
 /// Like offset_inward, but keeps the vertex order of `m`. A flat top face at
@@ -1898,8 +1745,8 @@ fn erode_convex(m: &Mesh, planes: Vec<(V3, Real)>, t: Real, open_top: bool) -> M
 }
 
 /// Hollows a solid, leaving walls of thickness t; open_top removes the top cap.
-/// None when a face is narrower than the wall: its offset turns over, and the
-/// inner surface passes through itself.
+/// None when a convex solid has no room inside the walls, or a face is narrower
+/// than the wall: its offset turns over, and the inner surface passes through itself.
 pub fn shell(m0: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
     // Warped quads are offset as the two triangles they are drawn as, so the
     // inner surface is split the same way as the outer one.
@@ -1907,7 +1754,7 @@ pub fn shell(m0: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
     if let Some(planes) = convex_planes(m) {
         let inner = erode_convex(m, planes, t, open_top);
         if inner.faces.is_empty() {
-            return Some(m.clone());
+            return None;
         }
         return Some(boolean(m, &inner, Op::Subtract));
     }
@@ -1915,28 +1762,8 @@ pub fn shell(m0: &Mesh, t: Real, open_top: bool) -> Option<Mesh> {
     let tol = 1e-6 * fmax(hi.sub(lo).len(), rl(1.0));
     let mut inner = offset_raw(m, t, hi.z, if open_top { tol } else { rl(-1.0) });
     // The boolean can still close such a surface, with folds of zero
-    // thickness that break the next boolean, so look at the faces themselves:
-    // their area along the original normal (corners that shrink to a point
-    // are welded below).
-    let mut folded = false;
-    for f in &m.faces {
-        let n = m.face_normal(f);
-        let p = (*inner.verts.at((*f.at(0)) as usize));
-        let mut s = rl(0.0);
-        let mut i = 1;
-        while i.plus(1) < f.len() {
-            let a = (*inner.verts.at((*f.at(i)) as usize));
-            let b = (*inner.verts.at((*f.at(i.plus(1))) as usize));
-            s += a.sub(p).cross(b.sub(p)).dot(n);
-            i = i.plus(1);
-        }
-        if s < -tol * tol {
-            folded = true;
-            break;
-        }
-    }
-    // Out of the loop: a part dropped in one inlines the allocator's free.
-    if folded {
+    // thickness that break the next boolean, so look at the faces themselves.
+    if turned(m, &inner, tol) > rl(0.0) {
         return None;
     }
     if open_top {
@@ -2217,6 +2044,7 @@ pub fn deform(m: &Mesh, md: usize, ax: usize, ang: Real, k: Real, steps: usize, 
     let span = fmax(len, rl(1e-6));
     let g = deg(ang);
     let (ia, ja, bx) = ((ax + 1) % 3, (ax + 2) % 3, if ax == 2 { 0 } else { 2 });
+    o.hold();
     for v in o.verts.iter_mut() {
         let p = *v;
         let r = p.sub(c);
@@ -2240,6 +2068,7 @@ pub fn deform(m: &Mesh, md: usize, ax: usize, ang: Real, k: Real, steps: usize, 
             e(0).lerp(e(4), h(2))
         };
     }
+    o.drape(None);
     o.orient();
     o
 }
@@ -2331,6 +2160,7 @@ pub fn deform_curve(m: &Mesh, path: &Vec<V3>, ax: usize, steps: usize) -> Result
     } else {
         (vf(1.0, 0.0, 0.0), vf(0.0, 1.0, 0.0))
     };
+    o.hold();
     for v in o.verts.iter_mut() {
         let p = *v;
         let rel = p.sub(c);
@@ -2351,6 +2181,7 @@ pub fn deform_curve(m: &Mesh, path: &Vec<V3>, ax: usize, steps: usize) -> Result
         let nb = f0.1.lerp(f1.1, frac).norm();
         *v = pp.add(nn.mul(lx)).add(nb.mul(ly));
     }
+    o.drape(None);
     o.orient();
     Ok(o)
 }
@@ -2689,8 +2520,9 @@ fn surface_net(dims: [usize; 3], step: [usize; 3], votes: &Vec<u8>, dist: &Vec<R
     out
 }
 
-/// Surface Nets in voxel coordinates. Cap the longest axis at 128 samples.
-pub fn remesh(m: &Mesh, size: Real) -> Result<Mesh, String> {
+/// Surface Nets in voxel coordinates. Cap the longest axis at 128 samples. Warns of a voxel size
+/// that was raised to that cap, and of parts too thin for it.
+pub fn remesh(m: &Mesh, size: Real, warn: &mut Vec<String>) -> Result<Mesh, String> {
     let (lo, hi) = m.bbox();
     let span = hi.sub(lo);
     let diag = span.len();
@@ -2722,6 +2554,7 @@ pub fn remesh(m: &Mesh, size: Real) -> Result<Mesh, String> {
     if !separate_cells(step, &mut votes, &dist) {
         return Err(st("remesh: ambiguous cells, try a smaller voxel_size"));
     }
+    let mut thin = closed && !sampled(&tris, &step, &votes);
     let mut out = surface_net(dims, step, &votes, &dist);
     if out.faces.is_empty() || !is_watertight(&out) {
         return Err(st("remesh: no closed surface at this voxel size, try a smaller voxel_size"));
@@ -2747,7 +2580,10 @@ pub fn remesh(m: &Mesh, size: Real) -> Result<Mesh, String> {
         let mut iter = 0;
         while iter < 4 && budget > rl(1e-7) {
             let (vs, ts) = out.tri_mesh();
-            let delta = clamp((target - tri_volume(&vs, &ts)) / tri_area(&vs, &ts), -budget, budget);
+            let volume = tri_volume(&vs, &ts);
+            // Swelled to the width of a voxel.
+            thin = thin || iter == 0 && volume > target * 2.0;
+            let delta = clamp((target - volume) / tri_area(&vs, &ts), -budget, budget);
             if delta.abs() < rl(1e-7) { break; }
             let mut i = 0;
             while i < out.verts.len() {
@@ -2760,5 +2596,33 @@ pub fn remesh(m: &Mesh, size: Real) -> Result<Mesh, String> {
     }
     out.look_of(m);
     for p in out.verts.iter_mut() { *p = p.mul(h).add(center); }
+    let fine = size > rl(0.0) && size < h;
+    if fine {
+        warn.put(st("remesh: voxel_size is too fine, 1/128 of the part is used"));
+    }
+    if thin {
+        warn.put(st("remesh: what is thinner than a voxel is lost or swollen"));
+    }
     Ok(out)
+}
+
+/// Whether each triangle has a sample inside the solid within two voxels of its second corner, all
+/// in voxel coordinates. One that has none was on something thinner than a voxel.
+#[inline(never)]
+fn sampled(tris: &Vec<(V3, V3, V3)>, step: &[usize; 3], votes: &Vec<u8>) -> bool {
+    for t in tris {
+        let mut i = 0usize;
+        loop {
+            let q = t.1.add(grid_point(i % 5, i / 5 % 5, i / 25)).sub(V3::splat(rl(1.5)));
+            let at = q.x.to_usize().plus(q.y.to_usize().times(step[1])).plus(q.z.to_usize().times(step[2]));
+            if votes.get(at).map_or(false, |v| *v > 1) {
+                break;
+            }
+            i = i.plus(1);
+            if i == 125 {
+                return false;
+            }
+        }
+    }
+    true
 }

@@ -102,7 +102,12 @@ native) ;;
 #!/bin/sh
 # Runs Bob's Linux binary in a small container. Files under your home folder and the
 # current folder are visible to it at the same paths. --init lets Ctrl-C stop a run.
-D=$(cd "$(dirname "$0")" && pwd)
+P=$0  # follow links to it; older macOS has no readlink -f
+while [ -L "$P" ]; do
+    L=$(readlink "$P")
+    case $L in /*) P=$L ;; *) P=$(dirname "$P")/$L ;; esac
+done
+D=$(cd "$(dirname "$P")" && pwd)
 set -- -v "$HOME:$HOME" -w "$PWD" @IMG@ @RUN@/usr/local/bin/bob "$@"
 case "$PWD/" in "$HOME"/*) ;; *) set -- -v "$PWD:$PWD" "$@" ;; esac
 exec docker run --rm -i --init -u "$(id -u):$(id -g)" -e HOME="$HOME" \
@@ -121,7 +126,12 @@ if [ -f "$BIN/bob-mcp.py" ] && curl -fsSL -o "$BIN/bob-live.py" "$LIVE_URL/bob-l
     cat >"$BIN/bob-live" <<'SHIM'
 #!/bin/sh
 # Live preview of a Bob script in the browser: bob-live scene.pipe
-D=$(cd "$(dirname "$0")" && pwd)
+P=$0  # follow links to it; older macOS has no readlink -f
+while [ -L "$P" ]; do
+    L=$(readlink "$P")
+    case $L in /*) P=$L ;; *) P=$(dirname "$P")/$L ;; esac
+done
+D=$(cd "$(dirname "$P")" && pwd)
 [ -n "${BOB:-}" ] || BOB="$D/bob"
 export BOB
 exec python3 "$D/bob-live.py" "$@"

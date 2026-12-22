@@ -7,6 +7,7 @@ and calls each one with real Bob scripts. Python standard library only.
 """
 
 import base64
+import hashlib
 import importlib.util
 import json
 import ntpath
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.request
 import zlib
 from unittest.mock import patch
@@ -451,6 +453,35 @@ def test_set_values():
         check(True, "sets: a value with both quotes is a tool error")
 
 
+def test_fold_copies():
+    m = load_server()
+    part = lambda lo, hi: {"faces": 6, "watertight": True, "volume": 6, "bbox_min": lo, "bbox_max": hi}
+    same = {"a_%d" % i: part([i, 0, 0], [i + 1.0, 2, 3]) for i in range(4)}
+    check(m.fold_copies(same) == {"a_0..3": dict(part([0, 0, 0], [4, 2, 3]), copies=4)}, "copies: one entry")
+    far = {"a_%d" % i: part([x, 0, 0], [y, 2, 3]) for i, (x, y) in enumerate([(0, 1.234), (1000, 1001), (99.88, 101.1)])}
+    check(list(m.fold_copies(far)["a_0..2"])[0] == "copies", "copies: the size is known to 4 digits of the place")
+    boxes = {"x_1": part([-.5, -1, -1.5], [.5, 1, 1.5]), "x_2": part([-1.5, -1, -.5], [1.5, 1, .5]), "x_3": part([-1, -.5, -1.5], [1, .5, 1.5])}
+    r = m.fold_copies(boxes)["x_1..3"]
+    check("copies" not in r and r["parts"] == 3 and r["sizes"] == "vary", "copies: different boxes are not called copies")
+
+
+def test_live_waits_for_its_own_script(d):
+    """What ends just after a save may be the build of the script before it."""
+    m = load_server()
+    path = os.path.join(d, "race.pipe")
+    with open(path, "w") as f:
+        f.write("old = box(1)\n")
+    state = lambda v, src, status, *parts: {"v": v, "src": src, "status": status, "parts": dict.fromkeys(parts, {}), "warnings": []}
+    new = "new = box(1)\ntwo = box(2)\n"
+    old_id, new_id = [hashlib.sha256(s.encode()).hexdigest()[:16] for s in ("old = box(1)\n", new)]
+    states = [state(5, old_id, "building"), state(6, old_id, "ok", "old"), state(6, old_id, "ok", "old"),
+              state(7, new_id, "building"), state(8, new_id, "ok", "new", "two")]
+    m.preview_state = lambda link: states.pop(0) if len(states) > 1 else states[0]
+    m._previews[path] = (types.SimpleNamespace(poll=lambda: None), {"url": "http://127.0.0.1:1/"})
+    out, bad = m.tool_live({"path": path, "script": new}, types.SimpleNamespace(cancelled=False))
+    check(not bad and out[0]["text"].endswith("ok, 2 parts"), "live_preview: not the result of the script before")
+
+
 def test_bad_workdir(d):
     bad = os.path.join(d, "notadir")
     open(bad, "w").close()
@@ -546,6 +577,8 @@ def main():
         test_thin_png_shrink(d)
         test_preview_edges()
         test_set_values()
+        test_fold_copies()
+        test_live_waits_for_its_own_script(d)
         test_bad_workdir(d)
         test_windows_paths(d)
     finally:

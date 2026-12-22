@@ -295,6 +295,10 @@ b = _b | bind(%s)
             ('r = skeleton("dragon")\n', "biped, bird, quadruped"),
             ("r = skeleton([3])\n", "is not (name, head, tail, parent)"),
             ("r = skeleton(%s, size=0)\n" % two, "no length"),
+            ('r = skeleton("biped", size=-1)\n', "no length"),
+            ('r = skeleton("biped", add="wing")\n', "biped, bird, quadruped"),
+            ('r = skeleton("biped", add=5)\n', "biped, bird, quadruped"),
+            ('r = skeleton([("a",(0,0,0),(0,0,1)),("b",(0,0,1),(0,0,2),1)])\n', "a parent listed before it"),
             ("r = skeleton([(\"b\" + str(i), (0,0,i), (0,0,i+1)) for i in range(200)])\n", "1 to 120 bones"),
             ("b = box(1,1,1) | bind(3)\n", "skeleton"),
             ("b = box(1,1,1) | pose(a=3)\n", "a skeleton"),
@@ -388,11 +392,12 @@ class Gltf(unittest.TestCase):
                 self.assertLess(gap(g.skin("body"), obj(src)[0]), 2e-6)
 
     def test_examples(self):
-        for name, parts in (("bird_flight", 6), ("walk_cycle", 12)):
+        path = "warning: --out left out path: add --scene to write all parts\n"
+        for name, parts, said in (("bird_flight", 6, ""), ("walk_cycle", 12, path)):
             with self.subTest(name=name):
                 src = (Path(__file__).parent.parent / "examples" / (name + ".pipe")).read_text()
                 g = Glb(src)
-                self.assertEqual((g.errors, g.out.stderr), ([], ""))
+                self.assertEqual((g.errors, g.out.stderr), ([], said))
                 self.assertEqual(sum("skin" in n for n in g.doc["nodes"]), parts)
                 self.assertEqual((len(g.doc["nodes"]) > parts, len(g.doc["skins"]), len(g.doc["animations"])), (True, 1, 1))
 
@@ -412,6 +417,24 @@ group("set", ["floor", "one"], pivot=(0,0,1))
         g = Glb(ARM + "arm = _arm | bind(pose(rig, lower=90)) | move(0,0,3)\n")
         self.assertNotIn("skins", g.doc)
         self.assertIn("bind last", g.out.stderr)
+        with TemporaryDirectory() as d:
+            # Once for two files, and also where the frames of a render run the script again.
+            src = ARM + "arm = _arm | bind(pose(rig, lower=90)) | move(0,0,3)\n"
+            for more in (["--out", f"{d}/b.glb"], ["--render", f"{d}/a.gif", "--frames", "2", "--size", "8", "--spp", "1"]):
+                r = subprocess.run([BOB, "eval", "--json", "--out", f"{d}/a.glb", *more, "-"], input=src,
+                                   text=True, capture_output=True, timeout=30)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual(sum("bind last" in w for w in json.loads(r.stdout)["warnings"]), 1)
+
+    def test_names_with_quotes(self):
+        g = Glb("""
+rig = skeleton([('a"b', (0,0,0), (0,0,1)), ("c\\d", "-", (0,0,2), 'a"b')])
+x = cyl(0.1, 2, z0=0) | bind(rig)
+""")
+        self.assertEqual(g.errors, [])
+        names = [n.get("name") for n in g.doc["nodes"]]
+        for n in ('a"b', 'a"b_half', "c\\d", "c\\d_half"):
+            self.assertIn(n, names)
 
     def test_same_bytes_again(self):
         self.assertEqual(self.g.raw, Glb(WALK).raw)
