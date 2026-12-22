@@ -44,6 +44,7 @@ native() {
 has_docker() { command -v docker >/dev/null 2>&1; }
 mkdir -p "$BIN" "$SKILL_DIR"
 curl -fsSL -o "$SKILL_DIR/SKILL.md" "$SKILL_URL"
+curl -fsSL -o "$SKILL_DIR/scenes.md" "${SKILL_URL%/*}/scenes.md" || echo "scenes.md of the skill was not downloaded" >&2
 # Where Bob runs: linux (the binary itself), native (built here) or docker.
 case "$(uname -s)-$(uname -m)" in
 Linux-x86_64 | Linux-amd64) MODE=linux ;;
