@@ -100,10 +100,12 @@ inline float3 finish_agx(float3 c) {
 inline float3 finish_tone(float3 c, uint tone) {
     if (tone == 1u) return finish_agx(c);
     if (tone == 2u) return saturate(1.0f - exp(-1.2f*c));
-    if (tone >= 3u) return saturate(c);
+    if (tone >= 3u && tone != 6u) return saturate(c);
     // The ACES fit clips to white before x = 8. Cap the input to avoid overflow.
     float3 x = min(c * 0.8f, 8.0f);
-    return saturate(x * (2.51f*x + 0.03f) / (x * (2.43f*x + 0.59f) + 0.14f));
+    float3 aces = saturate(x * (2.51f*x + 0.03f) / (x * (2.43f*x + 0.59f) + 0.14f));
+    // Photographic: half AgX with the contrast of a print, so that highlights roll off softly.
+    return tone == 6u ? 0.5f*(aces + finish_agx(0.18f*pow(6.0f*max(c, 0.0f), float3(1.3f)))) : aces;
 }
 
 kernel void finish_image(constant Config &cfg [[buffer(0)]],

@@ -778,12 +778,14 @@ pub struct Held {
     pub hi: V3,
     /// What the light is multiplied by, besides exposure=. 0: not measured yet.
     pub gain: Real,
+    /// Where the camera looks at first, level: the studio of a photo stands by it. Zero: not known yet.
+    pub view: V3,
 }
 
 impl Held {
     #[inline(never)]
     pub fn new() -> Held {
-        Held { lo: V3::splat(rl(1e300)), hi: V3::splat(rl(-1e300)), gain: rl(0.0) }
+        Held { lo: V3::splat(rl(1e300)), hi: V3::splat(rl(-1e300)), gain: rl(0.0), view: V3::zero() }
     }
 }
 
@@ -826,6 +828,8 @@ pub struct World {
     /// The studio's backdrop: far from (x, y), counted in lengths z, the ground turns into the
     /// horizon's colour, so there is no edge. z = 0: none.
     pub sweep: V3,
+    /// In a photo's studio, the way to the window of the room around it. Zero: no room.
+    pub room: V3,
 }
 
 #[derive(Drop, Clone, Debug)]
@@ -857,6 +861,8 @@ pub struct RenderSettings {
     pub round: Real,
     /// Lens and film imperfections (vignetting, chromatic aberration, grain), 0..1.
     pub lens: Real,
+    /// photo(): what the script leaves open is as in a photograph, see `photograph` in render.rt.
+    pub photo: bool,
     /// Animation length in frames, and frames a second.
     pub frames: Real,
     pub fps: Real,
@@ -982,6 +988,7 @@ impl Scene {
                 hdri: String::new(),
                 hdri_rot: rl(0.0),
                 sweep: V3::zero(),
+                room: V3::zero(),
             },
             render: RenderSettings {
                 width: 640,
@@ -1003,6 +1010,7 @@ impl Scene {
                 bloom: rl(-1.0),
                 round: rl(0.0),
                 lens: rl(0.0),
+                photo: false,
                 frames: rl(1.0),
                 fps: rl(30.0),
                 transparent: false,
@@ -2764,7 +2772,7 @@ impl Interp {
         if let Some(m) = self.part_op(name, a)? {
             return Ok(mesh_val(m));
         }
-        match which(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor") {
+        match which(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor photo") {
             /* add union */ 0 | 1 => {
                 if a.pos.len() == 1 && a.kw("at").is_none() {
                     return Ok(mesh_val(a.mesh(0, "parts")?));
@@ -3045,6 +3053,9 @@ impl Interp {
                 c.target = a.vec3(1, "look", c.target);
                 c.fov = a.num(99, "fov", c.fov);
                 c.aperture = a.num(99, "aperture", c.aperture);
+                if a.kw("aperture").is_some() && c.aperture <= rl(0.0) {
+                    c.aperture = rl(-1.0);
+                }
                 c.focus = a.num(99, "focus", c.focus);
                 c.ortho = a.boolean(99, "ortho", c.ortho);
                 c.set = true;
@@ -3089,8 +3100,14 @@ impl Interp {
                 w.hdri_rot = a.num(99, "rotation", w.hdri_rot);
                 Ok(Value::None)
             }
-            /* render settings */ 28 | 29 => {
+            /* render settings photo */ k if k == 28 || k == 29 || k == 32 => {
                 let r = &mut self.scene.render;
+                if k == 32 && !r.photo {
+                    r.photo = true;
+                    r.lens = rl(0.5);
+                    r.tonemap = 6;
+                    r.spp = r.spp.max(96);
+                }
                 if let Some(s) = a.kw("size") {
                     if let Value::List(xs) = s {
                         if xs.len() == 2 {
@@ -3650,6 +3667,13 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
     m.snow = a.num(99, "snow", m.snow);
     m.lit = a.num(99, "lit", m.lit);
     m.fx = v3(a.num(99, "round", m.fx.x), a.num(99, "wear", m.fx.y), a.num(99, "dirt", m.fx.z));
+    if a.kw("round").is_some() && m.fx.x <= rl(0.0) {
+        m.fx.x = rl(-1.0);
+    }
+    // Who says how worn a surface is gets that and nothing else.
+    if a.kw("wear").is_some() {
+        m.fin = FN_NONE;
+    }
     m.aniso = a.num(99, "aniso", m.aniso);
     m.rough_var = a.num(99, "rough_var", m.rough_var);
     let b = a.word(99, "brush", "");
@@ -3657,6 +3681,7 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         m.brush = if is(&b, "spun") { 1 } else if is(&b, "sunburst") { 2 } else { 0 };
     }
     m.snow = a.num(99, "plank", m.snow);
+    m.vary = a.num(99, "vary", m.vary);
     m.edge = a.col(99, "edge", m.edge);
     m.sss = a.num(99, "subsurface", m.sss);
     m.sss_radius = match a.kw("sss_radius") {
@@ -3738,6 +3763,7 @@ fn look(m: &mut Material, name: &str) -> bool {
     } else {
         return false;
     }
+    m.fin = m.finish_kind();
     true
 }
 
@@ -3864,6 +3890,7 @@ fn preset(m: &mut Material, name: &str) -> bool {
     } else {
         return false;
     }
+    m.fin = m.finish_kind();
     true
 }
 
@@ -5011,7 +5038,7 @@ Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) (keeps th
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=), presets:
  steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon leather skin brick clay leaf; colours in names count: red_plastic
  light("area"|"point"|"spot"|"sun",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32)
- Defaults: studio lights, a camera framing the parts, ground under them.
+ Defaults: studio lights, a camera framing the parts, ground. Add photo() for a photograph.
 Check: bob eval f.pipe: per part F faces, WT watertight, pieces if not 1, g genus if not 0, vol, bbox; warnings. bob-live f.pipe: live view
  Look: -q (no report) --preview --render f.png. Final: -q --render f.png --out f.glb|.stl|.obj|.3mf (only the last part; --scene: all)
 Pitfalls: cyl(1,2) spans z -1..1. A cutter must pass right through or it leaves a skin.
@@ -5032,8 +5059,8 @@ mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=,
  clearcoat_tex= replaces clearcoat with boxed linear luminance (0..1, CPU only)
  texture="f.hdr"|"f.png", rough_tex=, bump_tex=, tscale=tile m: photo maps boxed on in world space (tools/totex.py makes them); color= tints, emissive= lights the picture (signs, screens)
   An OBJ with UVs has them on by its UVs, and in the GLB, also normal_tex= (OpenGL, bump= strength); tscale= or uv=false boxes them on. PNG colour is sRGB, the rest linear
- round=m: edges shade as if rounded by m (render(round=) for all)
- wear=0..1 smudges; dirt=0..1 grime in crevices; aniso=0..1 brushed metal, brush=spun|sunburst grooves round|out from the vertical axis; rough_var=0..1 uneven gloss; edge=(r,g,b) metal grazing tint; plank=m wood boards m wide
+ round=m: edges shade as if rounded by m (render(round=) for all); by default a little, 0: sharp
+ wear=0..1 smudges (presets are a little uneven and fabric is woven; wear=0: spotless); dirt=0..1 grime in crevices; aniso=0..1 brushed metal, brush=spun|sunburst grooves round|out from the vertical axis; rough_var=0..1 uneven gloss; edge=(r,g,b) metal grazing tint; plank=m wood boards m wide; vary=0..1 how much copies and alike pieces of a join differ (3 or more; 0: not)
  subsurface=0..1, sss_radius=m|(r,g,b), sss_color=: light scatters inside (wax; skin, ceramic and marble have it)
  mat("windows", scale=bays/m, lit=0.5): lit office floors (glass color2, slabs color); lit=1 on another shader makes its light parts glow
  mat("alpine", snow=z): grass (color), rock (color2) on steep faces, snow above z
@@ -5046,6 +5073,7 @@ world(top=, horizon=, bottom=, color=, strength=, sun=(x,y,z), sun_strength=, su
  world(hdri="f.hdr", rotation=deg, strength=): light and backdrop from an equirectangular .hdr
 render(size=(w,h), spp=32, bounces=6, denoise=true, exposure=0, ground=true, view=iso|front|back|left|right|top, tonemap=aces|filmic|agx|none, studio=false, clamp=10, bloom=auto|0..1, round=m, lens=0..1, transparent=false, seed=, threads=)
  Without exposure=, a far too bright picture is darkened. lens: vignetting, fringes, grain. transparent: RGBA PNG without ground or sky (sky still lights). ground(color=, roughness=, shader=...)
+photo(as render()): a photograph: the lens is focused on what look= is at (camera(aperture=0): all sharp), film tones, grain, spp=96, and by default a room lit by a window on the left instead of the studio
 terrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=feature size,flat=(x,y,r) lake basin): solid heightfield, flat ground at z=0
 @anim
 render(frames=1, fps=30, shutter=0) reruns the script per frame with t (seconds), frame (0..frames-1), frames, fps set (a still has t=0)

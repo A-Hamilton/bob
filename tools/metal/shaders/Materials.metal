@@ -87,11 +87,16 @@ inline float mat_pattern(uint kind, float3 q) {
             return 0.85f*v2*v2*v2 + 0.15f*mat_fbm(q*3.0f, 3).w;
         }
         case SH_WOOD: {
-            float r = length(float2(q.y + 3.7f, q.z*1.6f + 2.3f))
-                + 0.5f*mat_fbm(q*float3(0.15f, 0.8f, 0.8f), 4).w + 0.1f*mat_fbm(q*0.6f, 2).w;
-            float late = saturate(1.0f - abs(fract(3.0f*r) - 0.82f) * 10.0f);
-            float streak = mat_fbm(q*float3(0.4f, 12.0f, 12.0f), 3).w;
-            return 0.75f*late*late + 0.25f*streak;
+            // Rings that darken toward their end, no two the same, with fibres and short dark pores.
+            float f = 8.0f*(length(float2(q.y + 3.7f, q.z*1.6f + 2.3f))
+                + 0.8f*mat_fbm(q*float3(0.35f, 0.7f, 0.7f), 3).w);
+            float ring = fract(f);
+            float late = ring*ring*ring * (1.0f - smoothstep(0.9f, 1.0f, ring))
+                * (0.4f + 0.6f*mat_hash(long(floor(f)), 5, 9));
+            float fibre = 0.6f*mat_noise(q*float3(0.8f, 24.0f, 24.0f)).w
+                + 0.4f*mat_noise(q*float3(2.0f, 80.0f, 80.0f)).w;
+            float pore = smoothstep(0.7f, 0.85f, mat_noise(q*float3(7.0f, 130.0f, 130.0f)).w);
+            return saturate(0.75f*late + 0.55f*(fibre - 0.25f) + 0.3f*pore);
         }
         case SH_VORONOI: return mat_voronoi(q);
         case SH_WAVE: return 0.5f + 0.5f*sin(2.0f*(q.x + mat_fbm(q*0.5f, 3).w));
@@ -100,15 +105,19 @@ inline float mat_pattern(uint kind, float3 q) {
     }
 }
 
-// Staggered floorboards. Return per-board tone and the fraction covered by a joint.
-inline float2 mat_planks(thread float3 &p, float w, float fp) {
+// Staggered floorboards, or for a negative width long boards glued side by side. Return per-board tone
+// and the fraction covered by a joint.
+inline float2 mat_planks(thread float3 &p, float width, float fp) {
+    bool glued = width < 0.0f;
+    float w = abs(width), len = w * (glued ? 1e4f : 7.0f);
     float row = floor(p.y / w);
-    float u = p.x / (w*7.0f) + mat_hash(long(row), 3, 11);
+    float u = p.x / len + mat_hash(long(row), 3, 11);
     float h = mat_hash(long(floor(u)), long(row), 5);
-    float fy = (p.y/w - row)*w, fx = fract(u)*(w*7.0f);
-    float edge = min(min(fy, w - fy), min(fx, w*7.0f - fx));
+    float fy = (p.y/w - row)*w, fx = fract(u)*len;
+    float edge = min(min(fy, w - fy), min(fx, len - fx));
     p += float3(h*40.0f, fract(h*7.0f)*4.0f, h);
-    return float2(0.8f + 0.35f*h, 1.0f - smoothstep(0.0008f, 0.0009f + fp, edge));
+    float gap = 1.0f - smoothstep(0.0008f, 0.0009f + fp, edge);
+    return glued ? float2(0.88f + 0.24f*h, 0.25f*gap) : float2(0.8f + 0.35f*h, gap);
 }
 
 // Filter individual panes into office runs, then an averaged facade as the footprint grows.
@@ -172,6 +181,40 @@ constant float3x3 mat_turn = float3x3(float3(0.0f, -0.8f, -0.6f),
                                      float3(0.8f, 0.36f, -0.48f),
                                      float3(0.6f, -0.48f, 0.64f));
 
+// What keeps a real surface from looking computed: finish() in render.rt.
+inline void mat_finish(const device RawMat &m, float3 p, float fp, thread Mat &out, thread float3 &n) {
+    float3 q = (mat_turn * p) * m.thin.w;
+    float4 noise = mat_fbm(q, 3);
+    float v = noise.w - 0.5f;
+    float3 g = noise.xyz;
+    if (m.grain.w == 2.0f) {
+        out.base *= 1.0f + 0.4f*v;
+        out.rough += (0.2f + out.rough) * max(v, -0.1f);
+        n = unit(n - (transpose(mat_turn) * g)*0.02f);
+        return;
+    }
+    float tone = 1.0f + 0.5f*v;
+    float k = m.thin.w * 40.0f;
+    float near = saturate(1.5f - fp*k*6.0f);
+    // Threads along the piece and across it, over and under, on the side the surface faces most.
+    float3 s = m.grain.xyz, t = cross(m.thin.xyz, s), up = cross(s, t);
+    if (abs(dot(n, s)) > 0.7f) s = up;
+    else if (abs(dot(n, t)) > 0.7f) t = up;
+    float2 xy = float2(dot(p, s), dot(p, t)) * k, cell = floor(xy);
+    float2 c = xy - cell - 0.5f;
+    float id = cell.x;
+    if (fract((cell.x + cell.y)*0.5f) != 0.0f) {
+        c = c.yx;
+        id = cell.y + 0.5f;
+        float3 swap = s; s = t; t = swap;
+    }
+    float cc = 1.0f - 4.0f*c.x*c.x, dd = 1.0f - 1.6f*c.y*c.y;
+    g = (transpose(mat_turn) * g)*0.02f - (s*(4.0f*c.x*dd) + t*(1.6f*c.y*cc))*near;
+    tone += near*(0.5f*cc*dd - 0.3f + 0.3f*(mat_hash(long(id*2.0f), 1, 23) - 0.5f));
+    out.base *= tone;
+    n = unit(n - (g - n*dot(g, n)));
+}
+
 // Pattern space uses the part's bounding-box centre. Texture maps use world space.
 inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
                          float3 d, float fp, const device ImageInfo *info,
@@ -188,7 +231,11 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
         float3 p = local;
         float scale = m.secondary.w;
         float2 board = float2(1.0f, 0.0f);
-        if (kind == SH_WOOD && m.pattern.z > 0.0f) {
+        // Wood and marble run along the piece, however it lies.
+        bool along = kind == SH_WOOD || kind == SH_MARBLE;
+        float3 ax = m.grain.xyz, ay = unit(cross(m.thin.xyz, ax)), az = cross(ax, ay);
+        if (along) p = float3(dot(p, ax), dot(p, ay), dot(p, az));
+        if (kind == SH_WOOD && m.pattern.z != 0.0f) {
             board = mat_planks(p, m.pattern.z, fp);
         }
         // Keep faces on a cell boundary (e.g. the ground plane) in one cell.
@@ -238,7 +285,8 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
         if (kind == SH_MARBLE || kind == SH_WOOD) {
             out.rough = clamp(out.rough + (s - 0.5f)*0.1f, 0.02f, 1.0f);
         }
-        if (bump > 0.0f) {
+        // The grain of wood is too fine to be felt from afar, or in light scattered from it.
+        if (bump > 0.0f && (kind != SH_WOOD || fp*scale < 0.2f)) {
             float safeScale = max(scale, 1e-3f);
             float e = 0.025f / safeScale;
             float3 g;
@@ -255,10 +303,12 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
                     g[axis] = (value - s) / e;
                 }
             }
+            if (along) g = ax*g.x + ay*g.y + az*g.z;
             n = unit(n - (g - n*dot(g, n))*(bump*0.02f / safeScale * scale));
         }
     }
 
+    if (m.grain.w > 1.0f && fp*m.thin.w < 0.3f) mat_finish(m, local, fp, out, n);
     if (m.fx.y > 0.0f) {
         float wear = m.fx.y;
         float sm = mat_fbm(local*25.0f + float3(3.1f, 7.7f, 1.3f), 4).w;

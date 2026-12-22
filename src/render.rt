@@ -71,6 +71,10 @@ struct Bvh {
     attrs: Vec<TriAttr>,
 }
 
+/// Where the pattern of a piece lies: its centre, its half height, the way its grain runs, and the
+/// way across it that is thinnest.
+type Place = (V3, Real, V3, V3);
+
 /// Deferred BVH nodes as (start, count) and their entry distances.
 type Stack = [(u32, u32, Real); 64];
 
@@ -513,11 +517,18 @@ fn hash3(x: i64, y: i64, z: i64) -> Real {
     rl((h & 0xFFFFFF) as f64 / 16777216.0)
 }
 
+/// `hash3` out of line, for where it is not called all the time.
+#[inline(never)]
+fn hash(x: i64, y: i64, z: i64) -> Real {
+    hash3(x, y, z)
+}
+
 fn smooth_t(t: Real) -> Real {
     t * t * (3.0 - 2.0 * t)
 }
 
 /// Value noise and its gradient.
+#[inline(never)]
 pub fn value_noise(p: V3) -> (Real, V3) {
     let xi = p.x.floor();
     let yi = p.y.floor();
@@ -551,31 +562,11 @@ pub fn value_noise(p: V3) -> (Real, V3) {
 
 /// Scalar value noise in [0, 1], without the gradient.
 fn noise_v(p: V3) -> Real {
-    let xi = p.x.floor();
-    let yi = p.y.floor();
-    let zi = p.z.floor();
-    let (tx, ty, tz) = (p.x - xi, p.y - yi, p.z - zi);
-    let (fx, fy, fz) = (smooth_t(tx), smooth_t(ty), smooth_t(tz));
-    let (x, y, z) = (xi.to_i64_in() as i64, yi.to_i64_in() as i64, zi.to_i64_in() as i64);
-    let c000 = hash3(x, y, z);
-    let c100 = hash3(x.plus(1), y, z);
-    let c010 = hash3(x, y.plus(1), z);
-    let c110 = hash3(x.plus(1), y.plus(1), z);
-    let c001 = hash3(x, y, z.plus(1));
-    let c101 = hash3(x.plus(1), y, z.plus(1));
-    let c011 = hash3(x, y.plus(1), z.plus(1));
-    let c111 = hash3(x.plus(1), y.plus(1), z.plus(1));
-    let k1 = c100 - c000;
-    let k2 = c010 - c000;
-    let k3 = c001 - c000;
-    let k4 = c110 - c010 - k1;
-    let k5 = c011 - c001 - k2;
-    let k6 = c101 - c001 - k1;
-    let k7 = c111 - c011 - c101 + c001 - k4;
-    c000 + k1 * fx + k2 * fy + k3 * fz + k4 * fx * fy + k5 * fy * fz + k6 * fz * fx + k7 * fx * fy * fz
+    value_noise(p).0
 }
 
 /// Fractal noise in [0, 1] and its gradient.
+#[inline(never)]
 fn fbm_d(p: V3, oct: usize) -> (Real, V3) {
     let mut s = rl(0.0);
     let mut g = V3::zero();
@@ -596,18 +587,9 @@ fn fbm_d(p: V3, oct: usize) -> (Real, V3) {
     (s * k, g.mul(k))
 }
 
+/// `fbm_d` without the gradient.
 fn fbm(p: V3, oct: usize) -> Real {
-    let mut s = rl(0.0);
-    let mut a = rl(0.5);
-    let mut q = p;
-    let mut i = 0;
-    while i < oct {
-        s += a * noise_v(q);
-        q = q.mul(rl(2.03)).add(vf(1.7, 9.2, 3.1));
-        a *= 0.5;
-        i += 1;
-    }
-    s * (1.0 / (1.0 - 2.0 * a))
+    fbm_d(p, oct).0
 }
 
 fn voronoi(p: V3) -> Real {
@@ -615,31 +597,20 @@ fn voronoi(p: V3) -> Real {
     let yi = (p.y.floor()).to_i64_in() as i64;
     let zi = (p.z.floor()).to_i64_in() as i64;
     let mut best = rl(1e9);
-    let mut dx = -1;
-    while dx <= 1 {
-        let mut dy = -1;
-        while dy <= 1 {
-            let mut dz = -1;
-            while dz <= 1 {
-                let cx = xi.plus(dx);
-                let cy = yi.plus(dy);
-                let cz = zi.plus(dz);
-                let fp = v3(
-                    cx.f64_in() + hash3(cx, cy, cz),
-                    cy.f64_in() + hash3(cy, cz, cx.plus(7)),
-                    cz.f64_in() + hash3(cz, cx, cy.plus(13)),
-                );
-                let d = fp.sub(p).len();
-                if d < best {
-                    best = d;
-                }
-                dz += 1;
-            }
-            dy += 1;
-        }
-        dx += 1;
+    let mut i = 0;
+    while i < 27 {
+        let cx = xi.plus((i / 9).minus(1));
+        let cy = yi.plus((i / 3 % 3).minus(1));
+        let cz = zi.plus((i % 3).minus(1));
+        let fp = v3(
+            cx.f64_in() + hash3(cx, cy, cz),
+            cy.f64_in() + hash3(cy, cz, cx.plus(7)),
+            cz.f64_in() + hash3(cz, cx, cy.plus(13)),
+        );
+        best = fmin(best, fp.sub(p).len2());
+        i = i.plus(1);
     }
-    clamp(best, rl(0.0), rl(1.0))
+    fmin(best.sqrt(), rl(1.0))
 }
 
 /// Mortar lines of the brick pattern, in pattern space.
@@ -682,16 +653,17 @@ fn pattern(kind: u8, p: V3, scale: Real) -> Real {
             (1.0 - t.sin().abs()).powi(6) * 0.85 + 0.15 * fbm(q.mul(rl(3.0)), 3)
         }
         SH_WOOD => {
-            // Rings around an axis along x, offset from the part: boards
-            // show long flat-sawn grain instead of a target pattern.
-            let r = ((q.y + 3.7) * (q.y + 3.7) + (q.z * 1.6 + 2.3) * (q.z * 1.6 + 2.3)).sqrt() + 0.5 * fbm(q.hadamard(vf(0.15, 0.8, 0.8)), 4) + 0.1 * fbm(q.mul(rl(0.6)), 2);
-            let f = r * 3.0;
+            // Rings around an axis along x, offset from the part: boards show long flat-sawn grain
+            // instead of a target pattern. The rings wander slowly, which draws the pointed arches.
+            let r = ((q.y + 3.7) * (q.y + 3.7) + (q.z * 1.6 + 2.3) * (q.z * 1.6 + 2.3)).sqrt() + 0.8 * fbm(q.hadamard(vf(0.35, 0.7, 0.7)), 3);
+            let f = r * 8.0;
             let ring = f - f.floor();
-            // Even earlywood with a thin dark latewood line near the end of each ring, and fine
-            // streaks along the grain. A ramp across the whole ring reads as ripples, not wood.
-            let late = clamp(1.0 - (ring - 0.82).abs() / 0.1, rl(0.0), rl(1.0));
-            let streak = fbm(q.hadamard(vf(0.4, 12.0, 12.0)), 3);
-            late * late * 0.75 + 0.25 * streak
+            // Wood darkens toward the end of each ring and starts pale again; no two rings are the
+            // same. Along the grain run fibres and short dark pores.
+            let late = ring * ring * ring * smooth_step(rl(1.0), rl(0.9), ring) * (0.4 + 0.6 * hash(f.floor().to_i64_in(), 5, 9));
+            let fibre = noise_v(q.hadamard(vf(0.8, 24.0, 24.0))) * 0.6 + noise_v(q.hadamard(vf(2.0, 80.0, 80.0))) * 0.4;
+            let pore = smooth_step(rl(0.7), rl(0.85), noise_v(q.hadamard(vf(7.0, 130.0, 130.0))));
+            clamp(0.75 * late + 0.55 * (fibre - 0.25) + 0.3 * pore, rl(0.0), rl(1.0))
         }
         SH_BRICK => {
             if mortar(q) {
@@ -733,22 +705,36 @@ struct Mat {
 }
 
 /// Floor boards `w` wide along x, 7 times as long, rows staggered: each board shifts the grain
-/// (returned point) and its tone; joints are thin dark lines blended over the pixel footprint.
+/// (returned point) and its tone; joints are thin dark lines blended over the pixel footprint. With
+/// `w` below 0 the boards are glued to one piece: as long as that, hardly a joint, and closer in tone.
 #[inline(never)]
 fn planks(p: V3, w: Real, fp: Real) -> (V3, Real, Real) {
-    let len = w * 7.0;
+    let glued = w < rl(0.0);
+    let w = w.abs();
+    let len = w * if glued { 1e4 } else { 7.0 };
     let j = (p.y / w).floor();
-    let u = p.x / len + hash3(j.to_i64_in(), 3, 11);
-    let h = hash3(u.floor().to_i64_in(), j.to_i64_in(), 5);
+    let u = p.x / len + hash(j.to_i64_in(), 3, 11);
+    let h = hash(u.floor().to_i64_in(), j.to_i64_in(), 5);
     let (fy, fx) = ((p.y / w - j) * w, (u - u.floor()) * len);
     let e = fmin(fmin(fy, w - fy), fmin(fx, len - fx));
     let h7 = h * 7.0;
-    (p.add(v3(h * 40.0, (h7 - h7.floor()) * 4.0, h)), 0.8 + 0.35 * h, 1.0 - smooth_step(rl(0.0008), rl(0.0008) + fp + 1e-4, e))
+    let gap = 1.0 - smooth_step(rl(0.0008), rl(0.0008) + fp + 1e-4, e);
+    let p = p.add(v3(h * 40.0, (h7 - h7.floor()) * 4.0, h));
+    if glued { (p, 0.88 + 0.24 * h, gap * 0.25) } else { (p, 0.8 + 0.35 * h, gap) }
+}
+
+const AXES: [V3; 3] = [vf(1.0, 0.0, 0.0), vf(0.0, 1.0, 0.0), vf(0.0, 0.0, 1.0)];
+
+/// The axes of a pattern whose x runs along `x`, a unit vector, and its z near `up`.
+#[inline(never)]
+fn grain(x: V3, up: V3) -> [V3; 3] {
+    let y = up.cross(x).norm_in();
+    [x, y, x.cross(y)]
 }
 
 /// `tex` = (part centre, half height): patterns live in object space so
 /// they stick to the part, and the gradient spans the part's height.
-fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, imgs: &Vec<Img>, uv: &[V3; 3]) -> (Mat, V3) {
+fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs: &Vec<Img>, uv: &[V3; 3]) -> (Mat, V3) {
     let mut base = m.color;
     let mut rough = m.roughness;
     let mut metallic = m.metallic;
@@ -757,8 +743,13 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
     if m.sk != 0 {
         let k = m.sk;
         let mut p = pw.sub(tex.0);
+        // Wood and marble run along the piece, however it lies.
+        let ax = if k == SH_WOOD || k == SH_MARBLE { grain(tex.2, tex.3) } else { AXES };
+        if k == SH_WOOD || k == SH_MARBLE {
+            p = v3(p.dot(ax[0]), p.dot(ax[1]), p.dot(ax[2]));
+        }
         let (mut pt, mut gap) = (rl(1.0), rl(0.0));
-        if m.snow > rl(0.0) && k == SH_WOOD {
+        if m.snow != rl(0.0) && k == SH_WOOD {
             (p, pt, gap) = planks(p, m.snow, fp);
         }
         // Noise, and the stone inside bricks, come with exact gradients for the bump below.
@@ -767,11 +758,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
         let (s, gn) = if k == SH_GRADIENT {
             (clamp(0.5 + 0.5 * p.z / fmax(tex.1, rl(1e-9)), rl(0.0), rl(1.0)), V3::zero())
         } else if k == SH_NOISE || k == SH_ALPINE {
-            if m.bump > rl(0.0) {
-                fbm_d(q, 5)
-            } else {
-                (fbm(q, 5), V3::zero())
-            }
+            fbm_d(q, 5)
         } else if k == SH_RIPPLE {
             if m.bump > rl(0.0) {
                 // Water: wave crests run across the view, so slopes tilt toward the eye and
@@ -785,15 +772,9 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
                 (rl(0.0), V3::zero())
             }
         } else if k == SH_BRICK {
-            if m.bump > rl(0.0) {
-                let (v, g) = fbm_d(q.mul(rl(3.0)), 3);
-                iv = 0.15 * v;
-                (if mortar(q) { rl(1.0) } else { iv }, g.mul(rl(0.45)))
-            } else {
-                let v = fbm(q.mul(rl(3.0)), 3);
-                iv = 0.15 * v;
-                (if mortar(q) { rl(1.0) } else { iv }, V3::zero())
-            }
+            let (v, g) = fbm_d(q.mul(rl(3.0)), 3);
+            iv = 0.15 * v;
+            (if mortar(q) { rl(1.0) } else { iv }, g.mul(rl(0.45)))
         } else {
             (pattern(k, p, m.shader_scale), V3::zero())
         };
@@ -826,20 +807,20 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             let (iu, iv) = (u.floor().to_i64_in(), v.floor().to_i64_in());
             let f = (tex.0.x * 7.3 + tex.0.y * 3.1 + (if side { n.x } else { n.y * 2.0 }).signum() * 5.0).to_i64_in();
             let lit = if m.lit > rl(0.0) { m.lit } else { rl(0.5) };
-            let g = (u / (2.0 + 7.0 * hash3(iv, f, 7)).floor()).floor().to_i64_in();
-            let on = hash3(g, iv, f) < lit || hash3(iv, f, 3) < lit * 0.3;
-            let hb = hash3(g, iv, f.plus(1));
+            let g = (u / (2.0 + 7.0 * hash(iv, f, 7)).floor()).floor().to_i64_in();
+            let on = hash(g, iv, f) < lit || hash(iv, f, 3) < lit * 0.3;
+            let hb = hash(g, iv, f.plus(1));
             let bright = 0.15 + 0.85 * hb * hb * hb;
             let glass = fu > rl(0.1) && fu < rl(0.9) && fv > rl(0.3);
             let ga = rl(0.56);
             let a1 = smooth_step(rl(0.3), rl(1.5), fp * sc);
             let a2 = smooth_step(rl(1.5), rl(6.0), fp * sc);
-            let hw = hash3(iu, iv, f);
+            let hw = hash(iu, iv, f);
             let e_det = if on && glass && hw > rl(0.1) { bright * (0.75 + 0.35 * fv) * (0.6 + 0.4 * hw) } else { rl(0.0) };
             let e_run = if on { bright * ga * 0.73 } else { rl(0.0) };
             let e = e_det + (e_run - e_det) * a1;
             let e = e + ((lit + (1.0 - lit) * lit * 0.3) * 0.36 * ga * 0.73 - e) * a2;
-            let tint = vf(1.0, 0.72, 0.45).lerp(vf(0.82, 0.92, 1.0), 0.7 * hash3(f, 1, 2) + 0.3 * hash3(g, iv, 5));
+            let tint = vf(1.0, 0.72, 0.45).lerp(vf(0.82, 0.92, 1.0), 0.7 * hash(f, 1, 2) + 0.3 * hash(g, iv, 5));
             emit = m.emissive.hadamard(tint).mul(m.emission_strength * e);
             let gl = (if glass { rl(1.0) } else { rl(0.0) }) * (1.0 - a1) + ga * a1;
             base = m.color.lerp(m.color2, gl);
@@ -849,7 +830,8 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
         if k == SH_MARBLE || k == SH_WOOD {
             rough = clamp(rough + (s - 0.5) * 0.1, rl(0.02), rl(1.0));
         }
-        if m.bump > rl(0.0) {
+        // The grain of wood is too fine to be felt from afar, or in light scattered from it.
+        if m.bump > rl(0.0) && (k != SH_WOOD || fp * m.shader_scale < rl(0.2)) {
             let e = 0.5 / fmax(m.shader_scale, rl(1e-3)) * 0.05;
             let g = if k == SH_NOISE || k == SH_ALPINE || k == SH_RIPPLE {
                 gn.mul(m.shader_scale)
@@ -868,9 +850,13 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
                     (pattern(k, p.add(v3(rl(0.0), rl(0.0), e)), m.shader_scale) - s) / e,
                 )
             };
+            let g = ax[0].mul(g.x).add(ax[1].mul(g.y)).add(ax[2].mul(g.z));
             let gt = g.sub(n.mul(g.dot(n)));
             nn = n.sub(gt.mul(m.bump * 0.02 / fmax(m.shader_scale, rl(1e-3)) * m.shader_scale)).norm_in();
         }
+    }
+    if m.fin > FN_NONE && fp * m.fin_k < rl(0.3) {
+        (base, rough, nn) = finish(m, pw.sub(tex.0), tex, fp, base, rough, nn);
     }
     if m.fx.y > rl(0.0) {
         (base, rough, nn) = wear(m.fx.y, pw.sub(tex.0), fp, base, rough, nn);
@@ -981,6 +967,52 @@ fn turn(q: V3) -> V3 {
     v3(0.8 * q.y + 0.6 * q.z, 0.36 * q.y - 0.8 * q.x - 0.48 * q.z, 0.64 * q.z - 0.6 * q.x - 0.48 * q.y)
 }
 
+/// A gradient on the lattice of `turn`, back on the axes of the surface.
+#[inline(never)]
+fn unturn(g: V3) -> V3 {
+    v3(-0.8 * g.y - 0.6 * g.z, 0.8 * g.x + 0.36 * g.y - 0.48 * g.z, 0.6 * g.x - 0.48 * g.y + 0.64 * g.z)
+}
+
+/// What keeps a real surface from looking computed. All are a little uneven: in lumps, `fin_k` to a
+/// unit of length, the colour and gloss drift and the surface swells, so that reflections waver. Cloth has its
+/// threads, over and under, each a little different.
+/// `fp` is the pixel's footprint, which hides what is finer.
+#[inline(never)]
+fn finish(m: &Material, p: V3, at: &Place, fp: Real, base: V3, rough: Real, n: V3) -> (V3, Real, V3) {
+    let q = turn(p).mul(m.fin_k);
+    let (v, mut g) = fbm_d(q, 3);
+    let v = v - 0.5;
+    if m.fin == FN_SOLID {
+        let gt = unturn(g).mul(rl(0.02));
+        return (base.mul(1.0 + 0.4 * v), rough + (0.2 + rough) * fmax(v, rl(-0.1)), n.sub(gt).norm());
+    }
+    let mut tone = 1.0 + 0.5 * v;
+    // Threads to a unit of length, and how far off a pixel can tell them apart.
+    let k = m.fin_k * 40.0;
+    let near = clamp(1.5 - fp * k * 6.0, rl(0.0), rl(1.0));
+    // The threads run along the piece and across it, on the side the surface faces most.
+    let (mut s, mut t) = (at.2, at.3.cross(at.2));
+    let up = s.cross(t);
+    if n.dot(s).abs() > rl(0.7) {
+        s = up;
+    } else if n.dot(t).abs() > rl(0.7) {
+        t = up;
+    }
+    let (x, y) = (p.dot(s) * k, p.dot(t) * k);
+    let (i, j) = (x.floor(), y.floor());
+    // Every other crossing the thread along t lies on top. c goes across the upper thread, -1/2 to
+    // 1/2, and d along it.
+    let (mut c, mut d, mut id) = (x - i - 0.5, y - j - 0.5, i);
+    if (i + j) * 0.5 != ((i + j) * 0.5).floor() {
+        (c, d, id) = (d, c, j + 0.5);
+        (s, t) = (t, s);
+    }
+    let (cc, dd) = (1.0 - 4.0 * c * c, 1.0 - 1.6 * d * d);
+    g = unturn(g).mul(rl(0.02)).sub(s.mul(4.0 * c * dd).add(t.mul(1.6 * d * cc)).mul(near));
+    tone += near * (0.5 * cc * dd - 0.3 + 0.3 * (hash((id * 2.0).to_i64_in(), 1, 23) - 0.5));
+    (base.mul(tone), rough, n.sub(g.sub(n.mul(g.dot(n)))).norm())
+}
+
 /// Use marks: smudges dull the gloss and tone in patches; a fine ripple, three octaves of noise
 /// from 4 mm to 1 mm on a lattice turned off the axes (no square cells on flat faces), tilts the
 /// normal a little, fading once a pixel's footprint `fp` covers it (no moire far away).
@@ -988,7 +1020,7 @@ fn turn(q: V3) -> V3 {
 fn wear(w: Real, q: V3, fp: Real, base: V3, rough: Real, n: V3) -> (V3, Real, V3) {
     let sm = fbm(q.mul(rl(25.0)).add(vf(3.1, 7.7, 1.3)), 4);
     let g = fbm_d(turn(q).mul(rl(250.0)), 3).1;
-    let g = v3(-0.8 * g.y - 0.6 * g.z, 0.8 * g.x + 0.36 * g.y - 0.48 * g.z, 0.6 * g.x - 0.48 * g.y + 0.64 * g.z);
+    let g = unturn(g);
     let gt = g.sub(n.mul(g.dot(n)));
     (base.mul(1.0 - 0.12 * w * sm), rough + w * 0.25 * smooth_step(rl(0.4), rl(0.8), sm), n.sub(gt.mul(w * 0.02 * clamp(1.0 - fp * 500.0, rl(0.0), rl(1.0)))).norm_in())
 }
@@ -1247,9 +1279,26 @@ struct RLight {
     cos_max: Real, // sun: cosine of the disk's angular radius (1 = delta)
     le: V3,       // emitted radiance of area / sun disk
     camera: bool, // visible to camera rays (world sun disk)
+    soft: u8,     // area: 1 a softbox, brightest in the middle, that fades to its edges; 2 a window with bars
 }
 
-fn prep_light(l: &Light, camera: bool) -> RLight {
+/// How bright an area light is at (u, v), each -1 to 1 across it; 1 on average.
+#[inline(never)]
+fn glare(l: &RLight, u: Real, v: Real) -> Real {
+    let f = |x: Real| 1.0 - x * x * x * x;
+    let k = f(u) * f(v) * 1.5625;
+    if l.soft == 0 {
+        rl(1.0)
+    } else if l.soft == 1 {
+        k
+    } else if fmin(u.abs(), v.abs()) < rl(0.05) {
+        0.05 * k
+    } else {
+        1.13 * k
+    }
+}
+
+fn prep_light(l: &Light, camera: bool, soft: u8) -> RLight {
     let kind = l.ty();
     let dir = l.dir.norm_in();
     let (mut t, mut b) = onb(dir);
@@ -1275,6 +1324,7 @@ fn prep_light(l: &Light, camera: bool) -> RLight {
         cos_max: rl(1.0),
         le: V3::zero(),
         camera,
+        soft,
     };
     if kind == L_SUN {
         // radius holds the sun's angular diameter in degrees.
@@ -1314,7 +1364,8 @@ fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
     }
     if l.kind == L_AREA {
         let s = l.size;
-        let q = l.pos.add(l.t.mul((rng.f() - 0.5) * s)).add(l.b.mul((rng.f() - 0.5) * l.size2));
+        let (u, v) = (rng.f() - 0.5, rng.f() - 0.5);
+        let q = l.pos.add(l.t.mul(u * s)).add(l.b.mul(v * l.size2));
         let d = q.sub(p);
         let dist2 = d.len2();
         let dist = dist2.sqrt();
@@ -1327,7 +1378,7 @@ fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
             return None;
         }
         let pdf = dist2 / (cos_l * s * l.size2);
-        return Some(LightSample { wi, dist: dist * (1.0 - 1e-6) - 1e-6, radiance: l.le.mul(1.0 / pdf), pdf });
+        return Some(LightSample { wi, dist: dist * (1.0 - 1e-6) - 1e-6, radiance: l.le.mul(glare(l, u * 2.0, v * 2.0) / pdf), pdf });
     }
     // Point or spot, optionally with a spherical radius (soft shadows).
     let mut c = l.pos;
@@ -1368,12 +1419,13 @@ fn hit_light(l: &RLight, o: V3, d: V3, tmax: Real, seg_t: Real) -> Option<(Real,
             return None;
         }
         let q = o.add(d.mul(t)).sub(l.pos);
-        if q.dot(l.t).abs() > l.size * 0.5 || q.dot(l.b).abs() > l.size2 * 0.5 {
+        let (u, v) = (q.dot(l.t) / (l.size * 0.5), q.dot(l.b) / (l.size2 * 0.5));
+        if u.abs() > rl(1.0) || v.abs() > rl(1.0) {
             return None;
         }
         let dt = t + seg_t;
         let pdf = dt * dt / (-dn * l.size * l.size2);
-        return Some((t, l.le, pdf));
+        return Some((t, l.le.mul(glare(l, u, v)), pdf));
     }
     if l.kind == L_SUN && l.cos_max < rl(1.0) && tmax >= rl(1e29) {
         if d.dot(l.dir.neg()) > l.cos_max {
@@ -1427,7 +1479,15 @@ fn sky(w: &World, d: V3) -> V3 {
         let t = (-z).powf(rl(0.4));
         w.horizon.lerp(w.bottom, t)
     };
-    c.mul(w.strength).add(glow)
+    let c = c.mul(w.strength).add(glow);
+    if w.room == V3::zero() {
+        return c;
+    }
+    // A room with its window toward `room`: light and cool there, dark and warm on the far side, with
+    // things about that are too far out of focus to tell. Glass, chrome and gloss have them to reflect.
+    let t = 0.5 + 0.5 * d.dot(w.room);
+    let v = noise_v(d.hadamard(vf(2.5, 2.5, 5.0)).add(V3::splat(rl(7.3))));
+    c.hadamard(vf(0.12, 0.09, 0.07).lerp(vf(2.2, 2.15, 2.1), t * t * t)).mul(0.2 + 1.6 * v * v)
 }
 
 
@@ -1547,7 +1607,7 @@ struct Ctx<'a> {
     bounces: usize,
     clamp: Real,
     opaque: &'a Vec<bool>,
-    tex: &'a Vec<(V3, Real)>,
+    tex: &'a Vec<Place>,
     // Emissive triangles: bvh index, radiance, cumulative lum * area.
     emit_tri: Vec<u32>,
     emit_le: Vec<V3>,
@@ -1584,6 +1644,42 @@ impl<'a> Ctx<'a> {
         }
         [V3::zero(); 3]
     }
+
+    /// The material `mat` at the point p of a surface, whose normal there is n, seen along d. A part that
+    /// bind() bent has it as it was before the bend, so that patterns and pictures stay on it: all
+    /// directions turn with the triangle, there and back.
+    #[inline(never)]
+    fn material(&self, mat: usize, p: V3, n: V3, on: (usize, Real, Real), d: V3, fp: Real, pix: Real) -> (Mat, V3) {
+        let (m, tex, mut uv) = (self.mats.at(mat), self.tex.at(mat), self.uv(mat, on, pix));
+        if m.rest == 0 {
+            return eval_material(m, p, n, tex, d, fp, self.imgs, &uv);
+        }
+        let t = self.bvh.tris.at(on.0);
+        let [a, b, c] = three(self.edges, (self.bvh.attrs.at(on.0).edge as usize).times(3).plus(m.rest as usize));
+        let (e1, e2) = (b.sub(a), c.sub(a));
+        let (from, to) = (frame(t.e1, t.e2), frame(e1, e2));
+        let mut v = [n, d, uv[1], uv[2]];
+        for x in v.iter_mut() {
+            *x = turned(*x, &from, &to);
+        }
+        (uv[1], uv[2]) = (v[2], v[3]);
+        let (mut x, n) = eval_material(m, a.add(e1.mul(on.1)).add(e2.mul(on.2)), v[0], tex, v[1], fp, self.imgs, &uv);
+        x.bt = turned(x.bt, &to, &from);
+        (x, turned(n, &to, &from))
+    }
+}
+
+/// Three directions that turn with the triangle of sides e1 and e2.
+#[inline(never)]
+fn frame(e1: V3, e2: V3) -> [V3; 3] {
+    let (x, z) = (e1.norm(), e1.cross(e2).norm());
+    [x, z.cross(x), z]
+}
+
+/// v, turned as `from` is to `to`.
+#[inline(never)]
+fn turned(v: V3, from: &[V3; 3], to: &[V3; 3]) -> V3 {
+    to[0].mul(v.dot(from[0])).add(to[1].mul(v.dot(from[1]))).add(to[2].mul(v.dot(from[2])))
 }
 
 #[inline(never)]
@@ -1706,7 +1802,7 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let mi = (*c.bvh.attrs.at(k)).mat as usize;
     let mt = &(*c.mats.at(mi));
     let plain = mt.ti[0] == 0 && (mt.sk == 0 || (mt.sk != SH_WINDOWS && mt.lit <= rl(0.0)));
-    let le = if plain { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs, &c.uv(mi, (k, r1 * (1.0 - r2), r1 * r2), rl(0.0))).0.emit };
+    let le = if plain { le } else { c.material(mi, q, ng, (k, r1 * (1.0 - r2), r1 * r2), ng, rl(0.0), rl(0.0)).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
@@ -1828,8 +1924,10 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 let k = smooth_step(rl(0.5), rl(3.25), r);
                 // A soft glow behind the part, which falls off to the horizon.
                 let far = smooth_step(rl(2.5), rl(12.0), r);
-                let glow = V3::splat(rl(0.66)).add(wd.horizon.sub(V3::splat(rl(0.66))).mul(far));
-                l = l.add(beta.hadamard(glow).mul(k * wd.strength));
+                let glow = if wd.room == V3::zero() { V3::splat(rl(0.55)).lerp(wd.horizon, far) } else { sky(wd, v3(p.x, p.y, rl(0.0)).norm()) };
+                // The part is lit by the lamps: it sees less of the backdrop than the camera does.
+                let k2 = if blur > rl(0.0) { 0.5 * k } else { k };
+                l = l.add(beta.hadamard(glow).mul(k2 * wd.strength));
                 beta = beta.mul(1.0 - k);
             }
         }
@@ -1856,7 +1954,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 // Only the first segment has bounce 0 (split branches start at 1).
                 miss = miss || bounce == 0;
                 let sk = if c.env.img.is_empty() {
-                    let sk = sky(c.world, d);
+                    let sk = sky(c.world, d).mul(if c.world.sweep.z > rl(0.0) && blur > rl(0.0) { rl(0.5) } else { rl(1.0) });
                     l = acc(l, beta.hadamard(sk), bounce >= 2, c.clamp);
                     sk
                 } else {
@@ -1897,7 +1995,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             o = s.p.add(d.mul(eps));
             continue;
         }
-        let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)), d, travel * c.pix * (1.0 + 30.0 * blur), c.imgs, &c.uv(s.mat, s.on, travel * c.pix));
+        let (mut m, n) = c.material(s.mat, s.p, s.n, s.on, d, travel * c.pix * (1.0 + 300.0 * blur), travel * c.pix);
         if blur > rl(0.0) && m.transmission <= rl(0.0) {
             // Path regularisation (like Cycles' Filter Glossy): glossy
             // lobes seen after a diffuse bounce are blurred, which removes
@@ -2253,6 +2351,36 @@ fn frame_camera(sc: &Scene, tris: &Vec<Tri>, lo: V3, hi: V3, aspect: Real) -> Ca
     }
 }
 
+/// Sets the lens of a camera whose script says nothing of it to one of f/2.8, for a scene in units of
+/// `unit` metres: small things have a blurred background, a street does not. It is in focus where
+/// the picture shows the part nearest to what the camera looks at.
+#[inline(never)]
+fn photograph(cam: &mut Cam, sc: &Scene, bvh: &Bvh, aspect: Real, unit: Real) {
+    let c = &sc.camera;
+    if c.focus <= rl(0.0) && sc.render.frames <= rl(1.0) {
+        let aim = cam.pos.add(cam.fwd.mul(cam.focus));
+        let mut near = rl(1e300);
+        let mut st: Stack = [(0, 0, rl(0.0)); 64];
+        let mut dummy = V3::zero();
+        for i in 0..289 {
+            let (o, d) = cam.ray((i.modulo(17).f64_in() * rl(1.0) - 8.0) / 14.0, (i.over(17).f64_in() * rl(1.0) - 8.0) / 14.0, aspect);
+            if let Some(h) = bvh.traverse(o, d, rl(1e30), None, &mut dummy, &mut st) {
+                let p = o.add(d.mul(h.t));
+                let far = p.sub(aim).len();
+                if far < near {
+                    near = far;
+                    cam.focus = p.sub(cam.pos).dot(cam.fwd);
+                }
+            }
+        }
+    }
+    if c.aperture == rl(0.0) {
+        // Of a sensor 24 mm high; what is far away blurs over 0.3 to 4.5% of the picture's height.
+        let k = 2.0 * cam.focus * cam.tan_half;
+        cam.aperture = clamp(rl(0.0043) / (cam.tan_half * unit), k * 0.003, k * 0.045);
+    }
+}
+
 fn aces(x: Real) -> Real {
     let a = rl(2.51);
     let b = rl(0.03);
@@ -2279,6 +2407,14 @@ fn agx(c: V3) -> V3 {
     let b = agx_curve(c.dot(vf(0.0424, 0.0784, 0.8791)));
     let o = v3(1.1969 * r - 0.098 * g - 0.099 * b, -0.0529 * r + 1.1519 * g - 0.099 * b, -0.053 * r - 0.098 * g + 1.1511 * b);
     v3(fmax(o.x, rl(0.0)).powf(rl(2.2)), fmax(o.y, rl(0.0)).powf(rl(2.2)), fmax(o.z, rl(0.0)).powf(rl(2.2)))
+}
+
+/// AgX with the contrast of a print about mid grey, for the photographic look: `tone` mixes it with the
+/// ACES curve, so that highlights roll off softly and colours stay.
+#[inline(never)]
+fn film(c: V3) -> V3 {
+    let f = |x: Real| 0.18 * (fmax(x, rl(0.0)) * 6.0).powf(rl(1.3));
+    agx(v3(f(c.x), f(c.y), f(c.z)))
 }
 
 pub fn srgb(x: Real) -> Real {
@@ -2318,27 +2454,37 @@ fn meter(ctx: &Ctx, cam: &Cam, seed: u64, aspect: Real, threads: usize) -> Real 
     sum / n
 }
 
-/// Default three-point studio rig, scaled to the scene.
-fn studio_rig(lo: V3, hi: V3) -> Vec<Light> {
+/// Default three-point studio rig, scaled to the scene. For a photo the lights stand by the camera,
+/// which looks along `view`: a low warm window on its left and a little cool light from behind.
+fn studio_rig(lo: V3, hi: V3, view: Option<V3>) -> Vec<Light> {
     let c = lo.add(hi).mul(rl(0.5));
     let r = fmax(hi.sub(lo).len() * 0.5, rl(0.1));
-    let mk = |kind: &str, pos: V3, power: Real, size: Real, color: V3| Light {
-        kind: st(kind),
-        pos,
-        dir: c.sub(pos).norm_in(),
-        color,
-        power,
-        radius: rl(0.0),
-        angle: rl(60.0),
-        blend: rl(0.2),
-        size,
-        size2: rl(0.0),
+    let y = view.unwrap_or(vf(0.0, 1.0, 0.0));
+    let mk = |at: V3, power: Real, size: Real, color: V3| {
+        let pos = c.add(v3(y.y * at.x + y.x * at.y, y.y * at.y - y.x * at.x, at.z).mul(r));
+        Light {
+            kind: st("area"),
+            pos,
+            dir: c.sub(pos).norm_in(),
+            color,
+            power: power * r * r,
+            radius: rl(0.0),
+            angle: rl(60.0),
+            blend: rl(0.2),
+            size: size * r,
+            size2: rl(0.0),
+        }
     };
-    let s = r * r;
+    if view.is_some() {
+        return vec![
+            mk(vf(-2.3, 0.3, 1.6), rl(110.0), rl(1.7), vf(1.0, 0.88, 0.74)),
+            mk(vf(1.8, 2.6, 1.6), rl(14.0), rl(1.4), vf(0.8, 0.9, 1.0)),
+        ];
+    }
     vec![
-        mk("area", c.add(vf(-2.2, -2.6, 2.8).mul(r)), 110.0 * s, r * 2.0, vf(1.0, 0.97, 0.92)),
-        mk("area", c.add(vf(3.0, -1.6, 1.2).mul(r)), 5.0 * s, r * 2.0, vf(0.88, 0.93, 1.0)),
-        mk("area", c.add(vf(0.6, 3.0, 2.4).mul(r)), 40.0 * s, r * 1.6, vf(1.0, 1.0, 1.0)),
+        mk(vf(-2.6, -2.0, 2.6), rl(120.0), rl(2.0), vf(1.0, 0.97, 0.92)),
+        mk(vf(3.0, -1.6, 1.2), rl(3.0), rl(2.0), vf(0.88, 0.93, 1.0)),
+        mk(vf(0.6, 3.0, 2.4), rl(40.0), rl(1.6), vf(1.0, 1.0, 1.0)),
     ]
 }
 
@@ -2348,15 +2494,127 @@ fn studio_rig(lo: V3, hi: V3) -> Vec<Light> {
 fn add_tris(sh: &Shaded, mi: u32, eb: u32, tris: &mut Vec<Tri>, attrs: &mut Vec<TriAttr>, lo: &mut V3, hi: &mut V3) {
     let mut k = 0;
     while k.plus(2) < sh.idx.len() {
-        let a = (*sh.idx.at(k)) as usize;
-        let b = (*sh.idx.at(k.plus(1))) as usize;
-        let cc = (*sh.idx.at(k.plus(2))) as usize;
+        let (a, b, cc) = (k, k.plus(1), k.plus(2));
         let (p0, p1, p2) = ((*sh.pos.at(a)), (*sh.pos.at(b)), (*sh.pos.at(cc)));
         *lo = lo.min(p0).min(p1).min(p2);
         *hi = hi.max(p0).max(p1).max(p2);
         tris.put(Tri { p0, e1: p1.sub(p0), e2: p2.sub(p0) });
         attrs.put(TriAttr { n0: (*sh.nrm.at(a)), n1: (*sh.nrm.at(b)), n2: (*sh.nrm.at(cc)), mat: mi, edge: if eb == u32::MAX { eb } else { eb.plus((k / 3).u32_in()) } });
         k = k.plus(3);
+    }
+}
+
+/// The corner after corner `i` of a soup of triangles.
+fn next(i: usize) -> usize {
+    if i.modulo(3) == 2 { i.minus(2) } else { i.plus(1) }
+}
+
+/// Gives each separate piece of a part, whose triangles are `ts`, `tris` from `first` on and `attrs`
+/// from `from` on, a copy of its material `mt`, so that patterns can follow the piece and pieces can
+/// differ. `like` takes what is the same for pieces that look alike, 0 for those too simple to tell.
+#[inline(never)]
+fn pieces(m: &Mesh, ts: &Vec<u32>, tris: &Vec<Tri>, first: usize, attrs: &mut Vec<TriAttr>, from: usize, mt: &Material, at: Place, unit: Real, mats: &mut Vec<Material>, tex: &mut Vec<Place>, like: &mut Vec<u64>) {
+    let base = mats.len();
+    let n = ts.iter().fold(0, |n, i| n.max(*i)) as usize + 1;
+    let mut root = shells_of(ts, n);
+    // The material of the piece with each root; many pieces share the last one.
+    let mut slot = vec![0usize; n];
+    let mut i = 0;
+    while i.times(3) < ts.len() {
+        let s = slot.at_mut(find(&mut root, *ts.at(i.times(3)) as usize));
+        if *s == 0 {
+            if mats.len() < base.plus(4096) {
+                mats.put(mt.clone());
+                like.put(0);
+                tex.put((V3::splat(rl(1e300)), at.1, V3::zero(), V3::splat(rl(-1e300))));
+            }
+            *s = mats.len();
+        }
+        let k = s.minus(1);
+        attrs.at_mut(from.plus(i)).mat = k.u32();
+        let n = like.at_mut(k);
+        *n = n.wrapping_add(1);
+        // For now the corners of the box, and the longest edge.
+        let (p, b) = (tex.at_mut(k), tri_bounds(tris.at(first.plus(i))));
+        (p.0, p.3) = (p.0.min(b.0), p.3.max(b.1));
+        i = i.plus(1);
+    }
+    let grain = mt.sk == SH_WOOD || mt.sk == SH_MARBLE || mt.fin == FN_CLOTH;
+    if grain {
+        for f in &m.faces {
+            let Some(mut a) = f.last().copied().filter(|a| (*a as usize) < n) else { continue };
+            let s = *slot.at(find(&mut root, a as usize));
+            if s == 0 {
+                continue;
+            }
+            let p = tex.at_mut(s.minus(1));
+            for b in f {
+                let e = m.verts.at(*b as usize).sub(*m.verts.at(a as usize));
+                if e.len2() > p.2.len2() * 1.001 {
+                    p.2 = e;
+                }
+                a = *b;
+            }
+        }
+    }
+    for k in base..mats.len() {
+        let (p, m, n) = (tex.at_mut(k), mats.at_mut(k), like.at_mut(k));
+        let (d, x) = (p.3.sub(p.0), p.2.norm());
+        m.fit(d.len(), unit);
+        // Alike are pieces of one colour and with the same number of triangles.
+        *n = if *n < 8 { 0 } else { (*n << 32) ^ (mt.color.dot(vf(1e6, 1e8, 1e9)).to_usize() as u64) };
+        p.0 = p.0.add(p.3).mul(rl(0.5));
+        (p.2, p.3) = (x, at.3);
+        if !grain {
+            (p.0, p.2) = (at.0, at.2);
+            continue;
+        }
+        // The thinnest way across the grain, and how wide the piece is the other way.
+        let (mut thin, mut wide) = (rl(1e300), rl(0.0));
+        for (a, w, c) in [(AXES[0], d.x, x.x), (AXES[1], d.y, x.y), (AXES[2], d.z, x.z)] {
+            if c.abs() < rl(0.7) {
+                wide = fmax(wide, w);
+                if w < thin * 0.999 {
+                    (p.3, thin) = (a, w);
+                }
+            }
+        }
+        // No tree gives a table top in one piece: wide ones are glued up from boards.
+        if m.sk == SH_WOOD && m.snow == rl(0.0) && mt.shader_scale < rl(0.0) && wide * unit > rl(0.3) {
+            m.snow = rl(-0.11) / unit;
+        }
+    }
+}
+
+/// No two things that were made alike look quite the same: three or more of one key in `like` get
+/// a slightly different colour and gloss each.
+#[inline(never)]
+fn differ(mats: &mut Vec<Material>, like: &Vec<u64>) {
+    let ord = sort_order(like);
+    let mut i = 0;
+    while i < ord.len() {
+        let key = *like.at(*ord.at(i));
+        let from = i;
+        while i < ord.len() && *like.at(*ord.at(i)) == key {
+            i = i.plus(1);
+        }
+        for k in from..if key > 0 && i.minus(from) > 2 { i } else { from } {
+            let k = *ord.at(k);
+            let m = mats.at_mut(k);
+            let v = if m.vary >= rl(0.0) {
+                m.vary
+            } else if m.transmission > rl(0.0) || m.emissive.max_comp() > rl(0.0) || m.sk == SH_CHECKER {
+                rl(0.0)
+            } else {
+                rl(0.6) * (1.0 - 0.8 * clamp(m.metallic, rl(0.0), rl(1.0)))
+            };
+            let h = |j: i64| hash(k.i64(), j, 17) - 0.5;
+            let warm = 1.0 + v * h(2) * 0.3;
+            let c = v3(warm, rl(1.0), 2.0 - warm).mul(1.0 + v * h(1));
+            m.color = m.color.hadamard(c).min(V3::splat(fmax(m.color.max_comp(), rl(0.97))));
+            m.color2 = m.color2.hadamard(c);
+            m.roughness = clamp(m.roughness * (1.0 + v * h(3)), rl(0.0), rl(1.0));
+        }
     }
 }
 
@@ -2370,9 +2628,34 @@ fn blend(r: &mut Vec<f32>, o: &Vec<f32>, w: usize, k: Real) {
     }
 }
 
+/// Adds the corners that the triangles `idx` had at `vs`, before bind() bent the part, to `edges`, after
+/// its other records, which start at `eb` (u32::MAX: none yet), and to `flat`.
+#[inline(never)]
+fn rest_records(mt: &mut Material, idx: &Vec<u32>, vs: &Vec<V3>, eb: u32, edges: &mut Vec<V3>, flat: &mut Vec<Tri>) -> u32 {
+    let mut at = eb;
+    if eb == u32::MAX {
+        at = (edges.len() / 3).u32();
+        for _ in idx {
+            edges.put(V3::zero());
+        }
+    }
+    mt.rest = edges.len().minus((at as usize).times(3)).u32();
+    let mut i = 0;
+    while i < idx.len() {
+        let [a, b, c] = [i, i.plus(1), i.plus(2)].map(|k| *vs.at(*idx.at(k) as usize));
+        for p in [a, b, c] {
+            edges.put(p);
+        }
+        flat.put(Tri { p0: a, e1: b.sub(a), e2: c.sub(a) });
+        i = i.plus(3);
+    }
+    at
+}
+
 /// Adds the UVs `uv` of a part with pictures to `edges`, after the records of its rounded edges, which
 /// start at `eb`, or after as many empty ones. Gives where those are. `tscale` says how many.
 #[inline(never)]
+
 fn uv_records(mt: &mut Material, uv: &Vec<V3>, eb: u32, edges: &mut Vec<V3>) -> u32 {
     if mt.ti == [0; 5] || uv.is_empty() {
         return eb;
@@ -2406,8 +2689,9 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     }
     let mut tris: Vec<Tri> = Vec::with_capacity(est);
     let mut attrs: Vec<TriAttr> = Vec::with_capacity(est);
-    let mut tex: Vec<(V3, Real)> = Vec::new();
+    let mut tex: Vec<Place> = Vec::new();
     let mut mats: Vec<Material> = Vec::new();
+    let mut alike: Vec<u64> = Vec::new();
     let mut lo = V3::splat(rl(1e300));
     let mut hi = V3::splat(rl(-1e300));
     // Per triangle edge of parts with rounded edges: the neighbour's face normal across a hard edge.
@@ -2415,26 +2699,42 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let unit = unit_mm(&sc.units) * 0.001;
     for m in parts {
         let sh = shade(m);
+        // A part that bind() bent is looked up as it was before.
+        let mut unbent = None;
+        if let Some(b) = m.mat.bind().filter(|b| b.mark == crate::rig::mark(&m.verts, 0)) {
+            let mut x = (**m).clone();
+            for (p, r) in x.verts.iter_mut().zip(b.rest.iter()) {
+                *p = r.p;
+            }
+            unbent = Some(x);
+        }
+        let bent = unbent.is_some();
+        let body = unbent.as_ref().unwrap_or(*m);
+        let (plo, phi) = body.bbox();
         let mi = mats.len().u32_in();
         let mut mt = (*m.mat).clone();
-        if mt.fx.x <= rl(0.0) {
+        if rs.photo && mt.fin == 0 {
+            mt.fin = mt.finish_kind();
+        }
+        if mt.fx.x == rl(0.0) {
             mt.fx.x = rs.round;
+            // No edge is a knife's: each catches a little light, over 1 mm on a cup and 8 mm on a table.
+            if mt.fx.x == rl(0.0) && m.smooth >= rl(0.0) && mt.transmission <= rl(0.0) && sh.idx.len() < 150000 {
+                let s = phi.sub(plo).len();
+                mt.fx.x = fmin(s * 0.008, rl(0.005) / unit + s * 0.002);
+            }
         }
         let mut eb = u32::MAX;
         if mt.fx.x > rl(0.0) {
-            let (_, ts) = m.tri_mesh();
-            let nt = ts.len();
+            let nt = sh.idx.len() / 3;
             let fnr = |t: usize| (*sh.pos.at(t.times(3).plus(1))).sub((*sh.pos.at(t.times(3)))).cross((*sh.pos.at(t.times(3).plus(2))).sub((*sh.pos.at(t.times(3))))).norm_in();
-            if nt.times(3) == sh.idx.len() {
+            {
                 eb = (edges.len() / 3).u32_in();
                 let mut keys: Vec<u64> = Vec::with_capacity(nt.times(3));
-                for t in &ts {
-                    let mut k = 0;
-                    while k < 3 {
-                        let (a, b) = (t[(k + 1) % 3], t[(k + 2) % 3]);
-                        keys.put(pkey(a.min(b), a.max(b)));
-                        k += 1;
-                    }
+                // The side across from each corner.
+                for i in 0..sh.idx.len() {
+                    let (a, b) = (*sh.idx.at(next(i)), *sh.idx.at(next(next(i))));
+                    keys.put(pkey(a.min(b), a.max(b)));
                 }
                 let ord = sort_order(&keys);
                 let base = edges.len();
@@ -2455,12 +2755,16 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             }
         }
         eb = uv_records(&mut mt, &sh.uv, eb, &mut edges);
-        let (plo, phi) = m.bbox();
-        mt.fit(phi.sub(plo).len(), unit);
-        mats.put(mt);
-        tex.put((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
+        let mut flat: Vec<Tri> = Vec::new();
+        if bent {
+            eb = rest_records(&mut mt, &sh.idx, &body.verts, eb, &mut edges, &mut flat);
+        }
+        let from = tris.len();
         add_tris(&sh, mi, eb, &mut tris, &mut attrs, &mut lo, &mut hi);
+        let at = (plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5, AXES[0], AXES[2]);
+        pieces(body, &sh.idx, if bent { &flat } else { &tris }, if bent { 0 } else { from }, &mut attrs, from, &mt, at, unit, &mut mats, &mut tex, &mut alike);
     }
+    differ(&mut mats, &alike);
     if tris.is_empty() {
         lo = V3::splat(rl(-1.0));
         hi = V3::splat(rl(1.0));
@@ -2477,11 +2781,15 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         if let Some(m) = mats.last_mut() {
             m.fit(rl(1.0) / unit, unit);
         }
-        tex.put((V3::zero(), rl(1.0)));
+        tex.put((V3::zero(), rl(1.0), AXES[0], AXES[2]));
         Some((lo.z, mats.len() - 1))
     } else {
         None
     };
+    let mut cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
+    if rs.photo {
+        photograph(&mut cam, sc, &bvh, rl(w.f64_in()) / h.f64_in(), unit);
+    }
     // Auto studio rig when nothing lights the scene, or on request.
     let mut world = sc.world.clone();
     // Lamps of the script's own stand in the studio too, brighter all round. A sun has the sky.
@@ -2492,18 +2800,33 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         // The default sky becomes a dim grey studio, lighter low down, so the rig shapes the
         // part instead of flat sky fill.
         world.top = V3::splat(rl(if own { 0.25 } else { 0.03 }));
-        world.horizon = V3::splat(rl(if own { 0.6 } else { 0.43 }));
+        world.horizon = V3::splat(rl(if own { 0.55 } else { 0.38 }));
         world.bottom = world.horizon;
         let g = &rs.ground_mat;
         if g.sk == 0 && g.color.x == rl(0.6) && g.ti == [0; 5] {
             world.sweep = lo.add(hi).mul(rl(0.5));
             world.sweep.z = hi.sub(lo).len() * 0.5;
+            // White things stand out from the floor.
+            if let (Some((_, g)), true) = (ground, rs.studio || !own) {
+                mats.at_mut(g).color = if rs.photo { vf(0.27, 0.24, 0.21) } else { V3::splat(rl(0.42)) };
+            }
         }
     }
-    let rig = if rs.studio || studio && !own { studio_rig(lo, hi) } else { Vec::new() };
+    if held.view == V3::zero() {
+        held.view = v3(cam.fwd.x, cam.fwd.y + 1e-9, rl(0.0)).norm();
+    }
+    let rig = if rs.studio || studio && !own { studio_rig(lo, hi, if rs.photo { Some(held.view) } else { None }) } else { Vec::new() };
+    if let (Some(l), true) = (rig.first().or(sc.lights.first()), rs.photo && studio && world.sky) {
+        // The studio is a room, and its window is where the light comes from.
+        let d = l.pos.sub(lo.add(hi).mul(rl(0.5)));
+        world.room = v3(d.x, d.y + 1e-9, rl(0.0)).norm();
+        world.top = V3::splat(rl(0.15));
+        world.horizon = V3::splat(rl(0.35));
+        world.bottom = world.horizon;
+    }
     let mut rlights: Vec<RLight> = Vec::with_capacity(sc.lights.len() + rig.len() + 1);
-    for lt in sc.lights.iter().chain(rig.iter()) {
-        rlights.put(prep_light(lt, false));
+    for (i, lt) in sc.lights.iter().chain(rig.iter()).enumerate() {
+        rlights.put(prep_light(lt, false, if rs.photo { 2 } else { u8::from(i >= sc.lights.len()) }));
     }
     // The scene's lights and the rig, which the statistics count.
     let nlights = rlights.len();
@@ -2514,9 +2837,8 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             sc.world.sun_strength,
             sc.world.sun_size,
         );
-        rlights.put(prep_light(&ws, true));
+        rlights.put(prep_light(&ws, true, 0));
     }
-    let cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
     let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
@@ -2543,14 +2865,15 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
     let aspect = rl(w.f64_in()) / h.f64_in();
-    if !rs.meter || rs.tonemap > 2 {
+    if !rs.meter || rs.tonemap > 2 && rs.tonemap < 6 {
         held.gain = rl(1.0);
     } else if held.gain <= rl(0.0) {
         // Too much light by far would wash the colours out.
         let lev = meter(&ctx, &cam, rs.seed, aspect, threads);
-        // Lamps in the studio may be too weak as well; elsewhere the dark is taken as meant.
-        let low = if studio && own { rl(0.2) } else { rl(0.0) };
-        held.gain = clamp((clamp(lev, low, rl(0.4)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5));
+        // The studio's own lights are set for the part, and lamps in it may be too weak; elsewhere the
+        // dark is taken as meant.
+        let (low, top) = if !studio { (0.0, 0.4) } else if own { (0.2, 0.4) } else if rs.photo { (0.27, 0.27) } else { (0.45, 0.45) };
+        held.gain = clamp((clamp(lev, rl(low), rl(top)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5));
     }
     let exp = (rl(2.0).powf(rs.exposure) * held.gain).get();
     // Render rows interleaved across threads.
@@ -2719,7 +3042,7 @@ fn tone_row(color: &Vec<V3>, w: usize, y: usize, tm: usize, exp: f64) -> Vec<f32
     let mut i = y.times(w);
     while i < y.plus(1).times(w) {
         let c = (*color.at(i));
-        let ag = if tm == 1 { agx(c.mul(rl(exp))) } else { V3::zero() };
+        let ag = if tm == 1 { agx(c.mul(rl(exp))) } else if tm == 6 { film(c.mul(rl(exp))) } else { V3::zero() };
         let q = |k: usize| clamp(srgb(tone(tm, c.axis(k) * exp, ag.axis(k))), rl(0.0), rl(1.0)) * 255.0 + 0.5;
         row.extend_from_slice(&[q(0).to_f32(), q(1).to_f32(), q(2).to_f32()]);
         i += 1;
@@ -2735,6 +3058,7 @@ fn tone(tm: usize, v: Real, agx: Real) -> Real {
         3 | 4 | 5 => clamp(v, rl(0.0), rl(1.0)),
         2 => clamp(1.0 - (-v * 1.2).exp(), rl(0.0), rl(1.0)),
         1 => agx,
+        6 => 0.5 * (agx + aces(v * 0.8)),
         _ => aces(v * 0.8),
     }
 }
@@ -2766,7 +3090,7 @@ fn lens(c: &Vec<V3>, w: usize, h: usize, k: Real, tan_half: Real, seed: u64) -> 
         let (dx, dy) = (x - cx, y - cy);
         let t2 = (dx * dx + dy * dy) / (cy * cy) * tan_half * tan_half;
         let e = k * 0.002;
-        let v = (1.0 + k * (1.0 / ((1.0 + t2) * (1.0 + t2)) - 1.0)) * (1.0 + k * 0.08 * (hash3(xi.i64(), yi.i64(), seed.cast_signed()) - 0.5));
+        let v = (1.0 + k * (1.0 / ((1.0 + t2) * (1.0 + t2)) - 1.0)) * (1.0 + k * 0.08 * (hash(xi.i64(), yi.i64(), seed.cast_signed()) - 0.5));
         let at = |s: Real| bil(c, w, h, cx + dx * s, cy + dy * s);
         out.put(v3(at(1.0 + e).x, (*c.at(i)).y, at(1.0 - e).z).mul(v));
         i += 1;
