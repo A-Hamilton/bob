@@ -437,6 +437,31 @@ class Installed(unittest.TestCase):
                     r = subprocess.run([path, "x.pipe"], env=env, cwd="/", capture_output=True, text=True, timeout=20)
                     self.assertIn(want, r.stdout, (path, r.stderr))
 
+    def test_piped_install_runs_to_the_end(self):
+        with tempfile.TemporaryDirectory() as d:
+            bin, tools = Path(d, "bin"), Path(d, "tools")
+            bin.mkdir(), tools.mkdir()
+            dummy = Path(d, "bob")
+            dummy.write_text("dummy\n")
+            for name, script in (("uname", '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n'),
+                                 ("docker", '#!/bin/sh\ncat >/dev/null\necho "bob 0"\n')):
+                p = tools / name
+                p.write_text(script)
+                p.chmod(0o755)
+            env = dict(os.environ, PATH=str(tools) + ":" + os.environ["PATH"], HOME=d,
+                       BOB_DIR=str(bin), BOB_SKILL_DIR=str(Path(d, "skill")), BOB_NATIVE="0",
+                       BOB_URL=dummy.as_uri(), BOB_DIST_URL=dummy.as_uri(),
+                       BOB_SKILL_URL=(ROOT / "skills" / "bob" / "SKILL.md").as_uri(),
+                       BOB_MCP_URL=(ROOT / "tools" / "mcp" / "bob-mcp.py").as_uri(),
+                       BOB_LIVE_URL=(ROOT / "tools" / "live").as_uri())
+            text = (ROOT / "tools" / "install.sh").read_text()
+            # bash, not sh: dash on Linux reads 8 KB ahead, which would hide the bug
+            r = subprocess.run(["bash"], input=text, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("installed in", r.stdout)
+            for name in ("bob", "bob-mcp.py", "bob-live"):
+                self.assertTrue((bin / name).exists(), name)
+
 
 class Reading(unittest.TestCase):
     def test_hints(self):

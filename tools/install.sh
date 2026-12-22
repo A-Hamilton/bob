@@ -117,7 +117,8 @@ SHIM
     chmod +x "$BIN/bob"
     ;;
 esac
-V=$("$BIN/bob" version)
+# Piped into sh, this script is stdin; docker run -i would swallow the rest of it.
+V=$("$BIN/bob" version </dev/null)
 # The MCP server is optional: a failed download does not stop the install.
 if curl -fsSL -o "$BIN/bob-mcp.py" "$MCP_URL"; then chmod +x "$BIN/bob-mcp.py"; else rm -f "$BIN/bob-mcp.py"; fi
 # So is the live preview, which uses the MCP server's file to find and run bob.
