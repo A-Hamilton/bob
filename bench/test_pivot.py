@@ -113,10 +113,40 @@ inst(_p, at=[(2,0,0),(5,0,0)])
 """, "--scene")
         for name, x in (("p_0", 2.0), ("p_1", 5.0)):
             node = self.node(doc, name)
-            self.assertEqual(self.translation(node), [x, -0.5, 0.0])
+            self.assertEqual(node["matrix"], [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, -0.5, 0, 1])
             lo, hi = self.local_bounds(doc, node)
             self.assertEqual(lo, [-0.5, 0.0, -0.5])
             self.assertEqual(hi, [0.5, 1.0, 0.5])
+
+    def test_inst_copies_with_a_pivot_share_their_mesh(self):
+        # The copies stay where they are, under a group and turned too.
+        plain = """
+_p = box(1,1,1) | move(3,0,0)%s
+inst(_p, at=[(2,0,0),(5,1,0)], rot=[(0,0,0),(0,0,90)], scale=[(1,1,1),(2,2,2)])
+group("rig", ["p_0", "p_1"], pivot=(1,2,3))
+"""
+        def world(doc):
+            rig = self.node(doc, "rig")["translation"]
+            out = []
+            for name in ("p_0", "p_1"):
+                node = self.node(doc, name)
+                m = node["matrix"]
+                for p in self.local_bounds(doc, node):
+                    out += [sum(m[4 * j + i] * p[j] for j in range(3)) + m[12 + i] + rig[i] for i in range(3)]
+            return out
+
+        want = world(self.export(plain % "", "--scene"))
+        for pivot in (' | pivot("base")', " | pivot((3,1,0))"):
+            doc = self.export(plain % pivot, "--scene")
+            self.assertEqual(len(doc["meshes"]), 1)
+            for got, w in zip(world(doc), want):
+                self.assertAlmostEqual(got, w, places=5)
+        # A scene pivot, with only one of the copies in the group.
+        one = plain.replace(', "p_1"]', "]") % ""
+        doc = self.export('pivot("base")\n' + one, "--scene")
+        self.assertEqual(len(doc["meshes"]), 1)
+        self.assertEqual(self.node(doc, "p_1")["matrix"][12:15], [5, -1, -7])
+        self.assertEqual(self.node(doc, "p_0")["matrix"][12:15], [4, -3.5, 2])
 
     def test_pivot_point_follows_a_later_move(self):
         doc = self.export('p = box(1,1,1) | pivot((1,2,3)) | move(2,0,0)\n', "--scene")
