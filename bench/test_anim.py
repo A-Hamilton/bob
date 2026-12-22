@@ -2,7 +2,9 @@
 import itertools
 import json
 import math
+import struct
 import unittest
+import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -352,8 +354,9 @@ camera((0,-4,0), (0,0,0), fov=40)
         """The brightness of the middle row of each frame."""
         with TemporaryDirectory() as d:
             if tex:
-                (Path(d) / "white.hdr").write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n" + bytes([128, 128, 128, 129]))
-                tex = ', texture="%s/white.hdr"' % d
+                chunk = lambda k, x: struct.pack(">I", len(x)) + k + x + struct.pack(">I", zlib.crc32(k + x))
+                (Path(d) / "white.png").write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"\0\xff\xff\xff")) + chunk(b"IEND", b""))
+                tex = ', texture="%s/white.png"' % d
             out = Path(d) / "a.y4m"
             run(self.SCENE % (shutter, tex), "--render", out)
             w = out.read_bytes().split(b"FRAME\n")[1:]

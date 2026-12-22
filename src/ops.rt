@@ -191,18 +191,37 @@ fn chain(mut es: Vec<(V3, V3, V3, V3)>, tol: Real) -> Vec<(V3, V3, V3, V3)> {
     es
 }
 
-/// The rims that es are, all the sharp edges of a prism: "all" when some are not level.
+/// Whether a face with the normal n is a cap or a wall of a prism along ax.
 #[inline(never)]
-fn level_rims(es: &Vec<(V3, V3, V3, V3)>, mid: Real, tol: Real) -> &'static str {
+fn upright(n: V3, ax: V3) -> bool {
+    let c = n.dot(ax).abs();
+    c * (1.0 - c) < rl(1e-6)
+}
+
+/// How far the points reach along ax.
+#[inline(never)]
+fn reach(ps: &Vec<V3>, ax: V3) -> (Real, Real) {
     let (mut lo, mut hi) = (rl(f64::INFINITY), rl(-f64::INFINITY));
-    for e in es {
-        if (e.0.z - e.1.z).abs() > tol {
-            return "all";
-        }
-        lo = fmin(lo, e.0.z);
-        hi = fmax(hi, e.0.z);
+    for p in ps {
+        lo = fmin(lo, p.dot(ax));
+        hi = fmax(hi, p.dot(ax));
     }
-    if hi > lo + tol { "rims" } else if hi > mid { "top" } else { "bottom" }
+    (lo, hi)
+}
+
+/// The rims of the prism m along ax that es, all its sharp edges, are; "" when it is no such
+/// prism or some are not on a rim.
+#[inline(never)]
+fn level_rims(m: &Mesh, es: &Vec<(V3, V3, V3, V3)>, ax: V3, tol: Real) -> &'static str {
+    let mut at = Vec::new();
+    for e in es {
+        if e.0.sub(e.1).dot(ax).abs() > tol || !upright(e.2, ax) || !upright(e.3, ax) {
+            return "";
+        }
+        at.put(e.0);
+    }
+    let ((lo, hi), (a, b)) = (reach(&at, ax), reach(&m.verts, ax));
+    if hi > lo + tol { "rims" } else if hi > (a + b) * 0.5 { "top" } else { "bottom" }
 }
 
 /// Rounds (segs > 1) or chamfers (segs == 1) the selected convex edges by
@@ -239,12 +258,20 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     // to half of how far the neighbour reaches from the edge, so one short edge (say a
     // small chamfer) does not narrow the whole bevel.
     let sharp = chain(select_edges(m, "sharp"), tol);
-    let flat = |n: V3| n.z.abs() * (1.0 - n.z.abs()) < rl(1e-6);
-    let flat_prism = sharp.iter().all(|e| flat(e.2) && flat(e.3));
     let convex = !es.is_empty() && is_convex_solid(m);
-    // On a smooth convex z prism (a cylinder) all sharp edges lie on its rims, and take
-    // the rule for rims.
-    let sel = if sel == "all" && convex && flat_prism { level_rims(&es, (lo.z + hi.z) * 0.5, tol) } else { sel };
+    // On a smooth convex prism (a cylinder), whichever way it lies, all sharp edges are on its
+    // rims, and take the rule for rims. One of the faces at the first edge is a cap.
+    let (mut sel, mut ax) = (sel, v3(rl(0.0), rl(0.0), rl(1.0)));
+    if convex && matches!(sel, "all" | "convex") {
+        for a in [ax, es[0].2, es[0].3] {
+            let s = level_rims(m, &es, a, tol);
+            if !s.is_empty() {
+                (sel, ax) = (s, a);
+                break;
+            }
+        }
+    }
+    let flat_prism = sharp.iter().all(|e| upright(e.2, ax) && upright(e.3, ax));
     // The z selectors (vertical, horizontal, top, bottom, outer and the rims) start with these letters.
     let prism = matches!(sel.bytes().next(), Some(b'v' | b'h' | b't' | b'b' | b'o' | b'r')) && flat_prism;
     let (top, bot) = match sel {
@@ -264,8 +291,9 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     let pad = fmax(tol, rl(1e-5));
     let plane_tol = if convex { tol } else { pad };
     let mut ws: Vec<(Real, Real)> = Vec::with_capacity(es.len());
+    let (z0, z1) = reach(&m.verts, ax);
     for (pa, pb, n1, n2) in &es {
-        let mut w1 = if rim { fmin(w, (hi.z - lo.z) * if top && bot { 0.45 } else { 0.9 }) } else { w };
+        let mut w1 = if rim { fmin(w, (z1 - z0) * if top && bot { 0.45 } else { 0.9 }) } else { w };
         let mut w2 = w1;
         // For rims, how fast the edge shortens as the cap is set in (Sculta keeps 10% of it).
         let mut shrink = rl(0.0);
@@ -279,7 +307,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
             }
             let q = qb.sub(*qa);
             if shared == 1 && rim {
-                if q.z.abs() <= tol {
+                if q.dot(ax).abs() <= tol {
                     let (s, f) = if qa.sub(*pa).len() <= tol || qb.sub(*pa).len() <= tol { (*pa, *pb) } else { (*pb, *pa) };
                     let c = clamp(f.sub(s).norm().dot((if qa.sub(s).len() <= tol { *qb } else { *qa }).sub(s).norm()), rl(-1.0), rl(0.999999));
                     shrink = shrink + ((1.0 + c) / (1.0 - c)).sqrt();
@@ -2230,11 +2258,13 @@ pub fn radial(m: &Mesh, n: usize, r: Real, axis: usize) -> Mesh {
     union_all(parts)
 }
 
-pub fn align(m: &Mesh, axis: usize, mode: &str, val: Real) -> Mesh {
+/// Moves the part so that its low side (mode 0), middle or high side (2) along `axis` is at `val`.
+#[inline(never)]
+pub fn align(m: &Mesh, axis: usize, mode: usize, val: Real) -> Mesh {
     let (lo, hi) = m.bbox();
     let cur = match mode {
-        "min" => lo.axis(axis),
-        "max" => hi.axis(axis),
+        0 => lo.axis(axis),
+        2 => hi.axis(axis),
         _ => (lo.axis(axis) + hi.axis(axis)) * 0.5,
     };
     let d = val - cur;
