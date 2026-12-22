@@ -362,8 +362,10 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
         ++hits;
         float3 c = sample.xyz;
         if (!all(isfinite(c))) c = 0.0f;
-        float y = lum(c);
-        sum.color += float4(c,y*y);
+        if (!all(isfinite(albedo))) albedo = 0.0f;
+        if (!all(isfinite(normal))) normal = 0.0f;
+        sum.color.xyz += c;
+        sum.squares.xyz += float3(dot(c,c), dot(albedo,albedo), dot(normal,normal));
         sum.albedo.xyz += albedo;
         sum.normal.xyz += normal;
     }

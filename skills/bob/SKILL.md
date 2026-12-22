@@ -23,7 +23,7 @@ MCP the same steps are the tools `spec`, `eval`, `render` (it shows you the PNG)
 4. Look once: `bob eval -q --preview --render s.png s.pipe` (400 px, 8 samples).
 5. Final: `bob eval -q --render s.png --out s.glb s.pipe`. `--out` writes the last part
    (all the parts bound to a skeleton, if there are any); add `--scene` for every part, with the
-   lights and camera. `-q` prints only errors.
+   lights and camera. `-q` leaves out the report.
 
 A part has one material: keep differently coloured pieces as separate parts.
 

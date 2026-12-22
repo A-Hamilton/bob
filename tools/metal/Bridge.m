@@ -31,7 +31,7 @@ int bob_device(char *name, size_t capacity) {
     }
 }
 
-enum { Trace, Prepare, Filter, Resolve, BloomStart, BloomPass, Finish, PipelineCount };
+enum { Trace, Prepare, Paint, Filter, Resolve, BloomStart, BloomPass, Finish, PipelineCount };
 
 @interface BobPipelines : NSObject {
 @public
@@ -81,7 +81,7 @@ static BobPipelines *pipelines(const char *shader, Error err) {
             fail(err, [NSString stringWithFormat:@"Metal compile error: %@", e.localizedDescription]);
             return nil;
         }
-        NSString *names[] = { @"trace_pixels", @"denoise_prepare", @"denoise_atrous",
+        NSString *names[] = { @"trace_pixels", @"denoise_prepare", @"denoise_paint", @"denoise_atrous",
                              @"resolve_color", @"bloom_start", @"bloom_pass", @"finish_image" };
         for (int i = 0; i < PipelineCount; ++i) {
             id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
@@ -201,7 +201,12 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings, BOOL d
     id<MTLBuffer> b = nil, c = nil;
     if (denoise || bloom) b = [device newBufferWithLength:count * 16 options:MTLResourceStorageModePrivate];
     if (bloom) c = [device newBufferWithLength:count * 16 options:MTLResourceStorageModePrivate];
-    if (!a || ((denoise || bloom) && !b) || (bloom && !c))
+    id<MTLBuffer> paint = nil, guides = nil;
+    if (denoise) {
+        paint = [device newBufferWithLength:count * 16 options:MTLResourceStorageModePrivate];
+        guides = [device newBufferWithLength:count * 8 options:MTLResourceStorageModePrivate];
+    }
+    if (!a || ((denoise || bloom) && !b) || (bloom && !c) || (denoise && (!paint || !guides)))
         return fail(err, @"Cannot allocate the Metal image buffers");
 
     // A serial encoder orders all ping-pong reads and writes.
@@ -216,15 +221,32 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings, BOOL d
         [enc setComputePipelineState:p->kernels[Prepare]];
         [enc setBuffer:f->pixels offset:0 atIndex:1];
         [enc setBuffer:a offset:0 atIndex:2];
+        [enc setBuffer:paint offset:0 atIndex:3];
+        [enc setBuffer:guides offset:0 atIndex:4];
         [enc dispatchThreads:grid threadsPerThreadgroup:group];
-        [enc setComputePipelineState:p->kernels[Filter]];
-        for (uint32_t step = 1; step <= 8; step *= 2) {
-            BOOL odd = step == 2 || step == 8;
-            [enc setBuffer:odd ? b : a offset:0 atIndex:2];
-            [enc setBuffer:odd ? a : b offset:0 atIndex:3];
-            [enc setBytes:&step length:sizeof(step) atIndex:4];
+        // Two passes over the albedo, the light divided by it, four over the light, and back.
+        for (int pass = 0; pass < 6; ++pass) {
+            uint32_t step = pass < 2 ? 1u << pass : 1u << (pass - 2), restore = 0;
+            id<MTLBuffer> image = pass < 2 ? paint : a;
+            if (pass == 2) {
+                [enc setComputePipelineState:p->kernels[Paint]];
+                [enc setBuffer:a offset:0 atIndex:2];
+                [enc setBuffer:paint offset:0 atIndex:3];
+                [enc setBytes:&restore length:sizeof(restore) atIndex:5];
+                [enc dispatchThreads:grid threadsPerThreadgroup:group];
+            }
+            [enc setComputePipelineState:p->kernels[Filter]];
+            [enc setBuffer:(pass & 1) ? b : image offset:0 atIndex:2];
+            [enc setBuffer:(pass & 1) ? image : b offset:0 atIndex:3];
+            [enc setBytes:&step length:sizeof(step) atIndex:5];
             [enc dispatchThreads:grid threadsPerThreadgroup:group];
         }
+        uint32_t restore = 1;
+        [enc setComputePipelineState:p->kernels[Paint]];
+        [enc setBuffer:a offset:0 atIndex:2];
+        [enc setBuffer:paint offset:0 atIndex:3];
+        [enc setBytes:&restore length:sizeof(restore) atIndex:5];
+        [enc dispatchThreads:grid threadsPerThreadgroup:group];
     } else {
         [enc setComputePipelineState:p->kernels[Resolve]];
         [enc setBytes:settings length:16 atIndex:1];
@@ -329,9 +351,9 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
                 if (!f.scene) return 1;
             }
         }
-        if (count * 48 > device.maxBufferLength)
+        if (count * 64 > device.maxBufferLength)
             return fail(err, @"Requested image exceeds the Metal device buffer limit");
-        f.pixels = [device newBufferWithLength:count * 48 options:MTLResourceStorageModePrivate];
+        f.pixels = [device newBufferWithLength:count * 64 options:MTLResourceStorageModePrivate];
         f.out = [device newBufferWithLength:count * 4 options:MTLResourceStorageModeShared];
         if (!f.pixels || !f.out) return fail(err, @"Cannot allocate the Metal path accumulation buffers");
         if (build) {

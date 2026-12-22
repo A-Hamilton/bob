@@ -67,9 +67,9 @@ struct Config {
 
 struct ImageInfo { uint width, height, offset, reserved; };
 struct Emitter { uint tri; float cdf; float lum; float pad; };
-// color.w accumulates squared luminance. The guide w lanes hold the RNG state
-// between batches, then the inverse hit count and hit count respectively.
-struct Output { float4 color; float4 albedo; float4 normal; };
+// squares accumulates the squared lengths of the colour, albedo and normal. The guide w lanes hold
+// the RNG state between batches, then the inverse hit count and hit count respectively.
+struct Output { float4 color; float4 albedo; float4 normal; float4 squares; };
 struct Attr { float4 n0, n1, n2; }; // n0.w = bitcast material index, n1.w = bitcast edge index
 struct LightSample { float3 wi; float dist; float3 radiance; float pdf; }; // dist <= 0 if invalid, radiance pre-divided by pdf
 
