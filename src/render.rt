@@ -87,14 +87,14 @@ struct Hit {
 }
 
 #[inline(never)]
-fn tri_bounds(t: &Tri) -> (f64x4, f64x4) {
+fn tri_bounds(t: &Tri) -> Bin {
     let f = |p: V3| f64x4::from_array([p.x.get(), p.y.get(), p.z.get(), 0.0]);
     let (a, b, c) = (f(t.p0), f(t.p0.add(t.e1)), f(t.p0.add(t.e2)));
     (low(low(a, b), c), high(high(a, b), c))
 }
 
-/// A box, as lanes x, y, z and one unused, and how many are in it.
-type Bin = (f64x4, f64x4, usize);
+/// A box, as lanes x, y, z and one unused.
+type Bin = (f64x4, f64x4);
 
 fn low(a: f64x4, b: f64x4) -> f64x4 {
     a.simd_lt(b).select(a, b)
@@ -107,30 +107,30 @@ fn high(a: f64x4, b: f64x4) -> f64x4 {
 /// No box.
 #[inline(always)]
 fn none() -> Bin {
-    (f64x4::splat(1e300), f64x4::splat(-1e300), 0)
+    (f64x4::splat(1e300), f64x4::splat(-1e300))
 }
 
 #[inline(always)]
-fn middle(b: &(f64x4, f64x4)) -> f64x4 {
+fn middle(b: &Bin) -> f64x4 {
     (b.0 + b.1) * f64x4::splat(0.5)
 }
 
 /// The box around boxes s to e, and the one around their middles.
 #[inline(never)]
-fn around(boxes: &Vec<(f64x4, f64x4)>, s: usize, e: usize) -> (Bin, Bin) {
+fn around(boxes: &Vec<Bin>, s: usize, e: usize) -> (Bin, Bin) {
     let (mut a, mut m) = (none(), none());
     for b in boxes.span(s, e) {
         let c = middle(b);
-        a = (low(a.0, b.0), high(a.1, b.1), 0);
-        m = (low(m.0, c), high(m.1, c), 0);
+        a = both(&a, b);
+        m = both(&m, &(c, c));
     }
     (a, m)
 }
 
-/// The box and count of two boxes.
+/// The box around two boxes.
 #[inline(always)]
 fn both(a: &Bin, b: &Bin) -> Bin {
-    (low(a.0, b.0), high(a.1, b.1), a.2.plus(b.2))
+    (low(a.0, b.0), high(a.1, b.1))
 }
 
 fn area(b: &Bin) -> Real {
@@ -219,15 +219,16 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
 impl Bvh {
     fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>) -> Bvh {
         let n = tris.len();
-        let mut boxes: Vec<(f64x4, f64x4)> = room(n);
+        let mut boxes: Vec<Bin> = room(n);
         for t in &tris {
             boxes.put(tri_bounds(t));
         }
         let mut idx = iota(n);
-        // Boxes and counts of the bins of each axis, and of each bin with those after it. Vectors,
-        // as the compiler unrolls loops over an array of known length.
+        // Boxes and counts of the bins of each axis, and boxes of each bin with those after it.
+        // Vectors, as the compiler unrolls loops over an array of known length.
         const B: usize = 12;
         let mut bins = filled(B * 3, none());
+        let mut counts = filled(B * 3, 0usize);
         let mut tail = filled(B, none());
         let mut nodes: Vec<Node> = room(n);
         // Work stack: node index, start, end and the box around the middles.
@@ -235,7 +236,7 @@ impl Bvh {
         let (all, mids) = around(&boxes, 0, n);
         nodes.put(node(&all));
         stack.put((0, 0, n, mids));
-        while let Some((ni, s, e, (clo, chi, _))) = stack.pop() {
+        while let Some((ni, s, e, (clo, chi))) = stack.pop() {
             let nd = nodes.at_mut(ni);
             let count = e.minus(s);
             if count <= 4 {
@@ -246,9 +247,12 @@ impl Bvh {
             // Binned SAH. Along an axis without length all are in the first bin.
             let (size, zero) = (chi - clo, f64x4::splat(0.0));
             let scale = size.simd_gt(f64x4::splat(1e-12)).select(f64x4::splat(B as f64) / size, zero);
-            let place = |bx: &(f64x4, f64x4)| ((middle(bx) - clo) * scale).to_array();
-            for b in &mut bins {
-                *b = none();
+            let place = |bx: &Bin| ((middle(bx) - clo) * scale).to_array();
+            let mut b = 0;
+            while b < bins.len() {
+                *bins.at_mut(b) = none();
+                *counts.at_mut(b) = 0;
+                b = b.plus(1);
             }
             let mut k = s;
             while k < e {
@@ -256,8 +260,9 @@ impl Bvh {
                 let at = place(&bx);
                 for axis in [0, 1, 2] {
                     let b: u32 = std::num::casts::FloatCast::cast(at[axis]);
-                    let b = bins.at_mut((b as usize).min(B - 1).plus(axis.times(B)));
-                    *b = (low(b.0, bx.0), high(b.1, bx.1), b.2.plus(1));
+                    let b = (b as usize).min(B - 1).plus(axis.times(B));
+                    *bins.at_mut(b) = both(bins.at(b), &bx);
+                    *counts.at_mut(b) = counts.at(b).plus(1);
                 }
                 k = k.plus(1);
             }
@@ -274,14 +279,15 @@ impl Bvh {
                     *tail.at_mut(b) = all;
                 }
                 all = none();
+                let mut some = 0usize;
                 let mut split = 1usize;
                 while split < B {
-                    let b = bins.at(first.plus(split).minus(1));
-                    let rest = tail.at(split);
+                    let b = first.plus(split).minus(1);
+                    some = some.plus(*counts.at(b));
                     // Past an empty bin the parts are those of the split before.
-                    if b.2 > 0 && rest.2 > 0 {
-                        all = both(&all, b);
-                        let cost = area(&all) * (all.2.f64_in()) + area(rest) * (rest.2.f64_in());
+                    if *counts.at(b) > 0 && some < count {
+                        all = both(&all, bins.at(b));
+                        let cost = area(&all) * (some.f64_in()) + area(tail.at(split)) * (count.minus(some).f64_in());
                         if cost < best_cost {
                             best_cost = cost;
                             (best_axis, best_split) = (axis, split.f64_in());
@@ -2545,7 +2551,7 @@ fn pieces(m: &Mesh, vs: &Vec<V3>, ts: &Vec<u32>, tris: &Vec<Tri>, first: usize, 
         *n = n.wrapping_add(1);
         // For now the corners of the box, and the longest edge.
         let b = tri_bounds(tris.at(first.plus(i)));
-        let (p, b) = (tex.at_mut(k), node(&(b.0, b.1, 0)));
+        let (p, b) = (tex.at_mut(k), node(&b));
         (p.0, p.3) = (p.0.min(b.lo), p.3.max(b.hi));
         i = i.plus(1);
     }
