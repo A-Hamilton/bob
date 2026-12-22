@@ -158,6 +158,22 @@ render(size=({WIDTH},{HEIGHT}),spp=12,bounces=2,seed=17,threads=1,denoise=false,
         self.assertEqual(disabled, self.render(base))
         self.assert_maps_differ(disabled, self.render(mapped + ",bump=2"))
 
+    def test_flat_hdr_reads_like_run_length(self):
+        rgb = lambda x: (128 + 8 * x, 32, 200 - 8 * x)
+        write_tile(self.dir / "tile.hdr", rgb)
+        want = self.render('texture="tile.hdr",tscale=1')
+        head = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 8 +X 8\n"
+        flat = b"".join(bytes((*rgb(x), 128)) for x in range(8)) * 8
+        (self.dir / "tile.hdr").write_bytes(head + flat)
+        self.assertEqual(want, self.render('texture="tile.hdr",tscale=1'))
+        (self.dir / "tile.hdr").write_bytes(head + flat[:-1])
+        self.render('texture="tile.hdr",tscale=1', error="can't read the picture")
+
+    def test_black_without_a_surface_is_black(self):
+        black = "color=(0,0,0),roughness=1,ior="
+        self.assert_maps_differ(self.render(black + "1"), self.render(black + "1.45"))
+        self.assertEqual(self.render(black + "1.45"), self.render(black + "1.5"))
+
 
 if __name__ == "__main__":
     unittest.main()

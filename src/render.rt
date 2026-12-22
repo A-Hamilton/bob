@@ -721,6 +721,7 @@ struct Mat {
     rough: Real,
     transmission: Real,
     ior: Real,
+    f0: Real, // share of light a non-metal mirrors head on
     clearcoat: Real,
     sheen: Real,
     emit: V3,
@@ -889,6 +890,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             rough: clamp(rough, rl(0.02), rl(1.0)),
             transmission: clamp(m.transmission, rl(0.0), rl(1.0)),
             ior: fmax(m.ior, rl(1.0001)),
+            f0: head_on(m.ior),
             clearcoat: clamp(coat, rl(0.0), rl(1.0)),
             sheen: clamp(m.sheen, rl(0.0), rl(1.0)),
             emit,
@@ -1018,9 +1020,18 @@ fn smith_g1(nv: Real, a: Real) -> Real {
     2.0 * nv / (nv + (a2 + (1.0 - a2) * nv * nv).sqrt())
 }
 
-fn schlick(f0: V3, c: Real) -> V3 {
+/// Reflectance of a non-metal head on, by its ior: 4 % from the default 1.45 to 1.5, exact above,
+/// and down to nothing at ior 1, where no surface shows.
+fn head_on(ior: Real) -> Real {
+    let i = fmax(ior, rl(1.0));
+    let r = (i - 1.0) / (i + 1.0);
+    fmax(fmin(1.186 * r * r, rl(0.04)), r * r)
+}
+
+/// Schlick's Fresnel, up to white at grazing angles unless metallic `me` is 0 and f0 under 2 %.
+fn schlick(f0: V3, c: Real, me: Real) -> V3 {
     let k = (1.0 - clamp(c, rl(0.0), rl(1.0))).pow5();
-    f0.add(V3::splat(rl(1.0)).sub(f0).mul(k))
+    f0.add(V3::splat(fmin(50.0 * f0.max_comp() + me, rl(1.0))).sub(f0).mul(k))
 }
 
 fn fresnel_dielectric(cos_i: Real, eta: Real) -> Real {
@@ -1107,11 +1118,11 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> (V3, (V3, Real)) {
     let nh = fmax(n.dot(h), rl(0.0));
     let vh = fmax(wo.dot(h), rl(0.0));
     let a = m.rough * m.rough;
-    let f0 = V3::splat(rl(0.04)).lerp(m.base, m.metallic);
-    let mut f = schlick(f0, vh);
+    let f0 = V3::splat(m.f0).lerp(m.base, m.metallic);
+    let mut f = schlick(f0, vh, m.metallic);
     if m.metallic > rl(0.0) && m.edge.max_comp() > rl(0.0) {
         let b = m.base;
-        f = schlick(V3::splat(rl(0.04)), vh).lerp(v3(fresnel_metal(vh, b.x, m.edge.x), fresnel_metal(vh, b.y, m.edge.y), fresnel_metal(vh, b.z, m.edge.z)), m.metallic);
+        f = schlick(V3::splat(m.f0), vh, m.metallic).lerp(v3(fresnel_metal(vh, b.x, m.edge.x), fresnel_metal(vh, b.y, m.edge.y), fresnel_metal(vh, b.z, m.edge.z)), m.metallic);
     }
     let (d, gi, go) = if m.asp < rl(1.0) {
         let (d, go) = aniso_dg(n, h, wo, a, m.asp, m.bt);
@@ -1155,7 +1166,7 @@ fn lobe_probs(m: &Mat, nv: Real) -> (Real, Real, Real) {
     if m.lam {
         return (rl(1.0), rl(0.0), rl(0.0));
     }
-    let f0 = V3::splat(rl(0.04)).lerp(m.base, m.metallic).lum();
+    let f0 = V3::splat(m.f0).lerp(m.base, m.metallic).lum();
     let fw = (1.0 - clamp(nv, rl(0.0), rl(1.0))).pow5();
     let ws = f0 + (1.0 - f0) * fw;
     let wd = (1.0 - m.metallic) * m.base.lum();
@@ -2011,7 +2022,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             continue;
         }
         if guide {
-            tint = tint.hadamard(V3::splat(rl(0.04)).lerp(m.base, m.metallic));
+            tint = tint.hadamard(V3::splat(m.f0).lerp(m.base, m.metallic));
         }
         let (mut m, mut n, mut wo, mut sp, mut sng) = (m, n, wo, s.p, s.ng);
         if raw.sss > rl(0.0) && s.front && raw.sss_radius.max_comp() > travel * c.pix * 4.0 {
