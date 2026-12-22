@@ -1644,6 +1644,42 @@ impl<'a> Ctx<'a> {
         }
         [V3::zero(); 3]
     }
+
+    /// The material `mat` at the point p of a surface, whose normal there is n, seen along d. A part that
+    /// bind() bent has it as it was before the bend, so that patterns and pictures stay on it: all
+    /// directions turn with the triangle, there and back.
+    #[inline(never)]
+    fn material(&self, mat: usize, p: V3, n: V3, on: (usize, Real, Real), d: V3, fp: Real, pix: Real) -> (Mat, V3) {
+        let (m, tex, mut uv) = (self.mats.at(mat), self.tex.at(mat), self.uv(mat, on, pix));
+        if m.rest == 0 {
+            return eval_material(m, p, n, tex, d, fp, self.imgs, &uv);
+        }
+        let t = self.bvh.tris.at(on.0);
+        let [a, b, c] = three(self.edges, (self.bvh.attrs.at(on.0).edge as usize).times(3).plus(m.rest as usize));
+        let (e1, e2) = (b.sub(a), c.sub(a));
+        let (from, to) = (frame(t.e1, t.e2), frame(e1, e2));
+        let mut v = [n, d, uv[1], uv[2]];
+        for x in v.iter_mut() {
+            *x = turned(*x, &from, &to);
+        }
+        (uv[1], uv[2]) = (v[2], v[3]);
+        let (mut x, n) = eval_material(m, a.add(e1.mul(on.1)).add(e2.mul(on.2)), v[0], tex, v[1], fp, self.imgs, &uv);
+        x.bt = turned(x.bt, &to, &from);
+        (x, turned(n, &to, &from))
+    }
+}
+
+/// Three directions that turn with the triangle of sides e1 and e2.
+#[inline(never)]
+fn frame(e1: V3, e2: V3) -> [V3; 3] {
+    let (x, z) = (e1.norm(), e1.cross(e2).norm());
+    [x, z.cross(x), z]
+}
+
+/// v, turned as `from` is to `to`.
+#[inline(never)]
+fn turned(v: V3, from: &[V3; 3], to: &[V3; 3]) -> V3 {
+    to[0].mul(v.dot(from[0])).add(to[1].mul(v.dot(from[1]))).add(to[2].mul(v.dot(from[2])))
 }
 
 #[inline(never)]
@@ -1766,7 +1802,7 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let mi = (*c.bvh.attrs.at(k)).mat as usize;
     let mt = &(*c.mats.at(mi));
     let plain = mt.ti[0] == 0 && (mt.sk == 0 || (mt.sk != SH_WINDOWS && mt.lit <= rl(0.0)));
-    let le = if plain { le } else { eval_material(mt, q, ng, c.tex.at(mi), ng, rl(0.0), c.imgs, &c.uv(mi, (k, r1 * (1.0 - r2), r1 * r2), rl(0.0))).0.emit };
+    let le = if plain { le } else { c.material(mi, q, ng, (k, r1 * (1.0 - r2), r1 * r2), ng, rl(0.0), rl(0.0)).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
@@ -1959,7 +1995,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             o = s.p.add(d.mul(eps));
             continue;
         }
-        let (mut m, n) = eval_material(raw, s.p, s.n, c.tex.at(s.mat), d, travel * c.pix * (1.0 + 300.0 * blur), c.imgs, &c.uv(s.mat, s.on, travel * c.pix));
+        let (mut m, n) = c.material(s.mat, s.p, s.n, s.on, d, travel * c.pix * (1.0 + 300.0 * blur), travel * c.pix);
         if blur > rl(0.0) && m.transmission <= rl(0.0) {
             // Path regularisation (like Cycles' Filter Glossy): glossy
             // lobes seen after a diffuse bounce are blurred, which removes
@@ -2473,11 +2509,11 @@ fn next(i: usize) -> usize {
     if i.modulo(3) == 2 { i.minus(2) } else { i.plus(1) }
 }
 
-/// Gives each separate piece of a part, whose triangles are `ts` and `tris` from `from` on, a copy of
-/// its material `mt`, so that patterns can follow the piece and pieces can differ. `like` takes
-/// what is the same for pieces that look alike, 0 for those too simple to tell.
+/// Gives each separate piece of a part, whose triangles are `ts`, `tris` from `first` on and `attrs`
+/// from `from` on, a copy of its material `mt`, so that patterns can follow the piece and pieces can
+/// differ. `like` takes what is the same for pieces that look alike, 0 for those too simple to tell.
 #[inline(never)]
-fn pieces(m: &Mesh, ts: &Vec<u32>, tris: &Vec<Tri>, attrs: &mut Vec<TriAttr>, from: usize, mt: &Material, at: Place, unit: Real, mats: &mut Vec<Material>, tex: &mut Vec<Place>, like: &mut Vec<u64>) {
+fn pieces(m: &Mesh, ts: &Vec<u32>, tris: &Vec<Tri>, first: usize, attrs: &mut Vec<TriAttr>, from: usize, mt: &Material, at: Place, unit: Real, mats: &mut Vec<Material>, tex: &mut Vec<Place>, like: &mut Vec<u64>) {
     let base = mats.len();
     let n = ts.iter().fold(0, |n, i| n.max(*i)) as usize + 1;
     let mut root = shells_of(ts, n);
@@ -2499,7 +2535,7 @@ fn pieces(m: &Mesh, ts: &Vec<u32>, tris: &Vec<Tri>, attrs: &mut Vec<TriAttr>, fr
         let n = like.at_mut(k);
         *n = n.wrapping_add(1);
         // For now the corners of the box, and the longest edge.
-        let (p, b) = (tex.at_mut(k), tri_bounds(tris.at(from.plus(i))));
+        let (p, b) = (tex.at_mut(k), tri_bounds(tris.at(first.plus(i))));
         (p.0, p.3) = (p.0.min(b.0), p.3.max(b.1));
         i = i.plus(1);
     }
@@ -2592,9 +2628,34 @@ fn blend(r: &mut Vec<f32>, o: &Vec<f32>, w: usize, k: Real) {
     }
 }
 
+/// Adds the corners that the triangles `idx` had at `vs`, before bind() bent the part, to `edges`, after
+/// its other records, which start at `eb` (u32::MAX: none yet), and to `flat`.
+#[inline(never)]
+fn rest_records(mt: &mut Material, idx: &Vec<u32>, vs: &Vec<V3>, eb: u32, edges: &mut Vec<V3>, flat: &mut Vec<Tri>) -> u32 {
+    let mut at = eb;
+    if eb == u32::MAX {
+        at = (edges.len() / 3).u32();
+        for _ in idx {
+            edges.put(V3::zero());
+        }
+    }
+    mt.rest = edges.len().minus((at as usize).times(3)).u32();
+    let mut i = 0;
+    while i < idx.len() {
+        let [a, b, c] = [i, i.plus(1), i.plus(2)].map(|k| *vs.at(*idx.at(k) as usize));
+        for p in [a, b, c] {
+            edges.put(p);
+        }
+        flat.put(Tri { p0: a, e1: b.sub(a), e2: c.sub(a) });
+        i = i.plus(3);
+    }
+    at
+}
+
 /// Adds the UVs `uv` of a part with pictures to `edges`, after the records of its rounded edges, which
 /// start at `eb`, or after as many empty ones. Gives where those are. `tscale` says how many.
 #[inline(never)]
+
 fn uv_records(mt: &mut Material, uv: &Vec<V3>, eb: u32, edges: &mut Vec<V3>) -> u32 {
     if mt.ti == [0; 5] || uv.is_empty() {
         return eb;
@@ -2638,7 +2699,18 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let unit = unit_mm(&sc.units) * 0.001;
     for m in parts {
         let sh = shade(m);
-        let (plo, phi) = m.bbox();
+        // A part that bind() bent is looked up as it was before.
+        let mut unbent = None;
+        if let Some(b) = m.mat.bind().filter(|b| b.mark == crate::rig::mark(&m.verts, 0)) {
+            let mut x = (**m).clone();
+            for (p, r) in x.verts.iter_mut().zip(b.rest.iter()) {
+                *p = r.p;
+            }
+            unbent = Some(x);
+        }
+        let bent = unbent.is_some();
+        let body = unbent.as_ref().unwrap_or(*m);
+        let (plo, phi) = body.bbox();
         let mi = mats.len().u32_in();
         let mut mt = (*m.mat).clone();
         if rs.photo && mt.fin == 0 {
@@ -2683,10 +2755,14 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             }
         }
         eb = uv_records(&mut mt, &sh.uv, eb, &mut edges);
+        let mut flat: Vec<Tri> = Vec::new();
+        if bent {
+            eb = rest_records(&mut mt, &sh.idx, &body.verts, eb, &mut edges, &mut flat);
+        }
         let from = tris.len();
         add_tris(&sh, mi, eb, &mut tris, &mut attrs, &mut lo, &mut hi);
         let at = (plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5, AXES[0], AXES[2]);
-        pieces(m, &sh.idx, &tris, &mut attrs, from, &mt, at, unit, &mut mats, &mut tex, &mut alike);
+        pieces(body, &sh.idx, if bent { &flat } else { &tris }, if bent { 0 } else { from }, &mut attrs, from, &mt, at, unit, &mut mats, &mut tex, &mut alike);
     }
     differ(&mut mats, &alike);
     if tris.is_empty() {

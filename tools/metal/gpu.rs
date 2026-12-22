@@ -137,7 +137,7 @@ fn material(m: &Material, tex: Place) -> RawMat {
             xyz(m.fx, m.sss.to_f32()),
             xyz(m.edge, m.rough_var.to_f32()),
             xyz(tex.0, tex.1.to_f32()),
-            xyz(m.sss_radius, 0.0),
+            xyz(m.sss_radius, f32::from_bits(m.rest)),
             xyz(m.sss_color, 0.0),
             xyz(tex.2, m.fin as f32),
             xyz(tex.3, m.fin_k.to_f32()),

@@ -16,7 +16,7 @@ struct Scene {
 struct Hit {
     float3 p, n, ng;
     float t;
-    uint mat;
+    uint mat, tri;
     bool front;
 };
 
@@ -52,6 +52,7 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
             float3 ng = geometric_normal(sc, tri);
             float3 n = unit(at.n0.xyz*bary.x + at.n1.xyz*bary.y + at.n2.xyz*bary.z);
             s.mat = as_type<uint>(at.n0.w);
+            s.tri = tri;
             uint edge = as_type<uint>(at.n1.w);
             if (edge != 0xffffffffu) {
                 float radius = sc.materials[s.mat].fx.x;

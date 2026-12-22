@@ -5,6 +5,32 @@ inline float3 limit_energy(float3 v, float cap) {
     return cap > 0.0f && peak > cap ? v * (cap / peak) : v;
 }
 
+// Directions that turn with the triangle whose sides are e1 and e2.
+inline float3x3 triangle_frame(float3 e1, float3 e2) {
+    float3 x = unit(e1), z = unit(cross(e1, e2));
+    return float3x3(x, cross(z, x), z);
+}
+
+// eval_material() at p on triangle tri. A part that bind() bent has it as it was before the bend, so
+// that patterns stay on it. The direction of brushed grooves does not turn back, unlike on the CPU.
+inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 p, thread float3 &n,
+                       uint tri, float3 d, float fp) {
+    uint rest = as_type<uint>(raw.sssRadius.w);
+    if (rest == 0u) return eval_material(raw, p, n, d, fp, sc.info, sc.pixels);
+    const device float4 *v = sc.vertices + 3u * tri;
+    const device float4 *r = sc.edges + (3u * as_type<uint>(sc.attrs[tri].n1.w) + rest);
+    float3 e1 = v[1].xyz - v[0].xyz, e2 = v[2].xyz - v[0].xyz, q = p - v[0].xyz;
+    float3 a = r[0].xyz, r1 = r[1].xyz - a, r2 = r[2].xyz - a;
+    float3 z = cross(e1, e2);
+    float area = max(dot(z, z), 1e-30f);
+    float2 uv = float2(dot(cross(q, e2), z), dot(cross(e1, q), z)) / area;
+    float3x3 from = transpose(triangle_frame(e1, e2)), to = triangle_frame(r1, r2);
+    n = to * (from * n);
+    Mat m = eval_material(raw, a + r1*uv.x + r2*uv.y, n, to * (from * d), fp, sc.info, sc.pixels);
+    n = transpose(from) * (transpose(to) * n);
+    return m;
+}
+
 inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng &rng) {
     float total = sc.cfg->params.w;
     float x = rng.f() * total;
@@ -32,7 +58,7 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
     float3 le = raw.emission.xyz;
     if (raw.pattern.x != 0.0f || raw.images.x > 0) {
         float3 n = ng;
-        le = eval_material(raw, q, n, ng, 0.0f, sc.info, sc.pixels).emit;
+        le = material_at(sc, raw, q, n, e.tri, ng, 0.0f).emit;
     }
     return {wi, dist * (1.0f - 1e-5f), le / pdf, pdf};
 }
@@ -189,7 +215,7 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
             const device RawMat &raw = sc.materials[s.mat];
             float3 n = s.n;
             float fp = travel * cfg.params.z * (1.0f + 300.0f * blur);
-            Mat m = eval_material(raw, s.p, n, d, fp, sc.info, sc.pixels);
+            Mat m = material_at(sc, raw, s.p, n, s.tri, d, fp);
             if (blur > 0.0f && m.transmission <= 0.0f) {
                 m.rough = max(m.rough,blur);
                 m.cc_a = max(m.cc_a,blur*blur);
