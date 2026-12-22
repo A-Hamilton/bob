@@ -145,8 +145,10 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
             if (found && cfg.world.hdri.w > 0.0f && s.mat == cfg.counts.x) {
                 // The default ground runs out into the colour of the studio's backdrop.
                 float2 p = (o + d * s.t).xy - cfg.world.hdri.yz;
-                float k = smoothstep(1.0f, 5.0f, length(p) / cfg.world.hdri.w);
-                L += beta * cfg.world.horizon.xyz * (k * cfg.world.top.w);
+                float r = length(p) / cfg.world.hdri.w;
+                float k = smoothstep(0.5f, 3.25f, r);
+                float3 glow = mix(float3(0.66f), cfg.world.horizon.xyz, smoothstep(2.5f, 12.0f, r));
+                L += beta * glow * (k * cfg.world.top.w);
                 beta *= 1.0f - k;
             }
             float cap = bounce >= 2 ? cfg.params.y : 0.0f;
