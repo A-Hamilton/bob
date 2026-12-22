@@ -6,7 +6,7 @@ use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::num::parse_f64;
-use crate::text::{find, is, parse_i64, parse_usize, st, Fixed, Piece, Quoted, Sep};
+use crate::text::{find, has, is, parse_i64, parse_usize, st, Fixed, Piece, Quoted, Sep};
 use crate::{export, render};
 use crate::conv::{Strict, ToF64, ToUsize};
 use crate::at::cold::{At, AtMut, StrSpan};
@@ -193,7 +193,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
                     "--render" => o.renders.put(v),
                     "--set" => o.sets.put(v),
                     "--variant" => o.variants.put(v),
-                    "--ext" => o.exts.put(st(v.strip_prefix('.').unwrap_or(&v))),
+                    "--ext" => o.exts.put(st(v.as_str().span((v.as_bytes().first() == Some(&b'.')) as usize, v.len()))),
                     "--format" => {
                         if !is(&v, "glb") && !is(&v, "stl") && !is(&v, "obj") && !is(&v, "3mf") {
                             return Err(cat!("--format expects glb, stl, obj or 3mf, not '", v, "'"));
@@ -666,6 +666,17 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     Ok(st(&img.stats))
 }
 
+/// Adds the warning `w` if it is not there yet.
+#[inline(never)]
+fn once(warn: &mut Vec<String>, w: String) {
+    for x in warn.iter() {
+        if is(x, &w) {
+            return;
+        }
+    }
+    warn.put(w);
+}
+
 /// The bound ones of `parts` with their skeletons through the clip: every frame, and the one after
 /// the last, which closes a loop. The script runs again for each frame.
 #[unconfined]
@@ -681,10 +692,7 @@ fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: us
                 }
                 takes.put(export::Take { name: st(name), rest, poses: Vec::new(), key: 0 });
             } else {
-                let w = cat!(name, ": changed after bind(), so the GLB has it as a still; bind last");
-                if !it.scene.warn.contains(&w) {
-                    it.scene.warn.put(w);
-                }
+                once(&mut it.scene.warn, cat!(name, ": changed after bind(), so the GLB has it as a still; bind last"));
             }
         }
     }
@@ -920,12 +928,12 @@ pub fn wide_f32(bits: u32) -> f64 {
 fn load_mesh(path: &str) -> Result<Mesh, String> {
     let data = std::fs::read(path).map_err(|e| read_failed(path, &e))?;
     let mut m = Mesh::new();
+    let mut cut = false;
     if is_stl(path) {
         if data.len() >= 84 && !data.starts_with(b"solid") || (data.len() >= 84 && 84 + 50 * read_u32(&data, 80) as usize == data.len()) {
-            let n = read_u32(&data, 80) as usize;
-            if n > (data.len() - 84) / 50 {
-                return Err(cat!(path, ": the STL file is cut short"));
-            }
+            let claimed = read_u32(&data, 80) as usize;
+            let n = claimed.min((data.len() - 84) / 50);
+            cut = n < claimed;
             let mut i = 0;
             while i < n {
                 let base = 84 + i * 50 + 12;
@@ -954,9 +962,7 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
                     m.faces.put(std::mem::take(&mut f));
                 }
             }
-            if !text.contains("endsolid") {
-                return Err(cat!(path, ": the STL file is cut short"));
-            }
+            cut = !has(&text, "endsolid");
         }
     } else if is_obj(path) {
         let text = String::from_utf8_lossy(&data);
@@ -975,6 +981,9 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
         }
     } else {
         return Err(cat!("unsupported mesh format: ", path));
+    }
+    if cut {
+        return Err(cat!(path, ": the STL file is cut short"));
     }
     for v in &m.verts {
         if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
@@ -1126,8 +1135,7 @@ fn inspect_json(args: &Vec<String>) -> Result<(), String> {
 }
 
 #[unconfined]
-fn real_main() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().collect();
+fn real_main(args: &Vec<String>) -> Result<(), String> {
     if args.len() < 2 {
         say_s(cat!(usage(), '\n'));
         return Ok(());
@@ -1142,7 +1150,7 @@ fn real_main() -> Result<(), String> {
                 }
                 i += 1;
             }
-            let o = parse_opts(&args, 2)?;
+            let o = parse_opts(args, 2)?;
             if is(&args[1], "render") && o.renders.is_empty() && o.exts.is_empty() {
                 return Err(st("render needs --out FILE.png"));
             }
@@ -1161,7 +1169,7 @@ fn real_main() -> Result<(), String> {
             say_s(cat!("bob ", VERSION, '\n', PROJECT_URL, '\n'));
             Ok(())
         }
-        "inspect" if args.len() > 2 && is(&args[2], "--json") => inspect_json(&args),
+        "inspect" if args.len() > 2 && is(&args[2], "--json") => inspect_json(args),
         "inspect" => {
             if args.len() < 3 {
                 return Err(st("inspect needs a file"));
@@ -1181,10 +1189,15 @@ fn real_main() -> Result<(), String> {
 
 #[unconfined]
 pub fn run() {
-    match real_main() {
+    let args: Vec<String> = std::env::args().collect();
+    match real_main(&args) {
         Ok(()) => {}
         Err(e) => {
-            if std::env::args().any(|a| is(&a, "--json") || is(&a, "--full")) {
+            let mut json = false;
+            for a in &args {
+                json = json || is(a, "--json") || is(a, "--full");
+            }
+            if json {
                 say_error("", &e);
             } else if !e.is_empty() {
                 complain(&e);
