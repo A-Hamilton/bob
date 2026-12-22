@@ -41,12 +41,12 @@ IMAGE_BYTES = 700_000  # largest PNG sent back as-is (base64 grows it by a third
 SHOW_WIDTH = 512  # default width of the picture sent back: images cost many tokens
 INSTRUCTIONS = (
     "Bob builds solid parts and renders scenes from short scripts. Read spec once. eval checks "
-    "every part (fix parts not watertight or in more pieces than meant, and act on warnings); "
-    "render with preview=true to check the look. Relative paths are resolved against cwd."
+    "every part: fix leaks, stray pieces and warnings. render with preview=true to check the look. "
+    "Relative paths are in cwd."
 )
 
-CWD = {"type": "string", "description": "Working directory for relative paths"}
-SCRIPT = {"type": "string", "description": "Bob script"}
+CWD = {"type": "string"}
+SCRIPT = {"type": "string"}
 TOOLS = [
     {
         "name": "spec",
@@ -56,10 +56,10 @@ TOOLS = [
     },
     {
         "name": "eval",
-        "description": "Run a script; returns each part's checks (watertight, volume, bbox; components if not 1, genus if not 0) "
-        "and warnings as JSON. out: files to export (.glb .stl .obj .3mf), the last part or all with scene=true. "
-        "Batch, one call for many models: scripts {name: script} and/or sets [{var: value}, ...] (variants of "
-        "script, each replacing the script's top-level var = ...); writes out_dir/<name>[_k].<ext>, one JSON line each.",
+        "description": "Run a script: warnings, then a line per part (F faces, WT=ok watertight or NO, pieces if not 1, g genus if not 0, "
+        "vol, bbox; like copies as one, name_0..9). out: files to write (.glb .stl .obj .3mf), the last part or all with scene=true. "
+        "Many models in one call: scripts {name: script} and/or sets [{var: value}, ...] (variants, replacing the script's "
+        "top-level var = ...); writes out_dir/<name>[_k].<ext>, a JSON line each.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -76,8 +76,8 @@ TOOLS = [
     },
     {
         "name": "render",
-        "description": "Render a script to out (.png .gif .y4m) and show the PNG. preview=true: small and fast. "
-        "show: width of the picture sent back (default 512, 0 for none). frames>1 animates.",
+        "description": "Render a script to out (.png .gif .y4m) and show the PNG. preview: small and fast. "
+        "show: width sent back (default 512, 0 for none). frames>1 animates.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -95,7 +95,7 @@ TOOLS = [
     },
     {
         "name": "live_preview",
-        "description": "Show path (.pipe) live in 3D in the user's browser, updated on every save; returns the link. "
+        "description": "Link to a live 3D view of path (.pipe) for the user, updated on every save. "
         "script: write it to path first. lan: also a phone link.",
         "inputSchema": {
             "type": "object",
@@ -491,8 +491,34 @@ def text(s):
     return {"type": "text", "text": s}
 
 
-def report(code, stdout, stderr, drop=()):
-    """Bob's JSON report with its stderr (errors) in front; isError when it failed."""
+def fold_copies(parts):
+    """The parts with each run of 3 or more numbered copies (leaf_0, leaf_1, ...) that differ
+    only in place as one entry, "leaf_0..93", with their count and the box around them all. A
+    scene of 100 copies would otherwise cost thousands of tokens on every run."""
+    runs = []  # [stem, first, last, stats, lo, hi]
+    for name, part in parts.items():
+        stem, _, num = name.rpartition("_")
+        at = int(num) if stem and num.isdecimal() and str(int(num)) == num else None
+        rest = {k: v for k, v in part.items() if k not in ("bbox_min", "bbox_max")}
+        lo, hi = part.get("bbox_min"), part.get("bbox_max")
+        r = runs[-1] if runs else None
+        if r and at is not None and lo and hi and r[4] and r[0] == stem and at == r[2] + 1 and rest == r[3]:
+            r[2], r[4], r[5] = at, list(map(min, r[4], lo)), list(map(max, r[5], hi))
+            r[6].append((name, part))
+        else:
+            runs.append([stem, at, at, rest, lo, hi, [(name, part)]])
+    out = {}
+    for stem, first, last, rest, lo, hi, each in runs:
+        if len(each) < 3:
+            out.update(each)
+        else:
+            out["%s_%d..%d" % (stem, first, last)] = dict({"copies": len(each)}, **rest, bbox_min=lo, bbox_max=hi)
+    return out
+
+
+def report(code, stdout, stderr, drop=(), brief=False):
+    """Bob's JSON report with its stderr (errors) in front; isError when it failed. brief: of the
+    parts, only those that leak (eval gives the rest)."""
     ok = code == 0
     try:
         rep = json.loads(stdout)
@@ -500,6 +526,12 @@ def report(code, stdout, stderr, drop=()):
         if isinstance(rep, dict):
             for k in drop:
                 rep.pop(k, None)
+            if isinstance(rep.get("parts"), dict):
+                rep["parts"] = fold_copies(rep["parts"])
+                if brief:
+                    rep["parts"] = {k: v for k, v in rep["parts"].items() if not v.get("watertight")}
+                    if not rep["parts"]:
+                        del rep["parts"]
         stdout = json.dumps(rep, separators=(",", ":"))
     except ValueError:
         pass
@@ -661,6 +693,8 @@ def tool_batch(args, job):
             name = "%s_%d" % (name, len(lines) % len(sets))
         for key in ("elapsed_ms", "written", "set"):
             rep.pop(key, None)
+        if isinstance(rep.get("parts"), dict):
+            rep["parts"] = fold_copies(rep["parts"])
         good += rep.get("ok") is True
         lines.append(dict({"name": name}, **rep))
     head = "%d/%d ok" % (good, n)
@@ -677,7 +711,7 @@ def tool_eval(args, job):
     script = get_str(args, "script", True)
     cwd = work_dir(args)
     _, mode = find_bob()
-    argv = ["eval", "--json"]
+    argv = ["eval"]
     outs = args.get("out") or []
     if isinstance(outs, str):
         outs = [outs]
@@ -689,7 +723,10 @@ def tool_eval(args, job):
         argv.append("--scene")
     argv.append("-")
     code, out, err = run_bob(argv, cwd, script.encode("utf-8"), timeout_for(120), job)
-    msg, failed = report(code, out, err, ("written",))
+    # The text report says the same as the JSON in about half the size; its first line has the time
+    # and its last ones the files, which are named below as the host sees them.
+    lines = [l for l in out.splitlines() if not l.startswith(("OK [", "wrote "))]
+    msg, failed = "\n".join([l for l in [err.strip()] + lines if l]) or "(no output, exit code %d)" % code, code != 0
     if outs and not failed:
         msg += "\nwrote: " + ", ".join(os.path.normpath(os.path.join(cwd, o)) for o in outs)
     return [text(msg)], failed
@@ -726,7 +763,7 @@ def tool_render(args, job):
     show = SHOW_WIDTH if show is None else show
     argv.append("-")
     code, stdout, err = run_bob(argv, cwd, script.encode("utf-8"), timeout_for(900), job)
-    msg, failed = report(code, stdout, err, ("written",))
+    msg, failed = report(code, stdout, err, ("written", "elapsed_ms", "render"), True)
     content = []
     if not failed:
         try:

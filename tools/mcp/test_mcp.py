@@ -183,8 +183,7 @@ def test_tools(c, d):
     r = c.call("eval", {"script": NEAR_MISS, "cwd": d})
     check(not r["result"]["isError"] and 'almost touch' in body(r), "eval: near-miss warning reaches the agent")
     r = c.call("eval", {"script": JOINED, "cwd": d})
-    rep = json.loads(body(r).splitlines()[-1])
-    check("almost touch" not in body(r) and rep["parts"]["cup"]["genus"] == 1, "eval: joined handle, no warning, genus 1")
+    check("almost touch" not in body(r) and re.search(r"^- cup: F=\d+ WT=ok g=1 vol=", body(r), re.M), "eval: joined handle, no warning, genus 1")
 
     r = c.call("eval", {"script": NEAR_MISS, "cwd": d, "out": ["out/mug.glb", "out/mug.stl"], "scene": True})
     check(os.path.isfile(os.path.join(d, "out", "mug.glb")) and os.path.isfile(os.path.join(d, "out", "mug.stl")),

@@ -58,14 +58,14 @@ That last one catches mistakes a person would only notice in the picture:
 
 ```
 warning: parts "mug" and "handle" almost touch (gap 0.0055); join them with add() or move one
-- mug: V=128 F=98 WT=ok NM=0 B=0 g=0 vol=0.167 bbox=[-0.40,-0.40,0.00]..[0.40,0.40,1.00]
-- handle: V=300 F=290 WT=ok NM=0 B=0 g=0 vol=0.005 bbox=[0.41,-0.05,0.20]..[0.64,0.05,0.80]
+- mug: F=98 WT=ok vol=0.167 bbox=[-0.4,-0.4,0]..[0.4,0.4,1]
+- handle: F=290 WT=ok vol=0.005 bbox=[0.41,-0.05,0.2]..[0.64,0.05,0.8]
 ```
 
 The agent reads that, attaches the handle, and runs it again:
 
 ```
-- mug: V=422 F=400 WT=ok NM=0 B=0 g=1 vol=0.172 bbox=[-0.40,-0.40,0.00]..[0.62,0.40,1.00]
+- mug: F=400 WT=ok g=1 vol=0.172 bbox=[-0.4,-0.4,0]..[0.62,0.4,1]
 ```
 
 One solid part with one hole through it (`g=1`, the handle loop). Then Bob renders the scene.
@@ -282,7 +282,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
   ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
   Docker yourself, turn off "Use Rosetta" in Docker Desktop. `BOB_NATIVE=1` installs a native,
   unproved build instead.
-- **Not all of Sculta:** no `nurbs`, `unwrap` or `decimate` operation yet.
+- **Not all of Sculta:** no `nurbs` or `unwrap` operation yet.
   GLB node origins work with `pivot(...)` on a part or scene, or `group(..., pivot=)`. On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
   Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
 - **Import:** OBJ and STL meshes load with `load("file.obj")` (and `import()`), with
