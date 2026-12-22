@@ -15,15 +15,15 @@ MCP the same steps are the tools `spec`, `eval`, `render` (it shows you the PNG)
 1. Write the script (`s.pipe`).
 2. `bob eval s.pipe` (milliseconds): a line per part. `WT=ok` is watertight, `WT=NO` leaks near
    `open_at`; `pieces` shows when it is not in one piece, `g` when it has holes through it (a mug
-   with a handle has 1). Warnings name likely mistakes, such as a cut that misses or parts that
-   almost touch. (`--json` gives programs the same.)
+   with a handle has 1). Warnings name likely mistakes, such as a cut that misses, parts that
+   almost touch or a piece held twice. (`--json` gives programs the same.)
 3. Fix until every part is watertight, in as many pieces as you meant, with no warnings. Check
    sizes and contact from the boxes (a cup stands on a table when their z values meet): no render
    needed. An error gives the line and column: fix exactly that.
 4. Look once: `bob eval -q --preview --render s.png s.pipe` (400 px, 8 samples).
 5. Final: `bob eval -q --render s.png --out s.glb s.pipe`. `--out` writes the last part
-   (all the parts bound to a skeleton, if there are any); add `--scene` for every part, with the
-   lights and camera. `-q` leaves out the report.
+   (all the parts bound to a skeleton, if there are any) and a warning names the rest; add
+   `--scene` for every part, with the lights and camera. `-q` leaves out the report.
 
 A part has one material: keep differently coloured pieces as separate parts.
 
