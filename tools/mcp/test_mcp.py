@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import zlib
 from unittest.mock import patch
 
@@ -140,14 +141,14 @@ def test_protocol(c):
     check(c.request("ping")["result"].get("resultType") == "complete", "ping")
     r = c.request("tools/list")
     names = [t["name"] for t in r["result"]["tools"]]
-    check(names == ["spec", "eval", "render", "inspect"], "tools/list: %s" % names)
-    check(len(json.dumps(r["result"]["tools"])) < 2600, "tool schemas stay small (%d chars)" % len(json.dumps(r["result"]["tools"])))
+    check(names == ["spec", "eval", "render", "live_preview", "inspect"], "tools/list: %s" % names)
+    check(len(json.dumps(r["result"]["tools"])) < 2800, "tool schemas stay small (%d chars)" % len(json.dumps(r["result"]["tools"])))
     modern = {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
                         "io.modelcontextprotocol/clientCapabilities": {}}}
     r = c.request("server/discover", modern)
     check("2026-07-28" in r["result"]["supportedVersions"] and r["result"]["ttlMs"] > 0, "server/discover (2026-07-28)")
     r = c.request("tools/list", modern)
-    check(len(r["result"]["tools"]) == 4 and r["result"]["cacheScope"] == "public", "stateless tools/list")
+    check(len(r["result"]["tools"]) == 5 and r["result"]["cacheScope"] == "public", "stateless tools/list")
     r = c.request("tools/list", {"_meta": {"io.modelcontextprotocol/protocolVersion": "1999-01-01"}})
     check(r.get("error", {}).get("code") == -32022, "unsupported version gives -32022")
     check(c.request("nope/nope").get("error", {}).get("code") == -32601, "unknown method gives -32601")
@@ -182,8 +183,7 @@ def test_tools(c, d):
     r = c.call("eval", {"script": NEAR_MISS, "cwd": d})
     check(not r["result"]["isError"] and 'almost touch' in body(r), "eval: near-miss warning reaches the agent")
     r = c.call("eval", {"script": JOINED, "cwd": d})
-    rep = json.loads(body(r).splitlines()[-1])
-    check("almost touch" not in body(r) and rep["parts"]["cup"]["genus"] == 1, "eval: joined handle, no warning, genus 1")
+    check("almost touch" not in body(r) and re.search(r"^- cup: F=\d+ WT=ok g=1 vol=", body(r), re.M), "eval: joined handle, no warning, genus 1")
 
     r = c.call("eval", {"script": NEAR_MISS, "cwd": d, "out": ["out/mug.glb", "out/mug.stl"], "scene": True})
     check(os.path.isfile(os.path.join(d, "out", "mug.glb")) and os.path.isfile(os.path.join(d, "out", "mug.stl")),
@@ -506,8 +506,31 @@ def test_windows_paths(d):
             os.environ["BOB"] = old
 
 
+def test_live(c, d):
+    """live_preview starts one preview, updates it, reports errors and closes it."""
+    path = os.path.join(d, "live.pipe")
+    r = c.call("live_preview", {"path": "live.pipe", "script": "a = box(1)\n", "cwd": d})
+    link = body(r).split("\n")[0]
+    check(re.match(r"^http://127\.0\.0\.1:\d+/$", link) and body(r).endswith("ok, 1 parts"), "live_preview: started (%s)" % link)
+    page = urllib.request.urlopen(link, timeout=10).read()
+    check(b"<title>Bob" in page, "live_preview: the link opens the page")
+    r = c.call("live_preview", {"path": path, "script": "a = box(1)\nb = box(1, at=(3, 0, 0))\n"})
+    check(body(r).startswith(link + "\n") and body(r).endswith("ok, 2 parts"), "live_preview: same link after an update")
+    r = c.call("live_preview", {"path": path, "script": "a = boxx(1)\n"})
+    check(r["result"]["isError"] and "did you mean 'box'" in body(r), "live_preview: a script error comes back")
+    r = c.call("live_preview", {"path": path, "stop": True})
+    check(body(r) == "closed", "live_preview: closed")
+    try:
+        urllib.request.urlopen(link, timeout=5)
+        check(False, "live_preview: nothing left running")
+    except OSError:
+        check(True, "live_preview: nothing left running")
+    check(c.call("live_preview", {"path": "none.pipe", "cwd": d})["result"]["isError"], "live_preview: a missing file is an error")
+
+
 def main():
     bob = find_bob()
+    os.environ["BROWSER"] = "true"  # live_preview must not open a real browser here
     os.environ["BOB"] = bob
     print("bob: " + bob)
     d = tempfile.mkdtemp(prefix="bob_mcp_test_")
@@ -516,6 +539,7 @@ def main():
         test_protocol(c)
         test_tools(c, d)
         test_batch(c, d)
+        test_live(c, d)
         c.close()
         test_timeout_and_cancel(d)
         test_cancel_before_worker_starts()

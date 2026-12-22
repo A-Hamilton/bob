@@ -48,12 +48,13 @@ On macOS it also adds the usual Docker folders (`/usr/local/bin`, `/opt/homebrew
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
-| `spec` | optional `topic` (`materials`, `scene`, `anim`, `sculta`, `cli`, `all`) | the language reference (`bob spec`) |
-| `eval` | `script`, optional `out` (list of `.glb`/`.stl`/`.obj`/`.3mf`), `scene`, `cwd`; for a batch `scripts`, `sets`, `out_dir`, `ext` (below) | the compact JSON report for every part, with any warnings (such as parts that almost touch) |
-| `render` | `script`, `out` (`.png`/`.gif`/`.y4m`), optional `preview`, `size` (`WxH`), `spp`, `frames`, `show`, `cwd` | the written paths, the part report and, for PNG, the picture itself |
+| `spec` | optional `topic` (`materials`, `scene`, `anim`, `rig`, `sculta`, `cli`, `all`) | the language reference (`bob spec`) |
+| `eval` | `script`, optional `out` (list of `.glb`/`.stl`/`.obj`/`.3mf`), `scene`, `cwd`; for a batch `scripts`, `sets`, `out_dir`, `ext` (below) | a line of checks for every part, with any warnings (such as parts that almost touch); a batch returns a JSON line per model |
+| `render` | `script`, `out` (`.png`/`.gif`/`.y4m`), optional `preview`, `size` (`WxH`), `spp`, `frames`, `show`, `cwd` | the written paths, warnings, any leaky parts and, for PNG, the picture itself |
+| `live_preview` | `path` (`.pipe`), optional `script` (written to `path` first), `lan`, `stop`, `cwd` | the link of a [live 3D view](../live/README.md) that updates on every save, and whether the script built |
 | `inspect` | `path` (`.stl`/`.obj`), optional `cwd` | the checks for an existing mesh |
 
-- Scripts go to `bob eval --json` on stdin, so no script files are needed.
+- Scripts go to `bob eval` on stdin, so no script files are needed.
 - Errors from Bob (a syntax error, a render that is too large) come back as tool results marked
   as errors, which the agent reads and fixes.
 - `render` sends PNGs back as images, shrunk to about 512 pixels wide (`show` sets the width, 0

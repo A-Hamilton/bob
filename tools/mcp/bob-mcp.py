@@ -17,6 +17,7 @@ Environment:
 """
 
 import base64
+import http.client
 import json
 import os
 import re
@@ -29,6 +30,7 @@ import threading
 import time
 import zlib
 from itertools import accumulate
+from urllib.parse import urlsplit
 
 SERVER_VERSION = "0.1.0"
 MODERN = ["2026-07-28"]
@@ -39,25 +41,25 @@ IMAGE_BYTES = 700_000  # largest PNG sent back as-is (base64 grows it by a third
 SHOW_WIDTH = 512  # default width of the picture sent back: images cost many tokens
 INSTRUCTIONS = (
     "Bob builds solid parts and renders scenes from short scripts. Read spec once. eval checks "
-    "every part (fix parts not watertight or in more pieces than meant, and act on warnings); "
-    "render with preview=true to check the look. Relative paths are resolved against cwd."
+    "every part: fix leaks, stray pieces and warnings. render with preview=true to check the look. "
+    "Relative paths are in cwd."
 )
 
-CWD = {"type": "string", "description": "Working directory for relative paths"}
-SCRIPT = {"type": "string", "description": "Bob script"}
+CWD = {"type": "string"}
+SCRIPT = {"type": "string"}
 TOOLS = [
     {
         "name": "spec",
-        "description": "Bob's language reference. topic: none for the core, or materials, scene, anim, sculta, cli, all.",
+        "description": "Bob's language reference. topic: none for the core, or materials, scene, anim, rig, sculta, cli, all.",
         "inputSchema": {"type": "object", "properties": {"topic": {"type": "string"}}},
         "annotations": {"readOnlyHint": True},
     },
     {
         "name": "eval",
-        "description": "Run a script; returns each part's checks (watertight, volume, bbox; components if not 1, genus if not 0; "
-        "like copies as one entry, name_0..9, with the box of all) and warnings as JSON. out: files to export (.glb .stl .obj .3mf), the last part or all with scene=true. "
-        "Batch, one call for many models: scripts {name: script} and/or sets [{var: value}, ...] (variants of "
-        "script, each replacing the script's top-level var = ...); writes out_dir/<name>[_k].<ext>, one JSON line each.",
+        "description": "Run a script: warnings, then a line per part (F faces, WT=ok watertight or NO, pieces if not 1, g genus if not 0, "
+        "vol, bbox; like copies as one, name_0..9). out: files to write (.glb .stl .obj .3mf), the last part or all with scene=true. "
+        "Many models in one call: scripts {name: script} and/or sets [{var: value}, ...] (variants, replacing the script's "
+        "top-level var = ...); writes out_dir/<name>[_k].<ext>, a JSON line each.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -74,8 +76,8 @@ TOOLS = [
     },
     {
         "name": "render",
-        "description": "Render a script to out (.png .gif .y4m) and show the PNG. preview=true: small and fast. "
-        "show: width of the picture sent back (default 512, 0 for none). frames>1 animates.",
+        "description": "Render a script to out (.png .gif .y4m) and show the PNG. preview: small and fast. "
+        "show: width sent back (default 512, 0 for none). frames>1 animates.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -89,6 +91,22 @@ TOOLS = [
                 "cwd": CWD,
             },
             "required": ["script", "out"],
+        },
+    },
+    {
+        "name": "live_preview",
+        "description": "Link to a live 3D view of path (.pipe) for the user, updated on every save. "
+        "script: write it to path first. lan: also a phone link.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "script": SCRIPT,
+                "lan": {"type": "boolean"},
+                "stop": {"type": "boolean"},
+                "cwd": CWD,
+            },
+            "required": ["path"],
         },
     },
     {
@@ -498,8 +516,9 @@ def fold_copies(parts):
     return out
 
 
-def report(code, stdout, stderr, drop=()):
-    """Bob's JSON report with its stderr (errors) in front; isError when it failed."""
+def report(code, stdout, stderr, drop=(), brief=False):
+    """Bob's JSON report with its stderr (errors) in front; isError when it failed. brief: of the
+    parts, only those that leak (eval gives the rest)."""
     ok = code == 0
     try:
         rep = json.loads(stdout)
@@ -509,6 +528,10 @@ def report(code, stdout, stderr, drop=()):
                 rep.pop(k, None)
             if isinstance(rep.get("parts"), dict):
                 rep["parts"] = fold_copies(rep["parts"])
+                if brief:
+                    rep["parts"] = {k: v for k, v in rep["parts"].items() if not v.get("watertight")}
+                    if not rep["parts"]:
+                        del rep["parts"]
         stdout = json.dumps(rep, separators=(",", ":"))
     except ValueError:
         pass
@@ -688,7 +711,7 @@ def tool_eval(args, job):
     script = get_str(args, "script", True)
     cwd = work_dir(args)
     _, mode = find_bob()
-    argv = ["eval", "--json"]
+    argv = ["eval"]
     outs = args.get("out") or []
     if isinstance(outs, str):
         outs = [outs]
@@ -700,7 +723,10 @@ def tool_eval(args, job):
         argv.append("--scene")
     argv.append("-")
     code, out, err = run_bob(argv, cwd, script.encode("utf-8"), timeout_for(120), job)
-    msg, failed = report(code, out, err, ("written", "elapsed_ms"))
+    # The text report says the same as the JSON in about half the size; its first line has the time
+    # and its last ones the files, which are named below as the host sees them.
+    lines = [l for l in out.splitlines() if not l.startswith(("OK [", "wrote "))]
+    msg, failed = "\n".join([l for l in [err.strip()] + lines if l]) or "(no output, exit code %d)" % code, code != 0
     if outs and not failed:
         msg += "\nwrote: " + ", ".join(os.path.normpath(os.path.join(cwd, o)) for o in outs)
     return [text(msg)], failed
@@ -737,7 +763,7 @@ def tool_render(args, job):
     show = SHOW_WIDTH if show is None else show
     argv.append("-")
     code, stdout, err = run_bob(argv, cwd, script.encode("utf-8"), timeout_for(900), job)
-    msg, failed = report(code, stdout, err, ("written", "elapsed_ms", "render"))
+    msg, failed = report(code, stdout, err, ("written", "elapsed_ms", "render"), True)
     content = []
     if not failed:
         try:
@@ -770,7 +796,100 @@ def tool_inspect(args, job):
     return [text(msg)], failed
 
 
-HANDLERS = {"spec": tool_spec, "eval": tool_eval, "render": tool_render, "inspect": tool_inspect}
+_previews = {}  # script path: (bob-live process, the links it printed)
+_previews_lock = threading.Lock()
+
+
+def close_preview(full):
+    proc, _ = _previews.pop(full, (None, None))
+    if proc is None or proc.poll() is not None:
+        return False
+    try:
+        proc.stdin.close()  # bob-live --stdin cleans up and stops
+        proc.wait(5)
+    except (OSError, subprocess.TimeoutExpired):
+        stop(proc)
+    return True
+
+
+def preview_state(link):
+    u = urlsplit(link)
+    c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+    try:
+        c.request("GET", "/state" + ("?" + u.query if u.query else ""))
+        return json.loads(c.getresponse().read())
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        raise ToolError("the live preview does not answer: %s" % e)
+    finally:
+        c.close()
+
+
+def tool_live(args, job):
+    cwd = work_dir(args)
+    full = os.path.normpath(os.path.join(cwd, os.path.expanduser(get_str(args, "path", True))))
+    if args.get("stop"):
+        with _previews_lock:
+            return [text("closed" if close_preview(full) else "it was not open")], False
+    if not full.lower().endswith(".pipe"):
+        raise ToolError("path must be a .pipe file")
+    here = os.path.dirname(os.path.realpath(__file__))
+    live = next((p for p in (os.path.join(here, "bob-live.py"), os.path.join(here, "..", "live", "bob-live.py")) if os.path.isfile(p)), None)
+    if live is None:
+        raise ToolError("bob-live.py is not beside bob-mcp.py; run Bob's installer again")
+    script = get_str(args, "script")
+    lan = bool(args.get("lan"))
+    with _previews_lock:
+        proc, info = _previews.get(full, (None, None))
+        if proc is not None and (proc.poll() is not None or (lan and "lan" not in info)):
+            close_preview(full)
+            proc = None
+        before = preview_state(info["url"])["v"] if proc else None
+        if script is not None:
+            try:
+                old = None
+                if os.path.isfile(full):
+                    with open(full, "r", encoding="utf-8", errors="replace") as f:
+                        old = f.read()
+                if old == script:
+                    before = None
+                else:
+                    os.makedirs(os.path.dirname(full), exist_ok=True)
+                    with open(full, "w", encoding="utf-8") as f:
+                        f.write(script)
+            except OSError as e:
+                raise ToolError("cannot write %s: %s" % (full, e))
+        elif not os.path.isfile(full):
+            raise ToolError("%s: no such file" % full)
+        if proc is None:
+            proc = subprocess.Popen(
+                [sys.executable, live, full, "--json", "--stdin", "--cwd", cwd] + (["--lan"] if lan else []),
+                cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=0x08000000 if WINDOWS else 0,
+            )
+            try:
+                info = json.loads(proc.stdout.readline())
+            except ValueError:
+                raise ToolError("the live preview did not start: " + proc.stderr.read().decode("utf-8", "replace").strip()[-500:])
+            _previews[full] = (proc, info)
+    end = time.monotonic() + 30
+    seen = time.monotonic() + (1 if script is not None and before is not None else 0)
+    while True:
+        s = preview_state(info["url"])
+        noticed = before is None or s["v"] != before or time.monotonic() > seen
+        if noticed and s["status"] != "building" or time.monotonic() > end:
+            break
+        if job.cancelled:
+            raise Cancelled()
+        time.sleep(0.03)
+    msg = info["url"] + ("\non a phone: " + info["lan"] if "lan" in info else "") + "\nupdates on every save of " + full + "\n"
+    if s["status"] == "error":
+        return [text(msg + "error: " + s["error"]["message"])], True
+    if s["status"] == "building":
+        return [text(msg + "still building")], False
+    return [text(msg + "\n".join(["ok, %d parts" % len(s["parts"])] + s["warnings"]))], False
+
+
+HANDLERS = {"spec": tool_spec, "eval": tool_eval, "render": tool_render, "live_preview": tool_live, "inspect": tool_inspect}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1020,6 +1139,8 @@ def main():
         job.cancelled = True
         if job.proc and job.proc.poll() is None:
             stop(job.proc)
+    for full in list(_previews):
+        close_preview(full)
 
 
 if __name__ == "__main__":

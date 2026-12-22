@@ -6,7 +6,6 @@ use std::ops::{Add, BitAnd, Div, Mul, Neg, Not, Sub};
 
 pub(super) type f64x2 = Lanes<2>;
 pub(super) type f64x4 = Lanes<4>;
-pub(super) type mask64x4 = Mask<4>;
 
 #[derive(Clone, Copy)]
 pub(super) struct Lanes<const N: usize>([f64; N]);
@@ -26,7 +25,6 @@ impl<const N: usize> Lanes<N> {
 }
 
 impl<const N: usize> Mask<N> {
-    pub(super) fn from_bitmask(bits: u64) -> Self { Self(from_fn(|i| bits & (1 << i) != 0)) }
     pub(super) fn to_bitmask(self) -> u64 {
         self.0.iter().enumerate().fold(0, |bits, (i, &v)| bits | ((v as u64) << i))
     }
