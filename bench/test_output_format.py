@@ -87,6 +87,17 @@ class OutputFormat(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["-.3mf", "-.stl"])
 
+    def test_like_parts_on_one_line(self):
+        def line(source):
+            result = self.run_bob(source=source)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.split("\n", 1)[1]
+
+        copies = line("".join(f"x_{i} = box(1,2,3,at=({i * 100.1},0,0))\n" for i in range(4)))
+        self.assertIn("- x_0..3: F=6", copies)
+        self.assertNotIn("vary", copies)
+        self.assertRegex(line("x_1 = box(1,2,3)\nx_2 = box(3,2,1)\nx_3 = box(2,1,3)\n"), r"^- x_1\.\.3: .* sizes vary\n$")
+
 
 if __name__ == "__main__":
     unittest.main()

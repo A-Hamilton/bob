@@ -492,9 +492,11 @@ def text(s):
 
 
 def fold_copies(parts):
-    """The parts with each run of 3 or more numbered copies (leaf_0, leaf_1, ...) that differ
-    only in place as one entry, "leaf_0..93", with their count and the box around them all. A
-    scene of 100 copies would otherwise cost thousands of tokens on every run."""
+    """The parts with each run of 3 or more numbered ones (leaf_0, leaf_1, ...) that have the
+    same checks as one entry, "leaf_0..93", with their count and the box around them all. A
+    scene of 100 copies would otherwise cost thousands of tokens on every run. They are "copies"
+    when they differ only in place; parts of other sizes, turned or not alike at all, are "parts"
+    whose "sizes" vary."""
     runs = []  # [stem, first, last, stats, lo, hi]
     for name, part in parts.items():
         stem, _, num = name.rpartition("_")
@@ -512,8 +514,17 @@ def fold_copies(parts):
         if len(each) < 3:
             out.update(each)
         else:
-            out["%s_%d..%d" % (stem, first, last)] = dict({"copies": len(each)}, **rest, bbox_min=lo, bbox_max=hi)
+            sizes = [box_size(p) for _, p in each]
+            same = all(abs(a - b) <= t + u for s, t in sizes for r, u in sizes[:1] for a, b in zip(s, r))
+            head = {"copies": len(each)} if same else {"parts": len(each), "sizes": "vary"}
+            out["%s_%d..%d" % (stem, first, last)] = dict(head, **rest, bbox_min=lo, bbox_max=hi)
     return out
+
+
+def box_size(part):
+    """The size of a part's box, and how far it can be off: Bob gives 4 digits of each number."""
+    lo, hi = part["bbox_min"], part["bbox_max"]
+    return [b - a for a, b in zip(lo, hi)], 1e-3 * max(map(abs, lo + hi))
 
 
 def report(code, stdout, stderr, drop=(), brief=False):
