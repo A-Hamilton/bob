@@ -1522,6 +1522,8 @@ pub struct Image {
     /// Alpha per pixel for `render(transparent=true)`, else empty.
     pub a: Vec<u8>,
     pub stats: String,
+    /// What the light of the picture was multiplied by, besides exposure=.
+    pub gain: Real,
 }
 
 #[derive(Drop)]
@@ -1815,6 +1817,14 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             beta = beta.mul(tr);
             if tr < rl(1e-4) {
                 break;
+            }
+        }
+        if let (Some((t, s)), true) = (&hit, wd.sweep.z > rl(0.0)) {
+            if c.ground.is_some_and(|g| g.1 == s.mat) {
+                let p = o.add(d.mul(*t)).sub(wd.sweep);
+                let k = smooth_step(rl(1.0), rl(5.0), (p.x * p.x + p.y * p.y).sqrt() / wd.sweep.z);
+                l = l.add(beta.hadamard(wd.horizon).mul(k * wd.strength));
+                beta = beta.mul(1.0 - k);
             }
         }
         // Lights hit by the ray (area lights, sun disks), MIS-weighted.
@@ -2155,7 +2165,7 @@ impl Cam {
 }
 
 #[inline(never)]
-fn frame_camera(sc: &Scene, lo: V3, hi: V3, aspect: Real) -> Cam {
+fn frame_camera(sc: &Scene, tris: &Vec<Tri>, lo: V3, hi: V3, aspect: Real) -> Cam {
     let c = &sc.camera;
     let center = lo.add(hi).mul(rl(0.5));
     let radius = fmax(hi.sub(lo).len() * 0.5, rl(1e-3));
@@ -2184,6 +2194,33 @@ fn frame_camera(sc: &Scene, lo: V3, hi: V3, aspect: Real) -> Cam {
     let right = right.norm_in();
     let up = right.cross(fwd).norm_in();
     let focus = if c.focus > rl(0.0) { c.focus } else { target.sub(pos).len() };
+    let mut pos = pos;
+    let mut ortho_h = radius * 1.1;
+    if !c.set && sc.render.frames <= rl(1.0) {
+        // Close in until the parts fill most of the frame, in the middle of it. In a film, where
+        // they move, the camera keeps the distance above, which holds the ball round them.
+        // How far out the right, left, top and bottom of the view must be to hold every corner.
+        let fill = rl(0.8);
+        let ty = deg(c.fov * 0.5).tan() * fill;
+        let tx = ty * aspect;
+        // The farthest to the right and up, and to the left and down.
+        let (mut hi, mut lo) = (V3::splat(rl(-1e300)), V3::splat(rl(-1e300)));
+        for t in tris {
+            for e in [V3::zero(), t.e1, t.e2] {
+                let p = t.p0.add(e).sub(center);
+                let z = if c.ortho { rl(0.0) } else { p.dot(fwd) };
+                let (x, y) = (p.dot(right), p.dot(up));
+                hi = hi.max(v3(x - tx * z, y - ty * z, z));
+                lo = lo.max(v3(-x - tx * z, -y - ty * z, z));
+            }
+        }
+        if !tris.is_empty() {
+            let (s, d) = (hi.add(lo).mul(rl(0.5)), hi.sub(lo).mul(rl(0.5)));
+            ortho_h = fmax(s.x / aspect, s.y) / fill;
+            let dist = if c.ortho { target.sub(pos).len() } else { fmax(fmax(s.x / tx, s.y / ty), radius * 0.01) };
+            pos = center.add(right.mul(d.x)).add(up.mul(d.y)).sub(fwd.mul(dist));
+        }
+    }
     Cam {
         pos,
         fwd,
@@ -2193,7 +2230,7 @@ fn frame_camera(sc: &Scene, lo: V3, hi: V3, aspect: Real) -> Cam {
         aperture: c.aperture,
         focus,
         ortho: c.ortho,
-        ortho_h: radius * 1.1,
+        ortho_h,
     }
 }
 
@@ -2233,6 +2270,29 @@ pub fn srgb(x: Real) -> Real {
     }
 }
 
+/// The light of the picture, the mean luminance of a small quick render of it (a white wall in the
+/// open is about 1). It is the same whatever size and samples are asked for.
+#[inline(never)]
+fn meter(ctx: &Ctx, cam: &Cam, seed: u64, aspect: Real, threads: usize) -> Real {
+    let w = 40;
+    let h = (rl(40.0) / aspect).to_usize_in().clamp(8, 80);
+    let row = |y: usize| vec![render_row(ctx, cam, seed, w, h, 4, aspect, y)];
+    let (mut sum, mut n) = (rl(0.0), rl(1e-9));
+    for r in &par_rows(h, 1, threads, &row) {
+        let mut x = 0;
+        while x < w {
+            let v = pixel(r, x, w).lum();
+            // Transparent: only where there is something.
+            if !ctx.clear || v > rl(0.0) {
+                sum += fmin(v, rl(4.0));
+                n += 1.0;
+            }
+            x += 1;
+        }
+    }
+    sum / n
+}
+
 /// Default three-point studio rig, scaled to the scene.
 fn studio_rig(lo: V3, hi: V3) -> Vec<Light> {
     let c = lo.add(hi).mul(rl(0.5));
@@ -2251,9 +2311,9 @@ fn studio_rig(lo: V3, hi: V3) -> Vec<Light> {
     };
     let s = r * r;
     vec![
-        mk("area", c.add(vf(-2.2, -2.6, 2.8).mul(r)), 100.0 * s, r * 1.6, vf(1.0, 0.96, 0.9)),
-        mk("area", c.add(vf(3.0, -1.6, 1.2).mul(r)), 25.0 * s, r * 2.0, vf(0.85, 0.9, 1.0)),
-        mk("area", c.add(vf(0.6, 3.0, 2.4).mul(r)), 60.0 * s, r * 1.2, vf(1.0, 1.0, 1.0)),
+        mk("area", c.add(vf(-2.2, -2.6, 2.8).mul(r)), 110.0 * s, r * 2.0, vf(1.0, 0.97, 0.92)),
+        mk("area", c.add(vf(3.0, -1.6, 1.2).mul(r)), 5.0 * s, r * 2.0, vf(0.88, 0.93, 1.0)),
+        mk("area", c.add(vf(0.6, 3.0, 2.4).mul(r)), 40.0 * s, r * 1.6, vf(1.0, 1.0, 1.0)),
     ]
 }
 
@@ -2382,16 +2442,23 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     };
     // Auto studio rig when nothing lights the scene, or on request.
     let mut world = sc.world.clone();
-    let rig = if rs.studio || (sc.lights.is_empty() && sc.world.sun_strength <= rl(0.0) && sc.world.sky) {
-        if world.sky {
-            // The default sky becomes a dim studio environment so the rig
-            // shapes the part instead of flat sky fill.
-            world.strength *= 0.3;
+    // Lamps of the script's own stand in the studio too, brighter all round. A sun has the sky.
+    let own = !sc.lights.is_empty();
+    let sun = sc.world.sun_strength > rl(0.0) || sc.lights.iter().any(|l| l.ty() == L_SUN);
+    let studio = rs.studio || world.sky && !sun;
+    if studio && world.sky {
+        // The default sky becomes a dim grey studio, lighter low down, so the rig shapes the
+        // part instead of flat sky fill.
+        world.top = V3::splat(rl(if own { 0.25 } else { 0.03 }));
+        world.horizon = vf(0.43, 0.43, 0.44).mul(rl(if own { 1.4 } else { 1.0 }));
+        world.bottom = world.horizon;
+        let g = &rs.ground_mat;
+        if g.sk == 0 && g.color.x == rl(0.6) && g.ti == [0; 5] {
+            world.sweep = lo.add(hi).mul(rl(0.5));
+            world.sweep.z = hi.sub(lo).len() * 0.5;
         }
-        studio_rig(lo, hi)
-    } else {
-        Vec::new()
-    };
+    }
+    let rig = if rs.studio || studio && !own { studio_rig(lo, hi) } else { Vec::new() };
     let mut rlights: Vec<RLight> = Vec::with_capacity(sc.lights.len() + rig.len() + 1);
     for lt in sc.lights.iter().chain(rig.iter()) {
         rlights.put(prep_light(lt, false));
@@ -2407,7 +2474,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         );
         rlights.put(prep_light(&ws, true));
     }
-    let cam = frame_camera(sc, lo, hi, rl(w.f64_in()) / h.f64_in());
+    let cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
     let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
@@ -2434,6 +2501,18 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
     let aspect = rl(w.f64_in()) / h.f64_in();
+    let gain = if rs.meter > rl(0.0) {
+        rs.meter
+    } else if rs.tonemap > 2 {
+        rl(1.0)
+    } else {
+        // Too much light by far would wash the colours out.
+        let lev = meter(&ctx, &cam, rs.seed, aspect, threads);
+        // Lamps in the studio may be too weak as well; elsewhere the dark is taken as meant.
+        let low = if studio && own { rl(0.2) } else { rl(0.0) };
+        clamp((clamp(lev, low, rl(0.4)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5))
+    };
+    let exp = (rl(2.0).powf(rs.exposure) * gain).get();
     // Render rows interleaved across threads.
     let mut rows = {
         let ctx_ref = &ctx;
@@ -2473,7 +2552,6 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         }
     }
     let t_dn = clock() - t_start;
-    let exp = (2.0f64).powf(rs.exposure.get());
     // Bloom: auto turns on at night (a dark world with no sun).
     let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
     // Transparent: no glow or lens, which would spread colour over pixels with alpha 0.
@@ -2497,7 +2575,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
     discard(rows);
     discard(color);
-    Image { w, h, rgb, a, stats }
+    Image { w, h, rgb, a, stats, gain }
 }
 
 /// Visible pixels and screen bounds for each scene part at the render camera and size, casting
@@ -2544,7 +2622,7 @@ pub fn visibility(sc: &Scene) -> Visibility {
         hi = V3::splat(rl(1.0));
     }
     let bvh = Bvh::build(tris, attrs);
-    let cam = frame_camera(sc, lo, hi, rl(w.f64_in()) / h.f64_in());
+    let cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
     let ground_z = if rs.ground && !rs.transparent { Some(lo.z) } else { None };
     // Each part's pixels, and their bounds: left, top, right, bottom.
     let mut found: Vec<(usize, [usize; 4])> = vec![(0, [usize::MAX, usize::MAX, 0, 0]); n];
