@@ -116,7 +116,7 @@ kernel void denoise_atrous(constant Config &cfg [[buffer(0)]],
             }
             const float invHits = pixels[j].albedo.w;
             float s = max(apart(pa, pixels[j].albedo.xyz * invHits, guides[i].x, guides[j].x, 1.2f, 0.0f, 0.006f),
-                          apart(pn, pixels[j].normal.xyz * invHits, guides[i].y, guides[j].y, 1.2f, 0.0f, 0.006f));
+                          apart(pn, pixels[j].normal.xyz * invHits, guides[i].y, guides[j].y, 1.2f, 0.0f, 0.036f));
             float g = saturate(1.0f - 0.25f * max(s * strict, d / count));
             g *= g;
             g *= g * taps[tx + 2] * taps[ty + 2];
