@@ -103,7 +103,7 @@ class FirstTry(unittest.TestCase):
             self.warned("a = box(1) | " + op, "changed nothing")
         self.quiet("a = box(1) | bevel(all, 0.1)")
         self.warned("a = cyl(1, 4, axis=x) | bevel(rim, 0.1)", "changed nothing", "rims face z")
-        self.error("a = box(1) | align(z, bottom, 0)", "min, center or max")
+        self.error("a = box(1) | align(z, bottom, 0)", "min, center, max")
 
     def test_extrude_height(self):
         p = "[(0,0),(1,0),(0,1)]"
