@@ -30,7 +30,7 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
     float pdf = e.lum * dsq / (total * co);
     const device RawMat &raw = sc.materials[as_type<uint>(sc.attrs[e.tri].n0.w)];
     float3 le = raw.emission.xyz;
-    if (raw.pattern.x != 0.0f) {
+    if (raw.pattern.x != 0.0f || raw.images.x > 0) {
         float3 n = ng;
         le = eval_material(raw, q, n, ng, 0.0f, sc.info, sc.pixels).emit;
     }
@@ -141,6 +141,15 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
             if (cfg.world.bottom.w > 0.0f) {
                 fog(cfg.world, start, d, dist, L, beta);
                 if (max3(beta) <= 0.0f) break;
+            }
+            if (found && cfg.world.hdri.w > 0.0f && s.mat == cfg.counts.x) {
+                // The default ground runs out into the colour of the studio's backdrop.
+                float2 p = (o + d * s.t).xy - cfg.world.hdri.yz;
+                float r = length(p) / cfg.world.hdri.w;
+                float k = smoothstep(0.5f, 3.25f, r);
+                float3 glow = mix(float3(0.66f), cfg.world.horizon.xyz, smoothstep(2.5f, 12.0f, r));
+                L += beta * glow * (k * cfg.world.top.w);
+                beta *= 1.0f - k;
             }
             float cap = bounce >= 2 ? cfg.params.y : 0.0f;
             bool counted = opaque && pdf == 0.0f;
@@ -269,7 +278,7 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
             }
 
             if (guide) tint *= mix(float3(0.04f), m.base, m.metallic);
-            if (raw.fx.w > 0.0f && s.front && !scatter(sc,raw,m,s,n,wo,beta,rng)) break;
+            if (raw.fx.w > 0.0f && s.front && max3(raw.sssRadius.xyz) > travel * cfg.params.z * 4.0f && !scatter(sc,raw,m,s,n,wo,beta,rng)) break;
             float3 probs = lobe_probs(m,dot(n,wo));
             float3 po = s.p + s.ng * epsilon_at(s.p);
             for (uint j = 0; j < nSamples; ++j) {

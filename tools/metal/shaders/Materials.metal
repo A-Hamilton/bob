@@ -274,7 +274,9 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
 
     float tile = max(m.pattern.w, 1e-3f);
     if (m.images.x > 0) {
-        out.base = mat_photo(info[m.images.x-1], pixels, pw, 0.0f, n, tile) * m.color.xyz;
+        float3 c = mat_photo(info[m.images.x-1], pixels, pw, 0.0f, n, tile);
+        out.base = c * m.color.xyz;
+        out.emit *= c;
     }
     if (m.images.y > 0) {
         out.rough = lum(mat_photo(info[m.images.y-1], pixels, pw, 0.0f, n, tile));
