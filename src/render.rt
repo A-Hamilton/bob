@@ -561,30 +561,8 @@ pub fn value_noise(p: V3) -> (Real, V3) {
 }
 
 /// Scalar value noise in [0, 1], without the gradient.
-#[inline(never)]
 fn noise_v(p: V3) -> Real {
-    let xi = p.x.floor();
-    let yi = p.y.floor();
-    let zi = p.z.floor();
-    let (tx, ty, tz) = (p.x - xi, p.y - yi, p.z - zi);
-    let (fx, fy, fz) = (smooth_t(tx), smooth_t(ty), smooth_t(tz));
-    let (x, y, z) = (xi.to_i64_in() as i64, yi.to_i64_in() as i64, zi.to_i64_in() as i64);
-    let c000 = hash3(x, y, z);
-    let c100 = hash3(x.plus(1), y, z);
-    let c010 = hash3(x, y.plus(1), z);
-    let c110 = hash3(x.plus(1), y.plus(1), z);
-    let c001 = hash3(x, y, z.plus(1));
-    let c101 = hash3(x.plus(1), y, z.plus(1));
-    let c011 = hash3(x, y.plus(1), z.plus(1));
-    let c111 = hash3(x.plus(1), y.plus(1), z.plus(1));
-    let k1 = c100 - c000;
-    let k2 = c010 - c000;
-    let k3 = c001 - c000;
-    let k4 = c110 - c010 - k1;
-    let k5 = c011 - c001 - k2;
-    let k6 = c101 - c001 - k1;
-    let k7 = c111 - c011 - c101 + c001 - k4;
-    c000 + k1 * fx + k2 * fy + k3 * fz + k4 * fx * fy + k5 * fy * fz + k6 * fz * fx + k7 * fx * fy * fz
+    value_noise(p).0
 }
 
 /// Fractal noise in [0, 1] and its gradient.
@@ -609,19 +587,9 @@ fn fbm_d(p: V3, oct: usize) -> (Real, V3) {
     (s * k, g.mul(k))
 }
 
-#[inline(never)]
+/// `fbm_d` without the gradient.
 fn fbm(p: V3, oct: usize) -> Real {
-    let mut s = rl(0.0);
-    let mut a = rl(0.5);
-    let mut q = p;
-    let mut i = 0;
-    while i < oct {
-        s += a * noise_v(q);
-        q = q.mul(rl(2.03)).add(vf(1.7, 9.2, 3.1));
-        a *= 0.5;
-        i += 1;
-    }
-    s * (1.0 / (1.0 - 2.0 * a))
+    fbm_d(p, oct).0
 }
 
 fn voronoi(p: V3) -> Real {
@@ -639,9 +607,9 @@ fn voronoi(p: V3) -> Real {
                 let cy = yi.plus(dy);
                 let cz = zi.plus(dz);
                 let fp = v3(
-                    cx.f64_in() + hash(cx, cy, cz),
-                    cy.f64_in() + hash(cy, cz, cx.plus(7)),
-                    cz.f64_in() + hash(cz, cx, cy.plus(13)),
+                    cx.f64_in() + hash3(cx, cy, cz),
+                    cy.f64_in() + hash3(cy, cz, cx.plus(7)),
+                    cz.f64_in() + hash3(cz, cx, cy.plus(13)),
                 );
                 let d = fp.sub(p).len();
                 if d < best {
@@ -2404,14 +2372,14 @@ fn agx(c: V3) -> V3 {
 }
 
 /// Photographic: AgX, whose highlights roll off softly, with the contrast of a print about mid grey
-/// and, below white, half way back to the hue it had.
+/// and, below white, all the way back to the hue it had.
 #[inline(never)]
 fn film(c: V3) -> V3 {
     let f = |x: Real| 0.18 * (x * 5.0).powf(rl(1.3));
     let c = c.max(V3::zero());
     let x = agx(v3(f(c.x), f(c.y), f(c.z)));
     let y = x.lum();
-    x.lerp(c.mul(y / fmax(c.lum(), rl(1e-6))), 0.5 - 0.5 * y)
+    x.lerp(c.mul(y / fmax(c.lum(), rl(1e-6))), 1.0 - y)
 }
 
 pub fn srgb(x: Real) -> Real {
@@ -2491,109 +2459,6 @@ fn add_tris(sh: &Shaded, mi: u32, eb: u32, tris: &mut Vec<Tri>, attrs: &mut Vec<
     }
 }
 
-/// A corner of a triangle to render: its vertex, position, normal and UV.
-type Corner = (u32, V3, V3, V3);
-
-impl Shaded {
-    #[inline(never)]
-    fn corner(&self, i: usize) -> Corner {
-        (*self.idx.at(i), *self.pos.at(i), *self.nrm.at(i), self.uv.get(i).copied().unwrap_or(V3::zero()))
-    }
-}
-
-/// Splits the triangles of round shapes, for the picture only, so that outlines are curves and not
-/// chords: an edge whose ends are shaded as if it were bent gets a corner in the middle, moved out to
-/// where the curve would be. The faces of both sides agree on it, a flat cap with a round wall too.
-/// Edges that are off by less than `fine` allows (at p: its distance from .0 times .1, plus .2) stay.
-/// False when there are none.
-#[inline(never)]
-fn round_off(sh: &mut Shaded, fine: &(V3, Real, Real)) -> bool {
-    let n = sh.idx.len();
-    if n > 1200000 {
-        return false;
-    }
-    let base = sh.idx.iter().fold(0, |n, i| n.max(*i)).wrapping_add(1);
-    // The tightest bend at each corner. A face much larger than that is flat, and only leans toward
-    // the rounded edge next to it.
-    let mut tight = vec![rl(1e300); base as usize];
-    // The edges to split: corners, how far from the chord, how wide the bend is, and the new corner.
-    let mut found: Vec<(u32, u32, Real, Real, V3)> = Vec::new();
-    for i in 0..n {
-        let (a, b) = (sh.corner(i), sh.corner(next(i)));
-        let cs = a.2.dot(b.2);
-        // Less than 5 degrees apart is as good as flat.
-        if cs < rl(0.9962) {
-            let e = b.1.sub(a.1).mul(rl(0.125));
-            let (ea, eb) = (-e.dot(a.2), e.dot(b.2));
-            let off = b.2.mul(eb).add(a.2.mul(ea));
-            let (l, m) = (off.len(), a.1.add(b.1).mul(rl(0.5)));
-            let r = l / (1.0 - cs);
-            for p in [a.0, b.0] {
-                let x = tight.at_mut(p as usize);
-                *x = fmin(*x, r);
-            }
-            // A curve leans the same way at both ends, about as much; next to a corner only one does.
-            if fmin(ea, eb) * 3.0 > fmax(ea, eb) && l > m.sub(fine.0).len() * fine.1 + fine.2 {
-                found.put((a.0, b.0, l, r, m.add(off)));
-            }
-        }
-    }
-    // One new corner for each edge: the one that is moved the most.
-    let mut keys: Vec<u64> = Vec::new();
-    for f in &found {
-        keys.put(pkey(f.0.min(f.1), f.0.max(f.1)));
-    }
-    let mut mid: Vec<(u64, Real, V3)> = Vec::new();
-    for k in sort_order(&keys) {
-        let (f, key) = (found.at(k), *keys.at(k));
-        if f.3 < fmin(*tight.at(f.0 as usize), *tight.at(f.1 as usize)) * 3.0 {
-            match mid.last_mut() {
-                Some(m) if m.0 == key => {
-                    if f.2 > m.1 {
-                        *m = (key, f.2, f.4);
-                    }
-                }
-                _ => mid.put((key, f.2, f.4)),
-            }
-        }
-    }
-    if mid.is_empty() {
-        return false;
-    }
-    let mut new = Shaded { pos: Vec::new(), nrm: Vec::new(), idx: Vec::new(), uv: Vec::new() };
-    let mut i = 0;
-    while i < n {
-        // Which of the three sides have a middle, and which one.
-        let (mut split, mut m) = (0, [0usize; 3]);
-        for k in 0..3 {
-            let (a, b) = (sh.corner(i.plus(k)).0, sh.corner(next(i.plus(k))).0);
-            if let Ok(j) = mid.binary_search_by_key(&pkey(a.min(b), a.max(b)), |m| m.0) {
-                split |= 1usize << k;
-                m[k] = j;
-            }
-        }
-        // The new triangles for each choice of split sides, by corner; 3, 4, 5 are the middles.
-        for k in ["012", "032312", "014042", "034314042", "015512", "035315512", "014045542", "035314542345"][split & 7].bytes() {
-            let k = (k & 7) as usize;
-            let at = i.plus(k % 3);
-            let mut x = sh.corner(at);
-            if k > 2 {
-                let (b, j) = (sh.corner(next(at)), m[k % 3]);
-                x = (base.wrapping_add(j.u32()), mid.at(j).2, x.2.add(b.2).norm(), x.3.add(b.3).mul(rl(0.5)));
-            }
-            new.idx.put(x.0);
-            new.pos.put(x.1);
-            new.nrm.put(x.2);
-            if !sh.uv.is_empty() {
-                new.uv.put(x.3);
-            }
-        }
-        i = i.plus(3);
-    }
-    *sh = new;
-    true
-}
-
 /// The corner after corner `i` of a soup of triangles.
 fn next(i: usize) -> usize {
     if i.modulo(3) == 2 { i.minus(2) } else { i.plus(1) }
@@ -2607,71 +2472,71 @@ fn pieces(m: &Mesh, ts: &Vec<u32>, tris: &Vec<Tri>, attrs: &mut Vec<TriAttr>, fr
     let base = mats.len();
     let n = ts.iter().fold(0, |n, i| n.max(*i)) as usize + 1;
     let mut root = shells_of(ts, n);
-    // The material of the piece with each root; many pieces share the last ones.
-    let mut slot = vec![u32::MAX; n];
-    // Of each: its triangles, its box, and its longest edge.
-    let mut all: Vec<(u64, V3, V3, V3)> = Vec::new();
+    // The material of the piece with each root; many pieces share the last one.
+    let mut slot = vec![0usize; n];
     let mut i = 0;
     while i.times(3) < ts.len() {
-        let r = find(&mut root, *ts.at(i.times(3)) as usize);
-        if *slot.at(r) == u32::MAX {
-            *slot.at_mut(r) = all.len().min(4095).u32();
-            if all.len() < 4096 {
-                all.put((0, V3::splat(rl(1e300)), V3::splat(rl(-1e300)), V3::zero()));
+        let s = slot.at_mut(find(&mut root, *ts.at(i.times(3)) as usize));
+        if *s == 0 {
+            if mats.len() < base.plus(4096) {
+                mats.put(mt.clone());
+                like.put(0);
+                tex.put((V3::splat(rl(1e300)), at.1, V3::zero(), V3::splat(rl(-1e300))));
             }
+            *s = mats.len();
         }
-        let s = *slot.at(r);
-        let (t, p) = (tris.at(from.plus(i)), all.at_mut(s as usize));
-        let (lo, hi) = tri_bounds(t);
-        (p.0, p.1, p.2) = (p.0.wrapping_add(1), p.1.min(lo), p.2.max(hi));
-        let a = attrs.at_mut(from.plus(i));
-        a.mat = a.mat.wrapping_add(s);
+        let k = s.minus(1);
+        attrs.at_mut(from.plus(i)).mat = k.u32();
+        let n = like.at_mut(k);
+        *n = n.wrapping_add(1);
+        // For now the corners of the box, and the longest edge.
+        let (p, b) = (tex.at_mut(k), tri_bounds(tris.at(from.plus(i))));
+        (p.0, p.3) = (p.0.min(b.0), p.3.max(b.1));
         i = i.plus(1);
     }
     let grain = mt.sk == SH_WOOD || mt.sk == SH_MARBLE || mt.fin == FN_CLOTH;
     if grain {
         for f in &m.faces {
-            let mut a = *m.verts.at(*f.at(f.len().wrapping_sub(1)) as usize);
-            let p = all.at_mut(*slot.at(find(&mut root, *f.at(0) as usize)) as usize);
-            for i in f {
-                let b = *m.verts.at(*i as usize);
-                let e = b.sub(a);
-                if e.len2() > p.3.len2() * 1.001 {
-                    p.3 = e;
+            let Some(mut a) = f.last().copied().filter(|a| (*a as usize) < n) else { continue };
+            let s = *slot.at(find(&mut root, a as usize));
+            if s == 0 {
+                continue;
+            }
+            let p = tex.at_mut(s.minus(1));
+            for b in f {
+                let e = m.verts.at(*b as usize).sub(*m.verts.at(a as usize));
+                if e.len2() > p.2.len2() * 1.001 {
+                    p.2 = e;
                 }
-                a = b;
+                a = *b;
             }
         }
     }
-    for p in &all {
-        let d = p.2.sub(p.1);
-        let mut at = at;
-        let mut wide = rl(0.0);
-        if grain {
-            let x = p.3.norm();
-            // The thinnest way across the grain, and how wide the piece is the other way.
-            let mut thin = rl(1e300);
-            for k in 0..3 {
-                let w = d.axis(k);
-                if x.axis(k).abs() < rl(0.7) {
-                    wide = fmax(wide, w);
-                    if w < thin * 0.999 {
-                        (at.3, thin) = (*AXES.at(k), w);
-                    }
+    for k in base..mats.len() {
+        let (p, m, n) = (tex.at_mut(k), mats.at_mut(k), like.at_mut(k));
+        let (d, x) = (p.3.sub(p.0), p.2.norm());
+        m.fit(d.len(), unit);
+        // Alike are pieces of one colour and with the same number of triangles.
+        *n = if *n < 8 { 0 } else { (*n << 32) ^ (mt.color.dot(vf(1e6, 1e8, 1e9)).to_usize() as u64) };
+        p.0 = p.0.add(p.3).mul(rl(0.5));
+        (p.2, p.3) = (x, at.3);
+        if !grain {
+            (p.0, p.2) = (at.0, at.2);
+            continue;
+        }
+        // The thinnest way across the grain, and how wide the piece is the other way.
+        let (mut thin, mut wide) = (rl(1e300), rl(0.0));
+        for (a, w, c) in [(AXES[0], d.x, x.x), (AXES[1], d.y, x.y), (AXES[2], d.z, x.z)] {
+            if c.abs() < rl(0.7) {
+                wide = fmax(wide, w);
+                if w < thin * 0.999 {
+                    (p.3, thin) = (a, w);
                 }
             }
-            (at.0, at.2) = (p.1.add(p.2).mul(rl(0.5)), x);
         }
-        tex.put(at);
-        // Alike are pieces of one colour and with the same number of triangles.
-        like.put(if p.0 < 8 { 0 } else { (p.0 << 32) ^ (mt.color.dot(vf(1e6, 1e8, 1e9)).to_usize() as u64) });
-        mats.put(mt.clone());
-        if let Some(m) = mats.last_mut() {
-            m.fit(d.len(), unit);
-            // No tree gives a table top in one piece: wide ones are glued up from boards.
-            if m.sk == SH_WOOD && m.snow == rl(0.0) && mt.shader_scale < rl(0.0) && wide * unit > rl(0.3) {
-                m.snow = fmin(rl(-0.11) / unit, wide * -0.0275);
-            }
+        // No tree gives a table top in one piece: wide ones are glued up from boards.
+        if m.sk == SH_WOOD && m.snow == rl(0.0) && mt.shader_scale < rl(0.0) && wide * unit > rl(0.3) {
+            m.snow = rl(-0.11) / unit;
         }
     }
 }
@@ -2764,23 +2629,8 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     // Per triangle edge of parts with rounded edges: the neighbour's face normal across a hard edge.
     let mut edges: Vec<V3> = Vec::new();
     let unit = unit_mm(&sc.units) * 0.001;
-    // How far a corner may stand off the round shape it means: a third of a pixel, near enough. Without
-    // camera() the picture is taken to be as high as the scene is across.
-    let fine = {
-        let (mut lo, mut hi) = (V3::splat(rl(1e300)), V3::splat(rl(-1e300)));
-        for m in parts {
-            let (a, b) = m.bbox();
-            (lo, hi) = (lo.min(a), hi.max(b));
-        }
-        let (k, c) = (rl(0.33) / h.f64_in(), &sc.camera);
-        if c.set && !c.ortho { (c.pos, 2.0 * deg(c.fov * 0.5).tan() * k, rl(0.0)) } else { (V3::zero(), rl(0.0), hi.sub(lo).len() * k) }
-    };
     for m in parts {
-        let mut sh = shade(m);
-        let mut turn = 0;
-        while turn < 2 && round_off(&mut sh, &fine) {
-            turn = turn.plus(1);
-        }
+        let sh = shade(m);
         let mi = mats.len().u32_in();
         let mut mt = (*m.mat).clone();
         if rs.photo && mt.fin == 0 {
@@ -2927,9 +2777,10 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     } else if held.gain <= rl(0.0) {
         // Too much light by far would wash the colours out.
         let lev = meter(&ctx, &cam, rs.seed, aspect, threads);
-        // Lamps in the studio may be too weak as well; elsewhere the dark is taken as meant.
-        let low = if studio && own { rl(0.2) } else { rl(0.0) };
-        held.gain = clamp((clamp(lev, low, rl(0.4)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5));
+        // The studio's own lights are set for the part, and lamps in it may be too weak; elsewhere the
+        // dark is taken as meant.
+        let (low, top) = if !studio { (0.0, 0.4) } else if own { (0.2, 0.4) } else { (0.5, 0.5) };
+        held.gain = clamp((clamp(lev, rl(low), rl(top)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5));
     }
     let exp = (rl(2.0).powf(rs.exposure) * held.gain).get();
     // Render rows interleaved across threads.
