@@ -381,6 +381,14 @@ group("set", ["floor", "one"], pivot=(0,0,1))
         g = Glb(ARM + "arm = _arm | bind(pose(rig, lower=90)) | move(0,0,3)\n")
         self.assertNotIn("skins", g.doc)
         self.assertIn("bind last", g.out.stderr)
+        with TemporaryDirectory() as d:
+            # Once for two files, and also where the frames of a render run the script again.
+            src = ARM + "arm = _arm | bind(pose(rig, lower=90)) | move(0,0,3)\n"
+            for more in (["--out", f"{d}/b.glb"], ["--render", f"{d}/a.gif", "--frames", "2", "--size", "8", "--spp", "1"]):
+                r = subprocess.run([BOB, "eval", "--json", "--out", f"{d}/a.glb", *more, "-"], input=src,
+                                   text=True, capture_output=True, timeout=30)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual(sum("bind last" in w for w in json.loads(r.stdout)["warnings"]), 1)
 
     def test_names_with_quotes(self):
         g = Glb("""
