@@ -1,6 +1,6 @@
 //! Translate the evaluated Bob scene to the packed buffers in shaders/Shared.metal.
 //! No intermediate files or second interpretation of the .pipe language.
-use super::{Cam, Ctx, Image, Material, RLight, Real, RenderSettings, V3};
+use super::{Cam, Ctx, Image, Material, Place, RLight, Real, RenderSettings, V3};
 use std::ffi::{c_char, c_void};
 use std::mem::size_of_val;
 use std::slice;
@@ -43,7 +43,7 @@ struct Config {
 
 #[repr(C)]
 struct RawMat {
-    fields: [F4; 11],
+    fields: [F4; 13],
     images: U4,
 }
 
@@ -71,7 +71,7 @@ struct Timings {
 
 const _: () = {
     assert!(std::mem::size_of::<Config>() == 256);
-    assert!(std::mem::size_of::<RawMat>() == 192);
+    assert!(std::mem::size_of::<RawMat>() == 224);
     assert!(std::mem::size_of::<Emitter>() == 16);
 };
 
@@ -125,7 +125,7 @@ fn f4(x: Real, y: Real, z: Real, w: Real) -> F4 {
     [x.to_f32(), y.to_f32(), z.to_f32(), w.to_f32()]
 }
 
-fn material(m: &Material, tex: (V3, Real)) -> RawMat {
+fn material(m: &Material, tex: Place) -> RawMat {
     RawMat {
         fields: [
             xyz(m.color, m.alpha.to_f32()),
@@ -139,6 +139,8 @@ fn material(m: &Material, tex: (V3, Real)) -> RawMat {
             xyz(tex.0, tex.1.to_f32()),
             xyz(m.sss_radius, 0.0),
             xyz(m.sss_color, 0.0),
+            xyz(tex.2, m.fin as f32),
+            xyz(tex.3, m.fin_k.to_f32()),
         ],
         images: [m.ti[0] as u32, m.ti[1] as u32, m.ti[2] as u32, m.brush as u32],
     }
@@ -152,7 +154,7 @@ fn light(l: &RLight) -> [F4; 7] {
         xyz(l.b, l.cos_max.to_f32()),
         xyz(l.color, l.power.to_f32()),
         xyz(l.le, if l.camera { 1.0 } else { 0.0 }),
-        [l.cos_out.to_f32(), l.cos_in.to_f32(), l.size2.to_f32(), 0.0],
+        [l.cos_out.to_f32(), l.cos_in.to_f32(), l.size2.to_f32(), if l.soft { 1.0 } else { 0.0 }],
     ]
 }
 

@@ -147,8 +147,9 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
                 float2 p = (o + d * s.t).xy - cfg.world.hdri.yz;
                 float r = length(p) / cfg.world.hdri.w;
                 float k = smoothstep(0.5f, 3.25f, r);
-                float3 glow = mix(float3(0.66f), cfg.world.horizon.xyz, smoothstep(2.5f, 12.0f, r));
-                L += beta * glow * (k * cfg.world.top.w);
+                float3 glow = mix(float3(0.55f), cfg.world.horizon.xyz, smoothstep(2.5f, 12.0f, r));
+                // The part sees less of the backdrop than the camera does.
+                L += beta * glow * ((blur > 0.0f ? 0.5f*k : k) * cfg.world.top.w);
                 beta *= 1.0f - k;
             }
             float cap = bounce >= 2 ? cfg.params.y : 0.0f;
@@ -157,10 +158,11 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
                 for (uint i = 0; i < cfg.counts.y; ++i) {
                     const device Light &lt = sc.lights[i];
                     if (bounce == 0 && lt.le.w == 0.0f) continue;
-                    float lpdf = hit_light(lt,start,d,dist,seg);
+                    float shape;
+                    float lpdf = hit_light(lt,start,d,dist,seg,shape);
                     if (lpdf > 0.0f) {
                         float w = pdf > 0.0f ? power_heuristic(pdf,lpdf) : 1.0f;
-                        L += limit_energy(beta * lt.le.xyz * w, cap);
+                        L += limit_energy(beta * lt.le.xyz * (shape * w), cap);
                     }
                 }
             }
@@ -168,6 +170,7 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
                 // Cutouts keep bounce at zero. Reflected and refracted sky still lights the object.
                 if (bounce == 0 && cfg.options.w != 0u) return float4(0.0f);
                 float3 skyColor = environment(cfg.world, d, sc.pixels);
+                if (cfg.world.image.x == 0u && cfg.world.hdri.w > 0.0f && blur > 0.0f) skyColor *= 0.5f;
                 if (cfg.world.image.x == 0u || !counted) {
                     float w = cfg.world.image.x > 0u && pdf > 0.0f
                         ? power_heuristic(pdf, env_pdf(cfg.world,d,sc.pixels)) : 1.0f;
@@ -183,7 +186,7 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
             travel += dist;
             const device RawMat &raw = sc.materials[s.mat];
             float3 n = s.n;
-            float fp = travel * cfg.params.z * (1.0f + 30.0f * blur);
+            float fp = travel * cfg.params.z * (1.0f + 300.0f * blur);
             Mat m = eval_material(raw, s.p, n, d, fp, sc.info, sc.pixels);
             if (blur > 0.0f && m.transmission <= 0.0f) {
                 m.rough = max(m.rough,blur);

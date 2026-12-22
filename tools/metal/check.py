@@ -135,6 +135,7 @@ FIELD_SOURCES = [
 ]
 # Fields Metal needs no copy of, with the reason.
 FIELD_EXEMPT = {
+    "Material.vary": "render.rt folds it into colour and roughness",
     "Material.name": "only names the part",
     "Material.shader": "parsed into sk",
     "World.sky": "render.rt folds it into the studio rig",

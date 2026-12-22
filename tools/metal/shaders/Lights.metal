@@ -10,6 +10,13 @@ inline float sun_cap(const device Light &l) {
     return cap * (2.0f * PI) > 1e-9f ? cap : 0.0f;
 }
 
+// How bright an area light is at uv, each -1 to 1 across it. A softbox fades to its edges, 1 on average.
+inline float light_shape(const device Light &l, float2 uv) {
+    if (l.shape.w == 0.0f) return 1.0f;
+    float2 f = 1.0f - uv*uv*uv*uv;
+    return 1.5625f * f.x * f.y;
+}
+
 inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng) {
     uint kind = uint(l.pos.w);
     if (kind == 3u) {
@@ -34,7 +41,7 @@ inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng
         float cosine = -dot(wi, l.dir.xyz);
         if (cosine <= 1e-6f) return {};
         float pdf = dist2 / (cosine * width * height);
-        return {wi, dist * (1.0f - 1e-6f) - 1e-6f, l.le.xyz / pdf, pdf};
+        return {wi, dist * (1.0f - 1e-6f) - 1e-6f, l.le.xyz * light_shape(l, 2.0f*float2(u/width, v/height)) / pdf, pdf};
     }
 
     // Only consume the two point-source samples when soft shadows are requested.
@@ -59,8 +66,9 @@ inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng
 }
 
 // For MIS when a BSDF ray hits a source, return the competing light PDF.
-// The radiance is in l.le.xyz and the caller handles camera visibility.
-inline float hit_light(const device Light &l, float3 o, float3 d, float tmax, float seg_t) {
+// The radiance is l.le.xyz times `shape`, and the caller handles camera visibility.
+inline float hit_light(const device Light &l, float3 o, float3 d, float tmax, float seg_t, thread float &shape) {
+    shape = 1.0f;
     uint kind = uint(l.pos.w);
     if (kind == 2u) {
         float dn = dot(d, l.dir.xyz);
@@ -70,8 +78,9 @@ inline float hit_light(const device Light &l, float3 o, float3 d, float tmax, fl
         if (t <= 1e-6f || t >= tmax) return 0.0f;
         float3 q = d * t - toLight;
         float width = l.dir.w, height = l.shape.z;
-        if (abs(dot(q, l.tangent.xyz)) > 0.5f * width ||
-            abs(dot(q, l.bitangent.xyz)) > 0.5f * height) return 0.0f;
+        float2 uv = float2(dot(q, l.tangent.xyz) / width, dot(q, l.bitangent.xyz) / height) * 2.0f;
+        if (abs(uv.x) > 1.0f || abs(uv.y) > 1.0f) return 0.0f;
+        shape = light_shape(l, uv);
         float dist = t + seg_t;
         return dist * dist / (-dn * width * height);
     }

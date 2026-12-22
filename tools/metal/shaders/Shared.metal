@@ -18,6 +18,8 @@ struct RawMat {
     float4 tex;         // xyz bbox centre, w half-height
     float4 sssRadius;
     float4 sssColor;
+    float4 grain;       // xyz direction the piece runs in, w finish (0 or 1 = none, 2 solid, 3 cloth, 4 matte)
+    float4 thin;        // xyz its thinnest way across, w lumps of the finish to a unit of length
     uint4 images;       // xyz 1-based colour, roughness, bump (0 = none), w brush
 };
 
@@ -39,7 +41,7 @@ struct Light {
     float4 bitangent; // w cos_max
     float4 color;     // w power
     float4 le;        // w camera
-    float4 shape;     // cos_out, cos_in, area height, unused
+    float4 shape;     // cos_out, cos_in, area height, 1 for a softbox
 };
 
 struct World {
