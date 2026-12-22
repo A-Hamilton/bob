@@ -2428,31 +2428,13 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
     let aspect = rl(w.f64_in()) / h.f64_in();
     // Render rows interleaved across threads.
-    let mut color = Vec::with_capacity(w.times(h));
-    let mut alb = Vec::with_capacity(w.times(h));
-    let mut nrm = Vec::with_capacity(w.times(h));
-    let mut var = Vec::with_capacity(w.times(h));
-    let mut cov = Vec::with_capacity(if rs.transparent { w.times(h) } else { 0 });
-    {
+    let mut rows = {
         let ctx_ref = &ctx;
         let cam_ref = &cam;
         let seed = sc.render.seed;
-        let row = |y: usize| render_row(ctx_ref, cam_ref, seed, w, h, spp, aspect, y);
-        let mut rows = par_rows(h, threads, &row);
-        // Each row is freed once it is copied, so the frame is never held twice.
-        let mut y = 0;
-        while y < h {
-            let r = std::mem::take(rows.at_mut(y));
-            append(&mut color, &r, 0, w);
-            append(&mut alb, &r, w, w);
-            append(&mut nrm, &r, w.times(2), w);
-            append(&mut var, &r, w.times(3), w);
-            if rs.transparent {
-                unpack(&mut cov, &r, w.times(4), w);
-            }
-            y += 1;
-        }
-    }
+        let row = |y: usize| vec![render_row(ctx_ref, cam_ref, seed, w, h, spp, aspect, y)];
+        par_rows(h, 1, threads, &row)
+    };
     discard(ctx);
     discard(env);
     discard(bvh);
@@ -2462,13 +2444,27 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     discard(opaque);
     discard(rlights);
     let t_trace = clock() - t_start;
-    if rs.denoise && spp < 4096 {
-        color = denoise(color, &alb, &nrm, var, w, h, threads);
-    } else {
-        discard(var);
+    let mut a: Vec<u8> = Vec::new();
+    if rs.transparent {
+        for r in &rows {
+            for v in r.span(w.times(12), w.times(13)) {
+                a.push((rl(f64::from(*v)) * 255.0 + 0.5).to_usize_in().min(255) as u8);
+            }
+        }
     }
-    discard(alb);
-    discard(nrm);
+    if rs.denoise && spp < 4096 {
+        rows = denoise(rows, w, h, threads);
+    }
+    let mut color = Vec::with_capacity(w.times(h));
+    for r in rows.iter_mut() {
+        // Each row is freed once it is copied, so the frame is never held twice.
+        let r = std::mem::take(r);
+        let mut x = 0;
+        while x < w {
+            color.put(pixel(&r, x, w));
+            x += 1;
+        }
+    }
     let t_dn = clock() - t_start;
     let exp = (2.0f64).powf(rs.exposure.get());
     // Bloom: auto turns on at night (a dark world with no sun).
@@ -2483,23 +2479,17 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     // Tone map and encode rows in parallel.
     let tm = rs.tonemap;
     let cr = &color;
-    let f = |y: usize| tone_row(cr, w, y, tm, exp);
-    let rows = par_rows(h, threads, &f);
+    let f = |y: usize| vec![tone_row(cr, w, y, tm, exp)];
+    let rows = par_rows(h, 1, threads, &f);
     let mut rgb = Vec::with_capacity(w.times(h).times(3));
     for r in &rows {
         for c in r {
-            let mut k = 0;
-            while k < 3 {
-                rgb.put(c.axis(k).to_usize_in().min(255) as u8);
-                k += 1;
-            }
+            rgb.push(rl(f64::from(*c)).to_usize_in().min(255) as u8);
         }
     }
     let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
-    let a = if rs.transparent { cov.iter().map(|v| (*v * 255.0 + 0.5).to_usize_in().min(255) as u8).collect() } else { Vec::new() };
     discard(rows);
     discard(color);
-    discard(cov);
     Image { w, h, rgb, a, stats }
 }
 
@@ -2590,14 +2580,14 @@ pub fn visibility(sc: &Scene) -> Visibility {
 /// Row y of the image tone mapped with curve `tm` at exposure `exp`: 255 x the sRGB value plus
 /// a half, per channel.
 #[inline(never)]
-fn tone_row(color: &Vec<V3>, w: usize, y: usize, tm: usize, exp: f64) -> Vec<V3> {
-    let mut row = Vec::with_capacity(w);
+fn tone_row(color: &Vec<V3>, w: usize, y: usize, tm: usize, exp: f64) -> Vec<f32> {
+    let mut row = Vec::with_capacity(w.times(3));
     let mut i = y.times(w);
     while i < y.plus(1).times(w) {
         let c = (*color.at(i));
         let ag = if tm == 1 { agx(c.mul(rl(exp))) } else { V3::zero() };
         let q = |k: usize| clamp(srgb(tone(tm, c.axis(k) * exp, ag.axis(k))), rl(0.0), rl(1.0)) * 255.0 + 0.5;
-        row.put(v3(q(0), q(1), q(2)));
+        row.extend_from_slice(&[q(0).to_f32(), q(1).to_f32(), q(2).to_f32()]);
         i += 1;
     }
     row
@@ -2696,20 +2686,24 @@ fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
     out
 }
 
+/// Images are rows of planes: all of a row's x, then its y and so on, then room to load lanes
+/// past the end. A render has 12: colour and its variance, albedo and its, normal and its (see
+/// `render_row`), then coverage if transparent.
+type Rows = Vec<Vec<f32>>;
 
-/// The x, then the y, then the z of all of `v`, and room to load lanes past the end. Squares
-/// of what is kept fit an f32.
-fn planes(v: &Vec<V3>) -> Vec<f32> {
-    let mut out = Vec::with_capacity(v.len().times(3).plus(8));
+/// The three planes from `i`, `w` apart, as a V3.
+fn pixel(row: &Vec<f32>, i: usize, w: usize) -> V3 {
+    let at = |k: usize| rl(f64::from(*row.at(i.plus(w.times(k)))));
+    v3(at(0), at(1), at(2))
+}
+
+/// Sets those, and a fourth. Squares of what is kept fit an f32.
+fn set_pixel(row: &mut Vec<f32>, i: usize, w: usize, c: V3, v: Real) {
     let mut k = 0;
-    while k < 3 {
-        for q in v.iter() {
-            out.push(fmin([q.x, q.y, q.z][k], rl(1e15)).to_f32());
-        }
+    for x in [c.x, c.y, c.z, v] {
+        (*row.at_mut(i.plus(w.times(k)))) = fmin(x, rl(1e15)).to_f32();
         k += 1;
     }
-    out.resize(v.len().times(3).plus(8), 0.0);
-    out
 }
 
 /// Eight lanes from `i` of `v`.
@@ -2734,27 +2728,28 @@ fn store(v: &mut Vec<f32>, i: usize, x: f32x8) {
     }
 }
 
-/// Row y of the denoiser's input: each pixel's colour, then its variances (colour, albedo,
-/// normal). Firefly rejection: a channel far brighter than in all 8 neighbours is pulled down to
-/// twice the brightest. The variances are those of the 3x3 pixels around, or the pixel's own
-/// where it is noisier, as few samples tell little about noise.
+/// What the denoiser takes for row y of `t`: each pixel's colour, then its variances (colour,
+/// albedo, normal). Firefly rejection: a channel far brighter than in all 8 neighbours is pulled
+/// down to twice the brightest. The variances are those of the 3x3 pixels around, or the pixel's
+/// own where it is noisier, as few samples tell little about noise.
 #[inline(never)]
-fn denoise_prep(c: &Vec<V3>, var: &Vec<V3>, w: usize, h: usize, y: usize) -> Vec<V3> {
-    let mut out = vec![V3::zero(); w.times(2)];
+fn denoise_prep(t: &Rows, w: usize, h: usize, y: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; w.times(6)];
+    let row = t.at(y);
     let mut x = 0;
     while x < w {
-        let i = y.times(w).plus(x);
-        let (ci, v) = ((*c.at(i)), (*var.at(i)));
+        let ci = pixel(row, x, w);
+        let v = pixel(row, x.plus(w.times(3)), w.times(4));
         let mut nmax = V3::zero();
         let mut vs = V3::zero();
         let mut k = 0;
         while k < 9 {
             let (xx, yy) = (x.plus(k % 3), y.plus(k / 3));
             if xx >= 1 && yy >= 1 && xx <= w && yy <= h {
-                let j = yy.minus(1).times(w).plus(xx.minus(1));
-                vs = vs.add((*var.at(j)));
+                let (q, j) = (t.at(yy.minus(1)), xx.minus(1));
+                vs = vs.add(pixel(q, j.plus(w.times(3)), w.times(4)));
                 if k != 4 {
-                    nmax = nmax.max((*c.at(j)));
+                    nmax = nmax.max(pixel(q, j, w));
                 }
             }
             k += 1;
@@ -2765,8 +2760,10 @@ fn denoise_prep(c: &Vec<V3>, var: &Vec<V3>, w: usize, h: usize, y: usize) -> Vec
         let cut = |v: Real, m: Real| if v > m * 2.0 + 0.02 && se > v { m * 2.0 + 0.02 } else { v };
         let q = v3(cut(ci.x, nmax.x), cut(ci.y, nmax.y), cut(ci.z, nmax.z));
         let s = q.lum() / fmax(ci.lum(), rl(1e-30));
-        (*out.at_mut(x)) = q;
-        (*out.at_mut(w.plus(x))) = v.max(vs.mul(rl(1.0 / 9.0))).hadamard(v3(s * s, rl(1.0), rl(1.0)));
+        let v = v.max(vs.mul(rl(1.0 / 9.0)));
+        set_pixel(&mut out, x, w, q, v.x * s * s);
+        (*out.at_mut(w.times(4).plus(x))) = v.y.to_f32();
+        (*out.at_mut(w.times(5).plus(x))) = v.z.to_f32();
         x += 1;
     }
     out
@@ -2778,59 +2775,69 @@ fn denoise_prep(c: &Vec<V3>, var: &Vec<V3>, w: usize, h: usize, y: usize) -> Vec
 /// averages over the pixel's samples and as noisy as its colour where the lens blurs an edge, so
 /// they carry variances too. Light and albedo are filtered apart: colour is divided by the
 /// filtered albedo, so faint textures survive noise, plus 0.2, so dark paint doesn't raise it.
-fn denoise(c: Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: Vec<V3>, w: usize, h: usize, threads: usize) -> Vec<V3> {
-    let (cr, vr) = (&c, &var);
-    let f = |y: usize| denoise_prep(cr, vr, w, h, y);
-    let (mut c, mut var) = halves(par_rows(h, threads, &f), alb.len());
-    let (albs, nrms) = (&planes(alb), &planes(nrm));
-    let mut a = alb.clone();
-    let mut av: Vec<V3> = var.iter().map(|v| v3(v.y, v.y, v.z)).collect();
-    a = denoise_pass(a, &mut av, albs, nrms, w, h, 1, threads);
-    a = denoise_pass(a, &mut av, albs, nrms, w, h, 2, threads);
-    discard(av);
-    let mut i = 0;
-    while i < c.len() {
-        let d = (*a.at(i)).add(V3::splat(rl(0.2)));
-        let r = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
-        (*a.at_mut(i)) = d;
-        (*c.at_mut(i)) = (*c.at(i)).hadamard(r);
-        var.at_mut(i).x *= r.len2() / 3.0;
-        i += 1;
+fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
+    let tr = &t;
+    let f = |y: usize| vec![denoise_prep(tr, w, h, y)];
+    let mut from = par_rows(h, 1, threads, &f);
+    for (r, q) in t.iter_mut().zip(from.iter_mut()) {
+        let q = std::mem::take(q);
+        let mut k = 0;
+        // Planes 0 to 3, 7 and 11.
+        while k < 6 {
+            let to = if k < 4 { k } else { k.times(4).minus(9) };
+            copy(r, to.times(w), &q, k.times(w), w);
+            k += 1;
+        }
     }
-    let mut step = 1;
+    let mut a = denoise_pass(&t, 4, &t, w, h, 1, threads);
+    a = denoise_pass(&a, 0, &t, w, h, 2, threads);
+    for (r, q) in t.iter_mut().zip(a.iter()) {
+        let mut x = 0;
+        while x < w {
+            let d = pixel(q, x, w).add(V3::splat(rl(0.2)));
+            let i = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+            let v = rl(f64::from(*r.at(x.plus(w.times(3))))) * (i.len2() / 3.0);
+            let c = pixel(r, x, w).hadamard(i);
+            set_pixel(r, x, w, c, v);
+            x += 1;
+        }
+    }
+    let mut c = denoise_pass(&t, 0, &t, w, h, 1, threads);
+    // The light in `t` is done with: its place takes the albedo, to free that.
+    for (r, q) in t.iter_mut().zip(a.iter()) {
+        copy(r, 0, q, 0, w.times(3));
+    }
+    discard(a);
+    let mut step = 2;
     while step < 16 {
-        c = denoise_pass(c, &mut var, albs, nrms, w, h, step, threads);
+        c = denoise_pass(&c, 0, &t, w, h, step, threads);
         step = step.times(2);
     }
-    i = 0;
-    while i < c.len() {
-        (*c.at_mut(i)) = (*c.at(i)).hadamard((*a.at(i)));
-        i += 1;
+    for (r, q) in c.iter_mut().zip(t.iter()) {
+        let mut x = 0;
+        while x < w {
+            let c = pixel(r, x, w).hadamard(pixel(q, x, w).add(V3::splat(rl(0.2))));
+            set_pixel(r, x, w, c, rl(0.0));
+            x += 1;
+        }
     }
     c
 }
 
-/// The first and the second half of every row (or band of rows), as two images.
-fn halves(mut rows: Vec<Vec<V3>>, n: usize) -> (Vec<V3>, Vec<V3>) {
-    let mut a = Vec::with_capacity(n);
-    let mut b = Vec::with_capacity(n);
-    for r in rows.iter_mut() {
-        let r = std::mem::take(r);
-        let k = r.len() / 2;
-        append(&mut a, &r, 0, k);
-        append(&mut b, &r, k, k);
-    }
-    (a, b)
-}
-
-/// One pass over `cur` with taps `step` apart; `var` (its x) becomes the variance left.
+/// Copies n values of `from`, from i on, to `to`, from k on.
 #[inline(never)]
-fn denoise_pass(cur: Vec<V3>, var: &mut Vec<V3>, alb: &Vec<f32>, nrm: &Vec<f32>, w: usize, h: usize, step: usize, threads: usize) -> Vec<V3> {
-    let (cr, vr) = (&planes(&cur), &planes(var));
-    let f = |b: usize| denoise_band(cr, vr, alb, nrm, w, h, b.times(BAND), step);
-    let (c, v) = halves(par_rows(h.plus(BAND - 1) / BAND, threads, &f), cur.len());
-    *var = v;
-    c
+fn copy(to: &mut Vec<f32>, k: usize, from: &Vec<f32>, i: usize, n: usize) {
+    if let (Some(a), Some(b)) = (to.get_mut(k..k.plus(n)), from.get(i..i.plus(n))) {
+        a.copy_from_slice(b);
+    }
+}
+
+/// One pass over the four planes of `cur` from `base` on, with taps `step` apart; the fourth
+/// becomes the variance left. `t` holds the albedo, the normal and their variances.
+#[inline(never)]
+fn denoise_pass(cur: &Rows, base: usize, t: &Rows, w: usize, h: usize, step: usize, threads: usize) -> Rows {
+    let f = |y: usize| denoise_band(cur, base.times(w), t, w, h, y, step);
+    par_rows(h, BAND, threads, &f)
 }
 
 /// Rows filtered together, which share their patches' distances.
@@ -2847,11 +2854,11 @@ fn apart(p: [f32x8; 3], q: [f32x8; 3], vp: f32x8, vq: f32x8, k: f32, rel: f32, l
     (dot(e, e) - vp - vp.simd_lt(vq).select(vp, vq)) / (f32x8::splat(k) * v + f32x8::splat(rel) * (dot(p, p) + dot(q, q)) + f32x8::splat(least))
 }
 
-/// BAND rows from y0 of one pass: the filtered values, then their variances.
+/// BAND rows from y0 of one pass.
 #[inline(never)]
-fn denoise_band(cur: &Vec<f32>, var: &Vec<f32>, alb: &Vec<f32>, nrm: &Vec<f32>, w: usize, h: usize, y0: usize, step: usize) -> Vec<V3> {
+fn denoise_band(cur: &Rows, base: usize, t: &Rows, w: usize, h: usize, y0: usize, step: usize) -> Rows {
     let kernel = [0.0625f32, 0.25, 0.375, 0.25, 0.0625];
-    let all = w.times(h);
+    let (w3, w4) = (base.plus(w.times(3)), w.times(4));
     let y1 = y0.plus(BAND).min(h);
     // Rows of the band's own images are `wide` apart, so that lanes past a row's end stay off
     // the next: weighted sums of three channels and of the variance, then of the weights.
@@ -2880,12 +2887,12 @@ fn denoise_band(cur: &Vec<f32>, var: &Vec<f32>, alb: &Vec<f32>, nrm: &Vec<f32>, 
         let last = y1.plus(1).min(end);
         let mut y = first;
         while y < last {
-            let (pi, qi) = (y.times(w), y.plus(oy).minus(back).times(w).plus(ox));
+            let (p, q) = (cur.at(y), cur.at(y.plus(oy).minus(back)));
             let to = y.plus(1).minus(y0).times(wide);
             let mut x = lo;
             while x < hi {
-                let (i, j) = (pi.plus(x), qi.plus(x).minus(back));
-                let d = apart(load3(cur, i, all), load3(cur, j, all), load(var, i), load(var, j), 0.5, 2e-4, 3e-6);
+                let (i, j) = (x, x.plus(ox).minus(back));
+                let d = apart(load3(p, base.plus(i), w), load3(q, base.plus(j), w), load(p, w3.plus(i)), load(q, w3.plus(j)), 0.5, 2e-4, 3e-6);
                 store(&mut dist, to.plus(x), d);
                 x = x.plus(8);
             }
@@ -2908,29 +2915,32 @@ fn denoise_band(cur: &Vec<f32>, var: &Vec<f32>, alb: &Vec<f32>, nrm: &Vec<f32>, 
             }
             (*col.at_mut(lo)) = (*col.at(lo.plus(1)));
             (*col.at_mut(hi.plus(1))) = (*col.at(hi));
-            let (pi, qi) = (y.times(w), y.plus(oy).minus(back).times(w).plus(ox));
+            let z = y.plus(oy).minus(back);
+            let (p, q, tp, tq) = (cur.at(y), cur.at(z), t.at(y), t.at(z));
             let row = y.minus(y0).times(wide);
             let mean = one / f32x8::splat(rl(to.minus(from).times(3).f64_in()).to_f32());
             x = lo;
             while x < hi {
-                let (i, j) = (pi.plus(x), qi.plus(x).minus(back));
+                let (i, j) = (x, x.plus(ox).minus(back));
                 let m = (load(&col, x) + load(&col, x.plus(1)) + load(&col, x.plus(2))) * mean;
-                let at = |k: usize| (load(var, i.plus(all.times(k))), load(var, j.plus(all.times(k))));
-                let ((ci, cj), (ai, aj), (ni, nj)) = (at(0), at(1), at(2));
-                let a = apart(load3(alb, i, all), load3(alb, j, all), ai, aj, 1.2, 0.0, 0.006);
-                let n = apart(load3(nrm, i, all), load3(nrm, j, all), ni, nj, 1.2, 0.0, 0.006);
+                // Albedo from plane 4, normal from 8, each before its variance.
+                let of = |k: usize| {
+                    let (i, j) = (i.plus(w4.times(k)), j.plus(w4.times(k)));
+                    apart(load3(tp, i, w), load3(tq, j, w), load(tp, i.plus(w.times(3))), load(tq, j.plus(w.times(3))), 1.2, 0.0, 0.006)
+                };
+                let (a, n) = (of(1), of(2));
                 // Where colour is still mostly noise, surfaces count for less: a lone pixel on a
                 // corner would find none like it.
-                let c = load3(cur, i, all);
+                let c = load3(p, base.plus(i), w);
                 let l = f32x8::splat(1e-4) + c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
-                let s = most(a, n) * (l / (l + f32x8::splat(5.0) * ci));
+                let s = most(a, n) * (l / (l + f32x8::splat(5.0) * load(p, w3.plus(i))));
                 // Near exp(-distance), but 0 from 4 on and at most 1.
                 let g = most(one - f32x8::splat(0.25) * most(most(s, m), zero), zero);
                 let g = g * g;
                 let g = g * g * ky;
-                let q = load3(cur, j, all);
+                let c = load3(q, base.plus(j), w);
                 let mut o = row.plus(x);
-                for v in [q[0] * g, q[1] * g, q[2] * g, cj * g * g, g] {
+                for v in [c[0] * g, c[1] * g, c[2] * g, load(q, w3.plus(j)) * g * g, g] {
                     let t = load(&sums, o) + v;
                     store(&mut sums, o, t);
                     o = o.plus(part);
@@ -2940,51 +2950,31 @@ fn denoise_band(cur: &Vec<f32>, var: &Vec<f32>, alb: &Vec<f32>, nrm: &Vec<f32>, 
             y = y.plus(1);
         }
     }
-    let n = y1.minus(y0).times(w);
-    let mut out = Vec::with_capacity(n.times(2).plus(1));
-    let mut half = 0;
-    while half < 2 {
-        let mut i = 0;
-        while i < n {
-            let o = (i / w).times(wide).plus(i % w);
+    let mut out = Vec::with_capacity(BAND);
+    let mut y = y0;
+    while y < y1 {
+        let mut row = vec![0.0f32; w4.plus(8)];
+        let mut x = 0;
+        while x < w {
+            let o = y.minus(y0).times(wide).plus(x);
             let at = |k: usize| rl(f64::from(*sums.at(o.plus(part.times(k)))));
             let r = 1.0 / fmax(at(4), rl(1e-30));
-            out.put(if half == 0 {
-                v3(at(0), at(1), at(2)).mul(r)
-            } else {
-                let v = |k: usize| rl(f64::from(*var.at(y0.times(w).plus(i).plus(all.times(k)))));
-                // Neighbours averaged before share noise, so less of it goes than the weights say.
-                let left = at(3) * r * r;
-                v3((left * (left * v(0)).sqrt()).sqrt(), v(1), v(2))
-            });
-            i += 1;
+            // Neighbours averaged before share noise, so less of it goes than the weights say.
+            let left = at(3) * r * r;
+            let v = rl(f64::from(*cur.at(y).at(w3.plus(x))));
+            set_pixel(&mut row, x, w, v3(at(0), at(1), at(2)).mul(r), (left * (left * v).sqrt()).sqrt());
+            x += 1;
         }
-        half += 1;
+        out.put(row);
+        y += 1;
     }
     out
 }
 
-/// Appends the n values of `row` from i to `out`.
+/// One row of the image: colour, albedo and normal, each with its variance, then coverage.
 #[inline(never)]
-fn append(out: &mut Vec<V3>, row: &Vec<V3>, i: usize, n: usize) {
-    out.extend_from_slice(row.span(i, i.plus(n)));
-}
-
-/// Appends n numbers, packed three to a V3 in `row` from i, to `out`.
-#[inline(never)]
-fn unpack(out: &mut Vec<Real>, row: &Vec<V3>, i: usize, n: usize) {
-    let mut x = 0;
-    while x < n {
-        out.put((*row.at(i.plus(x / 3))).axis(x % 3));
-        x += 1;
-    }
-}
-
-/// One row of the image: colour, albedo, normal, their variances and coverage.
-#[inline(never)]
-fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, y: usize) -> Vec<V3> {
-    // Colour, albedo, normal, variances, then coverage packed three to a V3.
-    let mut rc = vec![V3::zero(); w.times(4).plus(w.plus(2) / 3)];
+fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, y: usize) -> Vec<f32> {
+    let mut rc = vec![0.0f32; w.times(if ctx_ref.clear { 13 } else { 12 }).plus(8)];
     // BVH traversal stack, set up once per row.
     let mut st: Stack = [(0, 0, rl(0.0)); 64];
     let mut x = 0;
@@ -3022,78 +3012,52 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
             s += 1;
         }
         let inv = rl(1.0) / hits.max(1).f64_in();
-        (*rc.at_mut(x)) = acc.mul(inv);
-        (*rc.at_mut(w.plus(x))) = aa.mul(inv);
-        (*rc.at_mut(w.times(2).plus(x))) = an.mul(inv);
         // Variances of the pixel means, over the three channels.
         let of = |s: Real, m: V3| fmax(s * inv - m.mul(inv).len2(), rl(0.0)) * inv;
-        (*rc.at_mut(w.times(3).plus(x))) = v3(of(l2.x, acc), of(l2.y, aa), of(l2.z, an));
+        set_pixel(&mut rc, x, w, acc.mul(inv), of(l2.x, acc));
+        set_pixel(&mut rc, x.plus(w.times(4)), w, aa.mul(inv), of(l2.y, aa));
+        set_pixel(&mut rc, x.plus(w.times(8)), w, an.mul(inv), of(l2.z, an));
         if ctx_ref.clear {
-            let c = rc.at_mut(w.times(4).plus(x / 3));
-            let v = rl(hits.f64_in()) / spp.f64_in();
-            match x % 3 {
-                0 => c.x = v,
-                1 => c.y = v,
-                _ => c.z = v,
-            }
+            (*rc.at_mut(x.plus(w.times(12)))) = (rl(hits.f64_in()) / spp.f64_in()).to_f32();
         }
         x += 1;
     }
     rc
 }
 
-/// Runs f on every row 0..h, each thread taking the next row not yet started (so a slow or
-/// descheduled thread holds up no one); returns the rows in order. One non-generic helper keeps
-/// the binary small.
+/// Runs f on every band of `n` rows of 0..h, given its first; each thread takes the next not yet
+/// started (so a slow or descheduled thread holds up no one). Returns the rows in order. One
+/// non-generic helper keeps the binary small.
 #[inline(never)]
-fn par_rows(h: usize, threads: usize, f: &(dyn Fn(usize) -> Vec<V3> + Sync + Unconditional)) -> Vec<Vec<V3>> {
+fn par_rows(h: usize, n: usize, threads: usize, f: &(dyn Fn(usize) -> Rows + Sync + Unconditional)) -> Rows {
     let next = AtomicUsize::new(0);
     let nr = &next;
-    // Each row comes back with its number appended as one more element.
-    let mut parts: Vec<Vec<Vec<V3>>> = std::thread::scope(|scope| {
+    let mut parts: Vec<Vec<(usize, Rows)>> = std::thread::scope(|scope| {
         let mut hs = Vec::new();
         let mut t = 0;
         while t < threads {
             hs.put(scope.spawn(move || {
-                let mut rows = Vec::new();
+                let mut done = Vec::new();
                 loop {
-                    let y = nr.fetch_add(1, Ordering::Relaxed);
+                    let y = nr.fetch_add(n, Ordering::Relaxed);
                     if y >= h {
                         break;
                     }
-                    let mut r = f(y);
-                    r.put(V3::splat(rl(y.f64_in())));
-                    rows.put(r);
+                    done.put((y, f(y)));
                 }
-                rows
+                done
             }));
             t = t.plus(1);
         }
         hs.into_iter().map(|hd| hd.join()).collect()
     });
-    // Each thread's rows come in increasing order: merge them.
-    let mut out: Vec<Vec<V3>> = Vec::with_capacity(h);
-    let mut cur = vec![0usize; threads];
-    let mut y = 0;
-    while y < h {
-        let mut t = 0;
-        while t < threads {
-            let k = (*cur.at(t));
-            let p = parts.at_mut(t);
-            if k < p.len() {
-                let r = p.at_mut(k);
-                if let Some(tag) = r.last() {
-                    if tag.x.to_usize_in() == y {
-                        r.pop();
-                        out.put(std::mem::take(r));
-                        (*cur.at_mut(t)) = k.plus(1);
-                        break;
-                    }
-                }
-            }
-            t = t.plus(1);
+    let mut out: Rows = vec![Vec::new(); h];
+    for (y, rows) in parts.iter_mut().flatten() {
+        let mut k = *y;
+        for r in rows.iter_mut() {
+            (*out.at_mut(k)) = std::mem::take(r);
+            k = k.plus(1);
         }
-        y += 1;
     }
     out
 }
