@@ -29,6 +29,8 @@ def convert(name: str, source: str) -> str:
         edit("mod at;", "mod kernel;\nmod at;")
     elif name in ("mesh", "export"):
         edit("kernel::", "crate::kernel::")
+        if name == "export":
+            edit("(dyn Fn(usize) -> [Real; 4] + Unconditional)", "dyn Fn(usize) -> [Real; 4]")
     elif name == "cli":
         # Rattle's write-failure handler takes a message and a source location.
         edit("core::panicking::abort_at(", "write_failed(", 2)
