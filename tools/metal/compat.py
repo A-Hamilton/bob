@@ -41,7 +41,7 @@ def convert(name: str, source: str) -> str:
         edit("use std::simd::{f32x8, f64x2, f64x4, Select};", "use lanes::{f32x8, f64x2, f64x4};")
         edit("use std::simd::num::SimdFloat;", "")
         edit("Fn() -> Real + Unconditional + Drop", "Fn() -> Real")
-        edit("Vec<V3> + Sync + Unconditional", "Vec<V3> + Sync")
+        edit("Rows + Sync + Unconditional", "Rows + Sync")
         edit("hd.join()", 'hd.join().expect("render worker panicked")')
     elif name == "math":
         # Rattle's Drop bound means "owns a destructor"; Rust's Drop trait does not.
