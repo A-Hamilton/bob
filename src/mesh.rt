@@ -775,64 +775,69 @@ impl Ears {
 
 #[inline(never)]
 fn ear_clip(m: &Mesh, f: &Vec<u32>, out: &mut Vec<[u32; 3]>) {
-    let n = m.face_normal(f);
-    let mut e = Ears::new(f.len());
-    // The corners of a long outline in a grid; the scan below takes as long as the outline.
+    let mut p: Vec<V3> = Vec::new();
+    for v in f {
+        p.put((*m.verts.at(*v as usize)));
+    }
+    let start = out.len();
+    let r = clip_ears(&p, m.face_normal(f), rl(1e-14), out);
+    // Any corners left past three have no ear: they become a fan.
+    let mut j = 1;
+    while j.plus(1) < r.len() {
+        out.put([(*r.at(0)).u32_in(), (*r.at(j)).u32_in(), (*r.at(j.plus(1))).u32_in()]);
+        j = j.plus(1);
+    }
+    for t in out.iter_mut().skip(start) {
+        *t = [(*f.at(t[0] as usize)), (*f.at(t[1] as usize)), (*f.at(t[2] as usize))];
+    }
+}
+
+/// Clips the ears of the outline `ps` around the normal n, whose triangles go to `out`, until
+/// three corners are left or none is an ear; gives those left. An ear has more than `least` area.
+#[inline(never)]
+pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, out: &mut Vec<[u32; 3]>) -> Vec<usize> {
+    let mut e = Ears::new(ps.len());
     let mut boxes: Vec<(V3, V3)> = Vec::new();
-    for v in f.iter().filter(|_| f.len() >= 64) {
-        boxes.put(((*m.verts.at(*v as usize)), (*m.verts.at(*v as usize))));
+    for p in ps {
+        boxes.put((*p, *p));
     }
     let mut g = Grid::new(boxes);
+    let size = g.size.x + g.size.y + g.size.z;
+    let all = iota32(ps.len().u32_in());
     let mut near: Vec<u32> = Vec::new();
-    let mut guard = 0;
-    while e.left > 3 && guard < 10000 {
+    while e.left > 3 {
         let ib = match e.pick() { Some(x) => x, None => break };
         let (ia, ic) = ((*e.prev.at(ib)), (*e.next.at(ib)));
-        let t = [(*f.at(ia)), (*f.at(ib)), (*f.at(ic))];
-        let a = (*m.verts.at(t[0] as usize));
-        let b = (*m.verts.at(t[1] as usize));
-        let c = (*m.verts.at(t[2] as usize));
-        let mut q = ib;
+        let (a, b, c) = ((*ps.at(ia)), (*ps.at(ib)), (*ps.at(ic)));
         let area = b.sub(a).cross(c.sub(b)).dot(n);
-        let mut j = ia;
-        if area > rl(1e-14) {
+        let mut q = ib;
+        if area > least {
+            // Without an angle under 1e-6, rounding cannot put a point more than 1e-6 of the
+            // outline's size outside the triangle's box inside the triangle: only points in the
+            // box matter.
+            let wide = area > 1e-6 * n.len() * fmax(a.sub(b).len2(), fmax(b.sub(c).len2(), c.sub(a).len2()));
+            if wide {
+                g.query(a.min(b).min(c), a.max(b).max(c), 1e-6 * size, &mut near);
+            }
+            // The first one after ic, or in csg's rings the first.
+            let round = !wide || least > rl(0.0);
             q = usize::MAX;
-            j = (*e.next.at(ic));
-        }
-        // As in csg::ear_block, only corners in the box of a triangle that is not a sliver can
-        // be in it. The first after ic counts, as in the scan.
-        if f.len() >= 64 && j != ia && area > 1e-6 * n.len() * fmax(a.sub(b).len2(), fmax(b.sub(c).len2(), c.sub(a).len2())) {
-            j = ia;
-            g.query(a.min(b).min(c), a.max(b).max(c), 1e-6 * g.size.len(), &mut near);
-            for i in &near {
-                let (i, v) = (*i as usize, (*f.at(*i as usize)));
-                if (q == usize::MAX || (q < ic && i > ic)) && (*e.next.at(i)) != usize::MAX && v != t[0] && v != t[1] && v != t[2] && point_in_tri((*m.verts.at(v as usize)), a, b, c, n) {
-                    q = i;
+            for i in if wide { &near } else { &all } {
+                let i = *i as usize;
+                if (q == usize::MAX || round && q < ic && i > ic) && (*e.next.at(i)) != usize::MAX {
+                    let p = (*ps.at(i));
+                    if p != a && p != b && p != c && point_in_tri(p, a, b, c, n) {
+                        q = i;
+                    }
                 }
             }
         }
-        while j != ia && q == usize::MAX {
-            let v = (*f.at(j));
-            if v != t[0] && v != t[1] && v != t[2] && point_in_tri((*m.verts.at(v as usize)), a, b, c, n) {
-                q = j;
-            }
-            j = (*e.next.at(j));
-        }
         if q == usize::MAX {
-            out.put(t);
-            guard = guard.plus(1);
+            out.put([ia.u32_in(), ib.u32_in(), ic.u32_in()]);
         }
         e.found(ib, q);
     }
-    if guard < 10000 || e.left == 3 {
-        // Any corners left past three have no ear: they become a fan.
-        let r = e.rest();
-        let mut j = 1;
-        while j.plus(1) < r.len() {
-            out.put([(*f.at((*r.at(0)))), (*f.at((*r.at(j)))), (*f.at((*r.at(j.plus(1)))))]);
-            j = j.plus(1);
-        }
-    }
+    e.rest()
 }
 
 #[inline(never)]

@@ -696,44 +696,6 @@ pub fn crossings(ts: &Vec<(V3, V3, V3)>, eps: Real) -> Vec<usize> {
     out
 }
 
-/// Point-in-solid by ray parity against a triangle list.
-#[inline(never)]
-pub fn inside(p: V3, tris: &Vec<(V3, V3, V3)>) -> bool {
-    let dirs = [vf(0.5773502, 0.5773503, 0.5773504), vf(-0.31, 0.83, -0.46), vf(0.71, -0.29, 0.64)];
-    let mut votes = 0;
-    for d0 in dirs.iter() {
-        let d = d0.norm_in();
-        let mut cnt = 0;
-        for (a, b, c) in tris {
-            let e1 = b.sub(*a);
-            let e2 = c.sub(*a);
-            let pv = d.cross(e2);
-            let det = e1.dot(pv);
-            if det.abs() < rl(1e-14) {
-                continue;
-            }
-            let inv = 1.0 / det;
-            let tv = p.sub(*a);
-            let u = tv.dot(pv) * inv;
-            if u < rl(0.0) || u > rl(1.0) {
-                continue;
-            }
-            let qv = tv.cross(e1);
-            let v = d.dot(qv) * inv;
-            if v < rl(0.0) || u + v > rl(1.0) {
-                continue;
-            }
-            if e2.dot(qv) * inv > rl(1e-9) {
-                cnt = cnt.plus(1);
-            }
-        }
-        if cnt % 2 == 1 {
-            votes = votes.plus(1);
-        }
-    }
-    votes >= 2
-}
-
 pub fn tri_list(m: &Mesh) -> Vec<(V3, V3, V3)> {
     tris_near(m, V3::zero(), V3::zero(), rl(1e300))
 }
@@ -790,7 +752,7 @@ pub fn pierced(m: &Mesh) -> bool {
 /// Splits the polygons of `m` into those near the other solid (candidates
 /// for exact clipping) and those whole inside or outside it.
 /// Returns (all polys, candidate flags, inside flags).
-fn classify(m: &Mesh, polys: &[(Poly, usize)], other_grid: &Grid, other_tris: &Vec<(V3, V3, V3)>, pad: Real) -> (Vec<bool>, Vec<bool>) {
+fn classify(m: &Mesh, polys: &[(Poly, usize)], other_grid: &Grid, ray: &RayGrid, pad: Real) -> (Vec<bool>, Vec<bool>) {
     let n = polys.len();
     let mut cand = flags(n, false);
     let mut face_cand = flags(m.faces.len(), false);
@@ -828,7 +790,7 @@ fn classify(m: &Mesh, polys: &[(Poly, usize)], other_grid: &Grid, other_tris: &V
             let f = &(*m.faces.at((*polys.at(i)).1));
             let r = uf_find(&mut parent, (*f.at(0)) as usize);
             if (*comp_state.at(r)) == 0 {
-                (*comp_state.at_mut(r)) = if inside(middle(&polys[i].0.v), other_tris) { 1 } else { 2 };
+                (*comp_state.at_mut(r)) = if ray.inside(middle(&polys[i].0.v)) { 1 } else { 2 };
             }
             (*ins.at_mut(i)) = (*comp_state.at(r)) == 1;
         }
@@ -1435,10 +1397,8 @@ fn boolean_impl(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
     let grid_a = Grid::new(boxes.span(0, na).to_vec());
     let grid_b = Grid::new(boxes.span(na, boxes.len()).to_vec());
     let (pa, pb) = (originals.span(0, na), originals.span(na, originals.len()));
-    let tris_a = tri_list(a);
-    let tris_b = tri_list(b);
-    let (cand_a, in_a) = classify(a, pa, &grid_b, &tris_b, pad);
-    let (cand_b, in_b) = classify(b, pb, &grid_a, &tris_a, pad);
+    let (cand_a, in_a) = classify(a, pa, &grid_b, &RayGrid::new(b, alo, ahi), pad);
+    let (cand_b, in_b) = classify(b, pb, &grid_a, &RayGrid::new(a, blo, bhi), pad);
     let mut out: Vec<Poly> = Vec::new();
     let (all_a, ca) = sort_out(pa, &cand_a, &in_a, op == Op::Intersect, false, &mut out);
     let (all_b, cb) = sort_out(pb, &cand_b, &in_b, op != Op::Union, op == Op::Subtract, &mut out);
@@ -1880,78 +1840,24 @@ fn ring_shape(r: &Vec<V3>) -> (V3, bool) {
     (n, true)
 }
 
-/// Whether q, unless it is one of the corners, is inside triangle a, b, c or on its edge.
-#[inline]
-fn in_ear(q: (Real, Real), a: (Real, Real), b: (Real, Real), c: (Real, Real)) -> bool {
-    let same = |p: (Real, Real)| p.0 == q.0 && p.1 == q.1;
-    cross2(a, b, q) >= rl(0.0) && cross2(b, c, q) >= rl(0.0) && cross2(c, a, q) >= rl(0.0) && !(same(a) || same(b) || same(c))
-}
-
-/// A point of the ring that keeps corner b from being an ear, as Ears::found takes it. `g` holds
-/// the points, and is as wide as `size`.
-#[inline(never)]
-fn ear_block(ring2: &Vec<(Real, Real)>, e: &Ears, g: &mut Grid, size: Real, near: &mut Vec<u32>, ib: usize) -> usize {
-    let (ia, ic) = ((*e.prev.at(ib)), (*e.next.at(ib)));
-    let (a, b, c) = ((*ring2.at(ia)), (*ring2.at(ib)), (*ring2.at(ic)));
-    let area = cross2(a, b, c);
-    if !(area > rl(0.0)) {
-        return ib;
-    }
-    let (p, q, r) = (flat(a), flat(b), flat(c));
-    if area > 1e-6 * fmax(p.sub(q).len2(), fmax(q.sub(r).len2(), r.sub(p).len2())) {
-        // No angle is under 1e-6, so rounding cannot put a point more than 1e-6 of the ring's
-        // size outside the triangle's box inside the triangle: only points in the box matter.
-        g.query(p.min(q).min(r), p.max(q).max(r), 1e-6 * size, near);
-        for j in near.iter() {
-            let j = *j as usize;
-            if (*e.next.at(j)) != usize::MAX && in_ear((*ring2.at(j)), a, b, c) {
-                return j;
-            }
-        }
-        return usize::MAX;
-    }
-    let mut j = (*e.next.at(ic));
-    while j != ia {
-        if in_ear((*ring2.at(j)), a, b, c) {
-            return j;
-        }
-        j = (*e.next.at(j));
-    }
-    usize::MAX
-}
-
-fn flat(p: (Real, Real)) -> V3 {
-    v3(p.0, p.1, rl(0.0))
-}
-
-/// Ear clipping of a simple ring; triangles as ring indices.
+/// Triangulates a simple ring, or None if it has no ear left.
 #[inline(never)]
 fn ear_clip(ring2: &Vec<(Real, Real)>) -> Option<Vec<Vec<usize>>> {
-    let n = ring2.len();
-    if n > 100003 {
+    let mut ps: Vec<V3> = Vec::new();
+    for p in ring2 {
+        ps.put(v3(p.0, p.1, rl(0.0)));
+    }
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+    let r = clip_ears(&ps, v3(rl(0.0), rl(0.0), rl(1.0)), rl(0.0), &mut tris);
+    if r.len() > 3 || ps.len() > 100003 {
         return None;
     }
-    let mut boxes: Vec<(V3, V3)> = Vec::with_capacity(n);
-    for p in ring2 {
-        boxes.put((flat(*p), flat(*p)));
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for t in &tris {
+        out.put(vec![t[0] as usize, t[1] as usize, t[2] as usize]);
     }
-    let mut g = Grid::new(boxes);
-    let size = g.size.x + g.size.y;
-    let mut near: Vec<u32> = Vec::new();
-    let mut e = Ears::new(n);
-    let mut tris: Vec<Vec<usize>> = Vec::with_capacity(n);
-    while e.left > 3 {
-        let ib = e.pick()?;
-        let q = ear_block(ring2, &e, &mut g, size, &mut near, ib);
-        if q == usize::MAX {
-            tris.put(vec![(*e.prev.at(ib)), ib, (*e.next.at(ib))]);
-        }
-        e.found(ib, q);
-    }
-    if e.left == 3 {
-        tris.put(e.rest());
-    }
-    Some(tris)
+    out.put(r);
+    Some(out)
 }
 
 /// Whether the segment from p to q crosses an edge of loop l: seg_cross for each, with the side
