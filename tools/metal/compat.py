@@ -46,6 +46,10 @@ def convert(name: str, source: str) -> str:
     elif name == "math":
         # Rattle's Drop bound means "owns a destructor"; Rust's Drop trait does not.
         edit("pub fn discard<T: Drop>(x: T)", "pub fn discard<T>(x: T)")
+        # What `put` promises to the prover.
+        edit("    ghost with_last: { Self → T → Self };\n\n", "")
+        edit("    ghost with_last = { λ old x. old ++ [ x ] };\n\n", "")
+        edit("x: T)\n        ensures { self.new ≡ with_last self.old x };", "x: T);")
     elif name == "real":
         # Rust f64 already admits NaNs and float-to-integer casts saturate.
         edit("use std::num::MaybeNan;", "")
