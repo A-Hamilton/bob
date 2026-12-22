@@ -61,6 +61,20 @@ class ConvexBevelTests(unittest.TestCase):
                 self.assertAlmostEqual(parts["a"]["volume"], volume, places=3)
                 self.assertAlmostEqual(parts["a"]["volume"], parts["r"]["volume"], places=9)
 
+    def test_no_width_changes_nothing(self):
+        for op, edges, shape in [("bevel", "all", "box(1,1,1)"), ("fillet", "rim", "cyl(1,1)"),
+                                 ("bevel", "all", "cyl(1,1)"), ("fillet", "vertical", "box(1,1,1)")]:
+            with self.subTest(op=op, shape=shape):
+                run = subprocess.run([BOB, "eval", "--full", "-"], text=True, capture_output=True, check=True,
+                                     input=f"a = {shape}\nb = {shape} | {op}({edges}, 0)\n")
+                parts = json.loads(run.stdout)["parts"]
+                self.assertEqual(parts["a"], parts["b"])
+                for w in ("-0.1", "1e999", "-1e999"):
+                    run = subprocess.run([BOB, "eval", "-"], text=True, capture_output=True,
+                                         input=f"b = {shape} | {op}({edges}, {w})\n")
+                    self.assertEqual(run.returncode, 1, run.stdout)
+                    self.assertIn("error: line 1 ", run.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
