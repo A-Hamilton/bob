@@ -2839,10 +2839,12 @@ fn store(v: &mut Vec<f32>, i: usize, x: f32x8) {
 /// What the denoiser takes for row y of `t`: each pixel's colour, then its variances (colour,
 /// albedo, normal). Firefly rejection: a channel far brighter than in all 8 neighbours is pulled
 /// down to twice the brightest. The variances are those of the 3x3 pixels around, or the pixel's
-/// own where it is noisier, as few samples tell little about noise.
+/// own where it is noisier, as few samples tell little about noise. Last, how much more noise
+/// than that two of the passes allow for: up to 3.5 times on even surfaces in light so poor that
+/// the noise is a good part of it, where some pixels saw too few bright paths to know of them.
 #[inline(never)]
 fn denoise_prep(t: &Rows, w: usize, h: usize, y: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; w.times(6)];
+    let mut out = vec![0.0f32; w.times(7)];
     let row = t.at(y);
     let mut x = 0;
     while x < w {
@@ -2850,14 +2852,17 @@ fn denoise_prep(t: &Rows, w: usize, h: usize, y: usize) -> Vec<f32> {
         let v = pixel(row, x.plus(w.times(3)), w.times(4));
         let mut nmax = V3::zero();
         let mut vs = V3::zero();
+        let mut cs = V3::zero();
         let mut k = 0;
         while k < 9 {
             let (xx, yy) = (x.plus(k % 3), y.plus(k / 3));
             if xx >= 1 && yy >= 1 && xx <= w && yy <= h {
                 let (q, j) = (t.at(yy.minus(1)), xx.minus(1));
                 vs = vs.add(pixel(q, j.plus(w.times(3)), w.times(4)));
+                let c = pixel(q, j, w);
+                cs = cs.add(c);
                 if k != 4 {
-                    nmax = nmax.max(pixel(q, j, w));
+                    nmax = nmax.max(c);
                 }
             }
             k += 1;
@@ -2868,10 +2873,14 @@ fn denoise_prep(t: &Rows, w: usize, h: usize, y: usize) -> Vec<f32> {
         let cut = |v: Real, m: Real| if v > m * 2.0 + 0.02 && se > v { m * 2.0 + 0.02 } else { v };
         let q = v3(cut(ci.x, nmax.x), cut(ci.y, nmax.y), cut(ci.z, nmax.z));
         let s = q.lum() / fmax(ci.lum(), rl(1e-30));
-        let v = v.max(vs.mul(rl(1.0 / 9.0)));
+        let vs = vs.mul(rl(1.0 / 9.0));
+        let v = v.max(vs);
+        let share = vs.x / (vs.x + cs.len2() / 81.0 + 1e-4);
+        let more = 1.0 + 2.5 * clamp((share - 0.07) * 20.0, rl(0.0), rl(1.0)) / (1.0 + 20000.0 * (v.y + v.z));
         set_pixel(&mut out, x, w, q, v.x * s * s);
         (*out.at_mut(w.times(4).plus(x))) = v.y.to_f32();
         (*out.at_mut(w.times(5).plus(x))) = v.z.to_f32();
+        (*out.at_mut(w.times(6).plus(x))) = more.to_f32();
         x += 1;
     }
     out
@@ -2887,8 +2896,12 @@ fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
     let tr = &t;
     let f = |y: usize| vec![denoise_prep(tr, w, h, y)];
     let mut from = par_rows(h, 1, threads, &f);
+    let mut more = Vec::with_capacity(h);
     for (r, q) in t.iter_mut().zip(from.iter_mut()) {
         let q = std::mem::take(q);
+        let mut m = vec![0.0f32; w];
+        copy(&mut m, 0, &q, w.times(6), w);
+        more.put(m);
         let mut k = 0;
         // Planes 0 to 3, 7 and 11.
         while k < 6 {
@@ -2918,7 +2931,14 @@ fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
     discard(a);
     let mut step = 2;
     while step < 16 {
+        // Not the first, which would run blurred edges together.
+        if step != 4 {
+            allow(&mut c, &more, w, false);
+        }
         c = denoise_pass(&c, 0, &t, w, h, step, threads);
+        if step == 2 {
+            allow(&mut c, &more, w, true);
+        }
         step = step.times(2);
     }
     for (r, q) in c.iter_mut().zip(t.iter()) {
@@ -2930,6 +2950,20 @@ fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
         }
     }
     c
+}
+
+/// Multiplies the variances of `c` by `more`, or divides them.
+#[inline(never)]
+fn allow(c: &mut Rows, more: &Rows, w: usize, undo: bool) {
+    for (r, m) in c.iter_mut().zip(more.iter()) {
+        let mut x = 0;
+        while x < w {
+            let m = rl(f64::from(*m.at(x)));
+            let v = r.at_mut(x.plus(w.times(3)));
+            *v = (rl(f64::from(*v)) * if undo { 1.0 / m } else { m }).to_f32();
+            x += 1;
+        }
+    }
 }
 
 /// Copies n values of `from`, from i on, to `to`, from k on.
@@ -3035,11 +3069,12 @@ fn denoise_band(cur: &Rows, base: usize, t: &Rows, w: usize, h: usize, y0: usize
                 let m = (load(&col, x) + load(&col, x.plus(1)) + load(&col, x.plus(2))) * mean;
                 let mut g = ky;
                 if !own {
-                    // Albedo from plane 4, normal from 8, each before its variance.
+                    // Albedo from plane 4, normal from 8, each before its variance. Normals may
+                    // differ more, so that curved surfaces are averaged over enough pixels.
                     let mut s = zero;
-                    for k in [w4, w4.times(2)] {
+                    for (k, least) in [(w4, 0.006f32), (w4.times(2), 0.036)] {
                         let (i, j) = (i.plus(k), j.plus(k));
-                        s = most(s, apart(load3(tp, i, w), load3(tq, j, w), load(tp, i.plus(w.times(3))), load(tq, j.plus(w.times(3))), 1.2, 0.0, 0.006));
+                        s = most(s, apart(load3(tp, i, w), load3(tq, j, w), load(tp, i.plus(w.times(3))), load(tq, j.plus(w.times(3))), 1.2, 0.0, least));
                     }
                     // Where colour is still mostly noise, surfaces count for less: a lone pixel on
                     // a corner would find none like it.
