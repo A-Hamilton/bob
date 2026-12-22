@@ -42,7 +42,7 @@
              "--json" => o.json = true,
              "--full" => {
                  o.json = true;
-@@ -585,7 +597,7 @@
+@@ -586,7 +598,7 @@
          };
      }
      sc.render.threads = sc.render.threads.min(256);
@@ -51,16 +51,34 @@
          return Err(st("render: size is at most 8192x4096 pixels in all"));
      }
      if sc.render.spp > 1 << 16 {
-@@ -604,7 +616,7 @@
+@@ -598,7 +610,7 @@
+ /// Renders the scene as one of the moments of a frame, which `sum` adds up until the `last`.
+ 
+ #[inline(never)]
+-fn render_image(sc: &Scene, o: &Opts, sum: &mut Vec<Vec<V3>>, moment: usize, last: bool) -> render::Image {
++fn render_image(sc: &Scene, o: &Opts, sum: &mut Vec<Vec<V3>>, moment: usize, last: bool) -> Result<render::Image, String> {
+     // Renders show every finished part. Parts that only fed another
+     // part (helpers) are left out, unless --scene asks for everything.
+     let mut all: Vec<&Mesh> = Vec::new();
+@@ -611,7 +623,7 @@
          all = sc.parts.iter().map(|p| &p.1).collect();
      }
      let start = std::time::Instant::now();
--    let img = render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0);
-+    let img = render::render(sc, &all, o.metal, || rl(start.elapsed().as_secs_f64()) * 1000.0)?;
-     for path in &o.renders {
-         let (w, h, px) = (img.w, img.h, &img.rgb);
-         let mut f = st(path);
-@@ -1129,17 +1141,22 @@
+-    render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last)
++    render::render(sc, &all, o.metal, || rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last)
+ }
+ 
+ /// Renders frame `k` of `n` (evaluating the script again for it when there are several) and
+@@ -631,7 +643,7 @@
+             it.scene.render.spp = it.scene.render.spp.plus(moments).minus(1) / moments;
+         }
+         j = j.plus(1);
+-        let img = render_image(&it.scene, o, &mut sum, j.minus(1), j == moments);
++        let img = render_image(&it.scene, o, &mut sum, j.minus(1), j == moments)?;
+         if j == moments {
+             break img;
+         }
+@@ -1235,17 +1247,22 @@
              }
              cmd_run(o)
          }
@@ -97,16 +115,18 @@
  use crate::lang::*;
  use crate::math::*;
  use crate::mesh::*;
-@@ -2229,7 +2232,7 @@
- 
- /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
- /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
--pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
-+pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, metal: bool, clock: C) -> Result<Image, String> {
+@@ -2236,7 +2239,9 @@
+ /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock. `sum` holds the
+ /// rows of the moments of a frame before this one; the image is empty until the `last`.
+ #[inline(never)]
+-pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, clock: C, sum: &mut Vec<Vec<V3>>, moment: usize, last: bool) -> Image {
++pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, metal: bool, clock: C, sum: &mut Vec<Vec<V3>>, moment: usize, last: bool) -> Result<Image, String> {
++    // The CPU adds up the moments of motion blur.
++    let metal = metal && last && moment == 0;
      let rs = &sc.render;
      let w = if rs.width < 8 { 8 } else { rs.width };
      let h = if rs.height < 8 { 8 } else { rs.height };
-@@ -2294,6 +2297,9 @@
+@@ -2301,6 +2306,9 @@
          }
          mats.put(mt);
          let (plo, phi) = m.bbox();
@@ -116,7 +136,7 @@
          tex.put((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
          add_tris(&sh, mi, eb, &mut tris, &mut attrs, &mut lo, &mut hi);
      }
-@@ -2302,7 +2308,12 @@
+@@ -2309,7 +2317,12 @@
          hi = V3::splat(rl(1.0));
      }
      let ntris = tris.len();
@@ -130,7 +150,7 @@
      let t_bvh = clock() - t_start;
      let ground = if rs.ground && !rs.transparent {
          mats.put(rs.ground_mat.clone());
-@@ -2363,6 +2374,12 @@
+@@ -2370,6 +2383,12 @@
          k += 1;
      }
      let spp = if rs.spp < 1 { 1 } else { rs.spp };
@@ -143,7 +163,7 @@
      let threads = if rs.threads > 0 { rs.threads } else { 1 };
      let aspect = rl(w.f64_in()) / h.f64_in();
      // Render rows interleaved across threads.
-@@ -2409,9 +2426,6 @@
+@@ -2429,9 +2448,6 @@
      discard(alb);
      discard(nrm);
      let t_dn = clock() - t_start;
@@ -151,9 +171,9 @@
 -    // Bloom: auto turns on at night (a dark world with no sun).
 -    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
      // Transparent: no glow or lens, which would spread colour over pixels with alpha 0.
-     if bl > rl(0.0) && !rs.transparent {
+     if h > 0 && bl > rl(0.0) && !rs.transparent {
          color = bloom(&color, w, h, fmin(bl, rl(1.0)), rl(1.0) / exp);
-@@ -2439,7 +2453,7 @@
+@@ -2459,7 +2475,7 @@
      discard(rows);
      discard(color);
      discard(cov);
