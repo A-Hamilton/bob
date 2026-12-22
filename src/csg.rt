@@ -1903,15 +1903,16 @@ fn ring_shape(r: &Vec<V3>) -> (V3, bool) {
     (n, true)
 }
 
-/// Triangulates a simple ring, or None if it has no ear left.
+/// Triangulates a simple ring, or None if it has no ear left. A corner nearer to an ear's edge
+/// than `tol` of its length counts as inside the ear.
 #[inline(never)]
-fn ear_clip(ring2: &Vec<(Real, Real)>) -> Option<Vec<Vec<usize>>> {
+fn ear_clip(ring2: &Vec<(Real, Real)>, tol: Real) -> Option<Vec<Vec<usize>>> {
     let mut ps: Vec<V3> = Vec::new();
     for p in ring2 {
         ps.put(v3(p.0, p.1, rl(0.0)));
     }
     let mut tris: Vec<[u32; 3]> = Vec::new();
-    let r = clip_ears(&ps, v3(rl(0.0), rl(0.0), rl(1.0)), rl(0.0), &mut tris);
+    let r = clip_ears(&ps, v3(rl(0.0), rl(0.0), rl(1.0)), rl(0.0), tol, &mut tris);
     if r.len() > 3 || ps.len() > 100003 {
         return None;
     }
@@ -1925,15 +1926,34 @@ fn ear_clip(ring2: &Vec<(Real, Real)>) -> Option<Vec<Vec<usize>>> {
     Some(out)
 }
 
-/// Whether the segment from p to q crosses an edge of loop l: seg_cross for each, with the side
-/// of each corner worked out once.
+/// Whether the ears that a ring was divided into cover it once; false for None. Their areas add up
+/// to the ring's and all but the last are positive, so they do unless that one is the wrong way
+/// round.
+fn covers(tris: &Option<Vec<Vec<usize>>>, ring2: &Vec<(Real, Real)>) -> bool {
+    let last = match tris { Some(t) => t.at(t.len().minus(1)), None => return false };
+    let q = |i: usize| (*ring2.at((*last.at(i))));
+    cross2(q(0), q(1), q(2)) >= -1e-9 * area2(ring2)
+}
+
+/// Whether the segment from p to q crosses an edge of loop l (seg_cross for each, with the side
+/// of each corner worked out once) or passes through a corner of l. A bridge through a corner or
+/// along an edge, as between holes in line, folds the ring over itself there, and it can end
+/// without an ear.
 #[inline(never)]
 fn loop_blocks(p: (Real, Real), q: (Real, Real), l: &Vec<(Real, Real)>) -> bool {
+    let (x, y) = (q.0 - p.0, q.1 - p.1);
+    let l2 = x * x + y * y;
     let mut c = match l.last() { Some(x) => *x, None => return false };
     let mut d1 = cross2(p, q, c);
     for d in l {
         let d = *d;
         let d2 = cross2(p, q, d);
+        if d2.abs() <= 1e-9 * l2 {
+            let t = (d.0 - p.0) * x + (d.1 - p.1) * y;
+            if t > rl(0.0) && t < l2 {
+                return true;
+            }
+        }
         if (d1 > rl(0.0) && d2 < rl(0.0)) || (d1 < rl(0.0) && d2 > rl(0.0)) {
             let d3 = cross2(c, d, p);
             let d4 = cross2(c, d, q);
@@ -1949,7 +1969,7 @@ fn loop_blocks(p: (Real, Real), q: (Real, Real), l: &Vec<(Real, Real)>) -> bool 
 
 /// First ring vertex, nearest first, that a bridge from hole point hp can
 /// reach inside the ring's cone without crossing the ring or a remaining
-/// hole; usize::MAX if none.
+/// hole or passing through a corner of them; usize::MAX if none.
 #[inline(never)]
 fn bridge_pick(ring2: &Vec<(Real, Real)>, hp: (Real, Real), loops2: &Vec<Vec<(Real, Real)>>, rest: &[usize]) -> usize {
     let k = ring2.len();
@@ -2136,8 +2156,18 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
             ring3 = n3;
             hi = hi.up();
         }
-        // Ear clipping on the (possibly bridged) ring.
-        let tris = if ok { ear_clip(&ring2) } else { None };
+        // Ear clipping on the (possibly bridged) ring. Where corners are in line, rounding can let
+        // an ear be cut over one of them. Then no ear is left before the end, or the last one lies
+        // the wrong way round over the others: clip again with corners near an ear's edge counted
+        // as inside, and keep that if it covers the ring once. If it does not, the first result
+        // stays, even folded: without one, cut splits the face by every wall, which can leave gaps.
+        let mut tris = if ok { ear_clip(&ring2, rl(0.0)) } else { None };
+        if ok && !covers(&tris, &ring2) {
+            let again = ear_clip(&ring2, rl(1e-9));
+            if covers(&again, &ring2) {
+                tris = again;
+            }
+        }
         ok = tris.is_some();
         for p in &convex_merge(tris.unwrap_or(Vec::new()), &ring2) {
             let mut l = room(p.len());
