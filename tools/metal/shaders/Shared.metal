@@ -25,7 +25,7 @@ struct RawMat {
 
 struct Mat {
     float3 base;
-    float metallic, rough, transmission, ior, clearcoat, sheen;
+    float metallic, rough, transmission, ior, clearcoat, sheen, f0;
     float3 emit;
     float alpha, cc_a;
     float3 edge;

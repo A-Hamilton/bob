@@ -344,6 +344,8 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
     out.rough = clamp(out.rough, 0.02f, 1.0f);
     out.transmission = saturate(m.pbr.z);
     out.ior = max(m.pbr.w, 1.0001f);
+    float r = (max(m.pbr.w, 1.0f) - 1.0f) / (max(m.pbr.w, 1.0f) + 1.0f);
+    out.f0 = max(min(1.186f * r * r, 0.04f), r * r);
     out.clearcoat = saturate(m.finish.x);
     out.sheen = saturate(m.finish.y);
     out.alpha = saturate(m.color.w);

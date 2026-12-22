@@ -88,11 +88,11 @@ inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi) {
     float3 h = unit(wo + wi);
     float vh = saturate(dot(wo, h));
     float a = m.rough * m.rough;
-    float3 f0 = mix(float3(0.04f), m.base, m.metallic);
+    float3 f0 = mix(float3(m.f0), m.base, m.metallic);
     float fw = bsdf_pow5(1.0f - vh), fc = 0.04f + 0.96f * fw;
-    float3 f = mix(f0, float3(1.0f), fw);
+    float3 f = mix(f0, float3(min(50.0f * max3(f0) + m.metallic, 1.0f)), fw);
     if (m.metallic > 0.0f && max3(m.edge) > 0.0f) {
-        f = mix(float3(fc), fresnel_metal(vh, m.base, m.edge), m.metallic);
+        f = mix(float3(mix(m.f0, 1.0f, fw)), fresnel_metal(vh, m.base, m.edge), m.metallic);
     }
 
     float dg;
@@ -129,7 +129,7 @@ inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi) {
 // Diffuse, specular and clearcoat sampling probabilities.
 inline float3 lobe_probs(thread const Mat &m, float nv) {
     if (m.lam) return float3(1.0f, 0.0f, 0.0f);
-    float f0 = lum(mix(float3(0.04f), m.base, m.metallic));
+    float f0 = lum(mix(float3(m.f0), m.base, m.metallic));
     float fw = bsdf_pow5(1.0f - saturate(nv));
     float ws = f0 + (1.0f - f0) * fw;
     float wd = (1.0f - m.metallic) * lum(m.base);
