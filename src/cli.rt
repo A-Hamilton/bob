@@ -583,6 +583,52 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     Ok(st(&img.stats))
 }
 
+/// The bound ones of `parts` with their skeletons through the clip: every frame, and the one after
+/// the last, which closes a loop. The script runs again for each frame.
+#[unconfined]
+#[inline(never)]
+fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<Vec<export::Take>, String> {
+    let mut takes: Vec<export::Take> = Vec::new();
+    for (name, m) in parts {
+        if let Some(b) = &m.mat.rig {
+            if b.mark == crate::rig::mark(&m.verts, 0) {
+                let mut rest = m.clone();
+                for (p, r) in rest.verts.iter_mut().zip(b.rest.iter()) {
+                    *p = r.p;
+                }
+                takes.push(export::Take { name: st(name), rest, poses: Vec::new(), key: 0 });
+            } else {
+                complain_as("warning: ", &cat!(name, ": changed after bind(), so the GLB has it as a still; bind last"));
+            }
+        }
+    }
+    let mut bad = Ok(());
+    let last = if takes.is_empty() || n < 2 { 0 } else { n };
+    let scene = std::mem::replace(&mut it.scene, Scene::new());
+    let mut k = 0;
+    while k <= last && bad.is_ok() {
+        if k > 0 {
+            if let Err(e) = eval_loaded(it, src, o, k, n, fps) {
+                if k < n {
+                    bad = Err(cat!("frame ", k, ": ", e));
+                }
+            }
+        }
+        for t in takes.iter_mut() {
+            let now = if k == 0 { t.rest.mat.rig.as_ref() } else { it.scene.part(&t.name).and_then(|m| m.mat.rig.as_ref()) };
+            let p = match now {
+                Some(b) if k == 0 || crate::rig::alike(&b.rig, t.poses.at(0)) => &b.rig,
+                _ => t.poses.at(k.minus(1)),
+            }.clone();
+            t.poses.push(p);
+            t.key = crate::rig::key(t.poses.at(k), t.key, true);
+        }
+        k = k.plus(1);
+    }
+    it.scene = scene;
+    bad.map(|_| takes)
+}
+
 /// Runs the script `src` read from `o.script`. `tag` goes first in its JSON line (a batch names the
 /// script there).
 #[unconfined]
@@ -611,9 +657,13 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
     }
     // Which parts to export.
     let mut chosen: Vec<(String, Mesh)> = Vec::new();
-    if o.scene {
+    // The parts bound to a skeleton go out together, body, eyes and clothes, in place of the last part.
+    let bound = sc.parts.iter().any(|p| p.1.mat.rig.is_some() && sc.shown(&p.0));
+    if o.scene || bound {
         for (n, m) in &sc.parts {
-            chosen.push((st(n), m.clone()));
+            if o.scene || (m.mat.rig.is_some() && sc.shown(n)) {
+                chosen.push((st(n), m.clone()));
+            }
         }
     } else if !sc.last.is_empty() {
         if let Some(m) = sc.part(&sc.last) {
@@ -641,9 +691,10 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         } else if is(fmt, "obj") {
             export::obj(&refs)
         } else if is(fmt, "3mf") {
-            export::mf3(&refs, &sc.units)?
+            export::mf3(&refs, &it.scene.units)?
         } else {
-            export::glb(&refs, Some(sc))
+            let takes = film(&mut it, &chosen, src, o, n, fps)?;
+            export::glb(&refs, Some(&it.scene), &takes, fps)
         };
         write_file(path, &data)?;
         written.push(st(path));
@@ -734,15 +785,40 @@ fn read_u32(b: &[u8], i: usize) -> u32 {
     (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
 }
 
-/// The numbers among a line's words after the first.
-fn line_nums(w: &Vec<&str>) -> Vec<Real> {
-    let mut xs = Vec::new();
-    for t in w.iter().skip(1) {
+/// The point in a line of a mesh file, the numbers among its words after the first: three, or with
+/// `more` the first three of more.
+#[inline(never)]
+fn line_point(line: &str, more: bool) -> Option<V3> {
+    let mut xs = [rl(0.0); 3];
+    let mut n = 0;
+    for t in line.split_whitespace().skip(1) {
         if let Some(v) = parse_f64(t) {
-            xs.push(rl(v));
+            if n < 3 {
+                xs[n] = rl(v);
+            }
+            n = n.plus(1);
         }
     }
-    xs
+    if n == 3 || (more && n > 3) { Some(v3(xs[0], xs[1], xs[2])) } else { None }
+}
+
+/// The corners in the `f` line of an OBJ file that has `n` vertices so far.
+#[inline(never)]
+fn line_face(line: &str, n: usize) -> Vec<u32> {
+    let mut f = Vec::new();
+    for tok in line.split_whitespace().skip(1) {
+        let first = match tok.find('/') {
+            Some(p) => &tok[..p],
+            None => tok,
+        };
+        if let Some(i) = parse_i64(first) {
+            let idx = if i < 0 { i.saturating_add(n.min(u32::MAX as usize) as i64) } else { i - 1 };
+            if idx >= 0 && idx <= u32::MAX as i64 {
+                f.push(idx as u32);
+            }
+        }
+    }
+    f
 }
 
 /// An `f32` from its bits, widened; a NaN reads as 0.
@@ -779,16 +855,11 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
             let text = String::from_utf8_lossy(&data);
             let mut f = Vec::new();
             for line in text.lines() {
-                let w: Vec<&str> = line.split_whitespace().collect();
-                if w.is_empty() {
-                    continue;
-                }
-                if w[0].starts_with("vertex") {
-                    let xs = line_nums(&w);
-                    if xs.len() == 3 {
-                        f.push(m.add_vert(v3(xs[0], xs[1], xs[2])));
+                if line.trim_start().starts_with("vertex") {
+                    if let Some(p) = line_point(line, false) {
+                        f.push(m.add_vert(p));
                     }
-                } else if w[0].starts_with("endloop") {
+                } else if line.trim_start().starts_with("endloop") {
                     m.faces.push(std::mem::take(&mut f));
                 }
             }
@@ -796,29 +867,13 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
     } else if is_obj(path) {
         let text = String::from_utf8_lossy(&data);
         for line in text.lines() {
-            let w: Vec<&str> = line.split_whitespace().collect();
-            if w.len() < 2 {
-                continue;
-            }
-            if is(w[0], "v") {
-                let xs = line_nums(&w);
-                if xs.len() >= 3 {
-                    m.add_vert(v3(xs[0], xs[1], xs[2]));
+            let w = line.split_whitespace().next().unwrap_or("");
+            if is(w, "v") {
+                if let Some(p) = line_point(line, true) {
+                    m.add_vert(p);
                 }
-            } else if is(w[0], "f") {
-                let mut f = Vec::new();
-                for tok in &w[1..] {
-                    let first = match tok.find('/') {
-                        Some(p) => &tok[..p],
-                        None => tok,
-                    };
-                    if let Some(i) = parse_i64(first) {
-                        let idx = if i < 0 { m.verts.len() as i64 + i } else { i - 1 };
-                        if idx >= 0 && idx <= u32::MAX as i64 {
-                            f.push(idx as u32);
-                        }
-                    }
-                }
+            } else if is(w, "f") {
+                let f = line_face(line, m.verts.len());
                 if f.len() >= 3 {
                     m.faces.push(f);
                 }

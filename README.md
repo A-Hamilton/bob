@@ -73,6 +73,10 @@ One solid part with one hole through it (`g=1`, the handle loop). Then Bob rende
 **4. Get your files.** Pictures as PNG, animations as GIF or video, and models as GLB, STL, OBJ
 or 3MF for Blender, a 3D printer, a game engine or a web page.
 
+**See it live.** `bob-live scene.pipe` opens the scene in a live window on Windows, Linux and macOS
+and updates it on every save;
+`--lan` shows it on your phone too ([live preview](tools/live/README.md)).
+
 **5. Change it by asking.** "Make the mug blue and the handle thicker." The agent edits the script
 and Bob rebuilds it, usually in well under a second. To edit by hand, open the GLB in Blender; Bob's add-on
 brings in its materials, camera and lights ([details](#using-bobs-files-in-other-tools)).
@@ -176,6 +180,9 @@ More scenes are in [examples/](examples).
   Windows and [Metal](tools/metal/README.md) for Apple Silicon, render a subset of scenes.
 - **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
   ([below](#animation)).
+- **Characters:** skeletons for a person, a bird, a four-legged animal or your own, poses, feet that
+  stay planted and automatic skinning. The GLB has the skin and the clip (`bob spec rig`, and
+  [bird_flight.pipe](examples/bird_flight.pipe), [walk_cycle.pipe](examples/walk_cycle.pipe)).
 - **Export:** compact GLB with PBR materials, lights and camera (corners that share a position and
   normal share one vertex, 16-bit indices when the mesh fits, and photo-texture paths in the
   material extras), plus STL and OBJ. A scene with only a camera and lights still exports a valid GLB.
@@ -206,8 +213,8 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 
 For a small, reproducible STL-to-slicer check, see the [3D printing handoff](docs/3d-printing.md).
 
-`--out` saves only the last part of a script, since earlier parts are usually build steps. Add
-`--scene` to save every part:
+`--out` saves only the last part of a script, since earlier parts are usually build steps. Parts bound
+to a skeleton are all saved together. Add `--scene` to save every part:
 
 ```sh
 bob eval --scene --out scene.glb scene.pipe

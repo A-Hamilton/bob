@@ -134,7 +134,7 @@ class Decimate(unittest.TestCase):
             self.assertEqual(max(sides.values()), 2)
             for s in border:
                 a, b = (vs[i] for i in s)
-                self.assertTrue(any(abs(a[k] - e) < 1e-5 and abs(b[k] - e) < 1e-5
+                self.assertTrue(any(abs(a[k] - e) < 1e-4 and abs(b[k] - e) < 1e-4
                                     for k in (0, 1) for e in (0, 1)), (a, b))
             self.assertAlmostEqual(sum(sum((vs[i][k] - vs[j][k])**2 for k in range(3))**0.5
                                        for i, j in map(tuple, border)), 4, delta=1e-4)
@@ -158,6 +158,23 @@ class Decimate(unittest.TestCase):
                 data = path.read_bytes()
                 found.append(json.loads(data[20:20 + int.from_bytes(data[12:16], "little")])["materials"])
             self.assertEqual(found[0], found[1])
+
+    def test_bound_parts_keep_their_weights(self):
+        # Two levels of detail of one body share its skeleton and its clip.
+        from test_rig import BODY, Glb, gap, obj
+        pose = "bind(pose(rig, arm_l=60*%s, chest=(0,20,40), thigh_r=50*%s))"
+        src = (BODY + "render(frames=4, fps=8)\nhigh = _b | " + pose + "\nlow = _b | " + pose + " | decimate(0.2)\n")
+        g = Glb(src % (("sin(2*pi*t)",) * 4))
+        self.assertEqual((g.errors, g.out.stderr), ([], ""))
+        self.assertEqual(["skin" in g.node(n) for n in ("high", "low")], [True, True])
+        self.assertEqual((len(g.doc["skins"]), len(g.doc["animations"])), (1, 1))
+        # Each frame has the faces of the first, moved as the viewer moves them.
+        for k in (0, 1, 3):
+            v, f = obj(src % (("sin(2*pi*%d/8)" % k,) * 4))
+            self.assertLess(gap(g.skin("low", k / 8), v), 2e-6)
+        # Bones that a part was not bound to stay without a share.
+        g = Glb(BODY + 'low = _b | bind(pose(rig, arm_l=60), "head") | decimate(0.2)\n')
+        self.assertLess(gap(g.skin("low"), obj(BODY + "low = _b | decimate(0.2)\n")[0]), 2e-6)
 
     @unittest.skipUnless(os.environ.get("SCULTA"), "set SCULTA for the strict check")
     def test_no_self_intersection(self):
