@@ -653,6 +653,8 @@ def tool_batch(args, job):
     sets = args.get("sets") or []
     if not isinstance(sets, list):
         raise ToolError("sets must be a list")
+    if args.get("out"):
+        raise ToolError("a batch writes with out_dir and ext, not out")
     cwd = work_dir(args)
     _, mode = find_bob()
     # --json: Bob prints JSON for a batch, but a lone script with no variants or
@@ -718,7 +720,7 @@ def tool_batch(args, job):
 
 
 def tool_eval(args, job):
-    if args.get("scripts") is not None or args.get("sets") is not None or args.get("out_dir") is not None:
+    if any(args.get(k) is not None for k in ("scripts", "sets", "out_dir")) or args.get("ext"):
         return tool_batch(args, job)
     script = get_str(args, "script", True)
     cwd = work_dir(args)

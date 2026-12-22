@@ -290,6 +290,14 @@ def test_batch(c, d):
     r = c.call("eval", {"scripts": {"cup": JOINED}, "out_dir": "dots", "ext": [".stl"], "cwd": d})
     check(os.path.join(d, "dots", "<name>.stl") in body(r) and "..stl" not in body(r),
           "batch: the files hint has no doubled dot")
+    r = c.call("eval", {"script": sized, "sets": [{"w": 1}], "out": ["a.glb"], "cwd": d})
+    check(r["result"]["isError"] and "out_dir" in body(r) and not os.path.exists(os.path.join(d, "a.glb")),
+          "batch: out is refused, not ignored")
+    r = c.call("eval", {"scripts": {"cup": JOINED}, "out": ["cup.glb"], "cwd": d})
+    check(r["result"]["isError"] and "out_dir" in body(r), "batch: out is refused with scripts too")
+    r = c.call("eval", {"script": sized, "ext": ["stl"], "cwd": d})
+    check(not r["result"]["isError"] and os.path.isfile(os.path.join(d, "model.stl")),
+          "batch: ext alone writes model.<ext>, as in the CLI")
 
 
 def process_alive(pid):
