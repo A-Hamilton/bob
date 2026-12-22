@@ -188,35 +188,29 @@ inline void mat_finish(const device RawMat &m, float3 p, float fp, thread Mat &o
     float v = noise.w - 0.5f;
     float3 g = noise.xyz;
     if (m.grain.w == 2.0f) {
-        out.base *= 1.0f + 0.16f*v;
-        out.rough += (0.05f + 0.5f*out.rough) * max(v, -0.1f);
-        n = unit(n - (transpose(mat_turn) * g)*0.012f);
+        out.base *= 1.0f + 0.4f*v;
+        out.rough += (0.2f + out.rough) * max(v, -0.1f);
+        n = unit(n - (transpose(mat_turn) * g)*0.02f);
         return;
     }
-    float tone = 1.0f + 0.3f*v;
+    float tone = 1.0f + 0.5f*v;
     float k = m.thin.w * 40.0f;
-    float near = saturate(1.5f - fp*k*4.0f);
-    if (m.grain.w == 4.0f) {
-        float4 fine = mat_noise(q*40.0f);
-        tone += 0.15f*near*(fine.w - 0.5f);
-        g = transpose(mat_turn) * (g*0.02f + fine.xyz*(0.06f*near));
-    } else {
-        // Threads along the piece and across it, over and under, on the side the surface faces most.
-        float3 s = m.grain.xyz, t = cross(m.thin.xyz, s), up = cross(s, t);
-        if (abs(dot(n, s)) > 0.7f) s = up;
-        else if (abs(dot(n, t)) > 0.7f) t = up;
-        float2 xy = float2(dot(p, s), dot(p, t)) * k, cell = floor(xy);
-        float2 c = xy - cell - 0.5f;
-        float id = cell.x;
-        if (fract((cell.x + cell.y)*0.5f) != 0.0f) {
-            c = c.yx;
-            id = cell.y + 0.5f;
-            float3 swap = s; s = t; t = swap;
-        }
-        float cc = 1.0f - 4.0f*c.x*c.x, dd = 1.0f - 1.6f*c.y*c.y;
-        g = (transpose(mat_turn) * g)*0.02f - (s*(4.0f*c.x*dd) + t*(1.6f*c.y*cc))*near;
-        tone += near*(0.5f*cc*dd - 0.3f + 0.3f*(mat_hash(long(id*2.0f), 1, 23) - 0.5f));
+    float near = saturate(1.5f - fp*k*6.0f);
+    // Threads along the piece and across it, over and under, on the side the surface faces most.
+    float3 s = m.grain.xyz, t = cross(m.thin.xyz, s), up = cross(s, t);
+    if (abs(dot(n, s)) > 0.7f) s = up;
+    else if (abs(dot(n, t)) > 0.7f) t = up;
+    float2 xy = float2(dot(p, s), dot(p, t)) * k, cell = floor(xy);
+    float2 c = xy - cell - 0.5f;
+    float id = cell.x;
+    if (fract((cell.x + cell.y)*0.5f) != 0.0f) {
+        c = c.yx;
+        id = cell.y + 0.5f;
+        float3 swap = s; s = t; t = swap;
     }
+    float cc = 1.0f - 4.0f*c.x*c.x, dd = 1.0f - 1.6f*c.y*c.y;
+    g = (transpose(mat_turn) * g)*0.02f - (s*(4.0f*c.x*dd) + t*(1.6f*c.y*cc))*near;
+    tone += near*(0.5f*cc*dd - 0.3f + 0.3f*(mat_hash(long(id*2.0f), 1, 23) - 0.5f));
     out.base *= tone;
     n = unit(n - (g - n*dot(g, n)));
 }

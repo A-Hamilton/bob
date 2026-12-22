@@ -152,7 +152,10 @@ FIELD_EXEMPT = {
     "Env.k": "World.strength",
 }
 # Fields Metal does not handle yet. Each pending entry is reported and does not fail.
-FIELD_PENDING = {}
+FIELD_PENDING = {
+    "Material.ti": "clearcoat_tex= and normal_tex= stop with an error that says to use --cpu",
+    "Material.more": "pictures on by UVs stop with an error that says to use --cpu; bones are only exported",
+}
 
 
 def struct_fields(source, name):

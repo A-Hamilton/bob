@@ -37,7 +37,7 @@ struct Config {
     frame: U4,
     counts: U4,
     options: U4,
-    world: [F4; 7],
+    world: [F4; 8],
     image: U4,
 }
 
@@ -70,7 +70,7 @@ struct Timings {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Config>() == 256);
+    assert!(std::mem::size_of::<Config>() == 272);
     assert!(std::mem::size_of::<RawMat>() == 224);
     assert!(std::mem::size_of::<Emitter>() == 16);
 };
@@ -154,7 +154,7 @@ fn light(l: &RLight) -> [F4; 7] {
         xyz(l.b, l.cos_max.to_f32()),
         xyz(l.color, l.power.to_f32()),
         xyz(l.le, if l.camera { 1.0 } else { 0.0 }),
-        [l.cos_out.to_f32(), l.cos_in.to_f32(), l.size2.to_f32(), if l.soft { 1.0 } else { 0.0 }],
+        [l.cos_out.to_f32(), l.cos_in.to_f32(), l.size2.to_f32(), f32::from(l.soft)],
     ]
 }
 
@@ -257,6 +257,7 @@ pub(super) fn render(
             xyz(world.glow, world.glow_height.to_f32()),
             xyz(world.fog_color, world.fog_height.to_f32()),
             [ctx.env.rot.to_f32(), world.sweep.x.to_f32(), world.sweep.y.to_f32(), world.sweep.z.to_f32()],
+            xyz(world.room, 0.0),
         ],
         image: hdri,
     };

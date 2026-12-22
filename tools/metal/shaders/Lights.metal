@@ -10,11 +10,14 @@ inline float sun_cap(const device Light &l) {
     return cap * (2.0f * PI) > 1e-9f ? cap : 0.0f;
 }
 
-// How bright an area light is at uv, each -1 to 1 across it. A softbox fades to its edges, 1 on average.
+// How bright an area light is at uv, each -1 to 1 across it, 1 on average. A softbox fades to its
+// edges, a window has bars as well.
 inline float light_shape(const device Light &l, float2 uv) {
     if (l.shape.w == 0.0f) return 1.0f;
     float2 f = 1.0f - uv*uv*uv*uv;
-    return 1.5625f * f.x * f.y;
+    float k = 1.5625f * f.x * f.y;
+    if (l.shape.w == 1.0f) return k;
+    return min(abs(uv.x), abs(uv.y)) < 0.05f ? 0.05f*k : 1.13f*k;
 }
 
 inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng) {
@@ -120,7 +123,12 @@ inline float3 sky(constant World &w, float3 d) {
     }
     float3 c = z >= 0.0f ? mix(w.horizon.xyz, w.top.xyz, pow(z, 0.6f))
                          : mix(w.horizon.xyz, w.bottom.xyz, pow(-z, 0.4f));
-    return c * w.top.w + glow;
+    c = c * w.top.w + glow;
+    if (all(w.room.xyz == 0.0f)) return c;
+    // A room with its window toward `room`: light and cool there, dark and warm on the far side.
+    float t = 0.5f + 0.5f*dot(d, w.room.xyz);
+    float v = mat_noise(d*float3(2.5f, 2.5f, 5.0f) + 7.3f).w;
+    return c * mix(float3(0.12f, 0.09f, 0.07f), float3(2.2f, 2.15f, 2.1f), t*t*t) * (0.2f + 1.6f*v*v);
 }
 
 // Lat-long coordinates in texel units, horizontal seam wrapped. Using atan2

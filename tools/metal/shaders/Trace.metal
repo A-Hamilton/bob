@@ -147,7 +147,9 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
                 float2 p = (o + d * s.t).xy - cfg.world.hdri.yz;
                 float r = length(p) / cfg.world.hdri.w;
                 float k = smoothstep(0.5f, 3.25f, r);
-                float3 glow = mix(float3(0.55f), cfg.world.horizon.xyz, smoothstep(2.5f, 12.0f, r));
+                float3 glow = all(cfg.world.room.xyz == 0.0f)
+                    ? mix(float3(0.55f), cfg.world.horizon.xyz, smoothstep(2.5f, 12.0f, r))
+                    : sky(cfg.world, unit(float3(p, 0.0f)));
                 // The part sees less of the backdrop than the camera does.
                 L += beta * glow * ((blur > 0.0f ? 0.5f*k : k) * cfg.world.top.w);
                 beta *= 1.0f - k;
