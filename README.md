@@ -286,7 +286,8 @@ Prerequisites are in [bench/README.md](bench/README.md).
 - **Runs on:** 64-bit Linux, natively. macOS and Windows run it through Docker or WSL. On Apple
   Silicon the installer uses QEMU; if you set up Docker yourself, turn off "Use Rosetta" in Docker
   Desktop ([#34](https://github.com/bndrwe/bob/issues/34)). `BOB_NATIVE=1` installs a native,
-  unproved build instead.
+  unproved Metal build instead. You can also [build native CPU Bob](tools/macos/README.md)
+  from source on Apple Silicon. This build is experimental and unproved.
 - **Renders on:** the CPU, on every core. Experimental GPU builds cover a subset of scenes:
   [Metal on Apple Silicon](tools/metal/README.md) and
   [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
