@@ -940,11 +940,11 @@ PRESETS = {
     "plastic": {"roughness": 0.35, "clearcoat": 0.3},
     "rubber": {"roughness": 0.9, "color": (0.05, 0.05, 0.05)},
     "ceramic": {"roughness": 0.15, "clearcoat": 0.8, "color": (0.92, 0.91, 0.88)},
-    "wood": {"shader": "wood", "roughness": 0.55, "color": (0.62, 0.43, 0.25), "color2": (0.372, 0.258, 0.15), "scale": 6.0},
-    "walnut": {"shader": "wood", "roughness": 0.55, "color": (0.33, 0.2, 0.12), "color2": (0.198, 0.12, 0.072), "scale": 6.0},
+    "wood": {"shader": "wood", "roughness": 0.55, "color": (0.5, 0.31, 0.16), "color2": (0.25, 0.155, 0.08), "scale": 6.0},
+    "walnut": {"shader": "wood", "roughness": 0.55, "color": (0.15, 0.075, 0.038), "color2": (0.075, 0.0375, 0.019), "scale": 6.0},
     "marble": {"shader": "marble", "roughness": 0.12, "clearcoat": 0.6, "color": (0.93, 0.92, 0.9), "color2": (0.35, 0.36, 0.4)},
-    "concrete": {"shader": "noise", "roughness": 0.85, "color": (0.55, 0.54, 0.52), "color2": (0.42, 0.41, 0.4), "bump": 0.3},
-    "stone": {"shader": "noise", "roughness": 0.85, "color": (0.55, 0.54, 0.52), "color2": (0.42, 0.41, 0.4), "bump": 0.3},
+    "concrete": {"shader": "noise", "roughness": 0.85, "color": (0.46, 0.45, 0.43), "color2": (0.27, 0.265, 0.255), "bump": 0.3},
+    "stone": {"shader": "noise", "roughness": 0.85, "color": (0.46, 0.45, 0.43), "color2": (0.27, 0.265, 0.255), "bump": 0.3},
     "fabric": {"roughness": 0.95, "sheen": 1.0},
     "alpine": {"shader": "alpine", "roughness": 0.9, "color": (0.14, 0.19, 0.07), "color2": (0.34, 0.31, 0.28), "scale": 0.5, "bump": 0.4},
     "windows": {"shader": "windows", "roughness": 0.8, "color": (0.42, 0.41, 0.4), "color2": (0.1, 0.13, 0.17),
@@ -958,9 +958,9 @@ def studio_rig(lo, hi):
     c = (lo + hi) * 0.5
     r = max((hi - lo).length * 0.5, 0.1)
     s = r * r
-    rig = [((-2.2, -2.6, 2.8), 100.0 * s, r * 1.6, (1.0, 0.96, 0.9)),
-           ((3.0, -1.6, 1.2), 25.0 * s, r * 2.0, (0.85, 0.9, 1.0)),
-           ((0.6, 3.0, 2.4), 60.0 * s, r * 1.2, (1.0, 1.0, 1.0))]
+    rig = [((-2.2, -2.6, 2.8), 110.0 * s, r * 2.0, (1.0, 0.97, 0.92)),
+           ((3.0, -1.6, 1.2), 5.0 * s, r * 2.0, (0.88, 0.93, 1.0)),
+           ((0.6, 3.0, 2.4), 40.0 * s, r * 1.6, (1.0, 1.0, 1.0))]
     return [(c + Vector(o) * r, c, p, sz, col) for o, p, sz, col in rig]
 
 
@@ -1328,11 +1328,15 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
 
     if hints is not None:
         if bob_world:
-            setup_world(scene, hints.get("world"), hints)
+            sky = hints.get("world")
+            if sky is None and not any(x.get("kind") in ("sun", "directional") for x in hints.get("lights", [])):
+                # No world() and no sun: Bob's grey studio, brighter with lamps of the script's own.
+                top, low = (0.25, 0.6) if hints.get("lights") else (0.03, 0.43)
+                sky = {"top": (top,) * 3, "horizon": (low,) * 3, "bottom": (low,) * 3}
+            setup_world(scene, sky, hints)
             if (hints.get("world") is None and not hints.get("lights") and import_lights
                     and not any(o.type == "LIGHT" for o in objs) and lo.x < 1e29):
-                # No world() and no lights: Bob lights the part with its studio rig and a dimmer sky.
-                scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value *= 0.3
+                # No world() and no lights: Bob lights the part with its studio rig.
                 for i, (pos, tgt, pw, sz, col) in enumerate(studio_rig(lo, hi)):
                     ld = bpy.data.lights.new("bob_studio_%d" % i, "AREA")
                     ld.size, ld.energy, ld.color = sz, pw * AREA_POWER_SCALE, col

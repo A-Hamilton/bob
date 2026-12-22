@@ -1,4 +1,5 @@
 use super::{prepare_frame, render_image, write_frame, Interp, Opts, Scene};
+use crate::math::Real;
 use std::mem;
 use std::sync::mpsc::sync_channel;
 use std::thread;
@@ -18,7 +19,9 @@ pub(super) fn run(
         let mut stats = String::new();
         for k in 0..n {
             prepare_frame(it, src, o, k, n, fps)?;
-            stats = write_frame(render_image(&it.scene, o)?, o, k, n, fps, written)?;
+            let image = render_image(&it.scene, o)?;
+            it.gain = image.gain;
+            stats = write_frame(image, o, k, n, fps, written)?;
         }
         return Ok(stats);
     }
@@ -31,9 +34,14 @@ pub(super) fn run(
         let mut next = mem::replace(it, Interp::new());
         let last = &mut it.scene;
         let renderer = scope.spawn(move || -> Result<(), String> {
+            let mut gain = Real(0.0);
             for scene in scenes {
                 *last = scene?;
+                if last.render.meter <= Real(0.0) {
+                    last.render.meter = gain;
+                }
                 let image = render_image(last, o)?;
+                gain = image.gain;
                 if send_image.send(image).is_err() {
                     break;
                 }

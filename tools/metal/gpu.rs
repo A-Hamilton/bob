@@ -173,6 +173,7 @@ pub(super) fn render(
     rs: &RenderSettings,
     [w, h, spp]: [usize; 3],
     exposure: f64,
+    gain: Real,
     bloom: Real,
     nlights: usize,
 ) -> Result<Image, String> {
@@ -254,7 +255,7 @@ pub(super) fn render(
             xyz(world.sun_dir, world.sun_strength.to_f32()),
             xyz(world.glow, world.glow_height.to_f32()),
             xyz(world.fog_color, world.fog_height.to_f32()),
-            [ctx.env.rot.to_f32(), 0.0, 0.0, 0.0],
+            [ctx.env.rot.to_f32(), world.sweep.x.to_f32(), world.sweep.y.to_f32(), world.sweep.z.to_f32()],
         ],
         image: hdri,
     };
@@ -303,5 +304,5 @@ pub(super) fn render(
         "render backend=metal {w}x{h} spp={spp} bounces={} tris={n} lights={nlights} device=\"{}\" as={:.3}ms trace={:.3}ms finish={:.3}ms",
         ctx.bounces, text(&timing.name), timing.build_ms, timing.trace_ms, timing.finish_ms
     );
-    Ok(Image { w, h, rgb, a, stats })
+    Ok(Image { w, h, rgb, a, stats, gain })
 }

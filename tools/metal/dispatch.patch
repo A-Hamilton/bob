@@ -57,9 +57,9 @@
      let start = std::time::Instant::now();
 -    let img = render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0);
 +    let img = render::render(sc, &all, o.metal, || rl(start.elapsed().as_secs_f64()) * 1000.0)?;
+     it.gain = img.gain;
      for path in &o.renders {
          let (w, h, px) = (img.w, img.h, &img.rgb);
-         let mut f = st(path);
 @@ -1199,17 +1211,22 @@
              }
              cmd_run(o)
@@ -90,7 +90,7 @@
 @@ -7,6 +7,9 @@
  use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
  use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
- use crate::export::{shade, Shaded};
+ use crate::export::{shade, unit_mm, Shaded};
 +
 +mod gpu;
 +pub use gpu::{device, program};
@@ -106,23 +106,23 @@
      let rs = &sc.render;
      let w = if rs.width < 8 { 8 } else { rs.width };
      let h = if rs.height < 8 { 8 } else { rs.height };
-@@ -2357,6 +2360,9 @@
+@@ -2415,6 +2418,9 @@
+         }
          eb = uv_records(&mut mt, &sh.uv, eb, &mut edges);
-         mats.put(mt);
          let (plo, phi) = m.bbox();
 +        if metal {
 +            gpu::check_bounds(plo, phi)?;
 +        }
+         mt.fit(phi.sub(plo).len(), unit);
+         mats.put(mt);
          tex.put((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
-         add_tris(&sh, mi, eb, &mut tris, &mut attrs, &mut lo, &mut hi);
-     }
 @@ -2365,7 +2371,12 @@
          hi = V3::splat(rl(1.0));
      }
      let ntris = tris.len();
 -    let bvh = Bvh::build(tris, attrs);
-+    // Metal builds a native acceleration structure from the original triangle order.
-+    let bvh = if metal {
++    // Metal builds a native acceleration structure. Bob's own is just for measuring the light.
++    let bvh = if metal && (rs.meter > rl(0.0) || rs.tonemap > 2) {
 +        Bvh { pairs: Vec::new(), quads: Vec::new(), root: (0, 0), tris, attrs }
 +    } else {
 +        Bvh::build(tris, attrs)
@@ -130,24 +130,22 @@
      let t_bvh = clock() - t_start;
      let ground = if rs.ground && !rs.transparent {
          mats.put(rs.ground_mat.clone());
-@@ -2426,6 +2437,12 @@
-         k += 1;
-     }
-     let spp = if rs.spp < 1 { 1 } else { rs.spp };
-+    let exp = (2.0f64).powf(rs.exposure.get());
+@@ -2512,6 +2520,11 @@
+         clamp((clamp(lev, low, rl(0.4)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5))
+     };
+     let exp = (rl(2.0).powf(rs.exposure) * gain).get();
 +    // Bloom: auto turns on at night (a dark world with no sun).
 +    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
 +    if metal {
-+        return gpu::render(&ctx, &cam, rs, [w, h, spp], exp, bl, nlights);
++        return gpu::render(&ctx, &cam, rs, [w, h, spp], exp, gain, bl, nlights);
 +    }
-     let threads = if rs.threads > 0 { rs.threads } else { 1 };
-     let aspect = rl(w.f64_in()) / h.f64_in();
      // Render rows interleaved across threads.
-@@ -2467,9 +2484,6 @@
+     let mut rows = {
+         let ctx_ref = &ctx;
+@@ -2548,8 +2561,6 @@
          }
      }
      let t_dn = clock() - t_start;
--    let exp = (2.0f64).powf(rs.exposure.get());
 -    // Bloom: auto turns on at night (a dark world with no sun).
 -    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
      // Transparent: no glow or lens, which would spread colour over pixels with alpha 0.
@@ -157,8 +155,8 @@
      let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
      discard(rows);
      discard(color);
--    Image { w, h, rgb, a, stats }
-+    Ok(Image { w, h, rgb, a, stats: cat!(stats, " backend=cpu") })
+-    Image { w, h, rgb, a, stats, gain }
++    Ok(Image { w, h, rgb, a, stats: cat!(stats, " backend=cpu"), gain })
  }
  
  /// Visible pixels and screen bounds for each scene part at the render camera and size, casting

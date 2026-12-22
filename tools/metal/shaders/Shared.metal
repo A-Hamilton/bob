@@ -49,7 +49,7 @@ struct World {
     float4 sun;       // xyz sun_dir, w sun_strength
     float4 glow;      // w glow_height
     float4 fog;       // xyz fog_color, w fog_height
-    float4 hdri;      // x rotation radians, y unused, z unused, w unused
+    float4 hdri;      // x rotation radians; studio sweep: y and z middle, w radius (0 = none)
     uint4 image;      // width (0 = no HDRI), height, pixel offset, unused
 };
 
