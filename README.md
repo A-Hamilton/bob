@@ -180,11 +180,13 @@ More scenes are in [examples/](examples).
   `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
   backdrop, while the sky still lights the model. Experimental GPU builds, [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on
   Windows and [Metal](tools/metal/README.md) for Apple Silicon, render a subset of scenes.
-- **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
+- **Animation:** anything can move, with keyframes, paths and motion blur; Bob writes PNG frames, a
+  looping GIF, a Y4M video or an animated GLB
   ([below](#animation)).
 - **Characters:** skeletons for a person, a bird, a four-legged animal or your own, poses, feet that
-  stay planted and automatic skinning. The GLB has the skin and the clip (`bob spec rig`, and
-  [bird_flight.pipe](examples/bird_flight.pipe), [walk_cycle.pipe](examples/walk_cycle.pipe)).
+  stay planted, automatic skinning, ready-made motions (walk, run, idle, jump, wave, flap) and
+  hair, ears and straps that swing. The GLB has the skin and one or more named clips (`bob spec rig`,
+  [walk_cycle.pipe](examples/walk_cycle.pipe), [game_character.pipe](examples/game_character.pipe)).
 - **Export:** compact GLB with PBR materials, lights and camera (corners that share a position and
   normal share one vertex, 16-bit indices when the mesh fits, and photo-texture paths in the
   material extras), plus STL and OBJ. A scene with only a camera and lights still exports a valid GLB.

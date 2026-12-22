@@ -428,13 +428,13 @@ fn write_file(path: &str, data: &Vec<u8>) -> Result<(), String> {
 /// Evaluates the script as frame `f` of `n` at `fps` frames a second, with the command line's
 /// size and samples.
 #[inline(never)]
-fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize) -> Result<(), String> {
+fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usize) -> Result<(), String> {
     it.reset();
     it.strict = o.strict;
-    if f == 0 && o.scene {
+    if f == rl(0.0) && o.scene {
         it.scene.glb_instances = Some(GlbInstances { groups: 0, placements: Vec::new() });
     }
-    it.time = [rl(f.f64()), rl(n.f64()), rl(fps.f64())];
+    it.time = [f, rl(n.f64()), rl(fps.f64())];
     let mut prog = parse(src)?;
     for s in &o.sets {
         set_var(&mut prog, s)?;
@@ -493,12 +493,12 @@ fn numbered(path: &str, k: usize) -> String {
 /// the environment.
 #[unconfined]
 fn load_images(sc: &mut Scene) -> Result<(), String> {
+    if !sc.images.is_empty() {
+        return Ok(());
+    }
     // Only the optional environment may be empty. Skipping a map shifts every later index.
     if sc.tex.iter().any(|f| f.trim().is_empty()) {
         return Err(st("expected a non-empty texture path"));
-    }
-    if !sc.images.is_empty() {
-        return Ok(());
     }
     sc.tex.put(st(&sc.world.hdri));
     let small = sc.uv_maps();
@@ -589,13 +589,21 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
     Some((w, h, px))
 }
 
-/// Renders frame `k` of `n` (evaluating the script again for it when there are several) and
-/// writes it to every picture and video the command line names; gives the render's statistics.
+/// Evaluates the script again for the time `at` (in frames) if `again`, and gets its scene ready to
+/// render: the threads, the limits and the pictures it uses.
 #[unconfined]
 #[inline(never)]
-fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, String> {
-    if n > 1 {
-        eval_loaded(it, src, o, k, n, fps).map_err(|e| cat!("frame ", k, ": ", e))?;
+fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: usize, again: bool) -> Result<(), String> {
+    if again {
+        // The moments of one frame share the pictures, which take long to read.
+        let same = it.time[0].floor() == at.floor();
+        let (tex, images) = (std::mem::take(&mut it.scene.tex), std::mem::take(&mut it.scene.images));
+        eval_loaded(it, src, o, at, n, fps).map_err(|e| cat!("frame ", at.to_usize(), ": ", e))?;
+        let sc = &mut it.scene;
+        if same && !images.is_empty() && tex.len() == sc.tex.len().plus(1) && sc.tex.iter().chain([&sc.world.hdri]).zip(tex.iter()).all(|(a, b)| is(a, b)) {
+            sc.tex = tex;
+            sc.images = images;
+        }
     }
     let sc = &mut it.scene;
     if sc.render.threads == 0 {
@@ -611,7 +619,13 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     if sc.render.spp > 1 << 16 {
         return Err(st("render: spp is at most 65536"));
     }
-    load_images(sc)?;
+    load_images(sc)
+}
+
+/// Renders the scene as one of the moments of a frame, which `sum` adds up until the `last`.
+#[unconfined]
+#[inline(never)]
+fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, last: bool) -> render::Image {
     // Renders show every finished part. Parts that only fed another
     // part (helpers) are left out, unless --scene asks for everything.
     let mut all: Vec<&Mesh> = Vec::new();
@@ -624,7 +638,38 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
         all = sc.parts.iter().map(|p| &p.1).collect();
     }
     let start = std::time::Instant::now();
-    let img = render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0);
+    render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last)
+}
+
+/// Renders frame `k` of `n` (evaluating the script again for it when there are several) and
+/// writes it to every picture and video the command line names; gives the render's statistics.
+#[unconfined]
+#[inline(never)]
+fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, String> {
+    prepare_frame(it, src, o, rl(k.f64()), n, fps, n > 1)?;
+    // With shutter=, the frame is the mean of moments spread over the time that the shutter is open.
+    let open = fmin(it.scene.render.shutter, rl(1.0));
+    let moments = if open > rl(0.0) { (it.scene.render.spp / 2).max(1).min(32) } else { 1 };
+    let mut sum = Vec::new();
+    let mut j = 0;
+    let img = loop {
+        if moments > 1 {
+            prepare_frame(it, src, o, open * (rl(j.f64()) + 0.5) / moments.f64() + k.f64(), n, fps, true)?;
+            it.scene.render.spp = it.scene.render.spp.plus(moments).minus(1) / moments;
+        }
+        j = j.plus(1);
+        let img = render_image(&it.scene, o, &mut sum, j.minus(1), j == moments);
+        if j == moments {
+            break img;
+        }
+    };
+    write_frame(img, o, k, n, fps, written)
+}
+
+/// Writes the picture of frame `k` to every file the command line names; gives its statistics.
+#[unconfined]
+#[inline(never)]
+fn write_frame(img: render::Image, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, String> {
     for path in &o.renders {
         let (w, h, px) = (img.w, img.h, &img.rgb);
         let mut f = st(path);
@@ -671,52 +716,118 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     Ok(st(&img.stats))
 }
 
-/// The bound ones of `parts` with their skeletons through the clip: every frame, and the one after
-/// the last, which closes a loop. The script runs again for each frame.
+/// Runs the script for each of the `n` frames, and for the one after them, where a loop starts over.
+/// Gives how each part moves, for the GLB, and last how the camera does.
 #[unconfined]
 #[inline(never)]
-fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<Vec<export::Take>, String> {
+fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<(Vec<export::Take>, Vec<Clip>), String> {
     let mut takes: Vec<export::Take> = Vec::new();
-    for (name, m) in parts {
+    for i in 0..parts.len().plus(1) {
+        takes.put(export::Take { name: parts.get(i).map_or(String::new(), |p| st(&p.0)), rest: Mesh::new(), poses: Vec::new(), key: 0, path: Vec::new() });
+    }
+    for ((name, m), t) in parts.iter().zip(takes.iter_mut()) {
         if let Some(b) = m.mat.bind() {
             if b.mark == crate::rig::mark(&m.verts, 0) {
-                let mut rest = m.clone();
-                rest.hold();
-                for (p, r) in rest.verts.iter_mut().zip(b.rest.iter()) {
+                t.rest = m.clone();
+                t.rest.hold();
+                for (p, r) in t.rest.verts.iter_mut().zip(b.rest.iter()) {
                     *p = r.p;
                 }
-                rest.drape(None);
-                takes.put(export::Take { name: st(name), rest, poses: Vec::new(), key: 0 });
+                t.rest.drape(None);
             } else {
                 once(&mut it.scene.warn, cat!(name, ": changed after bind(), so the GLB has it as a still; bind last"));
             }
         }
     }
     let mut bad = Ok(());
-    let last = if takes.is_empty() || n < 2 { 0 } else { n };
-    let scene = std::mem::replace(&mut it.scene, Scene::new());
+    let mut still = String::new();
     let mut k = 0;
-    while k <= last && bad.is_ok() {
-        if k > 0 {
-            if let Err(e) = eval_loaded(it, src, o, k, n, fps) {
-                if k < n {
-                    bad = Err(cat!("frame ", k, ": ", e));
+    let mut scene = Scene::new();
+    std::mem::swap(&mut scene, &mut it.scene);
+    let mut spans = std::mem::take(&mut scene.clips);
+    let named = !spans.is_empty();
+    if !named {
+        spans.put(Clip::new("", rl(0.0), false));
+    }
+    for (c, span) in spans.iter_mut().enumerate() {
+        let last = if named { span.frames(rl(fps.f64())).to_usize() } else if n < 2 { 0 } else { n };
+        span.at = k;
+        span.n = last.plus(1);
+        it.pick = if named { c.plus(1) } else { 0 };
+        for f in 0..last.plus(1) {
+            if k > 0 || named {
+                if let Err(e) = eval_loaded(it, src, o, rl(f.f64()), n, fps) {
+                    if f < last {
+                        bad = Err(cat!("frame ", f, ": ", e));
+                    }
                 }
             }
+            if bad.is_err() {
+                break;
+            }
+            let now = if k == 0 { &scene } else { &it.scene };
+            for (i, t) in takes.iter_mut().enumerate() {
+                let part = now.part(&t.name);
+                if !t.rest.verts.is_empty() {
+                    let p = match part.and_then(|m| m.mat.bind()) {
+                        Some(b) if k == 0 || crate::rig::alike(&b.rig, t.poses.at(0)) => &b.rig,
+                        _ => t.poses.at(k.minus(1)),
+                    }.clone();
+                    t.poses.put(p);
+                    t.key = crate::rig::key(t.poses.at(k), t.key, true);
+                } else if t.path.len() == k {
+                    let m = match parts.get(i) {
+                        Some((_, m)) => part.and_then(|now| crate::anim::motion(&m.verts, &now.verts)),
+                        None => Some(export::seen(&now.camera)),
+                    };
+                    match m {
+                        Some(m) => {
+                            // The key of what moves without bones is whether it does.
+                            t.key |= !t.path.first().map_or(true, |a| a.same(&m)) as u64;
+                            t.path.put(m);
+                        }
+                        // The frame after the last may be past the end of the script's motion.
+                        None if f == last && f > 0 => t.path.put(*t.path.at(k.minus(1))),
+                        None => put!(still, ' ', &t.name),
+                    }
+                }
+            }
+            span.speed = now.speed;
+            k = k.plus(1);
         }
-        for t in takes.iter_mut() {
-            let now = if k == 0 { t.rest.mat.bind() } else { it.scene.part(&t.name).and_then(|m| m.mat.bind()) };
-            let p = match now {
-                Some(b) if k == 0 || crate::rig::alike(&b.rig, t.poses.at(0)) => &b.rig,
-                _ => t.poses.at(k.minus(1)),
-            }.clone();
-            t.poses.put(p);
-            t.key = crate::rig::key(t.poses.at(k), t.key, true);
-        }
-        k = k.plus(1);
     }
-    it.scene = scene;
-    bad.map(|_| takes)
+    it.pick = 0;
+    std::mem::swap(&mut scene, &mut it.scene);
+    for t in takes.iter_mut() {
+        if t.path.len() < k || t.key == 0 {
+            t.path = Vec::new();
+        }
+    }
+    if !still.is_empty() && k > 1 {
+        once(&mut it.scene.warn, cat!("the GLB has these as stills, for their shape changes over the frames:", still));
+    }
+    bad.map(|_| (takes, spans))
+}
+
+/// The GLB of `parts` with the clip of the `n` frames, or with those that the script names.
+#[unconfined]
+#[inline(never)]
+fn animated(it: &mut Interp, refs: &Vec<(&str, &Mesh)>, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<Vec<u8>, String> {
+    let (takes, mut spans) = film(it, parts, src, o, n, fps)?;
+    let data = export::glb(refs, Some(&it.scene), &takes, &mut spans, fps);
+    for c in &spans {
+        if !c.name.is_empty() {
+            it.scene.log.put(cat!("clip ", &c.name, ": ", G(rl(c.n.minus(1).f64()) / fps.f64(), false), if c.loops { " s, repeats, " } else { " s, " }, Fixed(c.speed, 2), " m/s"));
+        }
+        if c.open >= rl(0.002) {
+            once(&mut it.scene.warn, cat!("clip ", &c.name, " does not end as it starts: end it on its first pose, or tell clips(once=[\"", &c.name, "\"])"));
+        }
+    }
+    // Another file has the clips too.
+    if !spans.at(0).name.is_empty() {
+        std::mem::swap(&mut it.scene.clips, &mut spans);
+    }
+    Ok(data)
 }
 
 /// Warns of the shown parts that are not among the `chosen` ones, which --out writes.
@@ -748,7 +859,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
     let src = src.as_ref().map_err(|e| st(e))?;
     let fps0 = if o.fps > 0 { o.fps } else { 30 };
     let mut it = Interp::new();
-    let res = eval_loaded(&mut it, &src, o, 0, o.frames.max(1), fps0);
+    let res = eval_loaded(&mut it, &src, o, rl(0.0), o.frames.max(1), fps0);
     let t_eval = t0.elapsed().as_secs_f64() * 1000.0;
     if let Err(e) = res {
         if o.json {
@@ -760,8 +871,11 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         return Err(String::new());
     }
     let sc = &it.scene;
-    let n = if o.frames > 0 { o.frames } else { sc.render.frames.to_usize() };
+    let mut n = if o.frames > 0 { o.frames } else { sc.render.frames.to_usize() };
     let fps = if o.fps > 0 { o.fps } else { sc.render.fps.to_usize() };
+    if o.frames == 0 && !sc.clips.is_empty() {
+        n = sc.clips.iter().map(|c| c.frames(rl(fps.f64())).to_usize()).sum();
+    }
     if n < 1 || n > 10000 || fps < 1 || fps > 1000 {
         return Err(st("frames must be 1 to 10000 and fps 1 to 1000"));
     }
@@ -806,9 +920,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
             if it.scene.uv_maps() {
                 load_images(&mut it.scene)?;
             }
-            let takes = film(&mut it, &chosen, src, o, n, fps)?;
-            if n > 1 && takes.is_empty() { once(&mut it.scene.warn, st("the GLB is a still of frame 0: only parts bound to a skeleton move there")); }
-            export::glb(&refs, Some(&it.scene), &takes, fps)
+            animated(&mut it, &refs, &chosen, src, o, n, fps)?
         };
         write_file(path, &data)?;
         written.put(st(path));
@@ -1045,7 +1157,7 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
 /// every requested mesh is loaded.
 #[unconfined]
 #[inline(never)]
-fn eval_loaded(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize) -> Result<(), String> {
+fn eval_loaded(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usize) -> Result<(), String> {
     let mut rounds = 0;
     let mut res = eval_at(it, src, o, f, n, fps);
     while !it.missing_assets.is_empty() && rounds < 1000 {

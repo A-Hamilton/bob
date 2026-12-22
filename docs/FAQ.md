@@ -59,8 +59,10 @@ Yes. `render(frames=48, fps=24)` reruns the script for every frame with `t` (sec
 - `--render clip.gif` writes a looping GIF
 - `--render clip.y4m` writes a Y4M video (`ffmpeg -i clip.y4m clip.mp4`)
 
-`--out` still exports frame 0, except that a GLB of parts bound to a skeleton has the whole clip
-(see the next question). Each frame is a full render; try `--preview --frames 4` first.
+`keys()` gives values between keyframes, `follow()` moves a part or a camera along a path, and
+`render(shutter=0.5)` adds motion blur. A GLB has the whole clip: the parts that move, turn or scale,
+those bound to a skeleton (see the next question) and the camera. A part whose shape changes in
+another way is a still in it. STL, OBJ and 3MF have frame 0. Each frame is a full render; try `--preview --frames 4` first.
 `bob spec anim` is the short reference. [examples/animation.pipe](../examples/animation.pipe)
 swings a pendulum while the camera circles.
 
@@ -68,11 +70,38 @@ swings a pendulum while the camera circles.
 
 Yes. `skeleton("biped"|"bird"|"quadruped", size)`, or your own list of bones, `pose()` turns the
 bones, `reach()` puts a foot or a hand at a point, and `part | bind(pose)` bends a one-piece body with
-automatic weights. A GLB then has the skin and the clip, which plays in Blender, three.js, Unity and
-Godot. `bob spec rig` is the reference; [bird_flight.pipe](../examples/bird_flight.pipe) and
-[walk_cycle.pipe](../examples/walk_cycle.pipe) are complete examples. Only parts bound to a skeleton
-move in the GLB: another part that changes with `t` is exported as it is in frame 0. To animate a
-rigid part there, bind it to a single bone.
+automatic weights. `cycle()` has ready-made motions (walk, run, idle, jump, turn, wave, attack, and
+flap and glide for the bird), and `jiggle()` lets hair, ears, tails and straps swing after the body.
+A GLB then has the skin and the clip. `bob spec rig` is the reference;
+[bird_flight.pipe](../examples/bird_flight.pipe) and
+[walk_cycle.pipe](../examples/walk_cycle.pipe) are complete examples.
+
+## Can I use the characters in a game?
+
+Yes. `clips("idle", "walk", "jump")` puts several named clips on one skeleton in one GLB;
+[game_character.pipe](../examples/game_character.pipe) has six. The clips stay on the spot, and Bob
+prints the speed in metres a second at which the feet do not slide. The model is in metres, faces +Z,
+stands with its feet at the origin and rests in the pose it was modelled in. Every vertex has at most
+four weights that add to 1.
+
+- `skeleton(..., names="humanoid")` names the bones as Unity's humanoid, Godot's humanoid profile and
+  VRM do; `"mixamo"` and `"unreal"` use the names of those.
+
+  | Bob | humanoid | mixamo (after `mixamorig:`) | unreal |
+  |---|---|---|---|
+  | hips, spine, chest | Hips, Spine, Chest | Hips, Spine, Spine1 | pelvis, spine_01, spine_02 |
+  | neck, head | Neck, Head | Neck, Head | neck_01, head |
+  | shoulder_l, arm_l | LeftShoulder, LeftUpperArm | LeftShoulder, LeftArm | clavicle_l, upperarm_l |
+  | forearm_l, hand_l | LeftLowerArm, LeftHand | LeftForeArm, LeftHand | lowerarm_l, hand_l |
+  | thigh_l, shin_l | LeftUpperLeg, LeftLowerLeg | LeftUpLeg, LeftLeg | thigh_l, calf_l |
+  | foot_l, toes_l | LeftFoot, LeftToes | LeftFoot, LeftToeBase | foot_l, ball_l |
+
+- `root=true` adds a bone on the ground for root motion, which `cycle(..., travel=true)` moves.
+- A bone marked `"socket"` moves no vertex: attach a weapon or a bag to it.
+- Between every two bones is a helper bone (`NAME_half`) that keeps elbows and knees from
+  collapsing. The clips move it. A clip from another program does not, so joints bend less smoothly then.
+- Tested in three.js and in Godot 4.5, where a name that ends in `_loop` makes a clip repeat. Not
+  tested in Unity or Unreal, which need a glTF importer.
 
 For parts that you want to turn yourself in another program, `group("arm/hand", ["hand"],
 pivot=(x,y,z))` names a hierarchy and puts each group's origin on a joint. A `--scene` GLB then has

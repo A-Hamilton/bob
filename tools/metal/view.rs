@@ -547,8 +547,8 @@ fn status(text: &str, error: bool) {
 fn load(path: &Path, o: &Opts) -> Result<(Interp, String), String> {
     let src = read_script(&path.to_string_lossy())?;
     let mut it = Interp::new();
-    eval_loaded(&mut it, &src, o, 0, 1, 30)?;
-    prepare_frame(&mut it, &src, o, 0, 1, 30)?;
+    eval_loaded(&mut it, &src, o, Real(0.0), 1, 30)?;
+    prepare_frame(&mut it, &src, o, Real(0.0), 1, 30, false)?;
     Ok((it, src))
 }
 
@@ -572,7 +572,7 @@ fn render_view(it: &mut Interp, o: &Opts, orb: Orbit, ground: Option<f64>, w: us
     sc.render.seed = seed;
     // From below, the opaque ground would hide everything behind its unlit back face.
     sc.render.ground = ground.is_some_and(|z| p[2] >= z);
-    render_image(sc, o)
+    render_image(sc, o, &mut Vec::new(), 0, true)
 }
 
 fn present(rgb: &[u8], w: usize, h: usize) {
