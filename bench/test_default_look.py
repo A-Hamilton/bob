@@ -49,7 +49,10 @@ def tilts(script):
 
 def picture(script):
     """The rows of RGB pixels of a small quick render."""
-    data = run(script + "\nrender(size=(80,60),spp=16,seed=3)\n", "a.png")
+    return pixels(run(script + "\nrender(size=(80,60),spp=16,seed=3)\n", "a.png"))
+
+
+def pixels(data):
     w, h = struct.unpack_from(">II", data, 16)
     i, z = 8, b""
     while i < len(data):
@@ -111,6 +114,25 @@ class DefaultLook(unittest.TestCase):
                 self.assertAlmostEqual(max(wide, high), 0.8, delta=0.05)
                 self.assertAlmostEqual((max(x) + min(x)) / 2, 39.5, delta=4)
                 self.assertAlmostEqual((max(y) + min(y)) / 2, 29.5, delta=4)
+
+    def test_a_film_holds_its_camera_and_ground(self):
+        script = """render(frames=5, size=(80,60), spp=8, bloom=0)
+still = box(0.4) | move(0,0,0.2) | mat("neon", color=(1,0,0))
+ball = sphere(0.3) | move(0.2*frame,1.2,0.3+(%s)) | mat("neon", color=(0,0,1))
+"""
+        for up in ("0.3*frame", "-0.02*frame"):
+            with TemporaryDirectory() as directory, self.subTest(up=up):
+                subprocess.run([str(BOB), "eval", "-q", "--render", directory + "/f.png", "-"], input=script % up,
+                               text=True, capture_output=True, timeout=60, check=True)
+                places = []
+                for f in sorted(Path(directory).iterdir()):
+                    rows = pixels(f.read_bytes())
+                    hit = [(x, y) for y, r in enumerate(rows) for x, p in enumerate(r) if p[0] > 200 > 2 * p[2]]
+                    places.append([sum(p[k] for p in hit) / len(hit) for k in (0, 1)])
+                self.assertEqual(len(places), 5)
+                for p in places[:2]:
+                    self.assertAlmostEqual(p[0], places[4][0], delta=0.6)
+                    self.assertAlmostEqual(p[1], places[4][1], delta=0.6)
 
     def test_too_much_light_is_exposed_for(self):
         def mean(end):
