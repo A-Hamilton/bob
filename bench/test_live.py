@@ -373,6 +373,25 @@ class Access(Case):
         other = self.live(ONE, "--lan")
         self.assertNotEqual(v.key, other.key)
 
+    def test_port_80_is_left_out_of_the_host(self):
+        m = module()
+
+        class Fake(m.Server):  # port 80 without the right to use it
+            port = 80
+
+            def server_bind(self):
+                self.server_address = ("127.0.0.1", self.port)
+
+            server_activate = lambda self: None
+
+        page = b"<script></script><style></style>"
+        for port, bare in ((80, True), (8420, False)):
+            Fake.port = port
+            s = Fake(("127.0.0.1", port), None, page, "", ["127.0.0.1", "localhost"])
+            s.server_close()
+            self.assertIn("localhost:%d" % port, s.hosts)
+            self.assertEqual("localhost" in s.hosts and "127.0.0.1" in s.hosts, bare)
+
     def test_not_reachable_from_the_network_by_default(self):
         v = self.live(ONE)
         ip = module().lan_address()
