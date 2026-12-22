@@ -18,6 +18,10 @@ impl<const N: usize> Lanes<N> {
     pub(super) fn abs(self) -> Self { Self(self.0.map(f64::abs)) }
 }
 
+impl<const N: usize> Lanes<N, f32> {
+    pub(super) fn sqrt(self) -> Self { Self(self.0.map(f32::sqrt)) }
+}
+
 impl<const N: usize, T: Copy + PartialOrd> Lanes<N, T> {
     pub(super) fn splat(x: T) -> Self { Self([x; N]) }
     pub(super) fn from_array(xs: [T; N]) -> Self { Self(xs) }

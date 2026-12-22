@@ -40,6 +40,7 @@ def convert(name: str, source: str) -> str:
         edit("use std::simd::cmp::SimdPartialOrd;", "mod lanes;")
         edit("use std::simd::{f32x8, f64x2, f64x4, Select};", "use lanes::{f32x8, f64x2, f64x4};")
         edit("use std::simd::num::SimdFloat;", "")
+        edit("use std::simd::StdFloat;", "")
         edit("Fn() -> Real + Unconditional + Drop", "Fn() -> Real")
         edit("Rows + Sync + Unconditional", "Rows + Sync")
         edit("hd.join()", 'hd.join().expect("render worker panicked")')
