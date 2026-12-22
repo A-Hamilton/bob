@@ -148,6 +148,10 @@ group("rig", ["p_0", "p_1"], pivot=(1,2,3))
         self.assertEqual(self.node(doc, "p_1")["matrix"][12:15], [5, -1, -7])
         self.assertEqual(self.node(doc, "p_0")["matrix"][12:15], [4, -3.5, 2])
 
+    def test_bisect_keeps_the_pivot(self):
+        doc = self.export('p = box(1,1,1) | pivot((1,2,3)) | bisect((0,0,1), 0)\n', "--scene")
+        self.assertEqual(self.translation(self.node(doc, "p")), [1.0, 3.0, -2.0])
+
     def test_pivot_point_follows_a_later_move(self):
         doc = self.export('p = box(1,1,1) | pivot((1,2,3)) | move(2,0,0)\n', "--scene")
         self.assertEqual(self.translation(self.node(doc, "p")), [3.0, 3.0, -2.0])
