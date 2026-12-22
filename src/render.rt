@@ -724,7 +724,6 @@ struct Mat {
     clearcoat: Real,
     sheen: Real,
     emit: V3,
-    alpha: Real,
     cc_a: Real, // clearcoat GGX alpha
     edge: V3,   // metal edge tint, zero = Schlick
     asp: Real,  // anisotropy: alpha along the brush frame's t is a / asp, along b a * asp
@@ -893,7 +892,6 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             clearcoat: clamp(coat, rl(0.0), rl(1.0)),
             sheen: clamp(m.sheen, rl(0.0), rl(1.0)),
             emit,
-            alpha: clamp(m.alpha, rl(0.0), rl(1.0)),
             cc_a: rl(0.0025),
             edge: m.edge,
             asp: if m.aniso <= rl(0.0) { rl(1.0) } else { (1.0 - 0.9 * clamp(m.aniso, rl(0.0), rl(1.0))).sqrt() },
@@ -972,7 +970,7 @@ fn texel(im: &Img, u: Real, v: Real) -> V3 {
     let (w, h) = (rl(im.w.f64_in()), rl(im.h.f64_in()));
     let v = v * w / h;
     let (x, y) = ((u - u.floor()) * w, (v.floor() + 1.0 - v) * h);
-    v3(bil(&im.px, im.w, im.h, x, y, 0), bil(&im.px, im.w, im.h, x, y, 1), bil(&im.px, im.w, im.h, x, y, 2))
+    bil(&im.px, im.w, im.h, x, y)
 }
 
 /// q turned by a fixed rotation, so noise lattices run off the axes of flat faces.
@@ -1103,7 +1101,7 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> (V3, (V3, Real)) {
         return (V3::zero(), (n, rl(0.0)));
     }
     if m.lam {
-        return (m.base.mul(nl / PI), (n, rl(0.0)));
+        return (V3::splat(nl / PI), (n, rl(0.0)));
     }
     let h = wo.add(wi).norm_in();
     let nh = fmax(n.dot(h), rl(0.0));
@@ -1441,16 +1439,19 @@ impl<'a> Env<'a> {
             Some(i) => (i.w, i.h, i.px.as_slice()),
             None => (1, 1, &[][..]),
         };
-        let n = w.times(h);
-        let mut e = Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot), cdf: vec![rl(0.0); n] };
-        let mut tot = rl(0.0);
+        let n = px.len().min(w.times(h));
+        let mut cdf = Vec::with_capacity(n);
+        let (mut tot, mut weight) = (rl(0.0), rl(0.0));
         let mut i = 0;
-        while i < px.len().min(n) {
-            tot += fmax((*px.at(i)).lum(), rl(0.0)) * (PI * (rl(i.over(w).f64_in()) + 0.5) / rl(h.f64_in())).sin() + 1e-9;
-            (*e.cdf.at_mut(i)) = tot;
+        while i < n {
+            if i.modulo(w) == 0 {
+                weight = (PI * (rl(i.over(w).f64_in()) + 0.5) / rl(h.f64_in())).sin();
+            }
+            tot += fmax((*px.at(i)).lum(), rl(0.0)) * weight + 1e-9;
+            cdf.put(tot);
             i += 1;
         }
-        e
+        Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot), cdf }
     }
 
     /// Direction of continuous pixel coordinates.
@@ -1468,12 +1469,8 @@ impl<'a> Env<'a> {
     }
 
     #[inline(never)]
-    fn le(&self, world: &World, d: V3) -> V3 {
-        if self.img.is_empty() {
-            return sky(world, d);
-        }
+    fn le(&self, (fx, fy): (Real, Real)) -> V3 {
         // Bilinear, wrapping around in x.
-        let (fx, fy) = self.pix(d);
         let (x0, y0) = ((fx - 0.5).floor(), clamp((fy - 0.5).floor(), rl(0.0), rl(self.h.minus(1).f64_in())));
         let (tx, ty) = (fx - 0.5 - x0, clamp(fy - 0.5 - y0, rl(0.0), rl(1.0)));
         let w = self.w.i64();
@@ -1484,15 +1481,14 @@ impl<'a> Env<'a> {
 
     /// Solid-angle density of `sample` for direction d.
     #[inline(never)]
-    fn pdf(&self, d: V3) -> Real {
-        let (fx, fy) = self.pix(d);
+    fn pdf(&self, d: V3, (fx, fy): (Real, Real)) -> Real {
         let i = fy.to_usize_in().min(self.h.minus(1)).times(self.w).plus(fx.to_usize_in().min(self.w.minus(1)));
         let f = (*self.cdf.at(i)) - if i > 0 { (*self.cdf.at(i - 1)) } else { rl(0.0) };
         f / (*self.cdf.at(self.cdf.len().minus(1))) * (self.cdf.len()).f64_in() / (2.0 * PI * PI * fmax((1.0 - d.z * d.z).sqrt(), rl(1e-6)))
     }
 
     #[inline(never)]
-    fn sample(&self, rng: &mut Rng) -> (V3, Real) {
+    fn sample(&self, rng: &mut Rng) -> V3 {
         let u = rng.f() * (*self.cdf.at(self.cdf.len().minus(1)));
         let (mut lo, mut hi) = (0usize, self.cdf.len().minus(1));
         while lo < hi {
@@ -1503,8 +1499,7 @@ impl<'a> Env<'a> {
                 hi = mid;
             }
         }
-        let d = self.dir(rng.f() + lo.modulo(self.w).f64_in(), rng.f() + lo.over(self.w).f64_in());
-        (d, self.pdf(d))
+        self.dir(rng.f() + lo.modulo(self.w).f64_in(), rng.f() + lo.over(self.w).f64_in())
     }
 
 }
@@ -1699,7 +1694,7 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let pdf = (*c.emit_lum.at(lo)) * dist2 / (c.emit_total * cos_l);
     let mi = (*c.bvh.attrs.at(k)).mat as usize;
     let mt = &(*c.mats.at(mi));
-    let le = if mt.sk == 0 && mt.ti[0] == 0 { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs, &c.uv(mi, (k, r1 * (1.0 - r2), r1 * r2), rl(0.0))).0.emit };
+    let le = if mt.ti[0] == 0 && mt.sk != SH_WINDOWS && (mt.sk == 0 || mt.lit <= rl(0.0)) { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs, &c.uv(mi, (k, r1 * (1.0 - r2), r1 * r2), rl(0.0))).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
@@ -1844,15 +1839,25 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             None => {
                 // Only the first segment has bounce 0 (split branches start at 1).
                 miss = miss || bounce == 0;
-                let sk = c.env.le(c.world, d);
-                // With an image, light seen through glass after an opaque vertex was counted by
-                // that vertex's transmissive shadow ray; otherwise MIS against image sampling.
-                if c.env.img.is_empty() {
+                let sk = if c.env.img.is_empty() {
+                    let sk = sky(c.world, d);
                     l = acc(l, beta.hadamard(sk), bounce >= 2, c.clamp);
-                } else if !(prev_pdf == rl(0.0) && after_opaque) {
-                    let w = if prev_pdf > rl(0.0) { power_heuristic(prev_pdf, c.env.pdf(d)) } else { rl(1.0) };
-                    l = acc(l, beta.hadamard(sk).mul(w), bounce >= 2, c.clamp);
-                }
+                    sk
+                } else {
+                    // Light seen through glass after an opaque vertex was counted by that
+                    // vertex's transmissive shadow ray; otherwise MIS against image sampling.
+                    let counted = prev_pdf == rl(0.0) && after_opaque;
+                    if counted && !guide {
+                        break;
+                    }
+                    let at = c.env.pix(d);
+                    let sk = c.env.le(at);
+                    if !counted {
+                        let w = if prev_pdf > rl(0.0) { power_heuristic(prev_pdf, c.env.pdf(d, at)) } else { rl(1.0) };
+                        l = acc(l, beta.hadamard(sk).mul(w), bounce >= 2, c.clamp);
+                    }
+                    sk
+                };
                 if guide {
                     albedo = tint.hadamard(sk);
                     normal = d.neg();
@@ -1863,6 +1868,19 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         };
         travel += th;
         let raw = &(*c.mats.at(s.mat));
+        let eps = 1e-5 * (1.0 + s.p.len());
+        // Alpha cutout / blend: passing straight through is not a bounce and
+        // leaves emission and denoiser guides for the surface behind it.
+        let alpha = clamp(raw.alpha, rl(0.0), rl(1.0));
+        if alpha < rl(1.0) && (alpha <= rl(0.0) || rng.f() >= alpha) {
+            if passes >= 64 {
+                break;
+            }
+            passes += 1;
+            seg_t += th + eps;
+            o = s.p.add(d.mul(eps));
+            continue;
+        }
         let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)), d, travel * c.pix * (1.0 + 30.0 * blur), c.imgs, &c.uv(s.mat, s.on, travel * c.pix));
         if blur > rl(0.0) && m.transmission <= rl(0.0) {
             // Path regularisation (like Cycles' Filter Glossy): glossy
@@ -1872,18 +1890,6 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             m.cc_a = fmax(m.cc_a, blur * blur);
         }
         let n = if n.dot(s.ng) < rl(0.0) { s.n } else { n };
-        let eps = 1e-5 * (1.0 + s.p.len());
-        // Alpha cutout / blend: passing straight through is not a bounce and
-        // leaves emission and denoiser guides for the surface behind it.
-        if m.alpha < rl(1.0) && (m.alpha <= rl(0.0) || rng.f() >= m.alpha) {
-            if passes >= 64 {
-                break;
-            }
-            passes += 1;
-            seg_t += th + eps;
-            o = s.p.add(d.mul(eps));
-            continue;
-        }
         if raw.fx.z > rl(0.0) && bounce < 2 {
             // Dirt settles where the surface is hemmed in: one short occlusion ray (half the
             // part's half-height, 5 mm to 20 cm) darkens and dulls crevices and corners.
@@ -2013,7 +2019,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                     Some((p, g, ns, w)) => {
                         beta = beta.hadamard(w).mul(rl(2.0));
                         (sp, sng, n, wo) = (p, g, ns, ns);
-                        m = Mat { base: V3::splat(rl(1.0)), metallic: rl(0.0), rough: rl(1.0), transmission: rl(0.0), ior: m.ior, clearcoat: rl(0.0), sheen: rl(0.0), emit: V3::zero(), alpha: rl(1.0), cc_a: m.cc_a, edge: V3::zero(), asp: rl(1.0), bt: V3::zero(), lam: true };
+                        m.lam = true;
                     }
                     None => break,
                 }
@@ -2044,13 +2050,17 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         }
         // One sample of the environment image.
         if !c.env.img.is_empty() {
-            let (wi, epdf) = c.env.sample(rng);
-            if epdf > rl(0.0) && wi.dot(sng) > rl(0.0) {
+            let wi = c.env.sample(rng);
+            if wi.dot(sng) > rl(0.0) {
                 let (f, of) = eval_opaque(&m, n, wo, wi);
-                let tr = shadow(c, po, wi, rl(1e30), st);
-                if f.max_comp() > rl(0.0) && tr.max_comp() > rl(0.0) {
-                    let w = power_heuristic(epdf, pdf_opaque(&m, n, wo, wi, lp, of));
-                    l = acc(l, beta.hadamard(f).hadamard(c.env.le(c.world, wi)).hadamard(tr).mul(w / epdf), bounce >= 1, c.clamp);
+                if f.max_comp() > rl(0.0) {
+                    let at = c.env.pix(wi);
+                    let epdf = c.env.pdf(wi, at);
+                    let tr = if epdf > rl(0.0) { shadow(c, po, wi, rl(1e30), st) } else { V3::zero() };
+                    if tr.max_comp() > rl(0.0) {
+                        let w = power_heuristic(epdf, pdf_opaque(&m, n, wo, wi, lp, of));
+                        l = acc(l, beta.hadamard(f).hadamard(c.env.le(at)).hadamard(tr).mul(w / epdf), bounce >= 1, c.clamp);
+                    }
                 }
             }
         }
@@ -2713,15 +2723,18 @@ fn tone(tm: usize, v: Real, agx: Real) -> Real {
     }
 }
 
-/// Bilinear lookup of channel ch at pixel coordinates (x, y), clamped to the frame.
+/// Bilinear lookup at pixel coordinates (x, y), clamped to the frame.
 #[inline(never)]
-fn bil(c: &Vec<V3>, w: usize, h: usize, x: Real, y: Real, ch: usize) -> Real {
+fn bil(c: &Vec<V3>, w: usize, h: usize, x: Real, y: Real) -> V3 {
     let (fx, fy) = (clamp(x - 0.5, rl(0.0), rl(w.f64_in()) - 1.001), clamp(y - 0.5, rl(0.0), rl(h.f64_in()) - 1.001));
     let (x0, y0) = (fx.to_usize_in(), fy.to_usize_in());
     let (tx, ty) = (fx - fx.floor(), fy - fy.floor());
-    let at = |xx: usize, yy: usize| (*c.at(yy.min(h.minus(1)).times(w).plus(xx.min(w.minus(1))))).axis(ch);
-    let (x1, y1) = (x0.plus(1), y0.plus(1));
-    (at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx) * (1.0 - ty) + (at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx) * ty
+    let row = |yy: usize| {
+        let i = yy.min(h.minus(1)).times(w);
+        let at = |xx: usize| *c.at(i.plus(xx.min(w.minus(1))));
+        at(x0).mul(1.0 - tx).add(at(x0.plus(1)).mul(tx))
+    };
+    row(y0).mul(1.0 - ty).add(row(y0.plus(1)).mul(ty))
 }
 
 /// Lens and film, strength k: cos^4 vignetting, lateral chromatic aberration (red pushed out,
@@ -2738,7 +2751,8 @@ fn lens(c: &Vec<V3>, w: usize, h: usize, k: Real, tan_half: Real, seed: u64) -> 
         let t2 = (dx * dx + dy * dy) / (cy * cy) * tan_half * tan_half;
         let e = k * 0.002;
         let v = (1.0 + k * (1.0 / ((1.0 + t2) * (1.0 + t2)) - 1.0)) * (1.0 + k * 0.08 * (hash3(xi.i64(), yi.i64(), seed.cast_signed()) - 0.5));
-        out.put(v3(bil(c, w, h, cx + dx * (1.0 + e), cy + dy * (1.0 + e), 0), (*c.at(i)).y, bil(c, w, h, cx + dx * (1.0 - e), cy + dy * (1.0 - e), 2)).mul(v));
+        let at = |s: Real| bil(c, w, h, cx + dx * s, cy + dy * s);
+        out.put(v3(at(1.0 + e).x, (*c.at(i)).y, at(1.0 - e).z).mul(v));
         i += 1;
     }
     out
