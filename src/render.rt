@@ -5,7 +5,7 @@
 
 use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
 use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
-use crate::export::{shade, Shaded};
+use crate::export::{shade, unit_mm, Shaded};
 use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
@@ -1131,8 +1131,10 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
     let kd = V3::splat(rl(1.0)).sub(f).mul(1.0 - m.metallic);
     let mut diff = m.base.hadamard(kd).mul(1.0 / PI);
     if m.sheen > rl(0.0) {
-        let s = (1.0 - vh).pow5() * m.sheen;
-        diff = diff.add(m.base.mul(s / PI));
+        // Fuzz (Estevez and Kulla's distribution, alpha 0.5): fibres that stand off the cloth catch
+        // light from behind and at its edge.
+        let s = (1.0 - nh * nh) / (PI * (nl + nv - nl * nv));
+        diff = diff.add(m.base.lerp(V3::splat(rl(1.0)), rl(0.1)).mul(s * m.sheen * 0.45));
     }
     let mut out = diff.add(spec).mul(nl);
     if m.clearcoat > rl(0.0) {
@@ -1996,8 +1998,8 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             tint = tint.hadamard(V3::splat(rl(0.04)).lerp(m.base, m.metallic));
         }
         let (mut m, mut n, mut wo, mut sp, mut sng) = (m, n, wo, s.p, s.ng);
-        if raw.sss > rl(0.0) && s.front {
-            // Subsurface: half the time the light goes in and walks (weight 2 x the diffuse
+        if raw.sss > rl(0.0) && s.front && raw.sss_radius.max_comp() > travel * c.pix * 4.0 {
+            // Subsurface, where a pixel is fine enough to show it: half the time the light goes in and walks (weight 2 x the diffuse
             // share), else the surface keeps only its gloss and the non-subsurface diffuse.
             let sw = clamp(raw.sss, rl(0.0), rl(1.0)) * (1.0 - m.metallic);
             if rng.f() < 0.5 * sw {
@@ -2312,6 +2314,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let mut hi = V3::splat(rl(-1e300));
     // Per triangle edge of parts with rounded edges: the neighbour's face normal across a hard edge.
     let mut edges: Vec<V3> = Vec::new();
+    let unit = unit_mm(&sc.units) * 0.001;
     for m in parts {
         let sh = shade(m);
         let mi = mats.len().u32_in();
@@ -2354,8 +2357,9 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             }
         }
         eb = uv_records(&mut mt, &sh.uv, eb, &mut edges);
-        mats.put(mt);
         let (plo, phi) = m.bbox();
+        mt.fit(phi.sub(plo).len(), unit);
+        mats.put(mt);
         tex.put((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
         add_tris(&sh, mi, eb, &mut tris, &mut attrs, &mut lo, &mut hi);
     }
@@ -2368,6 +2372,9 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let t_bvh = clock() - t_start;
     let ground = if rs.ground && !rs.transparent {
         mats.put(rs.ground_mat.clone());
+        if let Some(m) = mats.last_mut() {
+            m.fit(rl(1.0) / unit, unit);
+        }
         tex.put((V3::zero(), rl(1.0)));
         Some((lo.z, mats.len() - 1))
     } else {

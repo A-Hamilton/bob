@@ -3220,6 +3220,20 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         Some(Value::Str(n) | Value::Sym(n)) => {
             m.name = st(n);
             known = preset(m, &n);
+            // Without color= the name says more: "leather", "red_plastic", "dark blue paint".
+            if a.kw("color").is_none() && m.metallic <= rl(0.0) {
+                known = known || look(m, &n);
+                if let Some(c) = hue(n, m.color, known) {
+                    let k = m.color.max(V3::splat(rl(0.01)));
+                    m.color2 = c.hadamard(v3(m.color2.x / k.x, m.color2.y / k.y, m.color2.z / k.z)).min(V3::splat(rl(0.9)));
+                    // Glass takes its colour twice, going in and out.
+                    m.color = if m.transmission > rl(0.0) { v3(c.x.sqrt(), c.y.sqrt(), c.z.sqrt()) } else { c };
+                    if m.emissive.max_comp() > rl(0.0) {
+                        m.emissive = c;
+                    }
+                    known = true;
+                }
+            }
             preset_emit = m.emissive.max_comp() > rl(0.0);
         }
         Some(_) => return Err(bad_arg(&a.fname, "name", "a preset in quotes (or give color=)", if first == 0 { "; render(ground=false) hides the ground" } else { "" })),
@@ -3337,6 +3351,61 @@ fn tex_arg(a: &Args, name: &str, tex: &mut Vec<String>, old: u8) -> u8 {
     old
 }
 
+/// Looks for names that used to say nothing, for a mat() that gives no colour; false for others.
+#[inline(never)]
+fn look(m: &mut Material, name: &str) -> bool {
+    let n = lower(name);
+    if has(&n, "skin") {
+        m.roughness = rl(0.45);
+        m.color = vf(0.66, 0.37, 0.25);
+        m.sss = rl(1.0);
+        m.sss_radius = vf(0.0025, 0.0017, 0.0014);
+    } else if has(&n, "leaf") || has(&n, "leaves") || has(&n, "foliage") || has(&n, "grass") {
+        m.set_shader_kind(SH_NOISE);
+        m.roughness = rl(0.5);
+        m.color = vf(0.1, 0.2, 0.03);
+        m.color2 = vf(0.05, 0.12, 0.02);
+    } else if has(&n, "leather") {
+        m.set_shader_kind(SH_NOISE);
+        m.roughness = rl(0.45);
+        m.color = vf(0.17, 0.075, 0.035);
+        m.color2 = m.color.mul(rl(0.6));
+        m.shader_scale = rl(-60.0);
+        m.bump = rl(0.5);
+    } else if has(&n, "brick") {
+        m.set_shader_kind(SH_BRICK);
+        m.roughness = rl(0.85);
+        m.color = vf(0.36, 0.11, 0.065);
+        m.color2 = vf(0.42, 0.39, 0.35);
+        m.shader_scale = rl(-9.0);
+        m.bump = rl(0.3);
+    } else if has(&n, "clay") || has(&n, "terracotta") {
+        m.roughness = rl(0.85);
+        m.color = vf(0.5, 0.2, 0.11);
+    } else {
+        return false;
+    }
+    true
+}
+
+/// The colour that the words of `name` give a material of colour `c`, if any does. "dark" and
+/// "light" shade a colour or, with `known`, a preset.
+#[inline(never)]
+fn hue(name: &str, c: V3, known: bool) -> Option<V3> {
+    let (mut out, mut k, mut hit) = (c, rl(1.0), false);
+    for w in lower(name).split(|c: char| !c.is_ascii_alphabetic()) {
+        let i = which(w, "red orange yellow green blue purple pink white black gray grey brown beige navy teal dark light");
+        if i < 15 {
+            let rgb: u32 = *[0xb3261e, 0xe0701a, 0xf0bc1e, 0x35803a, 0x2459b5, 0x6b3a9c, 0xe58aa6, 0xeeeeec, 0x18181a, 0x808284, 0x808284, 0x6b4226, 0xd9c7a3, 0x1c2b52, 0x1b7f7d].at(i);
+            let f = |s: u32| rl(((rgb >> s) & 255).f64()) / 255.0;
+            (out, hit) = (lin(v3(f(16), f(8), f(0))), true);
+        } else if i < 17 {
+            (k, hit) = (rl(if i == 15 { 0.35 } else { 1.6 }), hit || known);
+        }
+    }
+    if hit { Some(out.mul(k).min(V3::splat(rl(0.9)))) } else { None }
+}
+
 /// Named material presets, applied before explicit parameters.
 /// Sets up the preset that `name` names; false when it names none.
 fn preset(m: &mut Material, name: &str) -> bool {
@@ -3383,15 +3452,16 @@ fn preset(m: &mut Material, name: &str) -> bool {
         m.roughness = rl(0.15);
         m.clearcoat = rl(0.8);
         m.color = vf(0.92, 0.91, 0.88);
-        // Porcelain lets light a millimetre or two in: soft, slightly warm thin edges.
+        // Porcelain lets light a millimetre or so in: soft thin edges. One length for all colours, as
+        // three make coloured noise.
         m.sss = rl(1.0);
-        m.sss_radius = vf(0.002, 0.0013, 0.0009);
-    } else if has(&n, "wood") || has(&n, "oak") || has(&n, "walnut") {
+        m.sss_radius = V3::splat(rl(0.0013));
+    } else if has(&n, "wood") || has(&n, "oak") || has(&n, "walnut") || has(&n, "mahogany") || n.starts_with("pine") {
         m.set_shader_kind(SH_WOOD);
         m.roughness = rl(0.55);
-        m.color = if has(&n, "walnut") { vf(0.33, 0.2, 0.12) } else { vf(0.62, 0.43, 0.25) };
-        m.color2 = m.color.mul(rl(0.6));
-        m.shader_scale = rl(6.0);
+        m.color = if has(&n, "walnut") { vf(0.15, 0.075, 0.038) } else if has(&n, "mahogany") { vf(0.19, 0.06, 0.03) } else if n.starts_with("pine") { vf(0.62, 0.43, 0.25) } else { vf(0.5, 0.31, 0.16) };
+        m.color2 = m.color.mul(rl(0.5));
+        m.shader_scale = rl(-6.0);
     } else if has(&n, "marble") {
         m.set_shader_kind(SH_MARBLE);
         m.roughness = rl(0.12);
@@ -3400,12 +3470,12 @@ fn preset(m: &mut Material, name: &str) -> bool {
         m.color2 = vf(0.35, 0.36, 0.4);
         // Light goes a millimetre or so in: cast shadows stay crisp, only their edges soften.
         m.sss = rl(0.6);
-        m.sss_radius = vf(0.0015, 0.0013, 0.0011);
+        m.sss_radius = V3::splat(rl(0.0013));
     } else if has(&n, "concrete") || has(&n, "stone") {
         m.set_shader_kind(SH_NOISE);
         m.roughness = rl(0.85);
-        m.color = vf(0.55, 0.54, 0.52);
-        m.color2 = vf(0.42, 0.41, 0.4);
+        m.color = vf(0.46, 0.45, 0.43);
+        m.color2 = vf(0.27, 0.265, 0.255);
         m.bump = rl(0.3);
     } else if has(&n, "fabric") || has(&n, "velvet") || has(&n, "cloth") {
         m.roughness = rl(0.95);
@@ -3415,7 +3485,7 @@ fn preset(m: &mut Material, name: &str) -> bool {
         m.roughness = rl(0.9);
         m.color = vf(0.14, 0.19, 0.07);
         m.color2 = vf(0.34, 0.31, 0.28);
-        m.shader_scale = rl(0.5);
+        m.shader_scale = rl(-0.5);
         m.bump = rl(0.4);
     } else if has(&n, "windows") {
         m.set_shader_kind(SH_WINDOWS);
@@ -3424,7 +3494,7 @@ fn preset(m: &mut Material, name: &str) -> bool {
         m.color2 = vf(0.1, 0.13, 0.17);
         m.emissive = vf(1.0, 0.85, 0.62);
         m.emission_strength = rl(2.5);
-        m.shader_scale = rl(0.3);
+        m.shader_scale = rl(-0.3);
     } else if has(&n, "emit") || has(&n, "neon") || has(&n, "lamp") {
         m.emissive = m.color;
         m.emission_strength = rl(5.0);
@@ -4463,7 +4533,7 @@ Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) (keeps th
  shell(t,open_top=true) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
  More: solidify gear thread text3d loft sheet bezier deform inst group pivot join inset bisect remesh decimate (sculta); terrain (scene); volume bbox section clearance print (cli)
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=), presets:
- steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon
+ steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon leather skin brick clay leaf; colours in names count: red_plastic
  light("area"|"point"|"spot"|"sun",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32)
  Defaults: studio lights, a camera framing the parts, ground under them.
 Check: bob eval f.pipe: per part F faces, WT watertight, pieces if not 1, g genus if not 0, vol, bbox; warnings. bob-live f.pipe: live view
@@ -4480,15 +4550,15 @@ Example:
 @materials
 mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=, clearcoat=, sheen=, emissive=(r,g,b), emission=strength, alpha=)
  Colours (color=, color2=, emissive=, light and world colours) are sRGB as in CSS: (r,g,b) from 0 to 1, or a hex string, #rrggbb in quotes.
- A name containing a preset uses it (dark_steel is steel); others are plain. color(r,g,b,a) sets only the colour.
- shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple, color2=, scale=, bump= (ripple: water streaks, bump=8)
+ A name containing a preset uses it (old_steel is steel); without color= a colour word tints it: red green navy beige ..., dark or light. Others are plain. color(r,g,b,a) sets only the colour.
+ shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple, color2=, scale= (without it, set by the size of the part), bump= (ripple: water streaks, bump=8)
  mat("water"): ior 1.33, color= is what 1 m of it lets through (depth=m); add shader="ripple", scale=3, bump=8 for waves; sink it into its basin so no faces coincide
  clearcoat_tex= replaces clearcoat with boxed linear luminance (0..1, CPU only)
  texture="f.hdr"|"f.png", rough_tex=, bump_tex=, tscale=tile m: photo maps boxed on in world space (tools/totex.py makes them); color= tints
   An OBJ with UVs has them on by its UVs, and in the GLB, also normal_tex= (OpenGL, bump= strength); tscale= or uv=false boxes them on. PNG colour is sRGB, the rest linear
  round=m: edges shade as if rounded by m (render(round=) for all)
  wear=0..1 smudges; dirt=0..1 grime in crevices; aniso=0..1 brushed metal, brush=spun|sunburst grooves round|out from the vertical axis; rough_var=0..1 uneven gloss; edge=(r,g,b) metal grazing tint; plank=m wood boards m wide
- subsurface=0..1, sss_radius=m|(r,g,b), sss_color=: light scatters inside (wax, skin; ceramic and marble have it)
+ subsurface=0..1, sss_radius=m|(r,g,b), sss_color=: light scatters inside (wax; skin, ceramic and marble have it)
  mat("windows", scale=bays/m, lit=0.5): lit office floors (glass color2, slabs color); lit=1 on another shader makes its light parts glow
  mat("alpine", snow=z): grass (color), rock (color2) on steep faces, snow above z
 @scene
