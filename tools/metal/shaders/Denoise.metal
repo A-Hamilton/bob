@@ -2,7 +2,7 @@
 // around that differ from it by no more than their noise explains. Two images are filtered the
 // same way: the albedo, then the light, which is the colour over the filtered albedo plus 0.2.
 // Both hold values (RGB) and their variance (A); `guides` holds the variances of the albedo (X)
-// and the normal (Y).
+// and the normal (Y), and how many times the light's variance its second and last passes allow (Z).
 inline float3 pixel_variances(const device Output &p) {
     float inv = p.albedo.w;
     if (p.normal.w <= 1.0f) return 0.0f;
@@ -14,21 +14,23 @@ kernel void denoise_prepare(constant Config &cfg [[buffer(0)]],
                             device const Output *pixels [[buffer(1)]],
                             device float4 *light [[buffer(2)]],
                             device float4 *paint [[buffer(3)]],
-                            device float2 *guides [[buffer(4)]],
+                            device float4 *guides [[buffer(4)]],
                             uint2 xy [[thread_position_in_grid]]) {
     const uint2 size = cfg.frame.xy;
     if (any(xy >= size)) return;
     const uint i = xy.y * size.x + xy.x;
     const float inv = pixels[i].albedo.w;
     float3 c = pixels[i].color.xyz * inv;
-    float3 around = 0.0f, sum = 0.0f;
+    float3 around = 0.0f, sum = 0.0f, mean = 0.0f;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             uint2 q = uint2(int2(xy) + int2(dx, dy));
             if (any(q >= size)) continue;
             uint j = q.y * size.x + q.x;
             sum += pixel_variances(pixels[j]);
-            if (dx != 0 || dy != 0) around = max(around, pixels[j].color.xyz * pixels[j].albedo.w);
+            float3 u = pixels[j].color.xyz * pixels[j].albedo.w;
+            mean += u;
+            if (dx != 0 || dy != 0) around = max(around, u);
         }
     }
     float3 own = pixel_variances(pixels[i]);
@@ -41,7 +43,9 @@ kernel void denoise_prepare(constant Config &cfg [[buffer(0)]],
     float3 v = max(own, sum / 9.0f);
     light[i] = float4(cut, v.x * s * s);
     paint[i] = float4(pixels[i].albedo.xyz * inv, v.y);
-    guides[i] = v.yz;
+    float share = sum.x / 9.0f;
+    share /= share + dot(mean,mean) / 81.0f + 1e-4f;
+    guides[i] = float4(v.yz, 1.0f + 2.5f * saturate((share - 0.07f) * 20.0f) / (1.0f + 20000.0f * (v.y + v.z)), 0.0f);
 }
 
 // Divides the light by the filtered albedo, or multiplies it back with coverage in the alpha lane.
@@ -72,14 +76,16 @@ kernel void denoise_atrous(constant Config &cfg [[buffer(0)]],
                            device const Output *pixels [[buffer(1)]],
                            device const float4 *src [[buffer(2)]],
                            device float4 *dst [[buffer(3)]],
-                           device const float2 *guides [[buffer(4)]],
+                           device const float4 *guides [[buffer(4)]],
                            constant uint &spacing [[buffer(5)]],
+                           constant uint &more [[buffer(6)]],
                            uint2 xy [[thread_position_in_grid]]) {
     const uint2 size = cfg.frame.xy;
     if (any(xy >= size)) return;
     const uint i = xy.y * size.x + xy.x;
     const float inv = pixels[i].albedo.w;
-    const float4 p = src[i];
+    const float allowed = more != 0u ? guides[i].z : 1.0f;
+    const float4 p = src[i] * float4(1.0f, 1.0f, 1.0f, allowed);
     const float3 pa = pixels[i].albedo.xyz * inv, pn = pixels[i].normal.xyz * inv;
     // Where colour is still mostly noise, surfaces count for less.
     const float level = 1e-4f + dot(p.xyz,p.xyz);
@@ -100,23 +106,27 @@ kernel void denoise_atrous(constant Config &cfg [[buffer(0)]],
                     uint2 a = uint2(int2(xy) + int2(dx, dy)), b = uint2(int2(a) + shift);
                     if (any(a >= size) || any(b >= size)) continue;
                     float4 u = src[a.y * size.x + a.x], v = src[b.y * size.x + b.x];
+                    if (more != 0u) {
+                        u.w *= guides[a.y * size.x + a.x].z;
+                        v.w *= guides[b.y * size.x + b.x].z;
+                    }
                     d += apart(u.xyz, v.xyz, u.w, v.w, 0.5f, 2e-4f, 3e-6f);
                     count += 1.0f;
                 }
             }
             const float invHits = pixels[j].albedo.w;
             float s = max(apart(pa, pixels[j].albedo.xyz * invHits, guides[i].x, guides[j].x, 1.2f, 0.0f, 0.006f),
-                          apart(pn, pixels[j].normal.xyz * invHits, guides[i].y, guides[j].y, 1.2f, 0.0f, 0.006f));
+                          apart(pn, pixels[j].normal.xyz * invHits, guides[i].y, guides[j].y, 1.2f, 0.0f, 0.036f));
             float g = saturate(1.0f - 0.25f * max(s * strict, d / count));
             g *= g;
             g *= g * taps[tx + 2] * taps[ty + 2];
             sum += g * src[j].xyz;
-            variance += g * g * src[j].w;
+            variance += g * g * src[j].w * (more != 0u ? guides[j].z : 1.0f);
             weightSum += g;
         }
     }
     const float r = 1.0f / max(weightSum, 1e-30f);
     // Neighbours averaged before share noise, so less of it goes than the weights say.
     const float left = variance * r * r;
-    dst[i] = float4(sum * r, sqrt(left * sqrt(left * p.w)));
+    dst[i] = float4(sum * r, sqrt(left * sqrt(left * p.w)) / allowed);
 }
