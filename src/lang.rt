@@ -664,17 +664,17 @@ impl Parser {
 
 /// The error `e` of a script, with more to say when its line starts as a statement of Python.
 #[inline(never)]
-fn explain(p: &Parser, e: String) -> String {
+fn explain(p: &Parser, mut e: String) -> String {
     let mut i = p.pos.minus(1);
     while i > 0 && !matches!(p.toks.at(i.minus(1)).t, Tok::Nl) {
         i -= 1;
     }
-    match &p.toks.at(i).t {
-        Tok::Id(w) if among(w, " for if while import from return def ") => {
-            cat!(e, "; there are no blocks or imports: use [f(i) for i in range(n)], a if c else b, def f(x) = expr")
+    if let Tok::Id(w) = &p.toks.at(i).t {
+        if among(w, " for if while import from return def ") {
+            put!(e, "; there are no blocks or imports: use [f(i) for i in range(n)], a if c else b, def f(x) = expr");
         }
-        _ => e,
     }
+    e
 }
 
 pub fn parse(src: &str) -> Result<Vec<Stmt>, String> {
@@ -1109,7 +1109,8 @@ impl Args {
     fn diameters(&mut self) {
         for (k, alias, v) in self.kw.iter_mut() {
             if (is(k, "d") || is(k, "diameter")) && among(&self.fname, ROUND) {
-                *k = st("r");
+                k.truncate(0);
+                put!(*k, 'r');
                 *alias = true;
                 halve(v);
             }
@@ -1256,8 +1257,8 @@ impl Args {
     }
     /// A word that must be one of the space-separated words of `ok`: its place in that list.
     #[inline(never)]
-    fn choice(&self, name: &str, dflt: usize, ok: &str) -> usize {
-        let w = match self.get(99, name) {
+    fn choice(&self, i: usize, name: &str, dflt: usize, ok: &str) -> usize {
+        let w = match self.get(i, name) {
             Some(Value::Str(s)) => s,
             Some(Value::Sym(s)) => s,
             _ => return dflt,
@@ -2766,8 +2767,8 @@ impl Interp {
                 r.denoise = a.boolean(99, "denoise", r.denoise);
                 r.exposure = a.num(99, "exposure", r.exposure);
                 r.ground = a.boolean(99, "ground", r.ground);
-                r.view = a.choice("view", r.view, "iso front back left right top");
-                r.tonemap = a.choice("tonemap", r.tonemap, "aces agx filmic none linear standard");
+                r.view = a.choice(99, "view", r.view, "iso front back left right top");
+                r.tonemap = a.choice(99, "tonemap", r.tonemap, "aces agx filmic none linear standard");
                 r.threads = (a.num(99, "threads", rl(r.threads.f64()))).to_usize();
                 r.studio = a.boolean(99, "studio", r.studio);
                 r.seed = a.num(99, "seed", rl(r.seed.f64())).to_i64().cast_unsigned();
@@ -2827,7 +2828,6 @@ impl Interp {
             _ => return Ok(None),
         };
         let mut m = a.base("part")?;
-        misused(k, a)?;
         Ok(Some(match k {
             0 => {
                 m.transform(&Mat::translate(a.xyz(["x", "y", "z"], rl(0.0))));
@@ -2868,6 +2868,9 @@ impl Interp {
             4 => {
                 let n = copies_of(a, rl(2.0))?;
                 let step = a.vec3(2, "step", vf(1.0, 0.0, 0.0));
+                if let Some(Value::Num(_)) = a.get(2, "step") {
+                    let _ = a.fail(bad_arg("array", "step", "(dx, dy, dz)", ""), rl(0.0));
+                }
                 ops::array(&m, n, step)
             }
             5 => {
@@ -2938,18 +2941,18 @@ impl Interp {
             }
             12 => {
                 let ax = a.axis(1, 2);
-                let mode = a.word(2, "mode", "center");
+                let mode = a.choice(2, "mode", 1, "min center max mid");
                 let val = a.num(3, "val", rl(0.0));
-                ops::align(&m, ax, &mode, val)
+                ops::align(&m, ax, mode, val)
             }
             13 => {
                 let z = a.num(1, "z", rl(0.0));
-                ops::align(&m, 2, "min", z)
+                ops::align(&m, 2, 0, z)
             }
             14 => {
                 let base = a.mesh(1, "base")?;
                 let (_, hi) = base.bbox();
-                ops::align(&m, 2, "min", hi.z)
+                ops::align(&m, 2, 0, hi.z)
             }
             15 => {
                 if !apply_material(&mut m.mat, &a, 1, &mut self.scene.tex)? {
@@ -3049,34 +3052,22 @@ impl Interp {
             None => vec![V3::zero()],
         };
         // cut(b, c) takes both, like cut([b, c]).
-        let mut xs = Vec::new();
-        for i in 1..a.pos.len().max(2) {
-            match a.get(i, "tool") {
-                Some(Value::List(ys)) if is_meshes(a.get(i, "tool").unwrap()) => xs.extend(ys.iter().cloned()),
-                _ => xs.put(mesh_val(a.mesh(i, "tool")?)),
-            }
-        }
         let mut o = Vec::new();
-        for x in &xs {
-            if let Value::Mesh(m) = x {
-                for p in &ps {
-                    o.put(m.transformed(&Mat::translate(*p)));
+        for i in 1..a.pos.len().max(2) {
+            let xs = match a.get(i, "tool") {
+                Some(Value::List(xs)) if is_meshes(a.get(i, "tool").unwrap()) => xs.clone(),
+                _ => vec![mesh_val(a.mesh(i, "tool")?)],
+            };
+            for x in &xs {
+                if let Value::Mesh(m) = x {
+                    for p in &ps {
+                        o.put(m.transformed(&Mat::translate(*p)));
+                    }
                 }
             }
         }
         Ok(o)
     }
-}
-
-/// The error of a number where array() (k 4) takes a vector, and of an unknown mode of align() (k 12).
-#[inline(never)]
-fn misused(k: u8, a: &Args) -> Result<(), String> {
-    let (name, what) = match k {
-        4 if matches!(a.get(2, "step"), Some(Value::Num(_))) => ("step", "(dx, dy, dz)"),
-        12 if !among(&a.word(2, "mode", "center"), " min center mid max ") => ("mode", "min, center or max"),
-        _ => return Ok(()),
-    };
-    Err(bad_arg(&a.fname, name, what, ""))
 }
 
 /// The bone called `w`.
@@ -3484,7 +3475,8 @@ pub fn warnings(sc: &Scene, mut out: Vec<String>) -> Vec<String> {
         i = i.plus(1);
     }
     if pairs > 0 {
-        out.put(cat!(near, "; join them with add() or move one"));
+        put!(near, "; join them with add() or move one");
+        out.put(near);
     }
     out
 }
