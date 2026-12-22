@@ -97,6 +97,26 @@ class Decimate(unittest.TestCase):
         self.assertEqual(self.part("box(1) | decimate(1)"), self.part("box(1)"))
         self.assertEqual(self.part("box(1) | decimate(faces=100)"), self.part("box(1)"))
 
+    def test_no_number_keeps_the_shape(self):
+        # Boxes and letters have no triangle to spare: they stay as they are.
+        for shape in ("cube(1)", 'text3d("AGENT", size=1, depth=0.1)', 'text3d("AGENT", size=1, depth=0.01)', "cyl(1,1,segs=8)"):
+            with self.subTest(shape=shape):
+                r, d = self.run_bob(f"p = {shape} | decimate()\n")
+                self.assertEqual(d["parts"]["p"], self.part(shape))
+                self.assertIn("decimate stopped early", str(d["warnings"]))
+        for shape in ("sphere(1)", "torus(1,0.35)", "gear(16)", PLATE):
+            with self.subTest(shape=shape):
+                r, d = self.run_bob(f"p = {shape} | decimate()\n")
+                self.assertEqual(d["warnings"], [])
+                self.assertAlmostEqual(d["parts"]["p"]["volume"] / self.part(shape)["volume"], 1, delta=0.01)
+
+    def test_a_number_is_followed_but_the_loss_is_told(self):
+        for shape, args, told in (("cube(1)", "0.5", True), ("cube(1)", "faces=6", True), ('text3d("AGENT", size=1, depth=0.01)', "0.5", True),
+                                  ("sphere(1)", "0.05", True), ("sphere(1)", "0.2", False), ("box(1) | remesh(0.05)", "0.05", False)):
+            with self.subTest(shape=shape, args=args):
+                r, d = self.run_bob(f"p = {shape} | decimate({args})\n")
+                self.assertEqual("line 1: decimate changed the shape" in str(d["warnings"]), told)
+
     def test_bad_arguments(self):
         for args, message in (("0", "ratio"), ("-1", "ratio"), ("1.5", "ratio"), ("faces=-3", "faces"),
                               ("0/0", ""), ("faces=1/0", ""), ('"a"', ""), ("half=1", "half")):
