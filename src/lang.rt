@@ -900,6 +900,7 @@ impl Clip {
 }
 
 impl Scene {
+    #[inline(never)]
     pub fn new() -> Scene {
         let mut gm = Material::default_mat();
         gm.name = st("ground");
@@ -1739,15 +1740,13 @@ impl Interp {
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
     #[inline(never)]
     pub fn reset(&mut self) {
-        let assets = std::mem::take(&mut self.assets);
-        let binds = std::mem::take(&mut self.binds);
-        let swings = std::mem::take(&mut self.swings);
-        let pick = self.pick;
-        *self = Interp::new();
-        self.pick = pick;
-        self.swings = swings;
-        self.assets = assets;
-        self.binds = binds;
+        let mut old = Interp::new();
+        std::mem::swap(self, &mut old);
+        std::mem::swap(&mut self.assets, &mut old.assets);
+        std::mem::swap(&mut self.binds, &mut old.binds);
+        std::mem::swap(&mut self.swings, &mut old.swings);
+        std::mem::swap(&mut self.moves, &mut old.moves);
+        self.pick = old.pick;
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -1821,7 +1820,7 @@ impl Interp {
                     self.line = line;
                     self.inst = false;
                     let e = std::rc::Rc::new(e);
-                    self.done.put((name.clone(), e.clone()));
+                    self.done.put((crate::text::st(&name), e.clone()));
                     let v = self.stmt_value(&e, line, true)?;
                     let v = match v {
                         Value::List(_) if is_meshes(&v) && !name.starts_with('_') => mesh_val(to_mesh(&v).unwrap()),
@@ -2197,18 +2196,7 @@ impl Interp {
             /* bone */ 3 => 3,
             /* bind */ 4 => return self.bind(a).map(Some),
             /* cycle */ 5 => 4,
-            /* follow */ 6 => {
-                let (_, f) = path_of(a, 1)?;
-                let mut v = a.get(0, "part").unwrap_or(&Value::None).clone();
-                match &mut v {
-                    Value::Rig(r) => anim::moved(r, f),
-                    Value::Mesh(m) => for p in m.verts.iter_mut() {
-                        *p = anim::placed(f, *p);
-                    },
-                    _ => {}
-                }
-                return Ok(Some(v));
-            }
+            /* follow */ 6 => return follow(a).map(Some),
             /* clips */ 7 => return self.clips(a).map(Some),
             /* jiggle */ 8 => return self.jiggle(a).map(Some),
             _ => return Ok(None),
@@ -3899,11 +3887,7 @@ fn between(a: &Value, b: &Value, k: Real) -> Result<Value, String> {
         }
         (Value::Rig(x), Value::Rig(y)) if is(&x.names, &y.names) => {
             let mut r = x.clone();
-            for (b, y) in r.bones.iter_mut().zip(y.bones.iter()) {
-                b.q = b.q.toward(y.q, k);
-                b.mv = b.mv.lerp(y.mv, k);
-            }
-            r.settle();
+            r.toward(y, k);
             Value::Rig(r)
         }
         // Hex colours, by their digits as (r, g, b) would.
@@ -3961,14 +3945,31 @@ fn path_arg(a: &Args, i: usize) -> Result<Path, String> {
     pts.and_then(|p| Path::new(&p)).ok_or_else(|| bad_arg(&a.fname, "path", "two or more points", ""))
 }
 
-/// That path, and the place a part `u` of the way along it (argument `i` + 1).
+/// follow(part, path, u, bank=): a part or a pose moved a part `u` of the way along the path.
+/// follow(path, u, bank=): [the point there, the turn, the length of the path].
 #[inline(never)]
-fn path_of(a: &Args, i: usize) -> Result<(Path, anim::Place), String> {
+fn follow(a: &Args) -> Result<Value, String> {
+    let mut v = a.pos.first().unwrap_or(&Value::None).clone();
+    let i = matches!(v, Value::Mesh(_) | Value::Rig(_)) as usize;
     let p = path_arg(a, i)?;
     let u = a.req(i.plus(1), "u");
     let u = if p.closed { u } else { clamp(u, rl(0.0), rl(1.0)) };
     let f = p.place(p.len * u, a.num(99, "bank", rl(0.0)), false);
-    Ok((p, f))
+    match &mut v {
+        Value::Rig(r) => anim::moved(r, f),
+        Value::Mesh(m) => for p in m.verts.iter_mut() {
+            *p = anim::placed(f, *p);
+        },
+        _ => {
+            let (x, y, z) = (f.0.turn(vf(1.0, 0.0, 0.0)), f.0.turn(vf(0.0, 1.0, 0.0)), f.0.turn(vf(0.0, 0.0, 1.0)));
+            let turn = v3(y.z.atan2(z.z), -clamp(x.z, rl(-1.0), rl(1.0)).asin(), x.y.atan2(x.x)).mul(rl(180.0) / PI);
+            v = pts_val(&vec![f.1, turn]);
+            if let Value::List(l) = &mut v {
+                l.put(Value::Num(p.len));
+            }
+        }
+    }
+    Ok(v)
 }
 
 /// A list of points as a value.
@@ -3982,7 +3983,7 @@ fn pts_val(ps: &Vec<V3>) -> Value {
 }
 
 fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
-    let r = match which(name, "atan2 pow rand lerp clamp min max len sum range linspace resample spline bezier str zip keys follow") {
+    let r = match which(name, "atan2 pow rand lerp clamp min max len sum range linspace resample spline bezier str zip keys") {
         /* atan2 */ 0 => a.req(0, "y").atan2(a.req(1, "x")),
         /* pow */ 1 => a.req(0, "x").powf(a.req(1, "y")),
         // Sculta's rand(i, seed=0): a number in [0, 1) fixed by two whole numbers, from the same
@@ -4001,12 +4002,6 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
             rl((mix((i + 0.0).get().to_bits() ^ mix((sd + 0.0).get().to_bits())) >> 11).f64_in()) * (rl(1.0) / 9007199254740992.0)
         }
         /* keys */ 16 => return keys(a).map(Some),
-        /* follow */ 17 if !matches!(a.pos.first(), Some(Value::Mesh(_) | Value::Rig(_))) => {
-            let (p, (q, by)) = path_of(a, 0)?;
-            let (x, y, z) = (q.turn(vf(1.0, 0.0, 0.0)), q.turn(vf(0.0, 1.0, 0.0)), q.turn(vf(0.0, 0.0, 1.0)));
-            let turn = v3(y.z.atan2(z.z), -clamp(x.z, rl(-1.0), rl(1.0)).asin(), x.y.atan2(x.x)).mul(rl(180.0) / PI);
-            return Ok(Some(Value::List(vec![v3val(by), v3val(turn), Value::Num(p.len)])));
-        }
         /* lerp */ 3 => {
             if let (Some(x), Some(y)) = (a.get(0, "a"), a.get(1, "b")) {
                 return between(x, y, a.req(2, "x")).map(Some);
