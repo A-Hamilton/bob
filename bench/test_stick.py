@@ -58,6 +58,15 @@ class Stick(unittest.TestCase):
         turned = flat.replace("move(0,0,0)", "rot(0,0,30)")
         self.assertEqual(pixels(run(copy, "a.png")), pixels(run(turned, "a.png")))
 
+    def test_faces_with_points_along_an_edge(self):
+        # Their triangles fan out from a point in the middle, which the mesh does not have.
+        part = "extrude2d([(0,0),(0.1,0),(0.2,0),(0.3,0.1),(0.2,0.2),(0.1,0.2),(0,0.2),(-0.1,0.1)],0.1)"
+        a, b = (TURN % (move, 'color=1,color2=0,shader="checker",scale=30', *at) for move, at in
+                (("move(0,0,0)", (0, -1)), ("rot(0,0,30)", (0.5, -math.cos(math.radians(30))))))
+        a, b = (pixels(run(x.replace("box(0.3,0.1,0.1)", part), "a.png")) for x in (a, b))
+        far = sum(abs(p[1] - q[1]) for x, y in zip(a, b) for p, q in zip(x, y)) / 3200
+        self.assertLess(far, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
