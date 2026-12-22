@@ -382,6 +382,16 @@ group("set", ["floor", "one"], pivot=(0,0,1))
         self.assertNotIn("skins", g.doc)
         self.assertIn("bind last", g.out.stderr)
 
+    def test_names_with_quotes(self):
+        g = Glb("""
+rig = skeleton([('a"b', (0,0,0), (0,0,1)), ("c\\d", "-", (0,0,2), 'a"b')])
+x = cyl(0.1, 2, z0=0) | bind(rig)
+""")
+        self.assertEqual(g.errors, [])
+        names = [n.get("name") for n in g.doc["nodes"]]
+        for n in ('a"b', 'a"b_half', "c\\d", "c\\d_half"):
+            self.assertIn(n, names)
+
     def test_same_bytes_again(self):
         self.assertEqual(self.g.raw, Glb(WALK).raw)
 
