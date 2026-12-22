@@ -43,6 +43,9 @@ if ! python3 bench/test_displace_cyl.py; then status=1; fi
 echo "== MCP server (tools/mcp)"
 if ! python3 tools/mcp/test_mcp.py | grep -v '^ok '; then status=1; fi
 
+echo "== live preview (tools/live)"
+if ! python3 bench/test_live.py; then status=1; fi
+
 echo "== batch runs and --set (bench/test_batch.py)"
 if ! python3 bench/test_batch.py | grep -v '^ok '; then status=1; fi
 
@@ -76,6 +79,9 @@ sys.exit(0 if ok else 1)
 PY
 then status=1; fi
 rm -rf "$tdir"
+
+echo "== native Metal sources still translate (tools/metal/test_compat.py)"
+if ! python3 tools/metal/test_compat.py; then status=1; fi
 
 echo "== fuzz seeds $SEEDS"
 if ! python3 bench/fuzz.py run --seeds "$SEEDS" --jobs "$JOBS"; then status=1; fi
