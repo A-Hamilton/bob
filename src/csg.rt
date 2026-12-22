@@ -1267,19 +1267,24 @@ fn boolean_try(a: &Mesh, b: &Mesh, op: Op, retry: bool) -> Mesh {
         // Before moving the tool, try joining cut endpoints at the scale
         // of the parts. The usual tolerance can erase a short cap segment
         // on a tiny extrusion while the wall keeps its matching edge.
-        if let Some(mut local) = boolean_regions(a, b, op, true) {
-            if is_watertight(&local) {
-                split_nonmanifold(&mut local);
-                return local;
-            }
+        let mut local = boolean_regions(a, b, op, true);
+        if is_watertight(&local) {
+            split_nonmanifold(&mut local);
+            discard(r);
+            return local;
         }
+        discard(local);
         // Last, rather than leave a hole: the tool nudged by 1e-5 of its size, which breaks exact
         // coincidences such as a bent tube and its mirror image crossing on the mirror plane.
         let (lo, hi) = b.bbox();
-        let n = boolean_try(a, &b.transformed(&Mat::translate(vf(0.31, 0.57, 0.76).mul(1e-5 * hi.sub(lo).len()))), op, false);
+        let nudged = b.transformed(&Mat::translate(vf(0.31, 0.57, 0.76).mul(1e-5 * hi.sub(lo).len())));
+        let n = boolean_try(a, &nudged, op, false);
+        discard(nudged);
         if is_watertight(&n) {
+            discard(r);
             return n;
         }
+        discard(n);
     }
     r
 }
@@ -1291,28 +1296,32 @@ fn boolean_checked(a: &Mesh, b: &Mesh, op: Op) -> (Mesh, bool) {
         return (boolean_impl(a, b, op), false);
     }
     let local = boolean_local(a, b, op);
-    if let Some(r) = &local {
-        let c = is_watertight(r);
-        if c || !(is_watertight(a) && is_watertight(b)) {
-            return (local.unwrap(), c);
-        }
+    let c = is_watertight(&local);
+    if c || !(is_watertight(a) && is_watertight(b)) {
+        return (local, c);
     }
     // Long polygons that cross at grazing angles can leave cracks that their
     // triangles don't.
     if has_polygons(a) || has_polygons(b) {
-        if let Some(r) = boolean_local(&tri_copy(a), &tri_copy(b), op) {
-            if is_watertight(&r) {
-                return (r, true);
-            }
+        let (ta, tb) = (tri_copy(a), tri_copy(b));
+        let r = boolean_local(&ta, &tb, op);
+        discard(ta);
+        discard(tb);
+        if is_watertight(&r) {
+            discard(local);
+            return (r, true);
         }
+        discard(r);
     }
     let bsp = boolean_impl(a, b, op);
     let c = is_watertight(&bsp);
-    match local {
-        // Neither is closed: keep the one with fewer open edges.
-        Some(r) if !c && open_edges(&r) < open_edges(&bsp) => (r, false),
-        _ => (bsp, c),
+    // Neither is closed: keep the one with fewer open edges.
+    if !c && open_edges(&local) < open_edges(&bsp) {
+        discard(bsp);
+        return (local, false);
     }
+    discard(local);
+    (bsp, c)
 }
 
 #[inline(never)]
@@ -2155,8 +2164,9 @@ pub fn split_nonmanifold(m: &mut Mesh) {
     if let Some(mut o) = orig {
         split_fans(&mut o, false, &mut None);
         if open_edges(&o) < open_edges(m) {
-            *m = o;
+            std::mem::swap(m, &mut o);
         }
+        discard(o);
     }
 }
 
@@ -3093,26 +3103,23 @@ fn centroid(p: &Poly) -> V3 {
 
 /// The boolean without a second try, however it comes out.
 pub fn boolean_once(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
-    let mut r = match boolean_local(a, b, op) {
-        Some(r) => r,
-        None => Mesh::new(),
-    };
+    let mut r = boolean_local(a, b, op);
     split_nonmanifold(&mut r);
     r
 }
 
-/// Exact local boolean. None if the inputs are unsuitable.
-fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
+/// Exact local boolean.
+fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
     boolean_regions(a, b, op, false)
 }
 
-fn boolean_regions(a: &Mesh, b: &Mesh, op: Op, relative: bool) -> Option<Mesh> {
+fn boolean_regions(a: &Mesh, b: &Mesh, op: Op, relative: bool) -> Mesh {
     let (alo, ahi) = a.bbox();
     let (blo, bhi) = b.bbox();
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
     let mut r = from_polys(local_polys(a, b, op, &RayGrid::new(a, blo, bhi), scale, relative, false), &a.mat, a.smooth, rl(0.0), Vec::new());
     r.pivot = a.pivot.clone();
-    Some(r)
+    r
 }
 
 /// A grid over those of the boxes i..end that meet lo..hi, and which boxes those are.

@@ -877,10 +877,20 @@ fn left_out(sc: &mut Scene, chosen: &Vec<(String, Mesh)>) {
 #[unconfined]
 #[inline(never)]
 fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), String> {
+    let mut it = Interp::new();
+    let (mut chosen, mut written) = (Vec::new(), Vec::new());
+    let r = eval_with(&mut it, &mut chosen, &mut written, o, src, tag);
+    // Here, and not at each of the places where that returns.
+    discard(it);
+    discard(chosen);
+    discard(written);
+    r
+}
+
+fn eval_with(mut it: &mut Interp, chosen: &mut Vec<(String, Mesh)>, mut written: &mut Vec<String>, o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let src = src.as_ref().map_err(|e| st(e))?;
     let fps0 = if o.fps > 0 { o.fps } else { 30 };
-    let mut it = Interp::new();
     let res = eval_loaded(&mut it, &src, o, rl(0.0), o.frames.max(1), fps0);
     let t_eval = t0.elapsed().as_secs_f64() * 1000.0;
     if let Err(e) = res {
@@ -902,7 +912,6 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         return Err(st("frames must be 1 to 10000 and fps 1 to 1000"));
     }
     // Which parts to export.
-    let mut chosen: Vec<(String, Mesh)> = Vec::new();
     // The parts bound to a skeleton go out together, body, eyes and clothes, in place of the last part.
     let bound = sc.parts.iter().any(|p| p.1.mat.bind().is_some() && sc.shown(&p.0));
     if o.scene || bound {
@@ -916,7 +925,6 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
             chosen.put((st(&sc.last), m.clone()));
         }
     }
-    let mut written: Vec<String> = Vec::new();
     for path in &o.outs {
         let refs: Vec<(&str, &Mesh)> = chosen.iter().map(|(n, m)| (n.as_str(), m)).collect();
         let fmt = if !o.format.is_empty() {
@@ -1064,7 +1072,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         if !render_stats.is_empty() {
             say_s(cat!(render_stats, '\n'));
         }
-        for w in &written {
+        for w in written.iter() {
             say_s(cat!(w!("wrote "), w, '\n'));
         }
     }
@@ -1251,6 +1259,12 @@ fn eval_loaded(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usi
 /// k) and a JSON line each. One failing does not stop the rest; any failing exits 1.
 #[unconfined]
 fn cmd_run(mut o: Opts) -> Result<(), String> {
+    let r = run_all(&mut o);
+    discard(o);
+    r
+}
+
+fn run_all(o: &mut Opts) -> Result<(), String> {
     let batch = o.scripts.len() > 1 || !(o.out_dir.is_empty() && o.exts.is_empty() && o.variants.is_empty());
     if batch && !(o.outs.is_empty() && o.renders.is_empty()) {
         return Err(st("a batch writes with --out-dir DIR and --ext, not --out"));
@@ -1267,7 +1281,7 @@ fn cmd_run(mut o: Opts) -> Result<(), String> {
         scripts.put(w!("-").text());
     }
     let nset = o.sets.len();
-    let mut ok = true;
+    let mut r = Ok(());
     for s in &scripts {
         // The file name without its folder and extension.
         let b = s.as_bytes();
@@ -1298,26 +1312,30 @@ fn cmd_run(mut o: Opts) -> Result<(), String> {
                     put!(name, '_', k);
                     put!(tag, w!("\"set\":"), Quoted(v, true), ',');
                 }
-                o.outs = Vec::new();
-                o.renders = Vec::new();
+                o.outs.clear();
+                o.renders.clear();
                 for e in &exts {
                     let p = if o.out_dir.is_empty() { cat!(name, '.', e) } else { cat!(o.out_dir, '/', name, '.', e) };
                     if w!("png").is(e) || w!("gif").is(e) || w!("y4m").is(e) { o.renders.put(p) } else { o.outs.put(p) }
                 }
             }
             o.script = st(s);
-            if let Err(e) = cmd_eval(&o, &src, &tag) {
-                if !batch {
-                    return Err(e);
-                }
-                ok = false;
-                say_error(&tag, &e);
-                discard(e);
+            if let Err(e) = cmd_eval(o, &src, &tag) {
+                r = Err(if batch {
+                    say_error(&tag, &e);
+                    String::new()
+                } else {
+                    e
+                });
             }
+            discard(tag);
             k += 1;
         }
     }
-    if ok { Ok(()) } else { Err(String::new()) }
+    discard(vs);
+    discard(scripts);
+    discard(exts);
+    r
 }
 
 /// Inspect one mesh with the exact diagnostics used by `eval --full`.
