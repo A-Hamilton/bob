@@ -1,4 +1,5 @@
 """--format selects the mesh format written by --out regardless of its suffix."""
+import json
 import os
 from pathlib import Path
 import struct
@@ -66,6 +67,25 @@ class OutputFormat(unittest.TestCase):
             batch = self.run_bob("--ext", "glb", "--format", "glb", "--out-dir", directory)
         self.assertEqual(batch.returncode, 1)
         self.assertIn("a batch writes with --ext, not --format", batch.stderr)
+
+    def test_errors_are_json_with_json(self):
+        with TemporaryDirectory() as directory:
+            for args in (("--out", "x.tmp", "--format", "xml"), ("--nonsense",), ("--out", f"{directory}/x.foo"),
+                         ("--frames", "0"), ("--out", f"{directory}/none/x.glb"),
+                         ("--ext", "glb", "--format", "glb")):
+                for flag in ("--json", "--full"):
+                    with self.subTest(args=args, flag=flag):
+                        result = self.run_bob(flag, *args)
+                        self.assertEqual((result.returncode, result.stderr), (1, ""))
+                        reply = json.loads(result.stdout)
+                        self.assertIs(reply["ok"], False)
+                        self.assertTrue(reply["error"])
+
+    def test_ext_with_a_dot(self):
+        with TemporaryDirectory() as directory:
+            result = self.run_bob("--ext", ".3mf", "--ext", "stl", "--out-dir", directory)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["-.3mf", "-.stl"])
 
 
 if __name__ == "__main__":
