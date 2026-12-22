@@ -1489,18 +1489,6 @@ impl<'a> Env<'a> {
 
 // ------------------------------------------------------------------ tracer
 
-/// What rendering adds up over the moments that a shutter is open: per pixel the colour, albedo,
-/// normal, variance and coverage, and the number of moments.
-#[derive(Drop)]
-pub struct Layers {
-    pub color: Vec<V3>,
-    pub alb: Vec<V3>,
-    pub nrm: Vec<V3>,
-    pub var: Vec<Real>,
-    pub cov: Vec<Real>,
-    pub n: usize,
-}
-
 #[derive(Drop)]
 pub struct Image {
     pub w: usize,
@@ -2239,8 +2227,9 @@ fn add_tris(sh: &Shaded, mi: u32, eb: u32, tris: &mut Vec<Tri>, attrs: &mut Vec<
 }
 
 /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
-/// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
-pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C, sum: &mut Layers, last: bool) -> Image {
+/// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock. `sum` holds the
+/// rows of the moments of a frame before this one; the image is empty until the `last`.
+pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C, sum: &mut Vec<Vec<V3>>, moment: usize, last: bool) -> Image {
     let rs = &sc.render;
     let w = if rs.width < 8 { 8 } else { rs.width };
     let h = if rs.height < 8 { 8 } else { rs.height };
@@ -2386,9 +2375,28 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         let ctx_ref = &ctx;
         let cam_ref = &cam;
         // One row: colour, albedo, normal and (variance, 0, 0) per pixel.
-        let seed = sc.render.seed.wrapping_add((sum.n as u64).wrapping_mul(0x5851_F42D_4C95_7F2D));
+        let seed = sc.render.seed.wrapping_add((moment as u64).wrapping_mul(0x5851_F42D_4C95_7F2D));
         let row = |y: usize| render_row(ctx_ref, cam_ref, seed, w, h, spp, aspect, y);
         let mut rows = par_rows(h, threads, &row);
+        for (r, o) in rows.iter_mut().zip(sum.iter()) {
+            for (p, q) in r.iter_mut().zip(o.iter()) {
+                *p = p.add(*q);
+            }
+        }
+        if !last {
+            *sum = rows;
+            rows = Vec::new();
+        }
+        if moment > 0 {
+            // The mean of the moments; the variance of a mean falls once more.
+            let k = rl(1.0) / moment.plus(1).f64();
+            for r in rows.iter_mut() {
+                for (i, p) in r.iter_mut().enumerate() {
+                    *p = p.mul(if i / w.plus(2) == 3 { k * k } else { k });
+                }
+            }
+        }
+        let h = rows.len();
         // Each row is freed once it is copied, so the frame is never held twice.
         let mut y = 0;
         while y < h {
@@ -2412,48 +2420,9 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     discard(opaque);
     discard(rlights);
     let t_trace = clock() - t_start;
-    if !last || sum.n > 0 {
-        for (v, new) in [(&mut sum.color, color), (&mut sum.alb, alb), (&mut sum.nrm, nrm)] {
-            if v.is_empty() {
-                *v = new;
-            } else {
-                for (p, q) in v.iter_mut().zip(new.iter()) {
-                    *p = p.add(*q);
-                }
-            }
-        }
-        for (v, new) in [(&mut sum.var, var), (&mut sum.cov, cov)] {
-            if v.is_empty() {
-                *v = new;
-            } else {
-                for (p, q) in v.iter_mut().zip(new.iter()) {
-                    *p += *q;
-                }
-            }
-        }
-        sum.n = sum.n.plus(1);
-        if !last {
-            return Image { w, h, rgb: Vec::new(), a: Vec::new(), stats: String::new() };
-        }
-        let k = rl(1.0) / sum.n.f64();
-        for v in [&mut sum.color, &mut sum.alb, &mut sum.nrm] {
-            for p in v.iter_mut() {
-                *p = p.mul(k);
-            }
-        }
-        for (v, k) in [(&mut sum.var, k * k), (&mut sum.cov, k)] {
-            for p in v.iter_mut() {
-                *p *= k;
-            }
-        }
-        color = std::mem::take(&mut sum.color);
-        alb = std::mem::take(&mut sum.alb);
-        nrm = std::mem::take(&mut sum.nrm);
-        var = std::mem::take(&mut sum.var);
-        cov = std::mem::take(&mut sum.cov);
-    }
-    let spp = spp.times(sum.n.max(1));
-    if rs.denoise && spp < 4096 {
+    let spp = spp.times(moment.plus(1));
+    let h = if last { h } else { 0 };
+    if h > 0 && rs.denoise && spp < 4096 {
         color = denoise(color, &alb, &nrm, var, w, h, threads);
     } else {
         discard(var);
@@ -2465,10 +2434,10 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     // Bloom: auto turns on at night (a dark world with no sun).
     let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
     // Transparent: no glow or lens, which would spread colour over pixels with alpha 0.
-    if bl > rl(0.0) && !rs.transparent {
+    if h > 0 && bl > rl(0.0) && !rs.transparent {
         color = bloom(&color, w, h, fmin(bl, rl(1.0)), rl(1.0) / exp);
     }
-    if rs.lens > rl(0.0) && !rs.transparent {
+    if h > 0 && rs.lens > rl(0.0) && !rs.transparent {
         color = lens(&color, w, h, rs.lens, cam.tan_half, sc.render.seed);
     }
     // Tone map and encode rows in parallel.

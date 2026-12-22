@@ -574,7 +574,7 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
 #[inline(never)]
 fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, String> {
     let start = std::time::Instant::now();
-    let mut sum = render::Layers { color: Vec::new(), alb: Vec::new(), nrm: Vec::new(), var: Vec::new(), cov: Vec::new(), n: 0 };
+    let mut sum = Vec::new();
     // With shutter=, the frame is the mean of moments spread over the time that the shutter is open.
     let (mut j, mut moments, mut open) = (0, 1, rl(0.0));
     let img = loop {
@@ -616,7 +616,7 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
             all = sc.parts.iter().map(|p| &p.1).collect();
         }
         j = j.plus(1);
-        let img = render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0, &mut sum, j == moments);
+        let img = render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0, &mut sum, j.minus(1), j == moments);
         if j == moments {
             break img;
         }
@@ -672,7 +672,6 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
 #[unconfined]
 #[inline(never)]
 fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<(Vec<export::Take>, Vec<export::Reel>), String> {
-    let mut notes: Vec<String> = Vec::new();
     let mut takes: Vec<export::Take> = Vec::new();
     for (name, m) in parts {
         let mut rest = Mesh::new();
@@ -697,7 +696,7 @@ fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: us
     for c in 0..scene.clips.len().max(1) {
         let clip = scene.clips.get(c);
         let last = match clip { Some(c) => c.frames(rl(fps.f64())), None => if n < 2 { 0 } else { n } };
-        let mut span = export::Reel { name: String::new(), at: k, n: last.plus(1), loops: false, speed: rl(0.0) };
+        let mut span = export::Reel { name: String::new(), at: k, n: last.plus(1), loops: clip.is_some_and(|c| c.loops), speed: rl(0.0), open: rl(0.0) };
         for f in 0..last.plus(1) {
             it.pick = if clip.is_some() { c.plus(1) } else { 0 };
             if k > 0 || clip.is_some() {
@@ -737,26 +736,7 @@ fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: us
             k = k.plus(1);
         }
         if let Some(c) = clip {
-            // The last key of a clip that repeats is its first.
-            let mut open = rl(0.0);
-            for t in takes.iter_mut() {
-                if let (Some(a), Some(b)) = (t.poses.get(span.at).cloned(), t.poses.last_mut()) {
-                    open = fmax(open, crate::rig::close(&a, b, if c.loops { rl(0.002) } else { rl(0.0) }));
-                }
-                if let (Some(a), Some(b)) = (t.path.get(span.at).copied(), t.path.last_mut()) {
-                    let d = a.by.sub(b.by).len() + a.q.v.sub(b.q.v).len() + a.s.sub(b.s).len();
-                    if c.loops && d < rl(0.002) {
-                        *b = a;
-                    }
-                    open = fmax(open, d);
-                }
-            }
-            span.loops = c.loops;
             span.name = st(&c.name);
-            notes.put(cat!("clip ", &c.name, ": ", G(rl(last.f64()) / fps.f64(), false), " s", if c.loops { ", repeats" } else { "" }, if span.speed > rl(0.0) { ", " } else { "" }, if span.speed > rl(0.0) { cat!(Fixed(span.speed, 2), " m/s") } else { String::new() }));
-            if c.loops && open >= rl(0.002) && bad.is_ok() {
-                complain_as("warning: ", &cat!("clip ", &c.name, " does not end as it starts: end it on its first pose, or tell clips(once=[\"", &c.name, "\"])"));
-            }
         }
         spans.put(span);
     }
@@ -769,9 +749,6 @@ fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: us
     }
     if !still.is_empty() && k > 1 {
         complain_as("warning: ", &cat!("the GLB has these as stills, for their shape changes over the frames:", still));
-    }
-    for w in notes {
-        it.scene.log.put(w);
     }
     bad.map(|_| (takes, spans))
 }
@@ -843,8 +820,17 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         } else if is(fmt, "3mf") {
             export::mf3(&refs, &it.scene.units)?
         } else {
-            let (takes, spans) = film(&mut it, &chosen, src, o, n, fps)?;
-            export::glb(&refs, Some(&it.scene), &takes, &spans, fps)
+            let (takes, mut spans) = film(&mut it, &chosen, src, o, n, fps)?;
+            let data = export::glb(&refs, Some(&it.scene), &takes, &mut spans, fps);
+            for c in &spans {
+                if !c.name.is_empty() {
+                    it.scene.log.put(cat!("clip ", &c.name, ": ", G(rl(c.n.minus(1).f64()) / fps.f64(), false), if c.loops { " s, repeats, " } else { " s, " }, Fixed(c.speed, 2), " m/s"));
+                }
+                if c.open >= rl(0.002) {
+                    complain_as("warning: ", &cat!("clip ", &c.name, " does not end as it starts: end it on its first pose, or tell clips(once=[\"", &c.name, "\"])"));
+                }
+            }
+            data
         };
         write_file(path, &data)?;
         written.put(st(path));

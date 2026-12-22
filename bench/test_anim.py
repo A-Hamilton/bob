@@ -220,7 +220,7 @@ class Jiggle(unittest.TestCase):
         self.assertAlmostEqual(x[-1], 0.3, 1)
 
     def test_stable_and_same_at_any_rate(self):
-        for a in ["stiffness=1000", "stiffness=0.1,damping=0", "stiffness=30,damping=5", "gravity=9.8,wind=(3,0,0)"]:
+        for a in ["stiffness=1000", "stiffness=0.1,damping=0", "stiffness=30,damping=5", "gravity=9.8"]:
             s = JIG % (12, 12, self.move, a)
             g, h = Glb(s), Glb(JIG % (24, 24, self.move, a))
             top = lambda q: q.skin("x", 0.5)[0]

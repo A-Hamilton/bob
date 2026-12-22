@@ -116,13 +116,6 @@ fn wrapped(a: Real) -> Real {
     a - (a / 360.0).round() * 360.0
 }
 
-/// `a` to `b` as `x` goes from `lo` to `hi`, smoothly.
-#[inline(never)]
-fn ramp(x: Real, lo: f64, hi: f64, a: f64, b: f64) -> Real {
-    let k = clamp((x - lo) / (rl(hi) - lo), rl(0.0), rl(1.0));
-    rl(a) + (rl(b) - a) * (k * k * (rl(3.0) - k * 2.0))
-}
-
 /// The ready-made motions: how long each takes in seconds, and the ground it covers by the length of a
 /// leg, or the wingspan. Those from `ONCE` on do not repeat.
 pub const MOVES: [(&str, f64, f64); 9] = [("walk", 1.1, 1.25), ("run", 0.7, 2.4), ("idle", 4.0, 0.0), ("flap", 0.5, 2.5), ("glide", 2.0, 5.0), ("jump", 1.3, 0.0), ("turn", 1.0, 0.0), ("wave", 2.0, 0.0), ("attack", 1.0, 0.0)];
@@ -198,80 +191,70 @@ pub fn stand(r: &mut Rig, feet: &Vec<[Real; 4]>, size: Real, here: Real, at: &dy
     }
 }
 
-/// How chosen bones swing after the body: `hz` times a second, losing the part `damp` of what would
-/// just stop them, pushed by `push` (m/s2). Bones `off`, `radius` thick, keep them out.
+/// How bones swing after the body: `hz` times a second, losing the part `damp` of what would just stop
+/// them, with `sag` the place where they come to rest. Bones `off`, `radius` thick, keep them out.
 #[derive(Drop)]
 pub struct Spring {
-    pub on: Vec<bool>,
+    pub on: Vec<usize>,
     pub off: Vec<usize>,
     pub hz: Real,
     pub damp: Real,
-    pub push: V3,
+    pub sag: V3,
     pub radius: Real,
-    /// The time after which the motion repeats, or 0.
-    pub every: Real,
-    /// Whether the bones shift rather than turn.
-    pub slide: bool,
 }
 
-/// The swing of the bones of a skeleton: where the pose had each end, how far off that it is now and
-/// was a step ago, and its speed.
+/// The swing that the statement at `line` gives the bones of a skeleton in a clip, after `step` steps:
+/// where the pose had each end, how far off that it is, its speed, and that of the pose.
 #[derive(Drop)]
 pub struct Swing {
     pub line: usize,
+    pub clip: usize,
     pub step: usize,
     pub b: Vec<[V3; 4]>,
 }
 
 impl Spring {
-    /// Moves the ends of the chosen bones, parents first: with `h` a step of that time after the last
-    /// one (0: at rest on the pose), else a part `k` of the way from the step before to the last.
+    /// Moves the ends of the chosen bones and of all after them on by `h` seconds, to the pose `r`.
+    /// With `jump` the pose is the one a loop starts over with, and goes on as fast as before.
     #[inline(never)]
-    pub fn swing(&self, r: &mut Rig, s: &mut Swing, h: Option<Real>, k: Real) {
+    pub fn swing(&self, r: &mut Rig, b: &mut Vec<[V3; 4]>, step: usize, h: Real, jump: bool) {
+        // Exact for a spring whose rest moves evenly, so no stiffness makes it blow up.
         let w = self.hz * 2.0 * PI;
-        let sag = self.push.mul(rl(1.0) / (w * w));
+        let (a, wd) = (self.damp * w, w * (rl(1.0) - self.damp * self.damp).sqrt());
+        let (e, c, n) = ((-a * h).exp(), (wd * h).cos(), (wd * h).sin());
         for i in 0..r.bones.len() {
-            if !*self.on.at(i) {
+            let mut j = i;
+            while j < i.plus(1) && !self.on.contains(&j) {
+                j = r.get(j).up;
+            }
+            if j == ROOT {
                 continue;
             }
             let (head, to) = (r.posed(i, rl(0.0)), r.posed(i, rl(1.0)));
-            let [was, y, old, v] = *s.b.at(i);
-            let mut x = to.add(old.lerp(y, k));
-            if let Some(h) = h {
-                let pace = if h > rl(0.0) { to.sub(was).mul(rl(1.0) / h) } else { V3::zero() };
-                // The first step starts in the motion that is under way.
-                let v = if s.step == 1 { V3::zero() } else { v.sub(pace) };
-                // Exact for a spring whose rest moves evenly, so no stiffness makes it blow up.
-                let (a, wd) = (self.damp * w, w * (rl(1.0) - self.damp * self.damp).sqrt());
-                let (e, c, n) = ((-a * h).exp(), (wd * h).cos(), (wd * h).sin());
-                let off = y;
-                let y = y.sub(sag);
-                let q = v.add(y.mul(a)).mul(rl(1.0) / wd);
-                let y1 = y.mul(c).add(q.mul(n)).mul(e);
-                let v1 = q.mul(c).sub(y.mul(n)).mul(e * wd).sub(y1.mul(a));
-                x = to.add(y1).add(sag);
-                *s.b.at_mut(i) = [to, y1.add(sag), off, v1.add(pace)];
-            }
+            let [was, y, v, pace] = *b.at(i);
+            let pace = if step == 0 || jump || !(h > rl(0.0)) { pace } else { to.sub(was).mul(rl(1.0) / h) };
+            // The first step starts in the motion that is under way.
+            let v = if step == 1 { V3::zero() } else { v.sub(pace) };
+            let y = y.sub(self.sag);
+            let q = v.add(y.mul(a)).mul(rl(1.0) / wd);
+            let y1 = y.mul(c).add(q.mul(n)).mul(e);
+            let v1 = q.mul(c).sub(y.mul(n)).mul(e * wd).sub(y1.mul(a));
+            let mut x = to.add(y1).add(self.sag);
             for o in &self.off {
                 // Out of a capsule around the bone.
-                let (p, q) = (r.posed(*o, rl(0.0)), r.posed(*o, rl(1.0)));
-                let l = q.sub(p);
+                let p = r.posed(*o, rl(0.0));
+                let l = r.posed(*o, rl(1.0)).sub(p);
                 let near = p.add(l.mul(clamp(x.sub(p).dot(l) / l.len2(), rl(0.0), rl(1.0))));
                 let d = x.sub(near);
                 if d.len() < self.radius {
                     x = near.add(d.norm().mul(self.radius));
                 }
             }
-            if !self.slide {
-                x = head.add(x.sub(head).norm().mul(to.sub(head).len()));
-            }
-            if h.is_some() {
-                s.b.at_mut(i)[1] = x.sub(to);
-            }
-            r.aim(i, x, self.slide);
+            x = head.add(x.sub(head).norm().mul(to.sub(head).len()));
+            *b.at_mut(i) = [to, x.sub(to), v1.add(pace), pace];
+            r.aim(i, x);
             r.settle();
         }
-        s.step = s.step.plus(h.is_some() as usize);
     }
 }
 
@@ -331,23 +314,8 @@ pub fn motion(rest: &Vec<V3>, now: &Vec<V3>) -> Option<Moved> {
         s.z = -s.z;
     }
     let (x, y, z) = (x.mul(rl(1.0) / s.x), y.mul(rl(1.0) / s.y), z.mul(rl(1.0) / s.z));
-    // Of the four ways to read a quaternion from a matrix, the one with the largest root.
-    let ways = [
-        [x.x + y.y + z.z, y.z - z.y, z.x - x.z, x.y - y.x],
-        [y.z - z.y, x.x - y.y - z.z, y.x + x.y, z.x + x.z],
-        [z.x - x.z, y.x + x.y, y.y - x.x - z.z, z.y + y.z],
-        [x.y - y.x, z.x + x.z, z.y + y.z, z.z - x.x - y.y],
-    ];
-    let mut best = ways[0];
-    let mut most = rl(-1.0);
-    for (k, w) in ways.iter().enumerate() {
-        if w[k % 4] > most {
-            most = w[k % 4];
-            best = *w;
-            best[k % 4] = most + 1.0;
-        }
-    }
-    let q = Quat { w: best[0], v: v3(best[1], best[2], best[3]) }.unit();
+    let [i, j, k, w] = crate::export::quat_of(x, y, z);
+    let q = Quat { w, v: v3(i, j, k) };
     let m = Moved { q, s, by: fa.sub(q.turn(a.hadamard(s))) };
     for (p, o) in rest.iter().zip(now.iter()) {
         if !(m.of(*p).sub(*o).len() <= f[0].len() * 1e-5) {

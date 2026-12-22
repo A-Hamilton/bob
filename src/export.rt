@@ -569,7 +569,7 @@ fn part_pivot(m: &Mesh, default_mode: u8) -> V3 {
 
 /// glTF 2.0 binary, Y-up as the spec requires (our Z-up is rotated).
 /// `takes` holds the skeleton of every part that moves with one, pose by pose, at `fps` a second.
-pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>, spans: &Vec<Reel>, fps: usize) -> Vec<u8> {
+pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>, spans: &mut Vec<Reel>, fps: usize) -> Vec<u8> {
     let mut bin: Vec<u8> = Vec::new();
     let mut meshes = String::new();
     let mut accessors = String::new();
@@ -935,7 +935,7 @@ pub struct Take {
 }
 
 /// The frames of one clip among those of all: the name (empty if the script names none), the first,
-/// how many, whether it repeats, and the metres a second it covers.
+/// how many, whether it repeats, the metres a second it covers.
 #[derive(Drop)]
 pub struct Reel {
     pub name: String,
@@ -943,6 +943,8 @@ pub struct Reel {
     pub n: usize,
     pub loops: bool,
     pub speed: Real,
+    /// How far the end of a clip that repeats is from its start.
+    pub open: Real,
 }
 
 /// A node that moves: its number, its origin and that of the node above it, and how it moves.
@@ -1015,7 +1017,7 @@ fn table(views: &mut String, accessors: &mut String, k: usize, at: usize, len: u
 /// a node `skeleton` over its bones, then their half bones `NAME_half`. All rest with the axes of the
 /// world, so an inverse bind matrix only moves the joint to the origin.
 #[inline(never)]
-fn skeletons(skins: &Vec<&Take>, movers: &Vec<Mover>, spans: &Vec<Reel>, fps: usize, node: usize, n_acc: &mut usize, bin: &mut Vec<u8>, views: &mut String, accessors: &mut String, nodes: &mut String, node_ids: &mut String) -> String {
+fn skeletons(skins: &Vec<&Take>, movers: &Vec<Mover>, spans: &mut Vec<Reel>, fps: usize, node: usize, n_acc: &mut usize, bin: &mut Vec<u8>, views: &mut String, accessors: &mut String, nodes: &mut String, node_ids: &mut String) -> String {
     let mut out = String::new();
     let mut top = node;
     // With named clips the nodes are at rest, as game engines want it, else in the first pose.
@@ -1071,7 +1073,7 @@ fn skeletons(skins: &Vec<&Take>, movers: &Vec<Mover>, spans: &Vec<Reel>, fps: us
         out = cat!(",\"skins\":[", out, ']');
     }
     let mut clips = String::new();
-    for span in spans {
+    for span in spans.iter_mut() {
         top = node;
         for t in skins {
             let rig = t.pose(0);
@@ -1085,7 +1087,7 @@ fn skeletons(skins: &Vec<&Take>, movers: &Vec<Mover>, spans: &Vec<Reel>, fps: us
                     let p = yup(b.head.sub(if b.up == rig::ROOT { V3::zero() } else { rig.get(b.up).head }));
                     home = if path == 0 { [rl(0.0), rl(0.0), rl(0.0), rl(1.0)] } else { [p.x, p.y, p.z, rl(0.0)] };
                 }
-                curve(&mut clip, span, top.plus(1).plus(k), path, home, &|f| track(t.pose(f), k, path), n_acc, bin, views, accessors);
+                curve(&mut clip, span, k.modulo(n) == rig.base(), top.plus(1).plus(k), path, home, &|f| track(t.pose(f), k, path), n_acc, bin, views, accessors);
             }
             top = top.plus(1).plus(n.times(2));
         }
@@ -1096,7 +1098,7 @@ fn skeletons(skins: &Vec<&Take>, movers: &Vec<Mover>, spans: &Vec<Reel>, fps: us
                     let v = if what == 0 { yup(m.q.v) } else if what == 1 { yup(m.of(*origin).sub(*above)) } else { v3(m.s.x, m.s.z, m.s.y) };
                     [v.x, v.y, v.z, m.q.w]
                 };
-                curve(&mut clip, span, *node, what, at(0), &at, n_acc, bin, views, accessors);
+                curve(&mut clip, span, false, *node, what, at(0), &at, n_acc, bin, views, accessors);
             }
         }
         if !clip.samplers.is_empty() {
@@ -1126,9 +1128,9 @@ struct Clip {
 }
 
 /// Animates the rotation (`path` 0), translation (1) or scale (2) of a node, which is `at` each frame
-/// and else rests at `home`, if it moves. Keys that lie between their neighbours are left out.
+/// and else rests at `home`, if it moves. A `free` one need not end where it starts. Keys that lie between their neighbours are left out.
 #[inline(never)]
-fn curve(c: &mut Clip, span: &Reel, node: usize, path: usize, home: [Real; 4], at: &dyn Fn(usize) -> [Real; 4], n_acc: &mut usize, bin: &mut Vec<u8>, views: &mut String, accessors: &mut String) {
+fn curve(c: &mut Clip, span: &mut Reel, free: bool, node: usize, path: usize, home: [Real; 4], at: &dyn Fn(usize) -> [Real; 4], n_acc: &mut usize, bin: &mut Vec<u8>, views: &mut String, accessors: &mut String) {
     let n = 4usize.minus(path.min(1));
     let near = |a: &[Real; 4], b: &[Real; 4], by: f64| a.iter().zip(b.iter()).take(n).all(|(a, b)| (*a - *b).abs() < rl(by));
     let mut last = home;
@@ -1140,6 +1142,17 @@ fn curve(c: &mut Clip, span: &Reel, node: usize, path: usize, home: [Real; 4], a
         let s = if path == 0 && dot < rl(0.0) { rl(-1.0) } else { rl(1.0) };
         last = [p[0] * s, p[1] * s, p[2] * s, p[3] * s];
         q.put(last);
+    }
+    if span.loops && !free {
+        // The last key of a clip that repeats is its first.
+        let mut d = rl(0.0);
+        for (a, b) in q.at(0).iter().zip(last.iter()) {
+            d = fmax(d, (*a - *b).abs());
+        }
+        span.open = fmax(span.open, d);
+        if d < rl(0.002) {
+            *q.at_mut(span.n.minus(1)) = *q.at(0);
+        }
     }
     let mut keys = vec![0];
     if q.iter().all(|p| near(p, q.at(0), 1e-9)) {
@@ -1246,10 +1259,15 @@ fn quat_look(d: V3) -> [Real; 4] {
     }
     let r = r.norm();
     let u = r.cross(f);
-    // Rotation matrix columns: X = r, Y = u, Z = -f.
-    let (m00, m01, m02) = (r.x, u.x, -f.x);
-    let (m10, m11, m12) = (r.y, u.y, -f.y);
-    let (m20, m21, m22) = (r.z, u.z, -f.z);
+    quat_of(r, u, f.neg())
+}
+
+/// The turn that takes the axes to x, y and z, as a glTF quaternion.
+#[inline(never)]
+pub fn quat_of(x: V3, y: V3, z: V3) -> [Real; 4] {
+    let (m00, m01, m02) = (x.x, y.x, z.x);
+    let (m10, m11, m12) = (x.y, y.y, z.y);
+    let (m20, m21, m22) = (x.z, y.z, z.z);
     let tr = m00 + m11 + m22;
     let q = if tr > rl(0.0) {
         let s = (tr + 1.0).sqrt() * 2.0;
