@@ -134,7 +134,7 @@ render(size=({WIDTH},{HEIGHT}),spp=12,bounces=2,seed=17,threads=1,denoise=false,
         # Tilting the projection normal first would mix in white at y near four.
         write_tile(self.dir / "stripe.hdr", lambda x: (255 if 2 <= x < 6 else 0,) * 3)
         write_tile(self.dir / "ridge.hdr", lambda x: (255 if x % 2 else 0,) * 3)
-        base = 'roughness=0.6,bump_tex="ridge.hdr",bump=1,tscale=8,'
+        base = 'roughness=0.6,bump_tex="ridge.hdr",bump=1,tscale=8,round=0,'
         mapped = self.render(base + 'clearcoat_tex="stripe.hdr"', y=4)
         self.assertEqual(mapped, self.render(base + "clearcoat=0", y=4))
         self.assert_maps_differ(mapped, self.render(base + "clearcoat=1", y=4))

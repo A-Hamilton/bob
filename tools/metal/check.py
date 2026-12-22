@@ -135,6 +135,7 @@ FIELD_SOURCES = [
 ]
 # Fields Metal needs no copy of, with the reason.
 FIELD_EXEMPT = {
+    "Material.vary": "render.rt folds it into colour and roughness",
     "Material.name": "only names the part",
     "Material.shader": "parsed into sk",
     "World.sky": "render.rt folds it into the studio rig",
@@ -151,7 +152,10 @@ FIELD_EXEMPT = {
     "Env.k": "World.strength",
 }
 # Fields Metal does not handle yet. Each pending entry is reported and does not fail.
-FIELD_PENDING = {}
+FIELD_PENDING = {
+    "Material.ti": "clearcoat_tex= and normal_tex= stop with an error that says to use --cpu",
+    "Material.more": "pictures on by UVs stop with an error that says to use --cpu; bones are only exported, and where bind() and rot() took the part reaches Metal as Material.rest",
+}
 
 
 def struct_fields(source, name):
