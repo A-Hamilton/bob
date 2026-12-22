@@ -12,7 +12,7 @@ use crate::ops;
 use crate::rig::{self, Rig};
 use std::sync::Arc;
 use crate::num::parse_f64;
-use crate::text::{bool_word, find, has, is, lower, st, Fixed, which};
+use crate::text::{among, bool_word, find, has, is, lower, st, Fixed, which};
 
 // ------------------------------------------------------------------ lexer
 
@@ -1146,7 +1146,7 @@ impl Args {
             return None;
         }
         let mut asked = self.asked.take();
-        if !has_pair(&asked, name, "") {
+        if !among(name, &asked) {
             put!(asked, name, ' ');
         }
         self.asked.set(asked);
@@ -1166,7 +1166,7 @@ impl Args {
     #[inline(never)]
     fn unknown(&self) -> Result<(), String> {
         let (n, k) = (self.pos.len(), self.npos.get());
-        if n > k && !has_pair(" print min max sum len str range zip clips ", &self.fname, "") {
+        if n > k && !among(&self.fname, " print min max sum len str range zip clips ") {
             // The part before | is the first argument; count only those written in the call.
             let off = if k > 0 && matches!(self.pos.first(), Some(Value::Mesh(_))) { 1 } else { 0 };
             return Err(cat!(self.fname, ": takes ", k.minus(off), " positional arguments, got ", n.minus(off), "; name the others"));
@@ -1319,10 +1319,10 @@ fn bad_arg(fname: &str, name: &str, what: &str, tail: &str) -> String {
     cat!(fname, ": argument '", name, "' must be ", what, tail)
 }
 
-/// Whether `list` holds " a:b " (or " a " when b is empty), its words split by spaces.
+/// Whether `list` holds " a:b ", its words split by spaces.
 #[inline(never)]
 fn has_pair(list: &str, a: &str, b: &str) -> bool {
-    if b.is_empty() { which(a, list) != usize::MAX } else { has(list, &cat!(' ', a, ':', b, ' ')) }
+    has(list, &cat!(' ', a, ':', b, ' '))
 }
 
 /// `pre` + the word of the space-separated `words` closest to `w` + `post`, or nothing when
@@ -1792,7 +1792,7 @@ impl Interp {
         let msg = match self.eval(e) {
             Err(m) => m,
             Ok(v) => match (e, &v) {
-                (Expr::Name(_), Value::Sym(w)) if assign && !has_pair(WORDS, w, "") => self.unknown_name(w),
+                (Expr::Name(_), Value::Sym(w)) if assign && !among(w, WORDS) => self.unknown_name(w),
                 (Expr::Name(_), _) => return Ok(v),
                 (_, Value::Num(x)) if assign && !x.is_finite() => cat!("non-finite numeric result (", *x, ')'),
                 // As in Sculta, a lone part before any other is kept, as "result" (see run).
@@ -2061,7 +2061,7 @@ impl Interp {
                     if has(&e, "got a name") || has(&e, "must be a mesh") {
                         for x in args {
                             if let Expr::Name(n) = x {
-                                if self.lookup(n).is_none() && !has_pair(WORDS, n, "") {
+                                if self.lookup(n).is_none() && !among(n, WORDS) {
                                     return Err(self.unknown_name(n));
                                 }
                             }
@@ -2443,7 +2443,7 @@ impl Interp {
             self.skeleton(r, a)?;
         } else if k == 1 {
             for (w, _, v) in &a.kw {
-                if !has_pair(" rig turns ", w, "") && !(self.moving && !is(w, "move") && r.find(w, false).is_none()) {
+                if !among(w, " rig turns ") && !(self.moving && !is(w, "move") && r.find(w, false).is_none()) {
                     set_bone(r, name, w, v)?;
                 }
             }
@@ -2510,7 +2510,7 @@ impl Interp {
             }
         }
         for (w, _, v) in &a.kw {
-            if !has_pair(" bones size add names root ", w, "") {
+            if !among(w, " bones size add names root ") {
                 set_bone(r, &a.fname, w, v)?;
             }
         }
@@ -2536,6 +2536,27 @@ impl Interp {
             Some(Stmt::Expr(e, _)) => self.eval(e),
             _ => Ok(Value::None),
         }
+    }
+
+    /// A part bound to a skeleton loses faces at rest, the same ones in every pose, and is bent again.
+    #[inline(never)]
+    fn decimate(&mut self, m: &mut Mesh, a: &Args) -> Result<(), String> {
+        let n = a.num(99, "target_faces", rl(f64::NAN));
+        let (ratio, n) = (a.num(1, "ratio", rl(0.5)), a.num(99, "faces", n));
+        let b = m.mat.rig.clone().filter(|b| b.mark == rig::mark(&m.verts, 0));
+        if let Some(b) = &b {
+            for (p, r) in m.verts.iter_mut().zip(b.rest.iter()) {
+                *p = r.p;
+            }
+        }
+        let mut from = Vec::new();
+        if crate::decimate::decimate(m, ratio, n, &mut from)? {
+            self.scene.warn.put(cat!(Line(self.line), ": decimate stopped early to keep the part whole"));
+        }
+        if let Some(b) = &b {
+            rig::rebind(m, b, &from);
+        }
+        Ok(())
     }
 
     /// part | bind(pose, bones=): the part bent with the skeleton, or with those bones only.
@@ -2707,7 +2728,7 @@ impl Interp {
             }
             /* units unit */ 9 | 10 => {
                 let u = a.word(0, "unit", "m");
-                if !has_pair(UNITS, lower(u.trim()).as_str(), "") {
+                if !among(lower(u.trim()).as_str(), UNITS) {
                     return Err(cat!("units: unknown unit '", u, "' (valid: m, cm, mm, um, in, ft)"));
                 }
                 self.scene.units = u;
@@ -2789,6 +2810,11 @@ impl Interp {
                 // A node pivot gives each copy its own transformed origin and node.
                 let bake_pivot = p.pivot.is_some() || self.scene.pivot_default > 0;
                 let source = std::sync::Arc::new(p);
+                // Without name=, a second call for the same part numbers its copies on from the first's.
+                let mut first = 0usize;
+                while a.get(99, "name").is_none() && self.scene.part(&cat!(base, '_', first)).is_some() {
+                    first = first.plus(1);
+                }
                 let mut i = 0;
                 while i < n {
                     let s = *sc.at(i);
@@ -2796,7 +2822,7 @@ impl Interp {
                     let placement = if bake_pivot || (bake && stretch(s)) { None } else {
                         group.map(|id| GlbPlacement { group: id, source: source.clone(), transform: t })
                     };
-                    self.scene.set_part(&cat!(base, '_', i), source.transformed(&t), placement);
+                    self.scene.set_part(&cat!(base, '_', first.plus(i)), source.transformed(&t), placement);
                     i += 1;
                 }
                 self.inst = true;
@@ -3174,8 +3200,7 @@ impl Interp {
                 m
             }
             22 => {
-                let n = a.num(99, "target_faces", rl(f64::NAN));
-                crate::decimate::decimate(&mut m, a.num(1, "ratio", rl(0.5)), a.num(99, "faces", n), &mut self.scene.warn)?;
+                self.decimate(&mut m, a)?;
                 m
             }
             21 => ops::remesh(&m, a.num(1, "voxel_size", rl(0.0)))?,
@@ -4812,7 +4837,7 @@ pivot("origin"|"center"|"base"|(x,y,z)): the part's node origin in a GLB; pivot(
 inset(top|bottom|sides|left|right|front|back|all,amt,depth=0) borders each selected face (depth above 0 raises it)
 bisect(normal=(0,0,1),offset=0,clear_inner=false) keeps the side opposite the normal; offset is signed distance
 remesh(voxel_size=0) rebuilds a quad surface (0: bbox diagonal / 28)
-decimate(ratio=0.5) or decimate(faces=N) merges edges into fewer triangles, keeping the shape (ratio at least 0.05)
+decimate(ratio=0.5|faces=N): fewer triangles, bind() weights stay
 join(part,[parts],...): one part of meshes as they are, no boolean: fast for many overlapping pieces (branches)
 tube(...,segs=12) arc_tube(...,segs=24): ring segments; sphere and torus take rings=
 deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[(x,y,z),...],axis=z) deform(lattice,corners=[8 absolute pts in (x,y,z) bit order]); subdivs= refines (not lattice)
