@@ -173,7 +173,6 @@ pub(super) fn render(
     rs: &RenderSettings,
     [w, h, spp]: [usize; 3],
     exposure: f64,
-    gain: Real,
     bloom: Real,
     nlights: usize,
 ) -> Result<Image, String> {
@@ -304,5 +303,5 @@ pub(super) fn render(
         "render backend=metal {w}x{h} spp={spp} bounces={} tris={n} lights={nlights} device=\"{}\" as={:.3}ms trace={:.3}ms finish={:.3}ms",
         ctx.bounces, text(&timing.name), timing.build_ms, timing.trace_ms, timing.finish_ms
     );
-    Ok(Image { w, h, rgb, a, stats, gain })
+    Ok(Image { w, h, rgb, a, stats })
 }

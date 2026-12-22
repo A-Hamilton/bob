@@ -42,7 +42,7 @@
              "--json" => o.json = true,
              "--full" => {
                  o.json = true;
-@@ -606,7 +618,7 @@
+@@ -614,7 +626,7 @@
          };
      }
      sc.render.threads = sc.render.threads.min(256);
@@ -51,16 +51,34 @@
          return Err(st("render: size is at most 8192x4096 pixels in all"));
      }
      if sc.render.spp > 1 << 16 {
-@@ -625,7 +637,7 @@
+@@ -626,7 +638,7 @@
+ /// Renders the scene as one of the moments of a frame, which `sum` adds up until the `last`.
+ 
+ #[inline(never)]
+-fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, last: bool, held: &mut Held) -> render::Image {
++fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, last: bool, held: &mut Held) -> Result<render::Image, String> {
+     // Renders show every finished part. Parts that only fed another
+     // part (helpers) are left out, unless --scene asks for everything.
+     let mut all: Vec<&Mesh> = Vec::new();
+@@ -639,7 +651,7 @@
          all = sc.parts.iter().map(|p| &p.1).collect();
      }
      let start = std::time::Instant::now();
--    let img = render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0);
-+    let img = render::render(sc, &all, o.metal, || rl(start.elapsed().as_secs_f64()) * 1000.0)?;
-     it.gain = img.gain;
-     for path in &o.renders {
-         let (w, h, px) = (img.w, img.h, &img.rgb);
-@@ -1199,17 +1211,22 @@
+-    render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held)
++    render::render(sc, &all, o.metal, || rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held)
+ }
+ 
+ /// Renders frame `k` of `n` (evaluating the script again for it when there are several) and
+@@ -659,7 +671,7 @@
+             it.scene.render.spp = it.scene.render.spp.plus(moments).minus(1) / moments;
+         }
+         j = j.plus(1);
+-        let img = render_image(&it.scene, o, &mut sum, j.minus(1), j == moments, &mut it.held);
++        let img = render_image(&it.scene, o, &mut sum, j.minus(1), j == moments, &mut it.held)?;
+         if j == moments {
+             return write_frame(img, o, k, n, fps, written);
+         }
+@@ -1311,17 +1323,22 @@
              }
              cmd_run(o)
          }
@@ -97,16 +115,18 @@
  use crate::lang::*;
  use crate::math::*;
  use crate::mesh::*;
-@@ -2291,7 +2294,7 @@
- 
- /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
- /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
--pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
-+pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, metal: bool, clock: C) -> Result<Image, String> {
+@@ -2303,7 +2306,9 @@
+ /// rows of the moments of a frame before this one; the image is empty until the `last`.
+ /// `held` is what the pictures of a film share, filled in by the first.
+ #[inline(never)]
+-pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, clock: C, sum: &mut Rows, moment: usize, last: bool, held: &mut Held) -> Image {
++pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, metal: bool, clock: C, sum: &mut Rows, moment: usize, last: bool, held: &mut Held) -> Result<Image, String> {
++    // The CPU adds up the moments of motion blur.
++    let metal = metal && last && moment == 0;
      let rs = &sc.render;
      let w = if rs.width < 8 { 8 } else { rs.width };
      let h = if rs.height < 8 { 8 } else { rs.height };
-@@ -2415,6 +2418,9 @@
+@@ -2369,6 +2374,9 @@
          }
          eb = uv_records(&mut mt, &sh.uv, eb, &mut edges);
          let (plo, phi) = m.bbox();
@@ -116,13 +136,13 @@
          mt.fit(phi.sub(plo).len(), unit);
          mats.put(mt);
          tex.put((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
-@@ -2365,7 +2371,12 @@
-         hi = V3::splat(rl(1.0));
-     }
+@@ -2377,7 +2385,12 @@
+     let floor = fmin(lo.z, held.lo.z);
+     (lo, hi) = (held.lo, held.hi);
      let ntris = tris.len();
 -    let bvh = Bvh::build(tris, attrs);
 +    // Metal builds a native acceleration structure. Bob's own is just for measuring the light.
-+    let bvh = if metal && (rs.meter > rl(0.0) || rs.tonemap > 2) {
++    let bvh = if metal && (held.gain > rl(0.0) || !rs.meter || rs.tonemap > 2) {
 +        Bvh { pairs: Vec::new(), quads: Vec::new(), root: (0, 0), tris, attrs }
 +    } else {
 +        Bvh::build(tris, attrs)
@@ -130,33 +150,33 @@
      let t_bvh = clock() - t_start;
      let ground = if rs.ground && !rs.transparent {
          mats.put(rs.ground_mat.clone());
-@@ -2512,6 +2520,11 @@
-         clamp((clamp(lev, low, rl(0.4)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5))
-     };
-     let exp = (rl(2.0).powf(rs.exposure) * gain).get();
+@@ -2540,6 +2553,11 @@
+         held.gain = clamp((clamp(lev, low, rl(0.4)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5));
+     }
+     let exp = (rl(2.0).powf(rs.exposure) * held.gain).get();
 +    // Bloom: auto turns on at night (a dark world with no sun).
 +    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
 +    if metal {
-+        return gpu::render(&ctx, &cam, rs, [w, h, spp], exp, gain, bl, nlights);
++        return gpu::render(&ctx, &cam, rs, [w, h, spp], exp, bl, nlights);
 +    }
      // Render rows interleaved across threads.
      let mut rows = {
          let ctx_ref = &ctx;
-@@ -2548,8 +2561,6 @@
+@@ -2589,8 +2607,6 @@
          }
      }
      let t_dn = clock() - t_start;
 -    // Bloom: auto turns on at night (a dark world with no sun).
 -    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
      // Transparent: no glow or lens, which would spread colour over pixels with alpha 0.
-     if bl > rl(0.0) && !rs.transparent {
+     if h > 0 && bl > rl(0.0) && !rs.transparent {
          color = bloom(&color, w, h, fmin(bl, rl(1.0)), rl(1.0) / exp);
-@@ -2491,7 +2505,7 @@
+@@ -2513,7 +2529,7 @@
      let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
      discard(rows);
      discard(color);
--    Image { w, h, rgb, a, stats, gain }
-+    Ok(Image { w, h, rgb, a, stats: cat!(stats, " backend=cpu"), gain })
+-    Image { w, h, rgb, a, stats }
++    Ok(Image { w, h, rgb, a, stats: cat!(stats, " backend=cpu") })
  }
  
  /// Visible pixels and screen bounds for each scene part at the render camera and size, casting
