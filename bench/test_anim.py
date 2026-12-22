@@ -215,6 +215,21 @@ print(bone(p,"c",1))
 class Jiggle(unittest.TestCase):
     move = "0.3*clamp((t-0.2)/0.2,0,1)"
 
+    def test_two_swings_in_one_script(self):
+        # Each has its own stiffness, and swings as it does alone.
+        head = """render(frames=30,fps=30)
+r = skeleton([("a",(0,0,0),(0,0,1)),("b",0,(0,0,1.5),"a"),("c",(1,0,0),(1,0,1),"a")])
+p = pose(r, move=(%s,0,0))
+""" % self.move
+        tail = 'x = cyl(0.1,1.5,z0=0) | bind(p,["a","b"])\ny = cyl(0.1,1,z0=0,at=(1,0,0)) | bind(p,"c")\n'
+        b, c = 'p = jiggle(p,["b"],stiffness=3)\n', 'p = jiggle(p,["c"],stiffness=5)\n'
+        both, still = Glb(head + b + c + tail), Glb(head + tail)
+        for part, one in (("x", b), ("y", c)):
+            alone = Glb(head + one + tail)
+            off = [max(far(p, q) for k in range(7, 14) for p, q in zip(both.skin(part, k / 30), g.skin(part, k / 30))) for g in (alone, still)]
+            self.assertLess(off[0], 1e-4)
+            self.assertGreater(off[1], 0.01)
+
     def test_lags_overshoots_and_settles(self):
         g = Glb(JIG % (60, 30, self.move, "damping=0.15"))
         self.assertEqual(g.errors, [])

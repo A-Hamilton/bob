@@ -2556,10 +2556,11 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
         let k = f.len();
         let mut i = 0;
         while i < k {
-            total += (*m.verts.at((*f.at((i + 1) % k)) as usize)).sub((*m.verts.at((*f.at(i)) as usize))).len();
-            count = count.plus(1);
+            let a = (*m.verts.at((*f.at(i)) as usize));
             i += 1;
+            total += (*m.verts.at((*f.at(if i < k { i } else { 0 })) as usize)).sub(a).len();
         }
+        count = count.plus(k);
     }
     let h = fmax(total / fmax(rl(count.f64_in()), rl(1.0)), eps * 16.0);
     let mut grid = PGrid::with_capacity(h, n / 2);
@@ -2645,8 +2646,8 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
                             if cells > 8 {
                                 let (t0, t1) = passes(a.y, d.y, y, h, far, tx);
                                 let (p, q) = (a.z + d.z * t0, a.z + d.z * t1);
-                                z = z0.max(grid.key(V3::splat(fmin(p, q) - far)).2);
-                                last = if t0 > t1 { z.minus(1) } else { z1.min(grid.key(V3::splat(fmax(p, q) + far)).2) };
+                                z = z0.max(PGrid::along(fmin(p, q) - far, h));
+                                last = if t0 > t1 { z.minus(1) } else { z1.min(PGrid::along(fmax(p, q) + far, h)) };
                             }
                             while z <= last {
                                 near_box(&grid, (x, y, z), verts, ia, ib, flo, fhi, &mut cand);
@@ -2863,7 +2864,18 @@ impl RayGrid {
     }
 
     /// Over triangles that cover the (y, z) box of lo..hi; `s` sizes the ray offset.
-    fn of(tris: Vec<(V3, V3, V3)>, lo: V3, hi: V3, s: Real) -> RayGrid {
+    fn of(mut tris: Vec<(V3, V3, V3)>, lo: V3, hi: V3, s: Real) -> RayGrid {
+        // No ray meets a triangle that it runs along.
+        let (mut i, mut k) = (0, 0usize);
+        while i < tris.len() {
+            let (a, b, c) = *tris.at(i);
+            if b.sub(a).cross(c.sub(a)).x.abs() >= rl(1e-300) {
+                *tris.at_mut(k) = (a, b, c);
+                k = k.plus(1);
+            }
+            i = i.plus(1);
+        }
+        tris.truncate(k);
         let mut n = 1;
         while n.times(n) < tris.len() / 2 && n < 128 {
             n += 1;
@@ -2899,6 +2911,9 @@ impl RayGrid {
             // 2D point in triangle in (y, z).
             let d1 = (p.y - b.y) * (a.z - b.z) - (a.y - b.y) * (p.z - b.z);
             let d2 = (p.y - c.y) * (b.z - c.z) - (b.y - c.y) * (p.z - c.z);
+            if d1 * d2 < rl(0.0) {
+                continue;
+            }
             let d3 = (p.y - a.y) * (c.z - a.z) - (c.y - a.y) * (p.z - a.z);
             let neg = d1 < rl(0.0) || d2 < rl(0.0) || d3 < rl(0.0);
             let pos = d1 > rl(0.0) || d2 > rl(0.0) || d3 > rl(0.0);
@@ -3432,16 +3447,18 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
         while e < k {
             let (n, w) = (*en.at(e));
             let ea = p.v[e];
-            let eb = p.v[(e + 1) % k];
-            let l2 = eb.sub(ea).len2();
+            let eb = *p.v.at(if e.plus(1) < k { e.plus(1) } else { 0 });
             let mut on = true;
             for q in &[a, b] {
-                let near = (n.dot(*q) - w).abs() <= tol;
-                on = on && near;
-                let t = q.sub(ea).dot(eb.sub(ea)) / l2;
-                // With `sides`, not on the edges that go on in line with this one.
-                if near && (!sides || t * (rl(1.0) - t) * l2 > -tol * l2.sqrt()) {
-                    (*ins.at_mut(e)).put((t, *q));
+                if (n.dot(*q) - w).abs() <= tol {
+                    let l2 = eb.sub(ea).len2();
+                    let t = q.sub(ea).dot(eb.sub(ea)) / l2;
+                    // With `sides`, not on the edges that go on in line with this one.
+                    if !sides || t * (rl(1.0) - t) * l2 > -tol * l2.sqrt() {
+                        (*ins.at_mut(e)).put((t, *q));
+                    }
+                } else {
+                    on = false;
                 }
             }
             runs = runs || on; // segment runs along p's edge
@@ -3538,41 +3555,16 @@ fn chain_region(edges: Vec<(V3, V3)>, np: V3, eps: Real, tol: Real, pinch: bool)
     // Weld endpoints and chain loops.
     let mut pts: Vec<V3> = Vec::new();
     let few = pinch && edges.len() < 64;
-    let mut grid = PGrid::with_capacity(tol * 4.0, if few { 0 } else { edges.len() * 2 });
+    let mut grid = PGrid::for_weld(tol, if few { 0 } else { edges.len() });
     let id_of = |v: V3, pts: &mut Vec<V3>, grid: &mut PGrid| -> u32 {
-        if few {
-            let i = pts.iter().position(|p| p.sub(v).len2() <= tol * tol).unwrap_or(pts.len());
-            if i == pts.len() {
-                pts.put(v);
-            }
-            return i.u32_in();
+        if !few {
+            return grid.join(v, tol, pts);
         }
-        let (x0, y0, z0) = grid.key(v.sub(V3::splat(tol)));
-        let (x1, y1, z1) = grid.key(v.add(V3::splat(tol)));
-        let mut x = x0;
-        while x <= x1 {
-            let mut y = y0;
-            while y <= y1 {
-                let mut z = z0;
-                while z <= z1 {
-                    let mut c = grid.first((x, y, z));
-                    while c != u32::MAX {
-                        let (id, more) = grid.next(c);
-                        c = more;
-                        if (*pts.at(id as usize)).sub(v).len2() <= tol * tol {
-                            return id;
-                        }
-                    }
-                    z = z.plus(1);
-                }
-                y = y.plus(1);
-            }
-            x = x.plus(1);
+        let i = pts.iter().position(|p| p.sub(v).len2() <= tol * tol).unwrap_or(pts.len());
+        if i == pts.len() {
+            pts.put(v);
         }
-        let id = pts.len().u32_in();
-        pts.put(v);
-        grid.insert(v, id);
-        id
+        i.u32_in()
     };
     let mut de0: Vec<(u32, u32)> = room(edges.len());
     for (a, b) in &edges {
@@ -3583,6 +3575,7 @@ fn chain_region(edges: Vec<(V3, V3)>, np: V3, eps: Real, tol: Real, pinch: bool)
         }
     }
     discard(edges);
+    discard(grid);
     // Coplanar boundaries can repeat a crossing segment (drop duplicates) or
     // oppose it (both cancel).
     {

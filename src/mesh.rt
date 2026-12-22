@@ -475,15 +475,14 @@ impl Mesh {
     pub fn face_normal(&self, f: &Vec<u32>) -> V3 {
         // Newell's method.
         let mut n = V3::zero();
-        let k = f.len();
         let mut i = 0;
-        while i < k {
+        while i < f.len() {
             let a = (*self.verts.at((*f.at(i)) as usize));
-            let b = (*self.verts.at((*f.at((i + 1) % k)) as usize));
+            i += 1;
+            let b = (*self.verts.at((*f.at(if i < f.len() { i } else { 0 })) as usize));
             n.x += (a.y - b.y) * (a.z + b.z);
             n.y += (a.z - b.z) * (a.x + b.x);
             n.z += (a.x - b.x) * (a.y + b.y);
-            i += 1;
         }
         n.norm_in()
     }
@@ -760,15 +759,23 @@ fn convexity(m: &Mesh, f: &Vec<u32>) -> (bool, bool) {
 fn convexity_in(m: &Mesh, f: &Vec<u32>, n: V3) -> (bool, bool) {
     let k = f.len();
     let mut collinear = false;
+    if k < 2 {
+        return (true, k == 1);
+    }
+    // The corner reached, the side that led there and its length.
+    let mut b = (*m.verts.at((*f.at(1)) as usize));
+    let mut e2 = b.sub((*m.verts.at((*f.at(0)) as usize)));
+    let mut l2 = e2.len();
     let mut i = 0;
     while i < k {
-        let a = (*m.verts.at((*f.at(i)) as usize));
-        let b = (*m.verts.at((*f.at((i + 1) % k)) as usize));
-        let c = (*m.verts.at((*f.at((i + 2) % k)) as usize));
-        let e1 = b.sub(a);
-        let e2 = c.sub(b);
+        let (e1, l1) = (e2, l2);
+        let j = i.plus(2);
+        let c = (*m.verts.at((*f.at(if j < k { j } else { j.minus(k) })) as usize));
+        e2 = c.sub(b);
+        l2 = e2.len();
+        b = c;
         let cr = e1.cross(e2).dot(n);
-        let scale = e1.len() * e2.len();
+        let scale = l1 * l2;
         if cr < rl(-1e-9) * scale {
             return (false, collinear);
         }
@@ -916,17 +923,17 @@ fn ear_clip(m: &Mesh, f: &Vec<u32>, out: &mut Vec<[u32; 3]>) {
 #[inline(never)]
 pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, out: &mut Vec<[u32; 3]>) -> Vec<usize> {
     let mut e = Ears::new(ps.len());
-    let mut boxes: Vec<(V3, V3)> = Vec::new();
     let (mut lo, mut hi) = (rl(1e300), rl(-1e300));
     for p in ps {
-        boxes.put((*p, *p));
         lo = fmin(lo, p.dot(n));
         hi = fmax(hi, p.dot(n));
     }
-    let mut g = Grid::new(boxes);
+    let (blo, bhi) = extent(ps);
+    let size = bhi.sub(blo).max(V3::splat(rl(1e-9)));
     // Rounding, and how far the outline is from flat: a corner counts wherever it is along n.
-    let pad = 1e-6 * (g.size.x + g.size.y + g.size.z) + (hi - lo) / n.len();
-    let all = iota32(ps.len().u32_in());
+    let pad = 1e-6 * (size.x + size.y + size.z) + (hi - lo) / n.len();
+    // Many corners are looked up in a grid, few one after the other.
+    let mut g = if e.left > MANY { Some(Grid::new(ps.iter().map(|p| (*p, *p)).collect())) } else { None };
     let mut near: Vec<u32> = Vec::new();
     while e.left > 3 {
         let ib = match e.pick() { Some(x) => x, None => break };
@@ -938,18 +945,30 @@ pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, out: &mut Vec<[u32; 3]>) -> V
             // Without an angle under 1e-6, rounding cannot put a point more than `pad`
             // outside the triangle's box inside the triangle: only points in the box matter.
             let wide = area > 1e-6 * n.len() * fmax(a.sub(b).len2(), fmax(b.sub(c).len2(), c.sub(a).len2()));
-            if wide {
-                g.query(a.min(b).min(c), a.max(b).max(c), pad, &mut near);
-            }
+            let (lo, hi) = (a.min(b).min(c), a.max(b).max(c));
+            let holds = |p: V3| p != a && p != b && p != c && point_in_tri(p, a, b, c, n);
             // The first one after ic, or in csg's rings the first.
             let round = !wide || least > rl(0.0);
             q = usize::MAX;
-            for i in if wide { &near } else { &all } {
-                let i = *i as usize;
-                if (q == usize::MAX || round && q < ic && i > ic) && (*e.next.at(i)) != usize::MAX {
-                    let p = (*ps.at(i));
-                    if p != a && p != b && p != c && point_in_tri(p, a, b, c, n) {
-                        q = i;
+            match &mut g {
+                Some(g) if wide && e.left > MANY => {
+                    g.query(lo, hi, pad, &mut near);
+                    for i in &near {
+                        let i = *i as usize;
+                        if (q == usize::MAX || round && q < ic && i > ic) && (*e.next.at(i)) != usize::MAX && holds((*ps.at(i))) {
+                            q = i;
+                        }
+                    }
+                }
+                _ => {
+                    let low = lo.sub(V3::splat(pad));
+                    let mut i = (*e.next.at(ic));
+                    while i != ia && (q == usize::MAX || !round) {
+                        let p = ps.at(i);
+                        if (!wide || p.x >= low.x && p.y >= low.y && p.z >= low.z && p.x - pad <= hi.x && p.y - pad <= hi.y && p.z - pad <= hi.z) && i < q && holds(*p) {
+                            q = i;
+                        }
+                        i = (*e.next.at(i));
                     }
                 }
             }
@@ -959,11 +978,13 @@ pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, out: &mut Vec<[u32; 3]>) -> V
         }
         e.found(ib, q);
     }
-    discard(all);
     discard(near);
     discard(g);
     e.rest()
 }
+
+/// Corners of an outline from which on a grid finds those near a triangle sooner.
+const MANY: usize = 256;
 
 #[inline(never)]
 pub fn point_in_tri(p: V3, a: V3, b: V3, c: V3, n: V3) -> bool {
@@ -1990,14 +2011,61 @@ impl PGrid {
         }
         PGrid { h: if h > rl(0.0) { h } else { rl(1.0) }, keys: Vec::new(), slot: filled32(cap, u32::MAX), ends: Vec::new(), pts: room(n), mask: cap.minus(1) }
     }
-    #[inline(never)]
     pub fn key(&self, p: V3) -> (i64, i64, i64) {
+        PGrid::cell(p, self.h)
+    }
+    #[inline(never)]
+    fn cell(p: V3, h: Real) -> (i64, i64, i64) {
+        let f = |x: Real| PGrid::along(x, h);
+        (f(p.x), f(p.y), f(p.z))
+    }
+    /// The cell that x is in along any axis.
+    #[inline(always)]
+    pub fn along(x: Real, h: Real) -> i64 {
         // The cast rounds toward zero, which is one too high below zero.
-        let f = |x: Real| {
-            let k = x.to_i64_in();
-            if x < rl(0.0) && rl(k.f64_in()) != x { k.minus(1) } else { k }
-        };
-        (f(p.x / self.h), f(p.y / self.h), f(p.z / self.h))
+        let x = x / h;
+        let k = x.to_i64_in();
+        if x < rl(0.0) && rl(k.f64_in()) != x { k.minus(1) } else { k }
+    }
+    /// For `join` at `eps`, with cells so large that few points have neighbours in the next.
+    pub fn for_weld(eps: Real, n: usize) -> PGrid {
+        PGrid::with_capacity(eps * 64.0, n)
+    }
+    /// The number of the point in `pts` that is within `eps` of p, or of p itself, put there now.
+    /// Of several it is the one whose cell of size 4 eps comes first, and there the oldest.
+    #[inline(never)]
+    pub fn join(&mut self, p: V3, eps: Real, pts: &mut Vec<V3>) -> u32 {
+        // Moved, since many points have a 0, which would be where cells meet.
+        let o = eps * 24.0;
+        let (lo, hi) = (self.key(p.add(V3::splat(o - eps))), self.key(p.add(V3::splat(o + eps))));
+        let mut found = u32::MAX;
+        let mut x = lo.0;
+        while x <= hi.0 {
+            let mut y = lo.1;
+            while y <= hi.1 {
+                let mut z = lo.2;
+                while z <= hi.2 {
+                    let mut c = self.first((x, y, z));
+                    while c != u32::MAX {
+                        let (id, more) = self.next(c);
+                        c = more;
+                        let q = (*pts.at(id as usize));
+                        if q.sub(p).len2() <= eps * eps && (found == u32::MAX || (PGrid::cell(q, eps * 4.0), id) < (PGrid::cell((*pts.at(found as usize)), eps * 4.0), found)) {
+                            found = id;
+                        }
+                    }
+                    z = z.plus(1);
+                }
+                y = y.plus(1);
+            }
+            x = x.plus(1);
+        }
+        if found == u32::MAX {
+            found = pts.len().u32();
+            pts.put(p);
+            self.insert_at(if lo == hi { lo } else { self.key(p.add(V3::splat(o))) }, found);
+        }
+        found
     }
     fn hash(k: (i64, i64, i64)) -> usize {
         let mut h = k.0.cast_unsigned().wrapping_mul(0x9E3779B97F4A7C15);
@@ -2033,7 +2101,11 @@ impl PGrid {
         (*self.pts.at(i as usize))
     }
     pub fn insert(&mut self, p: V3, id: u32) {
-        let k = self.key(p);
+        self.insert_at(self.key(p), id);
+    }
+    /// `insert` for a point whose key is k.
+    #[inline(never)]
+    fn insert_at(&mut self, k: (i64, i64, i64), id: u32) {
         let i = self.find(k);
         let s = (*self.slot.at(i));
         let e = self.pts.len().u32_in();
@@ -2088,43 +2160,11 @@ pub fn drop_spikes(nf: &mut Vec<u32>) {
 /// Merge coincident vertices (within eps) and drop degenerate faces.
 pub fn weld(m: &mut Mesh, eps: Real) {
     let n = m.verts.len();
-    let mut grid = PGrid::with_capacity(eps * 4.0, n);
-    let mut remap: Vec<u32> = filled32(n, u32::MAX);
+    let mut grid = PGrid::for_weld(eps, n);
+    let mut remap: Vec<u32> = room(n);
     let mut newv: Vec<V3> = room(n);
-    let mut i = 0;
-    while i < n {
-        let p = m.verts[i];
-        let (x0, y0, z0) = grid.key(p.sub(V3::splat(eps)));
-        let (x1, y1, z1) = grid.key(p.add(V3::splat(eps)));
-        let mut found = u32::MAX;
-        let mut kx = x0;
-        while kx <= x1 && found == u32::MAX {
-            let mut ky = y0;
-            while ky <= y1 && found == u32::MAX {
-                let mut kz = z0;
-                while kz <= z1 && found == u32::MAX {
-                    let mut c = grid.first((kx, ky, kz));
-                    while c != u32::MAX {
-                        let (id, more) = grid.next(c);
-                        c = more;
-                        if (*newv.at(id as usize)).sub(p).len2() <= eps * eps {
-                            found = id;
-                            break;
-                        }
-                    }
-                    kz = kz.plus(1);
-                }
-                ky = ky.plus(1);
-            }
-            kx = kx.plus(1);
-        }
-        if found == u32::MAX {
-            found = newv.len().u32();
-            newv.put(p);
-            grid.insert(p, found);
-        }
-        (*remap.at_mut(i)) = found;
-        i += 1;
+    for p in &m.verts {
+        remap.put(grid.join(*p, eps, &mut newv));
     }
     // In place: the faces that stay move up over those that go.
     let mut w = 0;
@@ -2152,7 +2192,9 @@ pub fn weld(m: &mut Mesh, eps: Real) {
         i += 1;
     }
     m.faces.truncate(w);
-    m.verts = newv;
+    discard(grid);
+    discard(remap);
+    discard(std::mem::replace(&mut m.verts, newv));
 }
 
 #[derive(Drop)]
