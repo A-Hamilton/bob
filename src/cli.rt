@@ -583,28 +583,31 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     Ok(st(&img.stats))
 }
 
-/// The bound ones of `parts` with their skeletons through the clip: every frame, and the one after
-/// the last, which closes a loop. The script runs again for each frame.
+/// Runs the script for each of the `n` frames, and for the one after them, where a loop starts over.
+/// Gives how each part moves, for the GLB, and last how the camera does.
 #[unconfined]
 #[inline(never)]
 fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<Vec<export::Take>, String> {
     let mut takes: Vec<export::Take> = Vec::new();
     for (name, m) in parts {
+        let mut rest = Mesh::new();
         if let Some(b) = &m.mat.rig {
             if b.mark == crate::rig::mark(&m.verts, 0) {
-                let mut rest = m.clone();
+                rest = m.clone();
                 for (p, r) in rest.verts.iter_mut().zip(b.rest.iter()) {
                     *p = r.p;
                 }
-                takes.push(export::Take { name: st(name), rest, poses: Vec::new(), key: 0 });
             } else {
                 complain_as("warning: ", &cat!(name, ": changed after bind(), so the GLB has it as a still; bind last"));
             }
         }
+        takes.push(export::Take { name: st(name), rest, poses: Vec::new(), key: 0, path: Vec::new() });
     }
+    takes.push(export::Take { name: String::new(), rest: Mesh::new(), poses: Vec::new(), key: 0, path: Vec::new() });
     let mut bad = Ok(());
-    let last = if takes.is_empty() || n < 2 { 0 } else { n };
+    let last = if n < 2 { 0 } else { n };
     let scene = std::mem::replace(&mut it.scene, Scene::new());
+    let mut still = String::new();
     let mut k = 0;
     while k <= last && bad.is_ok() {
         if k > 0 {
@@ -614,18 +617,40 @@ fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: us
                 }
             }
         }
-        for t in takes.iter_mut() {
-            let now = if k == 0 { t.rest.mat.rig.as_ref() } else { it.scene.part(&t.name).and_then(|m| m.mat.rig.as_ref()) };
-            let p = match now {
-                Some(b) if k == 0 || crate::rig::alike(&b.rig, t.poses.at(0)) => &b.rig,
-                _ => t.poses.at(k.minus(1)),
-            }.clone();
-            t.poses.push(p);
-            t.key = crate::rig::key(t.poses.at(k), t.key, true);
+        for (i, t) in takes.iter_mut().enumerate() {
+            let now = if k == 0 { scene.part(&t.name) } else { it.scene.part(&t.name) };
+            if !t.rest.verts.is_empty() {
+                let p = match now.and_then(|m| m.mat.rig.as_ref()) {
+                    Some(b) if k == 0 || crate::rig::alike(&b.rig, t.poses.at(0)) => &b.rig,
+                    _ => t.poses.at(k.minus(1)),
+                }.clone();
+                t.poses.push(p);
+                t.key = crate::rig::key(t.poses.at(k), t.key, true);
+            } else if t.path.len() == k {
+                let c = if k == 0 { &scene.camera } else { &it.scene.camera };
+                let m = match parts.get(i) {
+                    Some((_, m)) => now.and_then(|now| crate::anim::motion(&m.verts, &now.verts)),
+                    None => Some(export::seen(c)),
+                };
+                match m {
+                    Some(m) => t.path.push(m),
+                    // The frame after the last may be past the end of the script's motion.
+                    None if k == n => t.path.push(*t.path.at(k.minus(1))),
+                    None => put!(still, ' ', &t.name),
+                }
+            }
         }
         k = k.plus(1);
     }
     it.scene = scene;
+    for t in takes.iter_mut() {
+        if t.path.len() < k || t.path.iter().all(|m| Some(m) == t.path.first()) {
+            t.path = Vec::new();
+        }
+    }
+    if !still.is_empty() && last > 0 {
+        complain_as("warning: ", &cat!("the GLB has these as stills, for their shape changes over the frames:", still));
+    }
     bad.map(|_| takes)
 }
 

@@ -130,6 +130,11 @@ def mul(a, b):
 
 def local(n):
     t, (x, y, z, w) = n.get("translation", [0, 0, 0]), n.get("rotation", [0, 0, 0, 1])
+    s = list(n.get("scale", [1, 1, 1])) + [1]
+    return [v * s[i % 4] for i, v in enumerate(turned(t, x, y, z, w))]
+
+
+def turned(t, x, y, z, w):
     return [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w), t[0],
             2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w), t[1],
             2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y), t[2], 0, 0, 0, 1]

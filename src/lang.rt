@@ -7,6 +7,7 @@ use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
 use crate::csg::*;
 use crate::math::*;
 use crate::mesh::*;
+use crate::anim::{self, Path, Spring, Swing};
 use crate::ops;
 use crate::rig::{self, Rig};
 use std::sync::Arc;
@@ -855,6 +856,7 @@ pub struct RenderSettings {
     pub bounces: usize,
     pub denoise: bool,
     pub exposure: Real,
+    /// The part of a frame's time that motion blurs over.
     pub ground: bool,
     pub ground_mat: Material,
     /// Place in the list of `choice` names: iso front back left right top.
@@ -1087,6 +1089,14 @@ pub struct Interp {
     pub time: [Real; 3],
     /// Weights that bind() worked out, by what they were for: kept from frame to frame.
     pub binds: Vec<Arc<rig::Bind>>,
+    /// Every assignment so far that made no part, for jiggle() to run again at earlier times.
+    done: Vec<(String, std::rc::Rc<Expr>)>,
+    /// What jiggle() worked out, kept from frame to frame.
+    swings: Vec<Swing>,
+    /// Set while a statement runs again at an earlier time: 1 to pass jiggle() by, 2 to stop there and
+    /// leave what it was given in `asked`.
+    again: usize,
+    asked: Option<(Value, Spring)>,
     /// Whether the statement has called inst(), which gives a count, not a part.
     inst: bool,
 }
@@ -1716,7 +1726,7 @@ pub fn axis_index(s: &str) -> usize {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), inst: false }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), done: Vec::new(), swings: Vec::new(), again: 0, asked: None, inst: false }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -1724,7 +1734,9 @@ impl Interp {
     pub fn reset(&mut self) {
         let assets = std::mem::take(&mut self.assets);
         let binds = std::mem::take(&mut self.binds);
+        let swings = std::mem::take(&mut self.swings);
         *self = Interp::new();
+        self.swings = swings;
         self.assets = assets;
         self.binds = binds;
     }
@@ -1799,11 +1811,16 @@ impl Interp {
                 Stmt::Assign(name, e, line) => {
                     self.line = line;
                     self.inst = false;
+                    let e = std::rc::Rc::new(e);
+                    self.done.push((name.clone(), e.clone()));
                     let v = self.stmt_value(&e, line, true)?;
                     let v = match v {
                         Value::List(_) if is_meshes(&v) && !name.starts_with('_') => mesh_val(to_mesh(&v).unwrap()),
                         other => other,
                     };
+                    if is_meshes(&v) {
+                        self.done.pop();
+                    }
                     if let Value::Mesh(m) = &v {
                         let mut mm = (**m).clone();
                         if mm.smooth == rl(0.0) && self.scene.default_smooth > rl(0.0) {
@@ -2114,15 +2131,159 @@ impl Interp {
     #[inline(never)]
     fn rig_op(&mut self, name: &str, a: &Args) -> Result<Option<Value>, String> {
         let k = match name {
+            "follow" => {
+                let (_, f) = path_of(a, 1)?;
+                let mut v = a.get(0, "part").unwrap_or(&Value::None).clone();
+                match &mut v {
+                    Value::Rig(r) => anim::moved(r, f),
+                    Value::Mesh(m) => for p in m.verts.iter_mut() {
+                        *p = anim::placed(f, *p);
+                    },
+                    _ => {}
+                }
+                return Ok(Some(v));
+            }
+            "cycle" => 4,
             "skeleton" => 0,
             "pose" => 1,
             "reach" => 2,
             "bone" => 3,
             "bind" => return self.bind(a).map(Some),
+            "jiggle" => return self.jiggle(a).map(Some),
             _ => return Ok(None),
         };
         let mut v = if k == 0 { new_rig() } else { a.get(0, "rig").unwrap_or(&Value::None).clone() };
         self.rig_do(k, &mut v, a).map(|_| Some(v))
+    }
+
+    /// What jiggle(pose, bones, ...) was given.
+    #[inline(never)]
+    fn spring(&self, a: &Args) -> Result<(Value, Spring), String> {
+        let Some(Value::Rig(r)) = a.get(0, "rig") else { return Err(bad_arg("jiggle", "rig", "a pose", "")) };
+        let list = |k: usize, w: &str| -> Result<Vec<usize>, String> {
+            let v = a.get(k, w).unwrap_or(&Value::None);
+            let mut out = Vec::new();
+            for w in if matches!(v, Value::Str(_)) { std::slice::from_ref(v) } else { items(v) } {
+                out.push(bone_at(r, "jiggle", word(w))?);
+            }
+            Ok(out)
+        };
+        let first = list(1, "bones")?;
+        // The bones named, and all after them.
+        let mut on = Vec::new();
+        for i in 0..r.bones.len() {
+            on.push(first.contains(&i) || on.get(r.get(i).up) == Some(&true));
+        }
+        let g = a.num(99, "gravity", rl(0.0))?;
+        let s = Spring {
+            on,
+            off: list(99, "avoid")?,
+            hz: clamp(a.num(99, "stiffness", rl(3.0))?, rl(0.05), rl(1000.0)),
+            damp: clamp(a.num(99, "damping", rl(0.2))?, rl(0.0), rl(0.99)),
+            push: a.vec3(99, "wind", V3::zero())?.sub(v3(rl(0.0), rl(0.0), g)),
+            radius: a.num(99, "radius", rl(0.05))?,
+            every: a.num(99, "loop", rl(0.0))?,
+            slide: a.boolean(99, "slide", false),
+        };
+        if first.is_empty() || !(s.push.len() + s.radius + s.every).is_finite() {
+            return Err(st("jiggle: name the bones that swing: jiggle(pose, [\"tail\"], stiffness=3, damping=0.2)"));
+        }
+        Ok((Value::Rig(r.clone()), s))
+    }
+
+    /// jiggle(pose, bones, ...): the pose, with those bones swinging after it. The statements that led
+    /// to the pose run again for every step from the start, so a frame does not depend on those
+    /// rendered before; `swings` only saves the time to work them out twice.
+    #[inline(never)]
+    fn jiggle(&mut self, a: &Args) -> Result<Value, String> {
+        let (mut v, s) = self.spring(a)?;
+        if self.again == 1 {
+            return Ok(v);
+        }
+        if self.again == 2 {
+            self.asked = Some((v, s));
+            return Err(String::new());
+        }
+        if self.depth > 0 {
+            return Err(st("jiggle: call it in a statement of its own, not in a def"));
+        }
+        let Value::Rig(now) = &mut v else { return Ok(v) };
+        let time = self.time;
+        let mut t = time[0] / time[2];
+        let mut h = rl(1.0) / 120.0;
+        if s.every > rl(0.0) {
+            // Whole rounds before the first settle the swing, so that the last frame meets the first.
+            h = s.every / (s.every * 120.0).ceil();
+            t = t - (t / s.every).floor() * s.every + (rl(4.0) / s.every).ceil() * s.every;
+        }
+        let steps = (t / h).floor();
+        let line = self.line;
+        let mut w = match self.swings.iter().position(|w| w.line == line) {
+            Some(i) => self.swings.swap_remove(i),
+            None => Swing { line, step: 0, b: Vec::new() },
+        };
+        let last = steps.to_usize().plus(2);
+        if w.step > last || w.b.len() != now.bones.len() {
+            w.step = 0;
+            w.b = vec![[V3::zero(); 4]; now.bones.len()];
+        }
+        if w.step < last {
+            let keep: Vec<(usize, Value)> = self.vars.iter().enumerate().filter(|(_, x)| !is_meshes(&x.1)).map(|(i, x)| (i, x.1.clone())).collect();
+            let warned = self.scene.warn.len();
+            while w.step < last {
+                let mut at = h * w.step.f64();
+                if s.every > rl(0.0) {
+                    at = at - ((at / s.every) + 1e-9).floor() * s.every;
+                }
+                self.time[0] = at * time[2];
+                let got = self.pose_then();
+                self.time = time;
+                self.again = 0;
+                let (mut p, s) = got?;
+                if let Value::Rig(r) = &mut p {
+                    if r.bones.len() == w.b.len() {
+                        let h = if w.step == 0 { rl(0.0) } else { h };
+                        s.swing(r, &mut w, Some(h), rl(1.0));
+                    }
+                }
+            }
+            self.scene.warn.truncate(warned);
+            for (i, x) in keep {
+                self.vars.at_mut(i).1 = x;
+            }
+        }
+        s.swing(now, &mut w, None, t / h - steps);
+        self.swings.push(w);
+        Ok(v)
+    }
+
+    /// What this statement gives jiggle() at the time set now.
+    #[inline(never)]
+    fn pose_then(&mut self) -> Result<(Value, Spring), String> {
+        let done = std::mem::take(&mut self.done);
+        self.again = 1;
+        let mut r = None;
+        for (i, (name, e)) in done.iter().enumerate() {
+            if i.plus(1) == done.len() {
+                self.again = 2;
+            }
+            match self.eval(e) {
+                Ok(v) => self.set_var(name, v),
+                Err(e) => {
+                    r = Some(e);
+                    break;
+                }
+            }
+        }
+        self.done = done;
+        match (self.asked.take(), r) {
+            (Some(x), _) => {
+                self.err_at = None;
+                Ok(x)
+            }
+            (None, Some(e)) if !e.is_empty() => Err(e),
+            _ => Err(st("jiggle: call it as p = jiggle(p, ...)")),
+        }
     }
 
     /// Makes `v`, a skeleton, what call `k` gives.
@@ -2146,6 +2307,17 @@ impl Interp {
                 set_bone(r, name, x.first().map_or("", word), x.get(1).unwrap_or(&Value::None))?;
             }
             a.used.set(!0);
+        } else if k == 4 {
+            let path = match a.get(99, "path") { Some(_) => Some(path_arg(a, 99)?), None => None };
+            let w = a.word(1, "kind", "");
+            let kind = ["walk", "run", "idle", "flap", "glide"].iter().position(|k| is(k, &w));
+            let ok = match kind {
+                Some(k) => anim::cycle(r, k, a.req(2, "n")?, a.num(99, "style", rl(1.0))?, a.num(99, "stride", rl(0.0))?, path.as_ref(), a.num(99, "bank", rl(0.0))?),
+                None => false,
+            };
+            if !ok {
+                return Err(st("cycle: takes a skeleton and \"walk\", \"run\" or \"idle\" (with legs and feet named as in the biped and the quadruped) or \"flap\" or \"glide\" (named as in the bird)"));
+            }
         } else {
             let i = bone_at(r, name, word(a.get(1, "bone").unwrap_or(&Value::None)))?;
             if k == 3 {
@@ -3493,12 +3665,98 @@ fn fn_of_x(name: &str, x: Real) -> Result<Real, String> {
         "exp" => x.exp(),
         "log" => x.ln(),
         "int" => x.trunc(),
-        "ease" => {
-            let x = clamp(x, rl(0.0), rl(1.0));
-            x * x * (rl(3.0) - x * 2.0)
-        }
         _ => x,
     })
+}
+
+/// The easing called `how`.
+#[inline(never)]
+fn shaped(how: &str, x: Real) -> Result<Real, String> {
+    anim::shape(how, x).ok_or_else(|| cat!("easing '", how, "' is not one of smooth, linear, hold, in, out, bounce, spring"))
+}
+
+/// The value a part `k` of the way from `a` to `b`: numbers, lists alike, colours or poses.
+#[inline(never)]
+fn between(a: &Value, b: &Value, k: Real) -> Result<Value, String> {
+    Ok(match (a, b) {
+        (Value::Num(x), Value::Num(y)) => Value::Num(*x * (1.0 - k) + *y * k),
+        (Value::List(x), Value::List(y)) if x.len() == y.len() => {
+            let mut out = Vec::new();
+            for (x, y) in x.iter().zip(y.iter()) {
+                out.push(between(x, y, k)?);
+            }
+            Value::List(out)
+        }
+        (Value::Rig(x), Value::Rig(y)) if is(&x.names, &y.names) => {
+            let mut r = x.clone();
+            for (b, y) in r.bones.iter_mut().zip(y.bones.iter()) {
+                b.q = b.q.toward(y.q, k);
+                b.mv = b.mv.lerp(y.mv, k);
+            }
+            r.settle();
+            Value::Rig(r)
+        }
+        // Hex colours, by their digits as (r, g, b) would.
+        (Value::Str(_), _) | (_, Value::Str(_)) => {
+            let c = |v: &Value| colour(v).map(|c| v3val(v3(crate::render::srgb(c.x), crate::render::srgb(c.y), crate::render::srgb(c.z))));
+            match (c(a), c(b)) {
+                (Some(x), Some(y)) => return between(&x, &y, k),
+                _ => return Err(st("only numbers, lists of one length, colours and poses of one skeleton have values between them")),
+            }
+        }
+        _ => return Err(st("only numbers, lists of one length, colours and poses of one skeleton have values between them")),
+    })
+}
+
+/// keys(t, [(time, value[, easing]), ...], ease="smooth", loop=false): the value at time t.
+#[inline(never)]
+fn keys(a: &Args) -> Result<Value, String> {
+    let ks = items(a.get(1, "keys").unwrap_or(&Value::None));
+    let mut at = Vec::new();
+    for k in ks {
+        match items(k) {
+            [Value::Num(x), _] | [Value::Num(x), _, Value::Str(_)] if at.last().map_or(true, |l| *l <= *x) => at.push(*x),
+            _ => break,
+        }
+    }
+    if ks.is_empty() || at.len() < ks.len() {
+        return Err(cat!("keys: key ", at.len().plus(1), " is not (time, value) or (time, value, \"easing\") with a time no less than the last"));
+    }
+    let how = a.word(2, "ease", "smooth");
+    let there_and_back = matches!(a.get(3, "loop"), Some(Value::Str(_)));
+    let (t0, len) = (*at.at(0), *at.at(at.len().minus(1)) - *at.at(0));
+    let mut t = a.req(0, "t")? - t0;
+    if a.boolean(3, "loop", there_and_back) && len > rl(0.0) {
+        let all = if there_and_back { len * 2.0 } else { len };
+        t = t - (t / all).floor() * all;
+        t = if t > len { all - t } else { t };
+    }
+    let t = t + t0;
+    let mut i = 0;
+    while i.plus(2) < at.len() && *at.at(i.plus(1)) <= t {
+        i += 1;
+    }
+    let j = i.plus(1).min(at.len().minus(1));
+    let (from, to) = (items(ks.at(i)), items(ks.at(j)));
+    let how = match to.get(2) { Some(Value::Str(s)) => s.as_str(), _ => how.as_str() };
+    let k = shaped(how, (t - *at.at(i)) / fmax(*at.at(j) - *at.at(i), rl(1e-12)))?;
+    between(from.at(1), to.at(1), k)
+}
+
+/// The path that argument `i` gives.
+#[inline(never)]
+fn path_arg(a: &Args, i: usize) -> Result<Path, String> {
+    a.get(i, "path").and_then(to_pts3).and_then(|p| Path::new(&p)).ok_or_else(|| bad_arg(&a.fname, "path", "two or more points", ""))
+}
+
+/// That path, and the place a part `u` of the way along it (argument `i` + 1).
+#[inline(never)]
+fn path_of(a: &Args, i: usize) -> Result<(Path, anim::Place), String> {
+    let p = path_arg(a, i)?;
+    let u = a.req(i.plus(1), "u")?;
+    let u = if p.closed { u } else { clamp(u, rl(0.0), rl(1.0)) };
+    let f = p.place(p.len * u, a.num(99, "bank", rl(0.0))?, false);
+    Ok((p, f))
 }
 
 /// A list of points as a value.
@@ -3512,7 +3770,7 @@ fn pts_val(ps: &Vec<V3>) -> Value {
 }
 
 fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
-    if has_pair(" sqrt sin cos tan asin acos atan abs floor ceil round radians rad degrees deg exp log int float ease ", name, "") {
+    if has_pair(" sqrt sin cos tan asin acos atan abs floor ceil round radians rad degrees deg exp log int float ", name, "") {
         return fn_of_x(name, a.req(0, "x")?).map(|x| Some(Value::Num(x)));
     }
     let r = match name {
@@ -3533,7 +3791,24 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
             };
             rl((mix((i + 0.0).get().to_bits() ^ mix((sd + 0.0).get().to_bits())) >> 11).f64_in()) * (rl(1.0) / 9007199254740992.0)
         }
+        "ease" => {
+            let how = a.word(1, "how", "smooth");
+            shaped(&how, a.req(0, "x")?)?
+        }
+        "keys" => return keys(a).map(Some),
+        "follow" if !matches!(a.pos.first(), Some(Value::Mesh(_) | Value::Rig(_))) => {
+            let (p, (q, by)) = path_of(a, 0)?;
+            let (x, y, z) = (q.turn(vf(1.0, 0.0, 0.0)), q.turn(vf(0.0, 1.0, 0.0)), q.turn(vf(0.0, 0.0, 1.0)));
+            let turn = v3(y.z.atan2(z.z), -clamp(x.z, rl(-1.0), rl(1.0)).asin(), x.y.atan2(x.x)).mul(rl(180.0) / PI);
+            return Ok(Some(Value::List(vec![v3val(by), v3val(turn), Value::Num(p.len)])));
+        }
         "lerp" => {
+            if !matches!(a.get(0, "a"), Some(Value::Num(_))) {
+                let k = a.req(2, "x")?;
+                if let (Some(x), Some(y)) = (a.get(0, "a"), a.get(1, "b")) {
+                    return between(x, y, k).map(Some);
+                }
+            }
             let x = a.req(0, "a")?;
             x + (a.req(1, "b")? - x) * a.req(2, "x")?
         }
@@ -4278,9 +4553,21 @@ render(size=(w,h), spp=32, bounces=6, denoise=true, exposure=0, ground=true, vie
 terrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=feature size,flat=(x,y,r) lake basin): solid heightfield, flat ground at z=0
 @anim
 render(frames=1, fps=30) reruns the script per frame with t (seconds), frame (0..frames-1), frames, fps set (a still has t=0)
- e.g. rot(0,0,90*t), camera((4*cos(t),4*sin(t),2),(0,0,0)), power=lerp(20,80,ease(t)); ease(x) smooths 0..1
- f.png writes f_0000.png f_0001.png ...; f.gif loops; f.y4m raw video (ffmpeg -i f.y4m f.mp4); --out exports frame 0, or a clip of parts that move with a skeleton (more: rig)
- each frame is a full render: try --preview --frames 4 first
+ e.g. rot(0,0,90*t), camera((4*cos(t),4*sin(t),2),(0,0,0)), power=lerp(20,80,ease(t))
+keys(t,[(0,v0),(0.5,v1),(2,v2,"in")],ease="smooth",loop=false): the value at time t: numbers, tuples, hex colours or poses. loop=true repeats, loop="pingpong" goes there and back
+ easings: smooth linear hold in out bounce spring; a third item is the easing into that key. ease(x,"smooth") eases 0..1; lerp(a,b,x) takes the same values
+part | follow(path,u,bank=0): moves what is modelled at the origin facing -y to the part u (0..1) of the way along a smooth curve through the points, at even speed, heading along it; bank=m/s leans into turns as at that speed. Also pose | follow()
+ follow(path,u) alone gives [point, turn, length]: camera(follow(path,u)[0], target); a path that ends at its first point goes round
+f.png writes f_0000.png f_0001.png ...; f.gif loops; f.y4m raw video (ffmpeg -i f.y4m f.mp4)
+--out f.glb has a clip of the frames: parts that move, turn or scale, bound parts (more: rig) and the camera. A part whose shape changes stays a still. STL, OBJ and 3MF have frame 0
+each frame is a full render: try --preview --frames 4 first
+Example:
+ render(frames=72, fps=24)
+ _way = [(2,0,0),(0,2,0),(-2,0,0),(0,-2,0),(2,0,0)]
+ _body = box(0.5,1,0.25,z0=0.1) | bevel(all,0.08)
+ car = _body | follow(_way,t/3,bank=3) | mat("paint",color=(0.75,0.19,0.13))
+ ball = sphere(0.15) | move(keys(t,[(0,(0,0,1.5)),(1,(0,0,0.15),"bounce"),(3,(0,0,1.5))]))
+ camera(keys(t,[(0,(5,-4,3)),(3,(4,-5,2))]), follow(_way,t/3)[0])
 @rig
 skeleton("biped"|"bird"|"quadruped",size=1): bones for a body that faces -y with its left at +x; size is its height, wingspan or shoulder height. print(rig) lists each bone, its joint and its parent
  NAME=(x,y,z) moves a joint to fit your body, an _l one also its _r; add=[(name,head,tail,parent),...] adds bones
@@ -4288,10 +4575,15 @@ skeleton([(name,head,tail,parent),...]): your own, parents first; the first has 
 pose(rig,NAME=turn,...,move=(x,y,z)): a turn is degrees toward the front (up, for bones that point to the front or back) or (rx,ry,rz) as in rot(), about the joint; the bones after it follow
  pose(rig,[("arm_l",30),...]) takes names as text; poses add up
 reach(pose,"foot_l",(x,y,z),bend=(0,-1,0),turn=(rx,ry,rz)): bends the two bones above to put that joint at the point, the knee toward bend=; turn= holds the foot at that angle. Feet placed so do not slide
+cycle(rig,"walk"|"run"|"idle",n,style=1): the pose after n cycles, n=t for one a second, for the biped and the quadruped; "flap"|"glide" for the bird. style= is how large the moves are
+ stride=m is the ground a cycle covers (speed = stride * cycles a second). It stays on the spot, or goes along path=[points] with planted feet; a closed path takes whole cycles
+ mix it: pose(cycle(...),head=(0,0,20)), keys(t,[(0,walk),(1,run)]) between two poses
+jiggle(pose,["tail","ear_l"],stiffness=3,damping=0.2): these bones and all after them swing after the body like springs (stiffness: swings a second). Use p = jiggle(p,...) before bind
+ gravity=9.8, wind=(x,y,z) push them (m/s2); avoid=["chest"], radius=0.05 keeps them out of bones; loop=seconds closes a motion that repeats; slide=true shifts instead of turning (a belly)
 bone(pose,"hand_l",along=0): the point of a posed bone, 0 its joint, 1 its end
 part | bind(pose): bends the part, modelled around the skeleton at rest, with automatic weights: best for one closed mesh (remesh() makes one). bind(pose,"head") or a list: with those bones only (eyes, hats)
  bind after every change of shape; smooth() and mat() can follow
---out f.glb writes all bound parts with one skin and a clip of every frame; it loops if the pose repeats after frames/fps seconds
+--out f.glb writes all bound parts with a skin and a clip of every frame; it loops if the pose repeats after frames/fps seconds
 Example (waves):
  render(frames=24, fps=24)
  rig = skeleton("biped", 1.7, forearm_l=(0.36,0,1.13), hand_l=(0.5,0,0.93))
