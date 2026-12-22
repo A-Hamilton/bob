@@ -87,16 +87,55 @@ struct Hit {
 }
 
 #[inline(never)]
-fn tri_bounds(t: &Tri) -> (V3, V3) {
-    let p1 = t.p0.add(t.e1);
-    let p2 = t.p0.add(t.e2);
-    (t.p0.min(p1).min(p2), t.p0.max(p1).max(p2))
+fn tri_bounds(t: &Tri) -> Bin {
+    let f = |p: V3| f64x4::from_array([p.x.get(), p.y.get(), p.z.get(), 0.0]);
+    let (a, b, c) = (f(t.p0), f(t.p0.add(t.e1)), f(t.p0.add(t.e2)));
+    (low(low(a, b), c), high(high(a, b), c))
 }
 
-/// The box and count of two boxes.
+/// A box, as lanes x, y, z and one unused.
+type Bin = (f64x4, f64x4);
+
+fn low(a: f64x4, b: f64x4) -> f64x4 {
+    a.simd_lt(b).select(a, b)
+}
+
+fn high(a: f64x4, b: f64x4) -> f64x4 {
+    a.simd_gt(b).select(a, b)
+}
+
+/// No box.
 #[inline(always)]
-fn both(a: &(V3, V3, usize), b: &(V3, V3, usize)) -> (V3, V3, usize) {
-    if b.2 > 0 { (a.0.min(b.0), a.1.max(b.1), a.2.plus(b.2)) } else { *a }
+fn none() -> Bin {
+    (f64x4::splat(1e300), f64x4::splat(-1e300))
+}
+
+#[inline(always)]
+fn middle(b: &Bin) -> f64x4 {
+    (b.0 + b.1) * f64x4::splat(0.5)
+}
+
+/// The box around boxes s to e, and the one around their middles.
+#[inline(never)]
+fn around(boxes: &Vec<Bin>, s: usize, e: usize) -> (Bin, Bin) {
+    let (mut a, mut m) = (none(), none());
+    for b in boxes.span(s, e) {
+        let c = middle(b);
+        a = both(&a, b);
+        m = both(&m, &(c, c));
+    }
+    (a, m)
+}
+
+/// The box around two boxes.
+#[inline(always)]
+fn both(a: &Bin, b: &Bin) -> Bin {
+    (low(a.0, b.0), high(a.1, b.1))
+}
+
+fn area(b: &Bin) -> Real {
+    let [x, y, z, _] = (b.1 - b.0).to_array();
+    area_of(V3::zero(), v3(rl(x), rl(y), rl(z)))
 }
 
 fn area_of(lo: V3, hi: V3) -> Real {
@@ -105,6 +144,16 @@ fn area_of(lo: V3, hi: V3) -> Real {
         return rl(0.0);
     }
     2.0 * (d.x * d.y + d.y * d.z + d.z * d.x)
+}
+
+/// A node with box `b`.
+#[inline(never)]
+fn node(b: &Bin) -> Node {
+    let f = |a: f64x4| {
+        let [x, y, z, _] = a.to_array();
+        v3(rl(x), rl(y), rl(z))
+    };
+    Node { lo: f(b.0), hi: f(b.1), start: 0, count: 0 }
 }
 
 /// The ray (o, d) against the triangles of a quad, as lanes: a bit for each that it meets before
@@ -170,140 +219,118 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
 impl Bvh {
     fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>) -> Bvh {
         let n = tris.len();
-        let mut boxes: Vec<(V3, V3)> = room(n);
+        let mut boxes: Vec<Bin> = room(n);
         for t in &tris {
             boxes.put(tri_bounds(t));
         }
         let mut idx = iota(n);
-        // Boxes and counts of the bins, and of each bin with those after it. Vectors, as the
-        // compiler unrolls loops over an array of known length.
+        // Boxes and counts of the bins of each axis, and boxes of each bin with those after it.
+        // Vectors, as the compiler unrolls loops over an array of known length.
         const B: usize = 12;
-        let none = (V3::splat(rl(1e300)), V3::splat(rl(-1e300)), 0usize);
-        let mut bins = filled(B, none);
-        let mut tail = filled(B, none);
+        let mut bins = filled(B * 3, none());
+        let mut counts = filled(B * 3, 0usize);
+        let mut tail = filled(B, none());
         let mut nodes: Vec<Node> = room(n);
-        nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-        // Work stack: (node index, start, end)
-        let mut stack: Vec<(usize, usize, usize)> = vec![(0, 0, n)];
-        while let Some((ni, s, e)) = stack.pop() {
-            let mut lo = V3::splat(rl(1e300));
-            let mut hi = V3::splat(rl(-1e300));
-            let mut clo = V3::splat(rl(1e300));
-            let mut chi = V3::splat(rl(-1e300));
-            let mut k = s;
-            while k < e {
-                let bx = (*boxes.at((*idx.at(k))));
-                lo = lo.min(bx.0);
-                hi = hi.max(bx.1);
-                let c = bx.0.add(bx.1).mul(rl(0.5));
-                clo = clo.min(c);
-                chi = chi.max(c);
-                k += 1;
-            }
-            (*nodes.at_mut(ni)).lo = lo;
-            (*nodes.at_mut(ni)).hi = hi;
+        // Work stack: node index, start, end and the box around the middles.
+        let mut stack: Vec<(usize, usize, usize, Bin)> = Vec::new();
+        let (all, mids) = around(&boxes, 0, n);
+        nodes.put(node(&all));
+        stack.put((0, 0, n, mids));
+        while let Some((ni, s, e, (clo, chi))) = stack.pop() {
+            let nd = nodes.at_mut(ni);
             let count = e.minus(s);
             if count <= 4 {
-                (*nodes.at_mut(ni)).start = s.u32_in();
-                (*nodes.at_mut(ni)).count = count as u32;
+                nd.start = s.u32_in();
+                nd.count = count.u32_in();
                 continue;
             }
-            // Binned SAH.
+            // Binned SAH. Along an axis without length all are in the first bin.
+            let (size, zero) = (chi - clo, f64x4::splat(0.0));
+            let scale = size.simd_gt(f64x4::splat(1e-12)).select(f64x4::splat(B as f64) / size, zero);
+            let place = |bx: &Bin| ((middle(bx) - clo) * scale).to_array();
+            let mut b = 0;
+            while b < bins.len() {
+                *bins.at_mut(b) = none();
+                *counts.at_mut(b) = 0;
+                b = b.plus(1);
+            }
+            let mut k = s;
+            while k < e {
+                let bx = *boxes.at(k);
+                let at = place(&bx);
+                for axis in [0, 1, 2] {
+                    let b = rl(at[axis % 4]).to_usize_in().min(B - 1).plus(axis.times(B));
+                    *bins.at_mut(b) = both(bins.at(b), &bx);
+                    *counts.at_mut(b) = counts.at(b).plus(1);
+                }
+                k = k.plus(1);
+            }
             let mut best_cost = rl(1e300);
-            let mut best_axis = 0usize;
-            let mut best_split = 0usize;
-            let mut axis = 0;
+            let (mut best_axis, mut best_split) = (0usize, 0.0);
+            let mut axis = 0usize;
             while axis < 3 {
-                let cl = clo.axis(axis);
-                let ch = chi.axis(axis);
-                if ch - cl > rl(1e-12) {
-                    for b in &mut bins {
-                        *b = none;
-                    }
-                    let scale = (B as f64) / (ch - cl);
-                    let mut k = s;
-                    while k < e {
-                        let bx = (*boxes.at((*idx.at(k))));
-                        let c = bx.0.add(bx.1).mul(rl(0.5));
-                        let mut b = (((c.axis(axis) - cl) * scale).to_usize_in());
-                        if b >= B {
-                            b = B - 1;
-                        }
-                        let b = bins.at_mut(b);
-                        *b = (b.0.min(bx.0), b.1.max(bx.1), b.2.plus(1));
-                        k += 1;
-                    }
-                    let mut all = none;
-                    let mut b = tail.len();
-                    while b > 0 {
-                        b = b.minus(1);
+                let first = axis.times(B);
+                let mut all = none();
+                let mut b = B;
+                while b > 0 {
+                    b = b.minus(1);
+                    all = both(&all, bins.at(first.plus(b)));
+                    *tail.at_mut(b) = all;
+                }
+                all = none();
+                let mut some = 0usize;
+                let mut split = 1usize;
+                while split < B {
+                    let b = first.plus(split).minus(1);
+                    some = some.plus(*counts.at(b));
+                    // Past an empty bin the parts are those of the split before.
+                    if *counts.at(b) > 0 && some < count {
                         all = both(&all, bins.at(b));
-                        *tail.at_mut(b) = all;
-                    }
-                    all = none;
-                    let mut split = 1;
-                    while split < B {
-                        all = both(&all, bins.at(split.minus(1)));
-                        let rest = tail.at(split);
-                        if all.2 > 0 && rest.2 > 0 {
-                            let cost = area_of(all.0, all.1) * (all.2.f64_in()) + area_of(rest.0, rest.1) * (rest.2.f64_in());
-                            if cost < best_cost {
-                                best_cost = cost;
-                                best_axis = axis;
-                                best_split = split;
-                            }
+                        let cost = area(&all) * (some.f64_in()) + area(tail.at(split)) * (count.minus(some).f64_in());
+                        if cost < best_cost {
+                            best_cost = cost;
+                            (best_axis, best_split) = (axis, split.f64_in());
                         }
-                        split = split.up();
                     }
+                    split = split.up();
                 }
-                axis += 1;
+                axis = axis.up();
             }
-            let leaf_cost = area_of(lo, hi) * (count.f64_in());
-            if best_cost >= leaf_cost * 1.2 && count <= 16 || best_cost >= rl(1e299) {
-                if best_cost >= rl(1e299) && count > 16 {
-                    // All centroids coincide: split in the middle.
-                    let mid = (s.plus(e)) / 2;
-                    let l = nodes.len();
-                    nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-                    nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-                    (*nodes.at_mut(ni)).start = l.u32_in();
-                    stack.put((l, s, mid));
-                    stack.put((l + 1, mid, e));
-                    continue;
-                }
-                (*nodes.at_mut(ni)).start = s.u32_in();
-                (*nodes.at_mut(ni)).count = count.u32_in();
+            let leaf_cost = area_of(nd.lo, nd.hi) * (count.f64_in());
+            let same = best_cost >= rl(1e299);
+            if (same || best_cost >= leaf_cost * 1.2) && count <= 16 {
+                nd.start = s.u32_in();
+                nd.count = count.u32_in();
                 continue;
             }
-            let cl = clo.axis(best_axis);
-            let scale = (B as f64) / (chi.axis(best_axis) - cl);
-            // Partition.
-            let mut a = s;
-            let mut b = e;
-            while a < b {
-                let bx = (*boxes.at((*idx.at(a))));
-                let c = bx.0.add(bx.1).mul(rl(0.5));
-                let mut bin = (((c.axis(best_axis) - cl) * scale).to_usize_in());
-                if bin >= B {
-                    bin = B - 1;
-                }
-                if bin < best_split {
-                    a += 1;
-                } else {
-                    b -= 1;
-                    idx.swap(a, b);
+            let mut mid = s;
+            if same {
+                // All middles coincide: split halfway.
+                mid = (s.plus(e)) / 2;
+            } else {
+                let mut b = e;
+                while mid < b {
+                    // As its bin is below the split.
+                    if !(place(boxes.at(mid))[best_axis % 4] >= best_split) {
+                        mid = mid.plus(1);
+                    } else {
+                        b = b.minus(1);
+                        idx.swap(mid, b);
+                        boxes.swap(mid, b);
+                    }
                 }
             }
-            let mid = a;
             let l = nodes.len();
-            nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-            nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-            (*nodes.at_mut(ni)).start = l.u32_in();
-            stack.put((l, s, mid));
-            stack.put((l + 1, mid, e));
+            nodes.at_mut(ni).start = l.u32_in();
+            for (i, s, e) in [(l, s, mid), (l.plus(1), mid, e)] {
+                let (all, mids) = around(&boxes, s, e);
+                nodes.put(node(&all));
+                stack.put((i, s, e, mids));
+            }
         }
         // Free the build temporaries before reordering the triangles in place.
         boxes = Vec::new();
+        discard(boxes);
         stack = Vec::new();
         let mut q = filled(n, 0usize);
         let mut k = 0;
@@ -322,6 +349,7 @@ impl Bvh {
             }
             i += 1;
         }
+        discard(q);
         let (quads, first) = quads(&nodes, &tris);
         // Inner node i has children 2p + 1 and 2p + 2: pair p.
         let kid = |i: usize| -> (u32, u32) {
@@ -2436,7 +2464,7 @@ fn meter(ctx: &Ctx, cam: &Cam, seed: u64, aspect: Real, threads: usize) -> Real 
             sum += fmin(v, rl(4.0));
             n += 1.0;
         }
-        i = i.plus(1);
+        i = i.up();
     }
     discard(rows);
     sum / n
@@ -2451,7 +2479,7 @@ fn studio_rig(lo: V3, hi: V3, view: Option<V3>) -> Vec<Light> {
     let mk = |at: V3, power: Real, size: Real, color: V3| {
         let pos = c.add(v3(y.y * at.x + y.x * at.y, y.y * at.y - y.x * at.x, at.z).mul(r));
         Light {
-            kind: st("area"),
+            kind: w!("area").text(),
             pos,
             dir: c.sub(pos).norm_in(),
             color,
@@ -2523,8 +2551,9 @@ fn pieces(m: &Mesh, vs: &Vec<V3>, ts: &Vec<u32>, tris: &Vec<Tri>, first: usize, 
         let n = like.at_mut(k);
         *n = n.wrapping_add(1);
         // For now the corners of the box, and the longest edge.
-        let (p, b) = (tex.at_mut(k), tri_bounds(tris.at(first.plus(i))));
-        (p.0, p.3) = (p.0.min(b.0), p.3.max(b.1));
+        let b = tri_bounds(tris.at(first.plus(i)));
+        let (p, b) = (tex.at_mut(k), node(&b));
+        (p.0, p.3) = (p.0.min(b.lo), p.3.max(b.hi));
         i = i.plus(1);
     }
     let grain = mt.sk == SH_WOOD || mt.sk == SH_MARBLE || mt.fin == FN_CLOTH;
@@ -2545,6 +2574,7 @@ fn pieces(m: &Mesh, vs: &Vec<V3>, ts: &Vec<u32>, tris: &Vec<Tri>, first: usize, 
             }
         }
     }
+    discard(slot);
     for k in base..mats.len() {
         let (p, m, n) = (tex.at_mut(k), mats.at_mut(k), like.at_mut(k));
         let (d, x) = (p.3.sub(p.0), p.2.norm());
@@ -2765,7 +2795,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
                             (*edges.at_mut(base.plus(e2))) = n1;
                         }
                     }
-                    j = j.plus(1);
+                    j = j.up();
                 }
             }
         }
@@ -2877,7 +2907,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
                 ctx.emit_cdf.put(ctx.emit_total);
             }
         }
-        k += 1;
+        k = k.up();
     }
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
@@ -2937,7 +2967,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         let mut x = 0;
         while x < w {
             color.put(pixel(&r, x, w));
-            x += 1;
+            x = x.up();
         }
     }
     let t_dn = clock() - t_start;
@@ -2985,13 +3015,13 @@ pub fn visibility(sc: &Scene) -> Visibility {
             (*show.at_mut(i)) = true;
             any = true;
         }
-        i += 1;
+        i = i.up();
     }
     if !any {
         i = 0;
         while i < n {
             (*show.at_mut(i)) = true;
-            i += 1;
+            i = i.up();
         }
     }
     let mut tris: Vec<Tri> = Vec::new();
@@ -3004,7 +3034,7 @@ pub fn visibility(sc: &Scene) -> Visibility {
             let m = &sc.parts[i].1;
             add_tris(&shade(m), i.u32_in(), u32::MAX, &mut tris, &mut attrs, &mut lo, &mut hi);
         }
-        i += 1;
+        i = i.up();
     }
     if tris.is_empty() {
         lo = V3::splat(rl(-1.0));
@@ -3046,8 +3076,13 @@ pub fn visibility(sc: &Scene) -> Visibility {
         }
         y += 1;
     }
-    let pixels = found.iter().map(|f| f.0).collect();
-    let bbox = found.iter().map(|f| if f.0 > 0 { Some(f.1) } else { None }).collect();
+    discard(bvh);
+    let (mut pixels, mut bbox) = (room(n), room(n));
+    for f in &found {
+        pixels.put(f.0);
+        bbox.put(if f.0 > 0 { Some(f.1) } else { None });
+    }
+    discard(found);
     Visibility { w, h, pixels, bbox }
 }
 
@@ -3061,7 +3096,9 @@ fn tone_row(color: &Vec<V3>, w: usize, y: usize, tm: usize, exp: f64) -> Vec<f32
         let c = (*color.at(i));
         let ag = if tm == 1 { agx(c.mul(rl(exp))) } else if tm == 6 { film(c.mul(rl(exp))) } else { V3::zero() };
         let q = |k: usize| clamp(srgb(tone(tm, c.axis(k) * exp, ag.axis(k))), rl(0.0), rl(1.0)) * 255.0 + 0.5;
-        row.extend_from_slice(&[q(0).to_f32(), q(1).to_f32(), q(2).to_f32()]);
+        for k in [0, 1, 2] {
+            row.put(q(k).to_f32());
+        }
         i += 1;
     }
     row
@@ -3126,7 +3163,7 @@ fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
         let b = v.mul(fmax(v.max_comp() - thr, rl(0.0)) / fmax(v.max_comp(), rl(1e-9)));
         (*cur.at_mut(i)) = b;
         (*out.at_mut(i)) = v.sub(b.mul(k));
-        i += 1;
+        i = i.up();
     }
     let mut r = (h / 360).max(1);
     let mut wt = rl(0.55);
@@ -3140,28 +3177,30 @@ fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
             let mut i = 0;
             while i < len {
                 (*pre.at_mut(i.plus(1))) = (*pre.at(i)).add((*cur.at(l.times(ls).plus(i.times(es)))));
-                i += 1;
+                i = i.up();
             }
             i = 0;
             while i < len {
                 let a = if i > r { i.minus(r) } else { 0 };
                 let b = i.plus(r).plus(1).min(len);
                 (*cur.at_mut(l.times(ls).plus(i.times(es)))) = (*pre.at(b)).sub((*pre.at(a))).mul(rl(1.0) / b.minus(a).f64_in());
-                i += 1;
+                i = i.up();
             }
-            l += 1;
+            l = l.up();
         }
-        p += 1;
+        discard(pre);
+        p = p.up();
         if p % 4 == 0 {
             let mut i = 0;
             while i < out.len() {
                 (*out.at_mut(i)) = (*out.at(i)).add((*cur.at(i)).mul(k * wt));
-                i += 1;
+                i = i.up();
             }
             r = r.times(4);
             wt = if p < 8 { rl(0.3) } else { rl(0.15) };
         }
     }
+    discard(cur);
     out
 }
 
@@ -3177,6 +3216,7 @@ fn pixel(row: &Vec<f32>, i: usize, w: usize) -> V3 {
 }
 
 /// Sets those, and a fourth. Squares of what is kept fit an f32.
+#[inline(never)]
 fn set_pixel(row: &mut Vec<f32>, i: usize, w: usize, c: V3, v: Real) {
     let mut k = 0;
     for x in [c.x, c.y, c.z, v] {
@@ -3280,6 +3320,7 @@ fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
             copy(r, to.times(w), &q, k.times(w), w);
             k = k.up();
         }
+        discard(q);
     }
     let mut a = denoise_pass(&t, 4, &t, w, h, 1, threads);
     a = denoise_pass(&a, 0, &t, w, h, 2, threads);
@@ -3294,6 +3335,7 @@ fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
             x = x.up();
         }
     }
+    discard(from);
     let mut c = denoise_pass(&t, 0, &t, w, h, 1, threads);
     // The light in `t` is done with: its place takes the albedo, to free that.
     for (r, q) in t.iter_mut().zip(a.iter()) {
@@ -3312,6 +3354,7 @@ fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
         }
         step = step.times(2);
     }
+    discard(more);
     for (r, q) in c.iter_mut().zip(t.iter()) {
         let mut x = 0;
         while x < w {
@@ -3320,6 +3363,7 @@ fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
             x = x.up();
         }
     }
+    discard(t);
     c
 }
 
@@ -3541,9 +3585,9 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
                 aa = aa.add(a);
                 an = an.add(n);
                 l2 = l2.add(v3(cc.len2(), a.len2(), n.len2()));
-                hits = hits.plus(1);
+                hits = hits.up();
             }
-            s += 1;
+            s = s.up();
         }
         let inv = rl(1.0) / hits.max(1).f64_in();
         // Variances of the pixel means, over the three channels.
@@ -3554,7 +3598,7 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
         if ctx_ref.clear {
             (*rc.at_mut(x.plus(w.times(12)))) = (rl(hits.f64_in()) / spp.f64_in()).to_f32();
         }
-        x += 1;
+        x = x.up();
     }
     rc
 }
@@ -3593,5 +3637,7 @@ fn par_rows(h: usize, n: usize, threads: usize, f: &(dyn Fn(usize) -> Rows + Syn
             k = k.plus(1);
         }
     }
+    discard(next);
+    discard(parts);
     out
 }

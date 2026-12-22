@@ -75,6 +75,7 @@ fn bends(ts: &Vec<[u32; 3]>, n: &Vec<V3>, start: &Vec<usize>, inc: &Vec<usize>, 
         }
         i = i.plus(1);
     }
+    discard(first);
     let mut i = 0;
     while i < nt {
         *out.at_mut(i) = *out.at(uf_find(&mut root, i));
@@ -168,13 +169,16 @@ pub fn shade(m: &Mesh) -> Shaded {
                         shared = true;
                     }
                 }
+                b = b.plus(1);
+                if !shared {
+                    continue;
+                }
                 let flat = (*farea.at(fa)) <= rl(1e-300) || (*farea.at(fb)) <= rl(1e-300);
                 let c = (*fnorm.at(fa)).dot((*fnorm.at(fb)));
-                if shared && (flat || c >= cos_t && (c > LEVEL || bend.is_empty() || bend.at(fa).plus(*bend.at(fb)) > 0)) {
-                    let (ra, rb) = (uf_find(&mut root, a), uf_find(&mut root, b));
+                if flat || c >= cos_t && (c > LEVEL || bend.is_empty() || bend.at(fa).plus(*bend.at(fb)) > 0) {
+                    let (ra, rb) = (uf_find(&mut root, a), uf_find(&mut root, b.minus(1)));
                     (*root.at_mut(ra.max(rb))) = ra.min(rb);
                 }
-                b = b.plus(1);
             }
             a = a.plus(1);
         }
@@ -204,14 +208,9 @@ pub fn shade(m: &Mesh) -> Shaded {
 }
 
 /// +0 and -0 are the same coordinate; keep +0 so later bit compares match.
-#[inline(never)]
-fn zero(x: Real) -> Real {
-    if x == rl(0.0) { rl(0.0) } else { x }
-}
-
-#[inline(never)]
+#[inline(always)]
 fn canon(v: V3) -> V3 {
-    v3(zero(v.x), zero(v.y), zero(v.z))
+    v.add(V3::zero())
 }
 
 /// Coplanar boolean fragments can disagree in the last bits of a face normal.
@@ -262,59 +261,51 @@ fn tex_path<'a>(scene: Option<&'a Scene>, ti: u8) -> &'a str {
 #[inline(never)]
 fn weld(sh: &Shaded, src: &mut Vec<u32>) -> Shaded {
     let n = sh.pos.len();
-    let mut keys: Vec<u64> = room(n);
-    let mut i = 0;
-    while i < n {
-        let k = mix(mix(0, canon((*sh.pos.at(i)))), snap_nrm((*sh.nrm.at(i))));
-        keys.put(sh.uv.get(i).map_or(k, |t| mix(k, *t)));
-        i += 1;
+    let mut cap = 64;
+    while cap < n {
+        cap = cap.times(2);
     }
-    // A run of equal keys is in ascending corner order: each corner joins the first earlier one equal to it.
-    let ord = sort_order(&keys);
-    let mut rep = iota(n);
-    let mut s = 0;
-    while s < n {
-        let mut e = s.plus(1);
-        while e < n && (*keys.at((*ord.at(e)))) == (*keys.at((*ord.at(s)))) {
-            e += 1;
-        }
-        let mut j = s.plus(1);
-        while j < e {
-            let c = (*ord.at(j));
-            let mut k = s;
-            while k < j {
-                let d = (*ord.at(k));
-                if (*rep.at(d)) == d && same(canon((*sh.pos.at(d))), canon((*sh.pos.at(c)))) && same(snap_nrm((*sh.nrm.at(d))), snap_nrm((*sh.nrm.at(c)))) && src.get(d) == src.get(c) && (sh.uv.is_empty() || same(*sh.uv.at(d), *sh.uv.at(c))) {
-                    (*rep.at_mut(c)) = d;
-                    break;
-                }
-                k += 1;
-            }
-            j += 1;
-        }
-        s = e;
-    }
-    // Corner i is the i-th in shade's soup, and rep[i] <= i: rep becomes the new vertex numbers.
+    // The last of the new vertices in each bucket, and for each of them the one before it there.
+    let mut last = filled32(cap, u32::MAX);
+    let mut before: Vec<u32> = Vec::new();
     let mut out = Shaded { pos: Vec::new(), nrm: Vec::new(), idx: room(n), uv: Vec::new() };
     let mut i = 0;
     while i < n {
-        let r = (*rep.at(i));
-        (*rep.at_mut(i)) = if r == i {
-            out.pos.put(canon((*sh.pos.at(i))));
-            out.nrm.put(snap_nrm((*sh.nrm.at(i))));
-            if let Some(t) = sh.uv.get(i) {
+        let (p, q, t) = (canon((*sh.pos.at(i))), snap_nrm((*sh.nrm.at(i))), sh.uv.get(i));
+        let mut k = mix(mix(0, p), q);
+        if let Some(t) = t {
+            k = mix(k, *t);
+        }
+        // Each product carries what differs up, not down.
+        let k = (k >> 40) as usize & cap.minus(1);
+        let mut c = (*last.at(k));
+        while c != u32::MAX {
+            let d = c as usize;
+            if same((*out.pos.at(d)), p) && same((*out.nrm.at(d)), q) && src.get(d) == src.get(i) && t.map_or(true, |t| same(*out.uv.at(d), *t)) {
+                break;
+            }
+            c = (*before.at(d));
+        }
+        if c == u32::MAX {
+            let d = before.len();
+            c = d.u32_in();
+            before.put((*last.at(k)));
+            (*last.at_mut(k)) = c;
+            out.pos.put(p);
+            out.nrm.put(q);
+            if let Some(t) = t {
                 out.uv.put(*t);
             }
+            // At most i of them so far: the corners to come still have theirs.
             if let Some(v) = src.get(i).copied() {
-                *src.at_mut(out.pos.len().minus(1)) = v;
+                *src.at_mut(d) = v;
             }
-            out.pos.len().minus(1)
-        } else {
-            (*rep.at(r))
-        };
-        out.idx.put((*rep.at(i)).u32());
+        }
+        out.idx.put(c);
         i += 1;
     }
+    discard(last);
+    discard(before);
     out
 }
 
@@ -358,6 +349,7 @@ pub fn stl(parts: &Vec<&Mesh>) -> Vec<u8> {
         for t in ts {
             tris.put(((*vs.at((*t.at(0)) as usize)), (*vs.at((*t.at(1)) as usize)), (*vs.at((*t.at(2)) as usize))));
         }
+        discard(vs);
     }
     let mut b: Vec<u8> = room(tris.len().times(50).plus(84));
     let header = b"bob binary stl";
@@ -383,10 +375,10 @@ pub fn stl(parts: &Vec<&Mesh>) -> Vec<u8> {
 }
 
 pub fn obj(parts: &Vec<(&str, &Mesh)>) -> Vec<u8> {
-    let mut s = st("# bob\n");
+    let mut s = w!("# bob\n").text();
     let mut base = 1usize;
     for (name, m) in parts {
-        put!(s, "o ", name, '\n');
+        put!(s, w!("o "), name, '\n');
         for p in &m.verts {
             put!(s, "v ", p.x, ' ', p.y, ' ', p.z, '\n');
         }
@@ -452,7 +444,7 @@ fn put_channel(s: &mut String, x: Real) {
 /// An attribute with a length in millimetres, to a nanometre.
 #[inline(never)]
 fn put_length(s: &mut String, key: &str, x: Real) {
-    put!(*s, key, zero((x * 1e6).round() / 1e6), '"');
+    put!(*s, key, (x * 1e6).round() / 1e6 + 0.0, '"');
 }
 
 /// Core 3MF: each part is an object with its name and base colour, in millimetres, Z up. Copies made
@@ -466,7 +458,7 @@ pub fn mf3(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, String> {
     let mut s = st("<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources><basematerials id=\"1\">");
     for (_, m) in parts {
         let mt = &m.mat;
-        put!(s, "<base name=\"", Xml(&mt.name), "\" displaycolor=\"#");
+        put!(s, w!("<base name=\""), Xml(&mt.name), "\" displaycolor=\"#");
         let c = mean_color(mt);
         put_channel(&mut s, c.x);
         put_channel(&mut s, c.y);
@@ -477,10 +469,10 @@ pub fn mf3(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, String> {
     for (i, (name, m)) in parts.iter().enumerate() {
         let r = report(m);
         if !r.watertight && r.tris > 0 {
-            return Err(cat!("3MF: part '", name, "' is not watertight (", r.boundary_edges, " open and ", r.nonmanifold_edges, " non-manifold edges)"));
+            return Err(cat!(w!("3MF: part '"), name, "' is not watertight (", r.boundary_edges, w!(" open and "), r.nonmanifold_edges, " non-manifold edges)"));
         }
         let (mut vs, ts) = m.tri_mesh();
-        put!(s, "<object id=\"", i.plus(2), "\" name=\"", Xml(name), "\" pid=\"1\" pindex=\"", i, "\"><mesh><vertices>");
+        put!(s, w!("<object id=\""), i.plus(2), w!("\" name=\""), Xml(name), "\" pid=\"1\" pindex=\"", i, "\"><mesh><vertices>");
         let o = vs.first().map_or(V3::zero(), |p| *p);
         for p in &mut vs {
             put!(s, "<vertex");
@@ -492,13 +484,15 @@ pub fn mf3(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, String> {
             *p = p.sub(o);
         }
         let v = tri_volume(&vs, &ts);
+        discard(vs);
         if !v.is_finite() || v <= rl(0.0) {
-            return Err(cat!("3MF: part '", name, "' is empty, flat or inside out"));
+            return Err(cat!(w!("3MF: part '"), name, "' is empty, flat or inside out"));
         }
         put!(s, "</vertices><triangles>");
         for t in &ts {
             put!(s, "<triangle v1=\"", t[0], "\" v2=\"", t[1], "\" v3=\"", t[2], "\"/>");
         }
+        discard(ts);
         put!(s, "</triangles></mesh></object>");
     }
     put!(s, "</resources><build>");
@@ -536,11 +530,14 @@ fn zip(files: [(&str, &str); 3]) -> Vec<u8> {
         add(&mut dir, name.as_bytes());
         add(&mut out, name.as_bytes());
         add(&mut out, &z);
+        discard(z);
     }
+    discard(table);
     let at = out.len().u32();
     add(&mut out, &dir);
     add(&mut out, b"PK\x05\x06\0\0\0\0\x03\0\x03\0");
     push_u32(&mut out, dir.len().u32());
+    discard(dir);
     push_u32(&mut out, at);
     add(&mut out, &[0; 2]);
     out
@@ -677,7 +674,7 @@ fn sheets(mt: &Material, on: bool, pics: &mut Vec<u32>, mat: &mut String) {
                 pics.put(id);
             }
             let s = if mt.bump > rl(0.0) { mt.bump } else { rl(1.0) };
-            put!(*mat, if k == 4 { "\"normal" } else if shine { "\"emissive" } else if k == 0 { "\"baseColor" } else { "\"metallicRoughness" }, "Texture\":{\"index\":", i, if k == 4 { ",\"scale\":" } else { ",\"texCoord\":" }, Jf(if k == 4 { s } else { rl(0.0) }), "},");
+            put!(*mat, if k == 4 { "\"normal" } else if shine { "\"emissive" } else if k == 0 { "\"baseColor" } else { "\"metallicRoughness" }, "Texture\":{\"index\":", i, if k == 4 { ",\"scale\":" } else { ",\"texCoord\":" }, Jf(if k == 4 { s } else { rl(0.0) }), w!("},"));
         }
     }
 }
@@ -705,9 +702,9 @@ fn pictures(scene: Option<&Scene>, pics: &Vec<u32>, n: usize, bin: &mut Vec<u8>,
         }
         put!(*views, Sep, "{\"buffer\":0,\"byteOffset\":", at, ",\"byteLength\":", bin.len().minus(at), '}');
         put!(a, Sep, "{\"mimeType\":\"image/png\",\"bufferView\":", n.plus(i), '}');
-        put!(b, Sep, "{\"source\":", i, '}');
+        put!(b, Sep, w!("{\"source\":"), i, '}');
     }
-    if a.is_empty() { a } else { cat!(",\"images\":[", a, "],\"textures\":[", b, ']') }
+    if a.is_empty() { a } else { cat!(w!(",\"images\":["), a, "],\"textures\":[", b, ']') }
 }
 
 /// `x` as a byte, as sRGB if it is linear light.
@@ -806,12 +803,12 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
             pv = part_pivot(m, default_mode);
             let t = yup(copy.transform.point(pv).sub(base));
             let o = rl(0.0);
-            put!(nodes, ",\"matrix\":[", Jfs(&[a[0], a[8], -a[4], o, a[2], a[10], -a[6], o, -a[1], -a[9], a[5], o, t.x, t.y, t.z]), ",1]");
+            put!(nodes, w!(",\"matrix\":["), Jfs(&[a[0], a[8], -a[4], o, a[2], a[10], -a[6], o, -a[1], -a[9], a[5], o, t.x, t.y, t.z]), w!(",1]"));
             grp = Some(copy.group);
         }
         pi = pi.plus(1);
         if let Some(index) = grp.and_then(|gi| *emitted.at(gi)) {
-            put!(nodes, ",\"mesh\":", index, '}');
+            put!(nodes, w!(",\"mesh\":"), index, '}');
             continue;
         }
         let sh = shade(m);
@@ -825,7 +822,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
         }
         put!(nodes, ",\"mesh\":", mi);
         if let Some(t) = take {
-            put!(nodes, ",\"skin\":", number(&mut skins, t));
+            put!(nodes, w!(",\"skin\":"), number(&mut skins, t));
         }
         put!(nodes, '}');
         // min / max as stored: rounding to f32 keeps the order, so round the f64 extremes.
@@ -911,7 +908,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
         let boxed = |k: usize| tex_path(scene, if sheet { 0 } else { *mt.ti.at(k) });
         let (tp0, tp1, tp2) = (boxed(0), boxed(1), boxed(2));
         if !mt.shader.is_empty() || !tp0.is_empty() || !tp1.is_empty() || !tp2.is_empty() {
-            put!(mat, ",\"extras\":{");
+            put!(mat, w!(",\"extras\":{"));
             if !mt.shader.is_empty() {
                 put!(mat, "\"bob_shader\":", Quoted(&mt.shader, false), ",\"bob_color\":[", Jfs(&[mt.color.x, mt.color.y, mt.color.z]), "],\"bob_color2\":[", Jfs(&[mt.color2.x, mt.color2.y, mt.color2.z]), "],\"bob_scale\":", Jf(mt.shader_scale.abs()));
             }
@@ -945,7 +942,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
         put!(meshes, Sep);
         put!(meshes, "{\"name\":", Quoted(name, false), ",\"primitives\":[{\"attributes\":{\"POSITION\":", n_acc, ",\"NORMAL\":", n_acc.plus(1));
         if take.is_some() {
-            put!(meshes, ",\"JOINTS_0\":", n_acc.plus(3), ",\"WEIGHTS_0\":", n_acc.plus(4));
+            put!(meshes, w!(",\"JOINTS_0\":"), n_acc.plus(3), ",\"WEIGHTS_0\":", n_acc.plus(4));
         }
         if !sh.uv.is_empty() {
             put!(meshes, ",\"TEXCOORD_0\":", n_acc.plus(more));
@@ -954,7 +951,9 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
         n_acc = n_acc.plus(more).plus(if sh.uv.is_empty() { 0 } else { 1 });
         n_view = n_acc;
         mi = mi.plus(1);
+        discard(src);
     }
+    discard(emitted);
     // Lights and camera.
     let mut lights_json = String::new();
     let mut cams = String::new();
@@ -983,14 +982,14 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
             let area = lt == L_AREA;
             let intensity = if lt == L_SUN { l.power } else if area { l.power / (2.0 * PI) } else { l.power / (4.0 * PI) };
             let (inner, outer) = if area { (rl(0.0), rl(1.5707)) } else { (deg(l.angle * 0.5) * (1.0 - l.blend), fmin(deg(l.angle * 0.5), rl(1.5707))) };
-            put!(lights_json, "{\"name\":\"", l.kind, '_', li, "\",\"type\":\"", ty, "\",\"color\":[", Jfs(&[l.color.x, l.color.y, l.color.z]), "],\"intensity\":", Jf(intensity));
+            put!(lights_json, w!("{\"name\":\""), l.kind, '_', li, w!("\",\"type\":\""), ty, w!("\",\"color\":["), Jfs(&[l.color.x, l.color.y, l.color.z]), "],\"intensity\":", Jf(intensity));
             if lt == L_SPOT || area {
                 put!(lights_json, ",\"spot\":{\"innerConeAngle\":", Jf(rl(inner.get())), ",\"outerConeAngle\":", Jf(rl(outer.get())), '}');
             }
             put!(lights_json, '}');
             let q = quat_look(yup(l.dir));
             let p = yup(l.pos);
-            put!(nodes, Sep, "{\"name\":\"light_", li, "\",\"translation\":[", Jfs(&[p.x, p.y, p.z]), "],\"rotation\":[", Jfs(&[q[0], q[1], q[2], q[3]]), "],\"extensions\":{\"KHR_lights_punctual\":{\"light\":", li, "}}}");
+            put!(nodes, Sep, "{\"name\":\"light_", li, "\",\"translation\":[", Jfs(&[p.x, p.y, p.z]), "],\"rotation\":[", Jfs(&[q[0], q[1], q[2], q[3]]), "],\"extensions\":{\"KHR_lights_punctual\":{\"light\":", li, w!("}}}"));
             let sep = if node_ids.is_empty() { "" } else { "," };
             put!(node_ids, sep, node_count);
             node_count = node_count.plus(1);
@@ -1001,13 +1000,13 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
         }
         if sc.camera.set {
             let c = &sc.camera;
-            cams = cat!("\"cameras\":[{\"type\":\"perspective\",\"perspective\":{\"yfov\":", Jf(deg(c.fov)), ",\"znear\":0.01,\"aspectRatio\":", Jf(rl(sc.render.width.f64()) / sc.render.height.f64()), "}}],");
+            cams = cat!("\"cameras\":[{\"type\":\"perspective\",\"perspective\":{\"yfov\":", Jf(deg(c.fov)), ",\"znear\":0.01,\"aspectRatio\":", Jf(rl(sc.render.width.f64()) / sc.render.height.f64()), w!("}}],"));
             let q = quat_look(yup(c.target.sub(c.pos).norm()));
             let p = yup(c.pos);
             if let Some(t) = takes.last() {
                 movers.put((node_count, V3::zero(), V3::zero(), &t.path));
             }
-            put!(nodes, Sep, "{\"name\":\"camera\",\"camera\":0,\"translation\":[", Jfs(&[p.x, p.y, p.z]), "],\"rotation\":[", Jfs(&[q[0], q[1], q[2], q[3]]), "]}");
+            put!(nodes, Sep, "{\"name\":\"camera\",\"camera\":0,\"translation\":[", Jfs(&[p.x, p.y, p.z]), "],\"rotation\":[", Jfs(&[q[0], q[1], q[2], q[3]]), w!("]}"));
             let sep = if node_ids.is_empty() { "" } else { "," };
             put!(node_ids, sep, node_count);
             node_count = node_count.plus(1);
@@ -1040,13 +1039,18 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
                 put!(kids, node_count.plus(i));
             }
         }
-        put!(nodes, ",{\"name\":", Quoted(seg, false), ",\"translation\":", Yup(origin(tags, g).sub(origin(tags, up))), ",\"children\":[", kids, "]}");
+        put!(nodes, w!(",{\"name\":"), Quoted(seg, false), ",\"translation\":", Yup(origin(tags, g).sub(origin(tags, up))), ",\"children\":[", kids, w!("]}"));
         if up.is_empty() {
             put!(node_ids, Sep);
             put!(node_ids, node_count.plus(j));
         }
+        discard(kids);
     }
+    discard(grouped);
     let rigs = skeletons(&skins, &movers, spans, fps, node_count.plus(paths.len()), &mut n_acc, &mut bin, &mut views, &mut accessors, &mut nodes, &mut node_ids);
+    discard(skins);
+    discard(movers);
+    discard(paths);
     let images = pictures(scene, &pics, n_acc, &mut bin, &mut views);
     while bin.len() % 4 != 0 {
         bin.put(0);
@@ -1056,29 +1060,34 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
         put!(ext_list, Sep);
         put!(ext_list, Quoted(e, false));
     }
+    discard(ext_used);
     let mut json = st("{\"asset\":{\"version\":\"2.0\",\"generator\":\"bob\"},");
     if !ext_list.is_empty() {
-        put!(json, "\"extensionsUsed\":[", ext_list, "],");
+        put!(json, "\"extensionsUsed\":[", ext_list, w!("],"));
     }
     put!(json, cams, "\"scene\":0,\"scenes\":[{");
     if !node_ids.is_empty() {
-        put!(json, "\"nodes\":[", node_ids, ']');
+        put!(json, w!("\"nodes\":["), node_ids, ']');
     }
-    put!(json, "}]");
+    put!(json, w!("}]"));
     if !nodes.is_empty() {
-        put!(json, ",\"nodes\":[", nodes, ']');
+        put!(json, w!(",\"nodes\":["), nodes, ']');
     }
     if !bin.is_empty() {
-        put!(json, ",\"meshes\":[", meshes, "],\"materials\":[", materials,
+        put!(json, w!(",\"meshes\":["), meshes, "],\"materials\":[", materials,
             "],\"accessors\":[", accessors, "],\"bufferViews\":[", views,
-            "],\"buffers\":[{\"byteLength\":", bin.len(), "}]");
+            "],\"buffers\":[{\"byteLength\":", bin.len(), w!("}]"));
     }
     put!(json, images);
     put!(json, rigs);
     if !lights_json.is_empty() {
-        put!(json, ",\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[", lights_json, "]}}");
+        put!(json, ",\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[", lights_json, w!("]}}"));
     }
     put!(json, '}');
+    discard(cams);
+    discard(rigs);
+    discard(images);
+    discard(ext_list);
     glb_container(json.into_bytes(), bin)
 }
 
@@ -1157,7 +1166,7 @@ fn shares(t: &Take, src: &[u32], bin: &mut Vec<u8>, views: &mut String, accessor
 #[inline(never)]
 fn table(views: &mut String, accessors: &mut String, k: usize, at: usize, len: usize, count: usize, kind: &str, more: &str) {
     put!(*views, Sep, "{\"buffer\":0,\"byteOffset\":", at, ",\"byteLength\":", len, more, '}');
-    put!(*accessors, Sep, "{\"bufferView\":", k, ",\"componentType\":", kind, ",\"count\":", count, '}');
+    put!(*accessors, Sep, "{\"bufferView\":", k, ",\"componentType\":", kind, w!(",\"count\":"), count, '}');
 }
 
 /// The nodes, skins and animation of skeletons, whose nodes start at number `node`: each skeleton is
@@ -1195,7 +1204,7 @@ fn skeletons(skins: &Vec<&Take>, movers: &Vec<Mover>, spans: &mut Vec<Clip>, fps
             if b.up == rig::ROOT {
                 put!(kids, Sep, me);
             }
-            put!(bones, ",{\"name\":", Quoted(&cat!(rig.alias(i.modulo(n)), if half { "_half" } else { "" }), false));
+            put!(bones, w!(",{\"name\":"), Quoted(&cat!(rig.alias(i.modulo(n)), if half { "_half" } else { "" }), false));
             numbers(&mut bones, ",\"translation\":", &track(rig, i, 1), 1);
             numbers(&mut bones, ",\"rotation\":", &track(rig, i, 0), 0);
             if !under.is_empty() {
@@ -1203,14 +1212,14 @@ fn skeletons(skins: &Vec<&Take>, movers: &Vec<Mover>, spans: &mut Vec<Clip>, fps
             }
             put!(bones, '}');
         }
-        put!(*nodes, ",{\"name\":\"skeleton\",\"children\":[", kids, "]}", bones);
+        put!(*nodes, ",{\"name\":\"skeleton\",\"children\":[", kids, w!("]}"), bones);
         table(views, accessors, *n_acc, at, bin.len().minus(at), n.times(2), "5126,\"type\":\"MAT4\"", "");
-        put!(out, Sep, "{\"skeleton\":", top, ",\"inverseBindMatrices\":", *n_acc, ",\"joints\":[", joints, "]}");
+        put!(out, Sep, w!("{\"skeleton\":"), top, ",\"inverseBindMatrices\":", *n_acc, w!(",\"joints\":["), joints, w!("]}"));
         *n_acc = n_acc.plus(1);
         top = top.plus(1).plus(n.times(2));
     }
     if !out.is_empty() {
-        out = cat!(",\"skins\":[", out, ']');
+        out = cat!(w!(",\"skins\":["), out, ']');
     }
     let mut clips = String::new();
     for span in spans.iter_mut() {
@@ -1236,17 +1245,18 @@ fn skeletons(skins: &Vec<&Take>, movers: &Vec<Mover>, spans: &mut Vec<Clip>, fps
             }
         }
         if !clip.samplers.is_empty() {
-            put!(clips, Sep, "{\"name\":", Quoted(if named { &span.name } else { "clip" }, false));
+            put!(clips, Sep, w!("{\"name\":"), Quoted(if named { &span.name } else { "clip" }, false));
             if named {
-                put!(clips, ",\"extras\":{\"loop\":", if span.loops { "true" } else { "false" }, ",\"speed\":", Jf(span.speed), '}');
+                put!(clips, ",\"extras\":{\"loop\":", if span.loops { "true" } else { "false" }, w!(",\"speed\":"), Jf(span.speed), '}');
             }
-            put!(clips, ",\"channels\":[", std::mem::take(&mut clip.channels), "],\"samplers\":[", std::mem::take(&mut clip.samplers), "]}");
+            put!(clips, ",\"channels\":[", std::mem::take(&mut clip.channels), "],\"samplers\":[", std::mem::take(&mut clip.samplers), w!("]}"));
             clip.samples = 0;
         }
     }
     if !clips.is_empty() {
         put!(out, ",\"animations\":[", clips, ']');
     }
+    discard(clips);
     out
 }
 
@@ -1322,7 +1332,7 @@ fn curve(c: &mut Film, span: &mut Clip, free: bool, node: usize, path: usize, ho
         table(views, accessors, times, from, len, keys.len(), "5126,\"type\":\"SCALAR\"", "");
         // The accessor of times must give its range.
         accessors.pop();
-        put!(*accessors, ",\"min\":[0],\"max\":[", Jf(rl(keys.at(keys.len().minus(1)).f64()) / c.fps), "]}");
+        put!(*accessors, ",\"min\":[0],\"max\":[", Jf(rl(keys.at(keys.len().minus(1)).f64()) / c.fps), w!("]}"));
         *n_acc = n_acc.plus(1);
     } else {
         bin.truncate(from);
@@ -1334,8 +1344,8 @@ fn curve(c: &mut Film, span: &mut Clip, free: bool, node: usize, path: usize, ho
         }
     }
     table(views, accessors, *n_acc, from, bin.len().minus(from), keys.len(), if path == 0 { "5126,\"type\":\"VEC4\"" } else { "5126,\"type\":\"VEC3\"" }, "");
-    put!(c.samplers, Sep, "{\"input\":", times, ",\"output\":", *n_acc, '}');
-    put!(c.channels, Sep, "{\"sampler\":", c.samples, ",\"target\":{\"node\":", node, ",\"path\":\"", ["rotation", "translation", "scale"][path % 3], "\"}}");
+    put!(c.samplers, Sep, w!("{\"input\":"), times, w!(",\"output\":"), *n_acc, '}');
+    put!(c.channels, Sep, w!("{\"sampler\":"), c.samples, ",\"target\":{\"node\":", node, w!(",\"path\":\""), ["rotation", "translation", "scale"][path % 3], w!("\"}}"));
     *n_acc = n_acc.plus(1);
     c.samples = c.samples.plus(1);
 }
@@ -1499,13 +1509,7 @@ impl BitWriter {
         }
     }
     fn put_rev(&mut self, code: u32, len: u32) {
-        let mut r = 0u32;
-        let mut i = 0;
-        while i < len {
-            r = (r << 1) | (code.rsh(i) & 1);
-            i += 1;
-        }
-        self.put(r, len);
+        self.put(rev32(code).rsh(32u32.minus(len)), len);
     }
     fn flush(&mut self) {
         if self.n > 0 {
@@ -1602,6 +1606,7 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
             i += 1;
         }
     }
+    discard(prev);
     lit(&mut w, 256);
     w.flush();
     w.out
@@ -1638,6 +1643,7 @@ pub fn png(w: usize, h: usize, channels: usize, px: &Vec<u8>) -> Vec<u8> {
     let mut z = vec![0x78, 0x01];
     add(&mut z, &deflate(&raw));
     push_be(&mut z, adler(&raw));
+    discard(raw);
     let t = crc_table();
     let mut out: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10];
     let mut ihdr = Vec::new();
@@ -1660,6 +1666,8 @@ pub fn png(w: usize, h: usize, channels: usize, px: &Vec<u8>) -> Vec<u8> {
         add(&mut out, &chunk);
         push_be(&mut out, c);
     }
+    discard(z);
+    discard(t);
     out
 }
 
@@ -1678,7 +1686,7 @@ const YUV: [[usize; 7]; 3] = [[0, 77, 150, 29, 0, 0, 0], [128, 0, 0, 128, 43, 85
 pub fn y4m(w: usize, h: usize, fps: usize, px: &Vec<u8>, head: bool) -> Vec<u8> {
     let mut out = Vec::new();
     if head {
-        add(&mut out, cat!("YUV4MPEG2 W", w, " H", h, " F", fps, ":1 Ip A1:1 C420jpeg XCOLORRANGE=FULL\n").as_bytes());
+        add(&mut out, cat!(w!("YUV4MPEG2 W"), w, w!(" H"), h, w!(" F"), fps, ":1 Ip A1:1 C420jpeg XCOLORRANGE=FULL\n").as_bytes());
     }
     add(&mut out, b"FRAME\n");
     for c in YUV {
@@ -1771,6 +1779,7 @@ pub fn gif(w: usize, h: usize, fps: usize, px: &Vec<u8>, k: usize) -> Vec<u8> {
         }
         cur = c;
     }
+    discard(dict);
     bw.put(cur.u32(), width);
     if next == 1usize.lsh(width) {
         width = width.plus(1);
