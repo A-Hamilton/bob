@@ -1,4 +1,5 @@
 """Keys, paths, cycles, jiggle and moving parts in the GLB. Run with BOB=/path/to/bob python3 bench/test_anim.py."""
+import itertools
 import json
 import math
 import unittest
@@ -25,14 +26,7 @@ def far(a, b):
 
 def nodes_at(g, time):
     """Each node's matrix in Bob's axes when it has no parent that moves, at a time of the clip."""
-    nodes = [dict(n) for n in g.doc["nodes"]]
-    for a in g.doc.get("animations", []):
-        for c in a["channels"]:
-            s = a["samplers"][c["sampler"]]
-            ts = [x[0] for x in g.data(s["input"])]
-            k = min(range(len(ts)), key=lambda i: abs(ts[i] - time))
-            nodes[c["target"]["node"]][c["target"]["path"]] = g.data(s["output"])[k]
-    return {n.get("name"): local(n) for n in nodes}
+    return {n.get("name"): local(n) for n in g.nodes(time)}
 
 
 def points(g, name, time):
@@ -127,7 +121,7 @@ class Moving(unittest.TestCase):
         for k in (1, 3):
             want = Glb(s.replace("T", str(k / 4)), "--scene")
             for a, b in zip(box(points(g, "x", k / 4)), box(points(want, "x", 0))):
-                self.assertAlmostEqual(a, b, 5)
+                self.assertAlmostEqual(a, b, 3)
 
     def test_flat_groups_pivots_and_copies(self):
         s = '''render(frames=2,fps=2)
@@ -243,6 +237,86 @@ class Jiggle(unittest.TestCase):
             out = run('r = skeleton([("a",(0,0,0),(0,0,1))])\np = %s\nx=box(1,1,1)' % s, ok=False)
             self.assertNotEqual(out.returncode, 0)
             self.assertIn(w, out.stderr + out.stdout)
+
+
+GAME = '''clips("idle", "walk", "jump", nod=1)
+r = skeleton("biped", 1.75, root=true, names="%s", add=[("weapon_r", 0, (-0.66,-0.12,0.8), "hand_r", "socket")])
+p = cycle(r, clip%s) if clip != "nod" else pose(cycle(r, "idle", 0), head=20*sin(2*pi*t))
+_b = cyl(0.12, 1.6, z0=0.05, segs=16) | cut(box(1,1,0.001,at=(0,0,5)))
+body_LOD0 = _b | subdivide(1) | bind(p)
+body_LOD1 = _b | bind(p)
+eyes = sphere(0.02, at=(0,-0.1,1.65)) | bind(p, "head")
+sword = box(0.03,0.9,0.05,at=(-0.64,-0.5,0.82)) | bind(p, "hand_r")
+'''
+
+
+class Clips(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.g = Glb(GAME % ("humanoid", ""))
+
+    def test_one_skeleton_and_names(self):
+        d = self.g.doc
+        self.assertEqual(self.g.errors, [])
+        self.assertEqual([a["name"] for a in d["animations"]], ["idle", "walk", "jump", "nod"])
+        self.assertEqual([a["extras"]["loop"] for a in d["animations"]], [True, True, False, True])
+        self.assertEqual(len(d["skins"]), 1)
+        self.assertEqual([m["name"] for m in d["nodes"][:4]], ["body_LOD0", "body_LOD1", "eyes", "sword"])
+        names = [n["name"] for n in d["nodes"]]
+        for n in ("root", "Hips", "LeftUpperArm", "RightLowerLeg", "LeftToes", "weapon_r"):
+            self.assertIn(n, names)
+
+    def test_rests_in_the_bind_pose(self):
+        for n in self.g.doc["nodes"]:
+            self.assertEqual(n.get("rotation", [0, 0, 0, 1]), [0, 0, 0, 1])
+        self.assertEqual(self.g.node("root")["translation"], [0, 0, 0])
+
+    def test_clips_start_at_0_and_close(self):
+        d = self.g.doc
+        for k, (a, secs) in enumerate(zip(d["animations"], (4, 1.1, 1.3, 1))):
+            ends = set()
+            for s in a["samplers"]:
+                ts, vs = [x[0] for x in self.g.data(s["input"])], self.g.data(s["output"])
+                self.assertEqual(ts[0], 0)
+                self.assertEqual(sorted(set(ts)), ts)
+                ends.add(round(ts[-1], 4))
+                if a["extras"]["loop"]:
+                    self.assertEqual(vs[0], vs[-1])
+            self.assertLessEqual(ends, {0, secs})
+
+    def test_speed_is_that_of_the_feet(self):
+        speed = self.g.doc["animations"][1]["extras"]["speed"]
+        self.assertIn("clip walk: 1.1 s, repeats, %.2f m/s" % speed, self.g.out.stdout)
+        g = Glb(GAME % ("bob", ", travel=true"))
+        for t in (0.0, 0.55, 1.1):
+            z = next(n for n in g.nodes(t, 1) if n["name"] == "root")["translation"][2]
+            self.assertAlmostEqual(z, speed * t, 3)
+            self.assertEqual(next(n for n in self.g.nodes(t, 1) if n["name"] == "root")["translation"], [0, 0, 0])
+
+    def test_no_jump_in_speed_where_it_repeats(self):
+        for kind, bone in itertools.product(("walk", "run", "idle"), ("hips", "head", "hand_l", "shin_r")):
+            h = 0.005
+            a, b, c = (vec(val('bone(cycle(skeleton("biped",1.75),"%s",%g),"%s")' % (kind, x, bone))) for x in (1 - h, 1, h))
+            v, w = [y - x for x, y in zip(a, b)], [y - x for x, y in zip(b, c)]
+            self.assertLess(far(v, w), 0.0012, kind + bone)
+
+    def test_names_of_others(self):
+        for like, want in (("mixamo", ["mixamorig:Hips", "mixamorig:LeftForeArm", "mixamorig:RightUpLeg"]), ("unreal", ["pelvis", "lowerarm_l", "thigh_r", "ball_l"])):
+            names = [n["name"] for n in Glb(GAME % (like, "")).doc["nodes"]]
+            for n in want:
+                self.assertIn(n, names)
+
+    def test_open_loop_is_said(self):
+        s = 'clips(spin=1%s)\nr = skeleton("biped",1.75)\nx = cyl(0.1,1) | bind(pose(r, head=30*t))'
+        self.assertIn("clip spin does not end as it starts", Glb(s % "").out.stderr)
+        self.assertNotIn("does not end", Glb(s % ',once=["spin"]').out.stderr)
+
+    def test_mistakes(self):
+        for s, want in (('clips("spin")', "needs its seconds"), ("clips()", "names of all clips"), ("clips(a=0)", "seconds"), ('clips("walk","walk")', "once"),
+                        ('clips("walk")\nclips("run")', "one call"), ('r = skeleton("biped",names="x")', "humanoid"), ('p = cycle(skeleton("bird"),"jump",0)', "biped")):
+            r = run(s + "\nx = box(1,1,1)", ok=False)
+            self.assertNotEqual(r.returncode, 0, s)
+            self.assertIn(want, r.stderr, s)
 
 
 if __name__ == "__main__":

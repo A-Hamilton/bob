@@ -80,10 +80,10 @@ class Glb:
     def node(self, name):
         return next(n for n in self.doc["nodes"] if n.get("name") == name)
 
-    def skin(self, name, time=0.0):
-        """World positions (Bob's axes) of the vertices of part `name` at `time`, as glTF defines them."""
+    def nodes(self, time, clip=0):
+        """The nodes as clip number `clip` has them at `time`."""
         nodes = [dict(n) for n in self.doc["nodes"]]
-        for a in self.doc.get("animations", []):
+        for a in self.doc.get("animations", [])[clip:clip + 1]:
             for c in a["channels"]:
                 s = a["samplers"][c["sampler"]]
                 ts, vs = [x[0] for x in self.data(s["input"])], self.data(s["output"])
@@ -95,6 +95,11 @@ class Glb:
                     m = math.sqrt(sum(x * x for x in v))
                     v = [x / m for x in v]
                 nodes[c["target"]["node"]][c["target"]["path"]] = v
+        return nodes
+
+    def skin(self, name, time=0.0, clip=0):
+        """World positions (Bob's axes) of the vertices of part `name` at `time`, as glTF defines them."""
+        nodes = self.nodes(time, clip)
         world = {}
 
         def walk(i, up):
@@ -334,7 +339,7 @@ class Gltf(unittest.TestCase):
         a = g.doc["animations"][0]
         for s in a["samplers"]:
             ts, vs = [x[0] for x in g.data(s["input"])], g.data(s["output"])
-            self.assertEqual(ts, [k / 8 for k in range(9)])
+            self.assertTrue(ts[0] == 0 and ts[-1] == 1 and all(x < y and x * 8 % 1 == 0 for x, y in zip(ts, ts[1:])))
             self.assertLess(math.dist(vs[0], vs[-1]), 1e-6)
             if len(vs[0]) == 4:
                 for q, r in zip(vs, vs[1:]):

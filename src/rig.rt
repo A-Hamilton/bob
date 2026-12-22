@@ -135,13 +135,15 @@ pub struct Bone {
 #[derive(Drop, Debug)]
 pub struct Rig {
     pub names: String,
+    /// Whose names for the bones a GLB has: 0 Bob's, 1 those of humanoid, 2 mixamo, 3 unreal.
+    pub like: usize,
     pub bones: Vec<Bone>,
 }
 
 impl Clone for Rig {
     #[inline(never)]
     fn clone(&self) -> Rig {
-        Rig { names: st(&self.names), bones: self.bones.clone() }
+        Rig { names: st(&self.names), like: self.like, bones: self.bones.clone() }
     }
 }
 
@@ -182,6 +184,65 @@ impl Rig {
     pub fn set(&mut self, i: usize, head: V3, tail: V3, up: usize) {
         let b = Bone { head, tail, up, q: Quat::one(), mv: V3::zero(), on: true, motion: Motion::NONE, half: Motion::NONE };
         if i < self.bones.len() { *self.get_mut(i) = b } else { self.bones.put(b) }
+    }
+
+    /// The parent of the bones that a pose shifts: ROOT, or the bone `root` that rests at the origin.
+    #[inline(never)]
+    pub fn base(&self) -> usize {
+        if is(self.name(0), "root") && self.bones.first().is_some_and(|b| b.head.len() == rl(0.0)) { 0 } else { ROOT }
+    }
+
+    /// Shifts the pose by `p`.
+    #[inline(never)]
+    pub fn shift(&mut self, p: V3) {
+        let up = self.base();
+        for b in self.bones.iter_mut() {
+            if b.up == up {
+                b.mv = b.mv.add(p);
+            }
+        }
+    }
+
+    /// Puts a bone `root` that moves no vertex under the others.
+    #[inline(never)]
+    pub fn found(&mut self) {
+        self.names = cat!("root ", &self.names);
+        for b in self.bones.iter_mut() {
+            b.up = if b.up == ROOT { 0 } else { b.up.plus(1) };
+        }
+        self.set(ROOT, V3::zero(), vf(0.0, -0.1, 0.0), ROOT);
+        self.bones.rotate_right(1);
+        self.get_mut(0).on = false;
+    }
+
+    /// The name of bone `i` in a GLB.
+    #[inline(never)]
+    pub fn alias(&self, i: usize) -> String {
+        let n = self.name(i);
+        let side = if n.ends_with("_l") { 1 } else if n.ends_with("_r") { 2 } else { 0 };
+        let stem = if side > 0 { n.span(0, n.len().saturating_sub(2)) } else { n };
+        for row in ALIASES.split(';') {
+            let mut w = row.split(' ');
+            if self.like > 0 && w.next().is_some_and(|x| is(x, stem)) {
+                let w = w.nth(self.like.minus(1)).unwrap_or(stem);
+                let (a, b) = if self.like == 3 { ("", ["", "_l", "_r"][side % 3]) } else { (["", "Left", "Right"][side % 3], "") };
+                return cat!(if self.like == 2 { "mixamorig:" } else { "" }, a, w, b);
+            }
+        }
+        st(n)
+    }
+
+    /// How far apart two poses are, apart from the way that a bone `root` has gone.
+    #[inline(never)]
+    pub fn gap(&self, o: &Rig) -> Real {
+        let mut d = rl(0.0);
+        for (i, (a, b)) in self.bones.iter().zip(o.bones.iter()).enumerate() {
+            if i != self.base() {
+                let turn = 1.0 - (a.q.w * b.q.w + a.q.v.dot(b.q.v)).abs();
+                d = fmax(d, fmax(a.mv.sub(b.mv).len(), fmax(turn, rl(0.0)).sqrt()));
+            }
+        }
+        d
     }
 
     /// Works out where the pose takes every bone. Gives the first bone without a length.
@@ -316,6 +377,9 @@ pub fn preset(name: &str) -> &'static str {
     }
 }
 
+/// Names of bones: Bob's, that of Unity's humanoid (also Godot's and VRM's), Mixamo's, and Unreal's.
+const ALIASES: &str = "hips Hips Hips pelvis;spine Spine Spine spine_01;chest Chest Spine1 spine_02;neck Neck Neck neck_01;head Head Head head;shoulder Shoulder Shoulder clavicle;arm UpperArm Arm upperarm;forearm LowerArm ForeArm lowerarm;hand Hand Hand hand;thigh UpperLeg UpLeg thigh;shin LowerLeg Leg calf;foot Foot Foot foot;toes Toes ToeBase ball";
+
 /// The bones and shares that move a vertex: the shares add to 1. Numbers from the bone count up are
 /// half bones.
 #[derive(Clone, Copy, Debug)]
@@ -353,7 +417,7 @@ pub fn key(rig: &Value, h: u64, posed: bool) -> u64 {
     let mut h = h;
     if let Value::Rig(r) = rig {
         for b in &r.bones {
-            for p in [b.head, b.tail, V3::splat(rl(b.up.min(255).f64()) + if b.on { 0.5 } else { 0.0 }), b.q.v, V3::splat(b.q.w), b.mv].iter().take(if posed { 6 } else { 3 }) {
+            for p in [b.head, b.tail, V3::splat(rl(b.up.min(255).f64()) + if b.on && !posed { 0.5 } else { 0.0 }), b.q.v, V3::splat(b.q.w), b.mv].iter().take(if posed { 6 } else { 3 }) {
                 h = mix(h, *p);
             }
         }
@@ -363,6 +427,23 @@ pub fn key(rig: &Value, h: u64, posed: bool) -> u64 {
 
 /// Whether two skeletons have the same bones.
 #[inline(never)]
+/// Makes the last pose `b` of a clip the first, `a`, if they are nearer than `by`, but for the way that
+/// a bone `root` has gone. Gives how far apart they were.
+#[inline(never)]
+pub fn close(a: &Value, b: &mut Value, by: Real) -> Real {
+    let (Value::Rig(a), Value::Rig(b)) = (a, b) else { return rl(0.0) };
+    let d = a.gap(b);
+    if d < by {
+        let i = b.base().min(b.bones.len());
+        let old = b.bones.get(i).copied();
+        b.bones = a.bones.clone();
+        if let Some(o) = old {
+            *b.get_mut(i) = o;
+        }
+    }
+    d
+}
+
 pub fn alike(a: &Value, b: &Value) -> bool {
     match (a, b) { (Value::Rig(a), Value::Rig(b)) => is(&a.names, &b.names), _ => false }
 }
