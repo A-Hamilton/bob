@@ -93,6 +93,12 @@ fn tri_bounds(t: &Tri) -> (V3, V3) {
     (t.p0.min(p1).min(p2), t.p0.max(p1).max(p2))
 }
 
+/// The box and count of two boxes.
+#[inline(always)]
+fn both(a: &(V3, V3, usize), b: &(V3, V3, usize)) -> (V3, V3, usize) {
+    if b.2 > 0 { (a.0.min(b.0), a.1.max(b.1), a.2.plus(b.2)) } else { *a }
+}
+
 fn area_of(lo: V3, hi: V3) -> Real {
     let d = hi.sub(lo);
     if d.x < rl(0.0) {
@@ -134,8 +140,8 @@ fn lanes(t: &[Tri; 4], c: usize) -> f64x4 {
 /// Each leaf's triangles in quads, and the first quad of each node.
 #[inline(never)]
 fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
-    let mut qs: Vec<Quad> = Vec::with_capacity(tris.len() / 2);
-    let mut first = Vec::with_capacity(nodes.len());
+    let mut qs: Vec<Quad> = room(tris.len() / 2);
+    let mut first = room(nodes.len());
     let z = Tri { p0: V3::zero(), e1: V3::zero(), e2: V3::zero() };
     for nd in nodes {
         first.put(qs.len().u32_in());
@@ -146,13 +152,13 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
             let mut j = 0;
             while j < 4 && k.plus(j) < end {
                 t[j] = (*tris.at(k.plus(j)));
-                j += 1;
+                j = j.up();
             }
             let mut q = Quad { p: [f64x4::splat(0.0); 9], base: k.u32_in() };
             let mut c = 0;
             while c < 9 {
                 q.p[c] = lanes(&t, c);
-                c += 1;
+                c = c.up();
             }
             qs.put(q);
             k = k.plus(4);
@@ -164,17 +170,18 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
 impl Bvh {
     fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>) -> Bvh {
         let n = tris.len();
-        let mut boxes: Vec<(V3, V3)> = Vec::with_capacity(n);
+        let mut boxes: Vec<(V3, V3)> = room(n);
         for t in &tris {
             boxes.put(tri_bounds(t));
         }
-        let mut idx: Vec<usize> = Vec::with_capacity(n);
-        let mut i = 0;
-        while i < n {
-            idx.put(i);
-            i += 1;
-        }
-        let mut nodes: Vec<Node> = Vec::with_capacity(n);
+        let mut idx = iota(n);
+        // Boxes and counts of the bins, and of each bin with those after it. Vectors, as the
+        // compiler unrolls loops over an array of known length.
+        const B: usize = 12;
+        let none = (V3::splat(rl(1e300)), V3::splat(rl(-1e300)), 0usize);
+        let mut bins = filled(B, none);
+        let mut tail = filled(B, none);
+        let mut nodes: Vec<Node> = room(n);
         nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
         // Work stack: (node index, start, end)
         let mut stack: Vec<(usize, usize, usize)> = vec![(0, 0, n)];
@@ -202,7 +209,6 @@ impl Bvh {
                 continue;
             }
             // Binned SAH.
-            const B: usize = 12;
             let mut best_cost = rl(1e300);
             let mut best_axis = 0usize;
             let mut best_split = 0usize;
@@ -211,9 +217,9 @@ impl Bvh {
                 let cl = clo.axis(axis);
                 let ch = chi.axis(axis);
                 if ch - cl > rl(1e-12) {
-                    let mut bc = [0usize; B];
-                    let mut bl = [V3::splat(rl(1e300)); B];
-                    let mut bh = [V3::splat(rl(-1e300)); B];
+                    for b in &mut bins {
+                        *b = none;
+                    }
                     let scale = (B as f64) / (ch - cl);
                     let mut k = s;
                     while k < e {
@@ -223,51 +229,31 @@ impl Bvh {
                         if b >= B {
                             b = B - 1;
                         }
-                        bc[b] = bc[b].plus(1);
-                        (*bl.at_mut(b)) = (*bl.at(b)).min(bx.0);
-                        (*bh.at_mut(b)) = (*bh.at(b)).max(bx.1);
+                        let b = bins.at_mut(b);
+                        *b = (b.0.min(bx.0), b.1.max(bx.1), b.2.plus(1));
                         k += 1;
                     }
-                    let mut slo = [V3::splat(rl(1e300)); B];
-                    let mut shi = [V3::splat(rl(-1e300)); B];
-                    let mut sc = [0usize; B];
-                    let mut a_lo = V3::splat(rl(1e300));
-                    let mut a_hi = V3::splat(rl(-1e300));
-                    let mut a_c = 0usize;
-                    let mut j = 0;
-                    while j < B {
-                        let b = B - 1 - j;
-                        j += 1;
-                        if bc[b] > 0 {
-                            a_lo = a_lo.min(bl[b]);
-                            a_hi = a_hi.max(bh[b]);
-                            a_c = a_c.plus(bc[b]);
-                        }
-                        slo[b] = a_lo;
-                        shi[b] = a_hi;
-                        sc[b] = a_c;
+                    let mut all = none;
+                    let mut b = tail.len();
+                    while b > 0 {
+                        b = b.minus(1);
+                        all = both(&all, bins.at(b));
+                        *tail.at_mut(b) = all;
                     }
-                    let mut l_lo = V3::splat(rl(1e300));
-                    let mut l_hi = V3::splat(rl(-1e300));
-                    let mut lc = 0usize;
-                    let mut b = 0;
-                    while b < B - 1 {
-                        let split = b + 1;
-                        if bc[b] > 0 {
-                            l_lo = l_lo.min(bl[b]);
-                            l_hi = l_hi.max(bh[b]);
-                            lc = lc.plus(bc[b]);
-                        }
-                        let rc = sc[split];
-                        if lc > 0 && rc > 0 {
-                            let cost = area_of(l_lo, l_hi) * (lc.f64_in()) + area_of(slo[split], shi[split]) * (rc.f64_in());
+                    all = none;
+                    let mut split = 1;
+                    while split < B {
+                        all = both(&all, bins.at(split.minus(1)));
+                        let rest = tail.at(split);
+                        if all.2 > 0 && rest.2 > 0 {
+                            let cost = area_of(all.0, all.1) * (all.2.f64_in()) + area_of(rest.0, rest.1) * (rest.2.f64_in());
                             if cost < best_cost {
                                 best_cost = cost;
                                 best_axis = axis;
                                 best_split = split;
                             }
                         }
-                        b += 1;
+                        split = split.up();
                     }
                 }
                 axis += 1;
@@ -342,7 +328,7 @@ impl Bvh {
             let nd = &(*nodes.at(i));
             if nd.count > 0 { ((*first.at(i)), nd.count) } else { (nd.start / 2, 0) }
         };
-        let mut pairs: Vec<Pair> = Vec::with_capacity(nodes.len() / 2);
+        let mut pairs: Vec<Pair> = room(nodes.len() / 2);
         let mut i = 1;
         while i.plus(1) < nodes.len() {
             let (l, r) = (&(*nodes.at(i)), &(*nodes.at(i.plus(1))));
@@ -1513,7 +1499,7 @@ impl<'a> Env<'a> {
             None => (1, 1, &[][..]),
         };
         let n = px.len().min(w.times(h));
-        let mut cdf = Vec::with_capacity(n);
+        let mut cdf = room(n);
         let (mut tot, mut weight) = (rl(0.0), rl(0.0));
         let mut i = 0;
         while i < n {
@@ -1522,7 +1508,7 @@ impl<'a> Env<'a> {
             }
             tot += fmax((*px.at(i)).lum(), rl(0.0)) * weight + 1e-9;
             cdf.put(tot);
-            i += 1;
+            i = i.up();
         }
         Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot), cdf }
     }
@@ -2659,7 +2645,7 @@ fn at_rest(m: &Mesh, sh: &crate::export::Shaded, turns: bool) -> Vec<V3> {
             }
             *x.at_mut(k) = v3(p.dot(ax[0]), p.dot(ax[1]), p.dot(ax[2]));
         }
-        i = i.plus(1);
+        i = i.up();
     }
     x
 }
@@ -2709,7 +2695,7 @@ fn uv_records(mt: &mut Material, uv: &Vec<V3>, eb: u32, edges: &mut Vec<V3>) -> 
 /// rows of the moments of a frame before this one; the image is empty until the `last`.
 /// `held` is what the pictures of a film share, filled in by the first.
 #[inline(never)]
-pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C, sum: &mut Rows, moment: usize, last: bool, held: &mut Held) -> Image {
+pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Unconditional), sum: &mut Rows, moment: usize, last: bool, held: &mut Held) -> Image {
     let rs = &sc.render;
     let w = if rs.width < 8 { 8 } else { rs.width };
     let h = if rs.height < 8 { 8 } else { rs.height };
@@ -2723,8 +2709,8 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             }
         }
     }
-    let mut tris: Vec<Tri> = Vec::with_capacity(est);
-    let mut attrs: Vec<TriAttr> = Vec::with_capacity(est);
+    let mut tris: Vec<Tri> = room(est);
+    let mut attrs: Vec<TriAttr> = room(est);
     let mut tex: Vec<Place> = Vec::new();
     let mut mats: Vec<Material> = Vec::new();
     let mut alike: Vec<u64> = Vec::new();
@@ -2759,7 +2745,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             let fnr = |t: usize| (*sh.pos.at(t.times(3).plus(1))).sub((*sh.pos.at(t.times(3)))).cross((*sh.pos.at(t.times(3).plus(2))).sub((*sh.pos.at(t.times(3))))).norm_in();
             {
                 eb = (edges.len() / 3).u32_in();
-                let mut keys: Vec<u64> = Vec::with_capacity(nt.times(3));
+                let mut keys: Vec<u64> = room(nt.times(3));
                 // The side across from each corner.
                 for i in 0..sh.idx.len() {
                     let (a, b) = (*sh.idx.at(next(i)), *sh.idx.at(next(next(i))));
@@ -2853,7 +2839,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         world.horizon = V3::splat(rl(0.35));
         world.bottom = world.horizon;
     }
-    let mut rlights: Vec<RLight> = Vec::with_capacity(sc.lights.len() + rig.len() + 1);
+    let mut rlights: Vec<RLight> = room(sc.lights.len() + rig.len() + 1);
     for (i, lt) in sc.lights.iter().chain(rig.iter()).enumerate() {
         rlights.put(prep_light(lt, false, if rs.photo { 2 } else { u8::from(i >= sc.lights.len()) }));
     }
@@ -2870,7 +2856,9 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     }
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
+    // Light crosses a glass of water through six surfaces or more before it reaches a lamp.
+    let bounces = if rs.deep && mats.iter().any(|m| m.transmission > rl(0.5)) { 12 } else { rs.bounces };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
     let mut k = 0;
     while k < bvh.tris.len() {
         let m = &(*mats.at((*bvh.attrs.at(k)).mat as usize));
@@ -2935,14 +2923,14 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     if rs.transparent {
         for r in &rows {
             for v in r.span(w.times(12), w.times(13)) {
-                a.push((rl(f64::from(*v)) * 255.0 + 0.5).to_usize_in().min(255) as u8);
+                a.put((rl(f64::from(*v)) * 255.0 + 0.5).to_usize_in().min(255) as u8);
             }
         }
     }
     if h > 0 && rs.denoise && spp < 4096 {
         rows = denoise(rows, w, h, threads);
     }
-    let mut color = Vec::with_capacity(w.times(h));
+    let mut color = room(w.times(h));
     for r in rows.iter_mut() {
         // Each row is freed once it is copied, so the frame is never held twice.
         let r = std::mem::take(r);
@@ -2967,13 +2955,13 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let cr = &color;
     let f = |y: usize| vec![tone_row(cr, w, y, tm, exp)];
     let rows = par_rows(h, 1, threads, &f);
-    let mut rgb = Vec::with_capacity(w.times(h).times(3));
+    let mut rgb = room(w.times(h).times(3));
     for r in &rows {
         for c in r {
-            rgb.push(rl(f64::from(*c)).to_usize_in().min(255) as u8);
+            rgb.put(rl(f64::from(*c)).to_usize_in().min(255) as u8);
         }
     }
-    let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
+    let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
     discard(rows);
     discard(color);
     Image { w, h, rgb, a, stats }
@@ -3067,7 +3055,7 @@ pub fn visibility(sc: &Scene) -> Visibility {
 /// a half, per channel.
 #[inline(never)]
 fn tone_row(color: &Vec<V3>, w: usize, y: usize, tm: usize, exp: f64) -> Vec<f32> {
-    let mut row = Vec::with_capacity(w.times(3));
+    let mut row = room(w.times(3));
     let mut i = y.times(w);
     while i < y.plus(1).times(w) {
         let c = (*color.at(i));
@@ -3111,7 +3099,7 @@ fn bil(c: &Vec<V3>, w: usize, h: usize, x: Real, y: Real) -> V3 {
 #[inline(never)]
 fn lens(c: &Vec<V3>, w: usize, h: usize, k: Real, tan_half: Real, seed: u64) -> Vec<V3> {
     let (cx, cy) = (rl(w.f64_in()) * 0.5, rl(h.f64_in()) * 0.5);
-    let mut out = Vec::with_capacity(c.len());
+    let mut out = room(c.len());
     let mut i = 0;
     while i < c.len() {
         let (xi, yi) = (i.modulo(w), i.over(w));
@@ -3248,7 +3236,7 @@ fn denoise_prep(t: &Rows, w: usize, h: usize, y: usize) -> Vec<f32> {
                     nmax = nmax.max(c);
                 }
             }
-            k += 1;
+            k = k.up();
         }
         // One with a standard error under half its value (several samples agree) is a real
         // glint, not a firefly, and stays.
@@ -3264,7 +3252,7 @@ fn denoise_prep(t: &Rows, w: usize, h: usize, y: usize) -> Vec<f32> {
         (*out.at_mut(w.times(4).plus(x))) = v.y.to_f32();
         (*out.at_mut(w.times(5).plus(x))) = v.z.to_f32();
         (*out.at_mut(w.times(6).plus(x))) = more.to_f32();
-        x += 1;
+        x = x.up();
     }
     out
 }
@@ -3279,7 +3267,7 @@ fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
     let tr = &t;
     let f = |y: usize| vec![denoise_prep(tr, w, h, y)];
     let mut from = par_rows(h, 1, threads, &f);
-    let mut more = Vec::with_capacity(h);
+    let mut more = room(h);
     for (r, q) in t.iter_mut().zip(from.iter_mut()) {
         let q = std::mem::take(q);
         let mut m = filled(w, 0.0f32);
@@ -3290,7 +3278,7 @@ fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
         while k < 6 {
             let to = if k < 4 { k } else { k.times(4).minus(9) };
             copy(r, to.times(w), &q, k.times(w), w);
-            k += 1;
+            k = k.up();
         }
     }
     let mut a = denoise_pass(&t, 4, &t, w, h, 1, threads);
@@ -3303,7 +3291,7 @@ fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
             let v = rl(f64::from(*r.at(x.plus(w.times(3))))) * (i.len2() / 3.0);
             let c = pixel(r, x, w).hadamard(i);
             set_pixel(r, x, w, c, v);
-            x += 1;
+            x = x.up();
         }
     }
     let mut c = denoise_pass(&t, 0, &t, w, h, 1, threads);
@@ -3329,7 +3317,7 @@ fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
         while x < w {
             let c = pixel(r, x, w).hadamard(pixel(q, x, w).add(V3::splat(rl(0.2))));
             set_pixel(r, x, w, c, rl(0.0));
-            x += 1;
+            x = x.up();
         }
     }
     c
@@ -3344,7 +3332,7 @@ fn allow(c: &mut Rows, more: &Rows, w: usize, undo: bool) {
             let m = rl(f64::from(*m.at(x)));
             let v = r.at_mut(x.plus(w.times(3)));
             *v = (rl(f64::from(*v)) * if undo { 1.0 / m } else { m }).to_f32();
-            x += 1;
+            x = x.up();
         }
     }
 }
@@ -3488,7 +3476,7 @@ fn denoise_band(cur: &Rows, base: usize, t: &Rows, w: usize, h: usize, y0: usize
         store(&mut sums, o, r);
         x = x.plus(8);
     }
-    let mut out = Vec::with_capacity(BAND);
+    let mut out = room(BAND);
     let mut y = y0;
     while y < y1 {
         let mut row = filled(w4.plus(8), 0.0f32);
