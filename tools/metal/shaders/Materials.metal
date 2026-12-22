@@ -210,6 +210,8 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
                 grad = (f*g.x + side*(g.y*0.25f)) * abs(n.z);
             }
         } else if (kind == SH_BRICK) {
+            // A flat face on a joint takes the pattern from half a brick further in (pattern_at).
+            q += 0.5f * float3(abs(n) > 0.99999f && fract(q) < 2.5e-4f);
             float4 noise = mat_fbm(q*3.0f, 3);
             grad = noise.xyz * 0.45f;
             stone = 0.15f * noise.w;
