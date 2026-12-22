@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import unittest
 
 
@@ -35,6 +36,11 @@ class VersionAndHelp(unittest.TestCase):
                 result = self.run_bob(*args)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, usage.stdout)
+
+    def test_spec_is_the_text_it_was_packed_from(self):
+        root = Path(__file__).resolve().parents[1]
+        subprocess.run([sys.executable, root / "tools/text/pack.py", "--check"], check=True)
+        self.assertEqual(self.run_bob("spec", "all").stdout, (root / "src/spec.txt").read_text())
 
     def test_help_does_not_evaluate_the_script(self):
         usage = self.run_bob("eval", "--help")
