@@ -4,7 +4,7 @@ use crate::at::cold::{At, AtMut};
 use crate::conv::{Strict, ToF64};
 use crate::math::*;
 use crate::mesh::spline;
-use crate::rig::{Bone, Quat, Rig, ROOT};
+use crate::rig::{Quat, Rig, ROOT};
 
 /// How far a change has come after the part `x` (0..1) of its time, by the name of its easing.
 #[inline(never)]
@@ -123,8 +123,9 @@ fn ramp(x: Real, lo: f64, hi: f64, a: f64, b: f64) -> Real {
     rl(a) + (rl(b) - a) * (k * k * (rl(3.0) - k * 2.0))
 }
 
-/// The ready-made motions, and how long each takes in seconds. Those from `ONCE` on do not repeat.
-pub const MOVES: [(&str, f64); 9] = [("walk", 1.1), ("run", 0.7), ("idle", 4.0), ("flap", 0.5), ("glide", 2.0), ("jump", 1.3), ("turn", 1.0), ("wave", 2.0), ("attack", 1.0)];
+/// The ready-made motions: how long each takes in seconds, and the ground it covers by the length of a
+/// leg, or the wingspan. Those from `ONCE` on do not repeat.
+pub const MOVES: [(&str, f64, f64); 9] = [("walk", 1.1, 1.25), ("run", 0.7, 2.4), ("idle", 4.0, 0.0), ("flap", 0.5, 2.5), ("glide", 2.0, 5.0), ("jump", 1.3, 0.0), ("turn", 1.0, 0.0), ("wave", 2.0, 0.0), ("attack", 1.0, 0.0)];
 pub const ONCE: usize = 5;
 
 /// Which motion a name like `walk` or `walk_loop` is.
@@ -133,84 +134,32 @@ pub fn kind_of(w: &str) -> Option<usize> {
     MOVES.iter().position(|m| w.starts_with(m.0))
 }
 
-/// What the other motions do after the part `n` of their time, in Bob's language. `r` is the skeleton,
-/// `L` the height of its hips. Gives [pose, left foot, right foot, turn], a foot as [height, tilt,
-/// turn, way forward].
-pub fn moves(kind: usize) -> &'static str {
-    match kind {
-        5 => "h=L*keys(n,[(0,0),(.22,-.3),(.34,.04,'in'),(.5,.4,'out'),(.66,.02,'in'),(.76,-.2,'out'),(1,0)])
-c=keys(n,[(0,0),(.22,1),(.36,0),(.62,.15),(.76,.7),(1,0)])
-e=keys(n,[(0,0),(.22,-45),(.42,125),(.64,60),(.78,-10),(1,0)])
-f=[L*keys(n,[(.34,0),(.5,.46,'out'),(.66,0,'in')]),keys(n,[(.24,0),(.35,50),(.5,30),(.64,-6),(.7,0)]),0,0]
-[pose(r,hips=28*c,spine=12*c,chest=8*c,neck=-24*c,arm_l=e,arm_r=e,forearm_l=25*c,forearm_r=25*c,move=(0,.12*L*c,h)),f,f,0]",
-        6 => "y=90*keys(n,[(.08,0),(.85,1)])
-b=keys(n,[(.05,0),(.35,1),(.9,0)])
-[pose(r,chest=(0,0,10*b),head=(0,0,22*b),move=(0,0,-.03*L*b)),[L*keys(n,[(.1,0),(.3,.09),(.5,0)]),0,keys(n,[(.1,0),(.5,90)]),0],[L*keys(n,[(.45,0),(.65,.09),(.85,0)]),0,keys(n,[(.45,0),(.85,90)]),0],y]",
-        7 => "a=keys(n,[(0,0),(.22,1),(.8,1),(1,0)])
-w=a*sin(6*pi*n)
-[pose(r,chest=(0,-3*a,0),head=(0,-6*a,-6*a),arm_r=(0,72*a,0),forearm_r=(0,(78+20*w)*a,0),hand_r=(0,10*w,0)),0,0,0]",
-        _ => "a=keys(n,[(0,0),(.34,-1),(.5,1,'in'),(.64,1.1,'out'),(1,0)])
-u=keys(n,[(0,0),(.32,1),(.5,.35,'in'),(.64,.2,'out'),(1,0)])
-g=keys(n,[(.3,0),(.48,1),(.66,1),(.95,0)])
-[pose(r,hips=(6*g,0,16*a),spine=(6*g,0,8*a),chest=(5*g,0,16*a),head=(-10*g,0,-30*a),arm_r=(50*g-20*u,95*u,0),forearm_r=(-8*g,85*u,0),hand_r=(-20*u-15*g,0,0),arm_l=-25*g,forearm_l=30*g,move=(0,-.16*L*g,-.09*L*g)),[L*(keys(n,[(.28,0),(.38,.08),(.48,0)])+keys(n,[(.68,0),(.8,.07),(.94,0)])),0,0,.42*L*g],[0,keys(n,[(.36,0),(.5,24),(.66,24),(.9,0)]),0,0],0]",
-    }
-}
+/// The motions, in Bob's language: _NAME(r, n, s, L) gives [pose, turn, foot, ...] of the skeleton r after
+/// n cycles, s how large, L the length of its legs or its wingspan. A foot is [height, heel up, turn,
+/// way forward], lengths by L, and stands where that puts it. Timing and angles are those of adults
+/// (Perry, Gait Analysis; Novacheck, The biomechanics of running). _go has them for one gait g: the
+/// part of a cycle a foot is down, the ground covered, degrees the toes are up as the heel lands and
+/// the heel is up as they leave, the lift; how low the hips are and go up, down and aside; twist, arms,
+/// elbow, lean; where in its cycle a front leg is when the hind leg of its side lands.
+pub const TEXT: &str = "def _ft(n,g,u=n%1,q=max(u-g[0],0)/max(1-g[0],1e-9))=[g[4]*sin(pi*q),keys(u,[(0,-g[2]),(.1,0),(.55*g[0],0),(g[0],g[3]),(.05*g[0]+.95,-g[2])]),0,g[1]*(g[0]/2-u+ease(q))]
+def _go(r,n,s,L,g,w=2*pi*n,v=w-pi*g[0],k=s*g[8],c=k*cos(w),m=k*cos(v),b=s*cos(2*v),l=g[11],A=s*g[9]*cos(w),p=bone(r,'arm_l'),q=bone(r,'forearm_l'),H=deg(atan2(q[0]-p[0],p[2]-q[2]))-13,M=(m*g[7]*L,0,(b*g[6]-g[5])*L))=[pose(r,hips=(0,-m,-2*c),spine=(0,m,1.5*c),chest=(0,0,2*c),neck=(-b/2,0,-c),tail=(0,0,6*m),move=M),0,_ft(n,g),_ft(n+.5,g),_ft(n-g[12],g),_ft(n+.5-g[12],g)] if bone(r,'hand_l')[2]<L else [pose(r,[x for d,z in (('_l',1),('_r',-1)) for x in [('shoulder'+d,(0,4*z,0)),('arm'+d,(A*z,0,0)),('arm'+d,(0,H*z,0)),('forearm'+d,(A*z/2-g[10],0,0)),('hand'+d,(-8,0,0)),('fingers'+d,(0,22*z,0))]],hips=(3*l,-3.5*m,-6*c),spine=(l,3*m,5*c),chest=(2*l+b/2,2*m,8*c),neck=(-3*l-b/2,-m,-4*c),head=(-2*l,0,-4*c),move=M),0,_ft(n,g),_ft(n+.5,g)]
+def _walk(r,n,s,L)=_go(r,n,s,L,[.6,1.25,20,48,.045,.05,.02,.027,1,27,24,1,.75])
+def _run(r,n,s,L)=_go(r,n,s,L,[.36,2.4,6,52,.26,.06,-.04,.01,1.5,38,88,4,.5])
+def _idle(r,n,s,L)=_go(r,n,s,L,[1,0,0,0,0,.012,.003,.012,.12,1,12,0,0])
+def _b(n,d,k)=k*sin(2*pi*n-rad(d))
+def _flap(r,n,k,L)=[pose(r,[x for d,z in (('_l',1),('_r',-1)) for x in [('wing'+d,(_b(n,0,9*k),-z*(36*k*cos(2*pi*n)+6),z*4*(_b(n,10,k)-k))),('forewing'+d,(_b(n,20,4*k),z*(9-_b(n,25,17*k)),z*5*(k-_b(n,20,k)))),('wingtip'+d,(_b(n,50,7*k),z*(8-_b(n,50,24*k)),z*11*(k-_b(n,40,k)))),('thigh'+d,(-60,0,0))]],body=(_b(n,30,2*k),0,0),neck=(_b(n,30,-1.5*k),0,0),tail=(_b(n,100,7*k),0,0),move=(0,0,_b(n,15,-.016*k*L))),0]
+def _glide(r,n,k,L)=_flap(r,n,.08*k,L)
+def _jump(r,n,s,L,c=s*keys(n,[(0,0),(.22,1),(.36,0),(.62,.15),(.76,.7),(1,0)]),e=s*keys(n,[(0,0),(.22,-45),(.42,125),(.64,60),(.78,-10),(1,0)]),f=[s*keys(n,[(.34,0),(.5,.46,'out'),(.66,0,'in')]),s*keys(n,[(.24,0),(.35,50),(.5,30),(.64,-6),(.7,0)]),0,0])=[pose(_idle(r,0,1,L)[0],hips=28*c,spine=12*c,chest=8*c,neck=-24*c,arm_l=e,arm_r=e,forearm_l=25*c,forearm_r=25*c,move=(0,.12*L*c,s*L*keys(n,[(0,0),(.22,-.3),(.34,.04,'in'),(.5,.4,'out'),(.66,.02,'in'),(.76,-.2,'out'),(1,0)]))),0,f,f]
+def _turn(r,n,s,L,b=s*keys(n,[(.05,0),(.35,1),(.9,0)]))=[pose(_idle(r,0,1,L)[0],chest=(0,0,10*b),head=(0,0,22*b),move=(0,0,-.03*L*b)),90*s*keys(n,[(.08,0),(.85,1)])]+[[keys(n,[(a,0),(a+.2,.09),(a+.4,0)]),0,90*s*keys(n,[(a,0),(a+.4,1)]),0] for a in (.1,.45)]
+def _wave(r,n,s,L,a=s*keys(n,[(0,0),(.22,1),(.8,1),(1,0)]),w=a*sin(6*pi*n))=[pose(_idle(r,0,1,L)[0],chest=(0,-3*a,0),head=(0,-6*a,-6*a),arm_r=(0,72*a,0),forearm_r=(0,78*a+20*w,0),hand_r=(0,10*w,0)),0,0,0]
+def _attack(r,n,s,L,a=s*keys(n,[(0,0),(.34,-1),(.5,1,'in'),(.64,1.1,'out'),(1,0)]),u=s*keys(n,[(0,0),(.32,1),(.5,.35,'in'),(.64,.2,'out'),(1,0)]),g=s*keys(n,[(.3,0),(.48,1),(.66,1),(.95,0)]))=[pose(_idle(r,0,1,L)[0],hips=(6*g,0,16*a),spine=(6*g,0,8*a),chest=(5*g,0,16*a),head=(-10*g,0,-30*a),arm_r=(50*g-20*u,95*u,0),forearm_r=(-8*g,85*u,0),hand_r=(-20*u-15*g,0,0),arm_l=-25*g,forearm_l=30*g,move=(0,-.16*L*g,-.09*L*g)),0,[keys(n,[(.28,0),(.38,.08),(.48,0),(.68,0),(.8,.07),(.94,0)]),0,0,.42*g],[0,24*g,0,0]]";
 
-/// Where the joint of a foot is as it rolls, flat at `b`, over its heel or its ball by `tip` degrees.
+/// Turns the bone `name`, if there is one, by degrees about x.
 #[inline(never)]
-fn rolled(b: &Bone, tip: Real, heel: bool) -> V3 {
-    let back = if heel { (b.tail.y - b.head.y) * 0.4 } else { b.head.y - b.tail.y };
-    let (s, c) = (deg(tip).sin(), deg(tip).cos());
-    v3(b.head.x, b.head.y + back * c - b.head.z * s - back, back * s + b.head.z * c)
-}
-
-/// Puts both feet down for a motion of `moves`: each with its height, tilt, turn and way forward.
-#[inline(never)]
-pub fn stand(r: &mut Rig, feet: [[Real; 4]; 2]) {
-    for (k, foot, toes) in [(0, "foot_l", "toes_l"), (1, "foot_r", "toes_r")] {
-        if let Some(i) = r.find(foot, false) {
-            let [up, tip, yaw, far] = feet[k % 2];
-            let to = rolled(r.get(i), tip, tip < rl(0.0)).add(v3(rl(0.0), -far, up));
-            let q = Quat::euler(v3(rl(0.0), rl(0.0), yaw));
-            r.reach(i, [q.turn(to), q.turn(vf(if k == 0 { 0.08 } else { -0.08 }, -1.0, 0.0)), v3(tip, rl(0.0), yaw)]);
-            turn(r, toes, fmax(tip, rl(0.0)) * if up > rl(0.0) { -0.5 } else { -1.0 }, rl(0.0), rl(0.0));
-            r.settle();
-        }
-    }
-}
-
-/// How a walk, a run and standing differ, by the length of a leg where they are lengths. Timing and
-/// foot angles are those of adults (Perry, Gait Analysis; Novacheck, The biomechanics of running).
-struct Gait {
-    /// The part of a cycle a foot is down, and the ground covered in one.
-    down: f64,
-    stride: f64,
-    /// Degrees the toes are up as the heel lands, and the heel is up as the toes leave.
-    land: f64,
-    leave: f64,
-    lift: f64,
-    /// How much lower than standing the hips are, how far they go up and down, and to each side.
-    drop: f64,
-    bob: f64,
-    sway: f64,
-    twist: f64,
-    arms: f64,
-    elbow: f64,
-    lean: f64,
-    /// Where in its cycle a front leg is when the hind leg of its side lands.
-    front: f64,
-}
-
-const WALK: Gait = Gait { down: 0.6, stride: 1.25, land: 20.0, leave: 48.0, lift: 0.045, drop: 0.05, bob: 0.02, sway: 0.027, twist: 1.0, arms: 27.0, elbow: 24.0, lean: 1.0, front: 0.75 };
-const RUN: Gait = Gait { down: 0.36, stride: 2.4, land: 6.0, leave: 52.0, lift: 0.26, drop: 0.06, bob: -0.04, sway: 0.01, twist: 1.5, arms: 38.0, elbow: 88.0, lean: 4.0, front: 0.5 };
-const IDLE: Gait = Gait { down: 1.0, stride: 0.0, land: 0.0, leave: 0.0, lift: 0.0, drop: 0.012, bob: 0.003, sway: 0.012, twist: 0.12, arms: 1.0, elbow: 12.0, lean: 0.0, front: 0.0 };
-
-/// Turns the bone `name`, if there is one, by degrees about x, y and z.
-#[inline(never)]
-fn turn(r: &mut Rig, name: &str, x: Real, y: Real, z: Real) {
+fn turn(r: &mut Rig, name: &str, x: Real) {
     if let Some(i) = r.find(name, false) {
         let b = r.get_mut(i);
-        b.q = b.q.mul(Quat::euler(v3(x, y, z)));
+        b.q = b.q.mul(Quat::euler(v3(x, rl(0.0), rl(0.0))));
     }
 }
 
@@ -226,127 +175,27 @@ pub fn moved(r: &mut Rig, f: Place) {
     r.settle();
 }
 
-/// Puts a skeleton in the pose it has after `n` cycles of `kind`: 0 walk, 1 run, 2 idle, 3 flap, 4 glide.
-/// A cycle covers `stride` of ground (0: what suits the size) and `style` is how large the moves are.
-/// Along `path` the skeleton goes, or straight on to `travel`, else it stays on the spot. Gives the
-/// stride, or None if it has not the bones.
+/// Puts the feet of a skeleton down, each as _ft in `TEXT` gives it, for the way that the skeleton has
+/// gone being `here` and the place that each way leads to being `at`.
 #[inline(never)]
-pub fn cycle(r: &mut Rig, kind: usize, n: Real, style: Real, stride: Real, path: Option<&Path>, bank: Real, travel: bool) -> Option<Real> {
-    let a = n * 2.0 * PI;
-    let Some(leg) = r.find("foot_l", false) else { return None };
-    // The length of the legs, or the wingspan.
-    let mut size = r.limb(leg);
-    let mut g = &WALK;
-    if kind > 2 {
-        let Some(w) = r.find("wingtip_l", false) else { return None };
-        size = r.get(w).tail.x * 2.0;
-    } else if kind > 0 {
-        g = if kind == 1 { &RUN } else { &IDLE };
-    }
-    let mut stride = if stride > rl(0.0) { stride } else { size * if kind > 2 { 2.5 } else { g.stride } };
-    if let Some(p) = path {
-        // A round trip takes whole cycles, so it loops.
-        if p.closed && stride > rl(0.0) {
-            stride = p.len / fmax((p.len / stride).round(), rl(1.0));
-        }
-    }
-    let here = stride * n;
-    let place = |d: Real| match path {
-        Some(p) => p.place(d, bank, kind < 3),
-        None => (Quat::one(), v3(rl(0.0), if travel { -d } else { here - d }, rl(0.0))),
-    };
-    if kind > 2 {
-        // The wing goes down while sin(a) is over 0; the elbow and the wrist follow later.
-        let k = if kind == 4 { style * 0.08 } else { style };
-        let back = |d: f64| (a - deg(rl(d))).sin() * k;
-        for (s, w, f, t) in [(1.0, "wing_l", "forewing_l", "wingtip_l"), (-1.0, "wing_r", "forewing_r", "wingtip_r")] {
-            turn(r, w, back(0.0) * 9.0, -(a.cos() * k * 36.0 + 6.0) * s, (back(10.0) - k) * 4.0 * s);
-            turn(r, f, back(20.0) * 4.0, (rl(9.0) - back(25.0) * 17.0) * s, (k - back(20.0)) * 5.0 * s);
-            turn(r, t, back(50.0) * 7.0, (rl(8.0) - back(50.0) * 24.0) * s, (k - back(40.0)) * 11.0 * s);
-        }
-        let zero = rl(0.0);
-        turn(r, "body", back(30.0) * 2.0, zero, zero);
-        turn(r, "neck", back(30.0) * -1.5, zero, zero);
-        turn(r, "tail", back(100.0) * 7.0, zero, zero);
-        turn(r, "thigh_l", rl(-60.0), zero, zero);
-        turn(r, "thigh_r", rl(-60.0), zero, zero);
-        r.shift(v3(zero, zero, back(15.0) * size * -0.016));
-        moved(r, place(here));
-        return Some(stride);
-    }
-    // Hands near the ground are front feet.
-    let hand = r.find("hand_l", false).map_or(rl(1.0), |i| r.get(i).head.z / r.limb(i));
-    let four = hand < rl(1.0);
-    let k = style * g.twist;
-    // Over the foot that is down, half way through its time there.
-    let over = a - PI * g.down;
-    let (c, m) = (a.cos() * k, over.cos() * k);
-    let bob = (over * 2.0).cos() * style;
+pub fn stand(r: &mut Rig, feet: &Vec<[Real; 4]>, size: Real, here: Real, at: &dyn Fn(Real) -> Place) {
     let zero = rl(0.0);
-    let one = rl(if four { 0.3 } else { 1.0 });
-    let lean = if four { zero } else { rl(g.lean) };
-    turn(r, "hips", lean * 3.0, m * -3.5 * one, c * -6.0 * one);
-    turn(r, "spine", lean, m * 3.0 * one, c * 5.0 * one);
-    turn(r, "chest", lean * 2.0 + bob * 0.5, m * 2.0 * one, c * 8.0 * one);
-    turn(r, "neck", lean * -3.0 - bob * 0.5, -m, c * -4.0 * one);
-    turn(r, "head", lean * -2.0, zero, c * -4.0 * one);
-    turn(r, "tail", zero, zero, m * 6.0);
-    if !four {
-        let swing = a.cos() * style * g.arms;
-        for (s, sh, arm, fore, hand, fingers) in [(1.0, "shoulder_l", "arm_l", "forearm_l", "hand_l", "fingers_l"), (-1.0, "shoulder_r", "arm_r", "forearm_r", "hand_r", "fingers_r")] {
-            let swing = swing * s;
-            turn(r, sh, zero, rl(4.0 * s), zero);
-            // From where it rests, the arm comes down to the side.
-            let hang = r.find(arm, false).map_or(zero, |i| {
-                let d = r.get(i).tail.sub(r.get(i).head);
-                (d.x * s).atan2(-d.z) * 180.0 / PI - 13.0
-            });
-            turn(r, arm, swing, zero, zero);
-            turn(r, arm, zero, hang * s, zero);
-            turn(r, fore, swing * 0.5 - g.elbow, zero, zero);
-            turn(r, hand, rl(-8.0), zero, zero);
-            turn(r, fingers, zero, rl(22.0 * s), zero);
-        }
-    }
-    let f = place(here);
-    r.shift(v3(m * g.sway * size, zero, (bob * g.bob - g.drop) * size));
-    moved(r, f);
-    let feet = [("foot_l", "toes_l", 0.0, 0.08), ("foot_r", "toes_r", 0.5, -0.08), ("hand_l", "", g.front, 0.0), ("hand_r", "", (rl(g.front) + 0.5).get(), 0.0)];
-    for (name, toes, late, side) in feet.iter().take(if four { 4 } else { 2 }) {
-        let Some(i) = r.find(name, false) else { return None };
-        // Where in its cycle this foot is, and how much of the way to its next place it has gone.
-        let u = n - *late - (n - *late).floor();
-        let b = *r.get(i);
-        let go = fmax(u - g.down, zero) / (rl(1.0 + 1e-9) - g.down);
+    for ([up, tip, yaw, far], (foot, toes)) in feet.iter().copied().zip([("foot_l", "toes_l"), ("foot_r", "toes_r"), ("hand_l", ""), ("hand_r", "")]) {
+        let Some(i) = r.find(foot, false) else { return };
         // The foot rolls over the heel as it lands and over the ball as it leaves.
-        let tip = if go > zero {
-            ramp(go, 0.0, 0.95, g.leave, -g.land)
-        } else {
-            ramp(u, 0.0, 0.1, -g.land, 0.0) + ramp(u, (rl(g.down) * 0.55).get(), g.down, 0.0, g.leave)
-        };
-        // It stands where the hips pass over it half way through the time that it is down.
-        let plant = here + stride * (rl(g.down * 0.5) - u);
-        let (p, q) = (place(plant), place(plant + stride));
-        let mut to = placed(p, rolled(&b, if go > zero { rl(g.leave) } else { tip }, go <= zero && tip < zero));
-        let (mut yaw, k) = (yaw(p.0), ramp(go, 0.0, 1.0, 0.0, 1.0));
-        if go > zero {
-            to = to.lerp(placed(q, rolled(&b, rl(-g.land), true)), k).add(v3(zero, zero, (go * PI).sin() * g.lift * size));
-            yaw += wrapped(self::yaw(q.0) - yaw) * k;
-        }
-        let pole = if four { V3::splat(rl(f64::INFINITY)) } else { f.0.turn(vf(*side, -1.0, 0.0)) };
-        r.reach(i, [to, pole, v3(tip, zero, yaw)]);
+        let b = *r.get(i);
+        let back = if tip < zero { (b.tail.y - b.head.y) * 0.4 } else { b.head.y - b.tail.y };
+        let (s, c) = (deg(tip).sin(), deg(tip).cos());
+        let to = v3(b.head.x, b.head.y + back * c - b.head.z * s - back, back * s + b.head.z * c + up * size);
+        let f = at(here + far * size);
+        let q = f.0.mul(Quat::euler(v3(zero, zero, yaw)));
+        let d = q.turn(vf(0.0, -1.0, 0.0));
+        let pole = if feet.len() > 2 { V3::splat(rl(f64::INFINITY)) } else { q.turn(v3(b.head.x * 0.9 / size, rl(-1.0), zero)) };
+        r.reach(i, [q.turn(to).add(f.1), pole, v3(tip, zero, d.x.atan2(-d.y) * 180.0 / PI)]);
         // The toes stay on the ground while the heel is up.
-        turn(r, toes, fmax(tip, zero) * if go > zero { -0.5 } else { -1.0 }, zero, zero);
+        turn(r, toes, fmax(tip, zero) * if up > zero { -0.5 } else { -1.0 });
         r.settle();
     }
-    Some(stride)
-}
-
-/// How far around `q` turns what faces -y, in degrees.
-#[inline(never)]
-fn yaw(q: Quat) -> Real {
-    let v = q.turn(vf(0.0, -1.0, 0.0));
-    v.x.atan2(-v.y) * 180.0 / PI
 }
 
 /// How chosen bones swing after the body: `hz` times a second, losing the part `damp` of what would

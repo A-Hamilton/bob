@@ -1057,6 +1057,9 @@ pub struct Interp {
     pub time: [Real; 3],
     /// Weights that bind() worked out, by what they were for: kept from frame to frame.
     pub binds: Vec<Arc<rig::Bind>>,
+    /// The functions of `anim::TEXT`, once cycle() has read them, and whether one is running.
+    moves: Vec<std::rc::Rc<Func>>,
+    moving: bool,
     /// Every assignment so far that made no part, for jiggle() to run again at earlier times.
     done: Vec<(String, std::rc::Rc<Expr>)>,
     /// The clip to run, from 1, with time[0] in it. 0: time[0] counts through all of them.
@@ -1721,7 +1724,7 @@ pub fn axis_index(s: &str) -> usize {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), done: Vec::new(), swings: Vec::new(), pick: 0, swung: 0, again: 0, asked: None, inst: false }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), done: Vec::new(), moves: Vec::new(), moving: false, swings: Vec::new(), pick: 0, swung: 0, again: 0, asked: None, inst: false }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -2251,48 +2254,76 @@ impl Interp {
         Ok(Value::None)
     }
 
-    /// The pose of `r` after the part `n` of one of `anim::moves`, as large as `style`.
+    /// cycle(rig, kind, n, style=, stride=, path=, bank=, travel=): one of `anim::MOVES`. Without n, as
+    /// fast as people do it, in whole cycles over a clip.
     #[inline(never)]
-    fn act(&mut self, r: &mut Rig, kind: usize, n: Real, style: Real) -> Result<(), String> {
-        let Some(foot) = r.find("foot_l", false) else { return Err(String::new()) };
-        let tall = r.limb(foot);
-        let mut now = r.clone();
-        anim::cycle(&mut now, 2, rl(0.0), rl(1.0), rl(0.0), None, rl(0.0), false);
-        let mark = self.vars.len();
-        self.vars.put((st("r"), Value::Rig(Box::new(now.clone()))));
-        self.vars.put((st("L"), Value::Num(tall)));
-        self.vars.put((st("n"), Value::Num(n)));
+    fn cycle(&mut self, r: &mut Rig, a: &Args) -> Result<(), String> {
+        let w = a.word(1, "kind", "");
+        let k = anim::kind_of(&w).unwrap_or(0);
+        let (name, life, far) = *anim::MOVES.at(k);
+        let [f, len, fps] = self.time;
+        let secs = len / fps;
+        let rate = if self.scene.clips.is_empty() { rl(1.0) / life } else { fmax((secs / life).round(), rl(1.0)) / secs };
+        let n = a.num(2, "n", f / fps * rate);
+        let style = a.num(99, "style", rl(1.0));
+        let mut stride = a.num(99, "stride", rl(0.0));
+        let (bank, travel) = (a.num(99, "bank", rl(0.0)), a.boolean(99, "travel", false));
+        let path = match a.get(99, "path") { Some(_) => Some(path_arg(a, 99)?), None => None };
+        let bird = k == 3 || k == 4;
+        let size = match r.find(if bird { "wingtip_l" } else { "foot_l" }, false) {
+            Some(i) if anim::kind_of(&w).is_some() && (k < anim::ONCE || r.find("hips", false).is_some()) => if bird { r.get(i).tail.x * 2.0 } else { r.limb(i) },
+            _ => return Err(st("cycle: takes a skeleton and \"walk\", \"run\" or \"idle\" (biped, quadruped), \"jump\", \"turn\", \"wave\" or \"attack\" (biped), or \"flap\" or \"glide\" (bird)")),
+        };
+        if stride <= rl(0.0) {
+            stride = size * far;
+        }
+        if let Some(p) = &path {
+            // A round trip takes whole cycles, so it loops.
+            if p.closed && stride > rl(0.0) {
+                stride = p.len / fmax((p.len / stride).round(), rl(1.0));
+            }
+        }
+        // The script's own names stay out of it.
+        let mut vars = Vec::new();
+        for (w, v) in [("_r", Value::Rig(Box::new(r.clone()))), ("_n", Value::Num(n)), ("_s", Value::Num(style)), ("_L", Value::Num(size))] {
+            vars.put((st(w), v));
+        }
+        std::mem::swap(&mut self.vars, &mut vars);
+        std::mem::swap(&mut self.funcs, &mut self.moves);
+        self.moving = true;
         let mut v = Ok(Value::None);
-        for s in parse(anim::moves(kind))? {
-            match s {
-                Stmt::Assign(w, e, _) => {
-                    let x = self.eval(&e)?;
-                    self.vars.put((w, x));
-                }
-                Stmt::Expr(e, _) => v = self.eval(&e),
-                _ => {}
-            }
+        if self.funcs.is_empty() {
+            v = parse(anim::TEXT).and_then(|p| self.run(p)).map(|_| Value::None);
         }
-        self.vars.truncate(mark);
+        if v.is_ok() {
+            v = self.eval_text(&cat!('_', name, "(_r,_n,_s,_L)"));
+        }
+        self.moving = false;
+        std::mem::swap(&mut self.funcs, &mut self.moves);
+        std::mem::swap(&mut self.vars, &mut vars);
         let v = v?;
-        let v = items(&v);
-        let num = |v: Option<&Value>| match v { Some(Value::Num(x)) => *x, _ => rl(0.0) };
-        let mut feet = [[rl(0.0); 4]; 2];
-        for (k, f) in feet.iter_mut().enumerate() {
-            let f1 = items(v.get(k.plus(1)).unwrap_or(&Value::None));
-            for (i, x) in f.iter_mut().enumerate() {
-                *x = num(f1.get(i)) * style;
+        let mut feet: Vec<[Real; 4]> = Vec::new();
+        for f in items(&v).iter().skip(2) {
+            let mut foot = [rl(0.0); 4];
+            for (x, v) in foot.iter_mut().zip(items(f)) {
+                *x = number(v);
             }
+            // The gaits step as far as the stride has it.
+            foot[3] = if far > 0.0 { foot[3] * stride / (size * far) } else { foot[3] };
+            feet.put(foot);
         }
-        if let Some(Value::Rig(p)) = v.first() {
-            // Less or more of it: a part of the way from standing.
-            for (b, p) in r.bones.iter_mut().zip(p.bones.iter()).zip(now.bones.iter()).map(|((b, p), a)| (b, (a, p))) {
-                b.q = p.0.q.toward(p.1.q, style);
-                b.mv = p.0.mv.lerp(p.1.mv, style);
-            }
+        if let [Value::Rig(p), y, ..] = items(&v) {
+            *r = (**p).clone();
+            let here = stride * n;
+            let at = |d: Real| match &path {
+                Some(p) => p.place(d, bank, !bird),
+                None => (rig::Quat::one(), v3(rl(0.0), if travel { -d } else { here - d }, rl(0.0))),
+            };
+            let f = at(here);
+            anim::moved(r, (f.0.mul(rig::Quat::euler(v3(rl(0.0), rl(0.0), number(y)))), f.1));
+            anim::stand(r, &feet, size, here, &at);
         }
-        anim::moved(r, (rig::Quat::euler(v3(rl(0.0), rl(0.0), num(v.get(3)) * style)), V3::zero()));
-        anim::stand(r, feet);
+        self.scene.speed = stride * rate;
         Ok(())
     }
 
@@ -2443,40 +2474,27 @@ impl Interp {
             self.skeleton(r, a)?;
         } else if k == 1 {
             for (w, _, v) in &a.kw {
-                if !has_pair(" rig turns ", w, "") {
+                if !has_pair(" rig turns ", w, "") && !(self.moving && !is(w, "move") && r.find(w, false).is_none()) {
                     set_bone(r, name, w, v)?;
                 }
             }
             for x in items(a.get(1, "turns").unwrap_or(&Value::None)) {
                 let x = items(x);
-                set_bone(r, name, x.first().map_or("", word), x.get(1).unwrap_or(&Value::None))?;
+                let w = x.first().map_or("", word);
+                // The ready-made motions leave out what a skeleton does not have.
+                if self.moving && r.find(w, false).is_none() {
+                    continue;
+                }
+                set_bone(r, name, w, x.get(1).unwrap_or(&Value::None))?;
             }
             a.used.set(!0);
         } else if k == 4 {
-            let path = match a.get(99, "path") { Some(_) => Some(path_arg(a, 99)?), None => None };
-            let w = a.word(1, "kind", "");
-            let kind = anim::kind_of(&w);
-            // Without n: as fast as people do it, in whole cycles over a clip.
-            let [f, len, fps] = self.time;
-            let life = rl(anim::MOVES.at(kind.unwrap_or(0)).1);
-            let secs = len / fps;
-            let rate = if self.scene.clips.is_empty() { rl(1.0) / life } else { fmax((secs / life).round(), rl(1.0)) / secs };
-            let n = a.num(2, "n", f / fps * rate);
-            let style = a.num(99, "style", rl(1.0));
-            let (stride, bank, travel) = (a.num(99, "stride", rl(0.0)), a.num(99, "bank", rl(0.0)), a.boolean(99, "travel", false));
-            let mut ok = false;
-            if kind.is_some_and(|k| k >= anim::ONCE) {
-                ok = self.act(r, kind.unwrap_or(0), n, style).is_ok();
-            } else if let Some(k) = kind {
-                if let Some(stride) = anim::cycle(r, k, n, style, stride, path.as_ref(), bank, travel) {
-                    ok = true;
-                    self.scene.speed = stride * rate;
-                }
-            }
-            if !ok {
-                return Err(st("cycle: takes a skeleton and \"walk\", \"run\" or \"idle\" (with legs and feet named as in the biped and the quadruped), \"jump\", \"turn\", \"wave\" or \"attack\" (biped) or \"flap\" or \"glide\" (named as in the bird)"));
-            }
+            self.cycle(r, a)?;
         } else {
+            if self.moving && k == 3 && r.find(word(a.get(1, "bone").unwrap_or(&Value::None)), false).is_none() {
+                *v = v3val(V3::splat(rl(0.0)));
+                return Ok(());
+            }
             let i = bone_at(r, name, word(a.get(1, "bone").unwrap_or(&Value::None)))?;
             if k == 3 {
                 let p = r.posed(i, a.num(2, "along", rl(0.0)));
@@ -3291,6 +3309,11 @@ pub fn rig_of(v: &Value) -> Option<&Rig> {
 #[inline(never)]
 fn new_rig() -> Value {
     Value::Rig(Box::new(Rig { names: String::new(), like: 0, bones: Vec::new() }))
+}
+
+/// A number, or 0.
+fn number(v: &Value) -> Real {
+    match v { Value::Num(x) => *x, _ => rl(0.0) }
 }
 
 /// The items of a list, none of another value.
