@@ -632,8 +632,9 @@ fn pattern_at(p: V3, scale: Real, n: V3, brick: bool) -> V3 {
     v3(f(q.x, n.x), f(q.y, n.y), f(q.z, n.z))
 }
 
-/// Scalar pattern in [0, 1] for shader kind `kind` (an SH_ constant).
-fn pattern(kind: u8, p: V3, scale: Real) -> Real {
+/// Scalar pattern in [0, 1] for shader kind `kind` (an SH_ constant). From `far` the fibres of wood
+/// are not told apart, and it takes their mean.
+fn pattern(kind: u8, p: V3, scale: Real, far: bool) -> Real {
     // The tiny offset keeps faces lying exactly on a cell boundary (the
     // ground plane at z = 0) from flickering between two cells.
     let q = p.mul(scale).add(V3::splat(rl(1.234e-4)));
@@ -661,6 +662,9 @@ fn pattern(kind: u8, p: V3, scale: Real) -> Real {
             // Wood darkens toward the end of each ring and starts pale again; no two rings are the
             // same. Along the grain run fibres and short dark pores.
             let late = ring * ring * ring * smooth_step(rl(1.0), rl(0.9), ring) * (0.4 + 0.6 * hash(f.floor().to_i64_in(), 5, 9));
+            if far {
+                return 0.75 * late + 0.16;
+            }
             let fibre = noise_v(q.hadamard(vf(0.8, 24.0, 24.0))) * 0.6 + noise_v(q.hadamard(vf(2.0, 80.0, 80.0))) * 0.4;
             let pore = smooth_step(rl(0.7), rl(0.85), noise_v(q.hadamard(vf(7.0, 130.0, 130.0))));
             clamp(0.75 * late + 0.55 * (fibre - 0.25) + 0.3 * pore, rl(0.0), rl(1.0))
@@ -723,8 +727,6 @@ fn planks(p: V3, w: Real, fp: Real) -> (V3, Real, Real) {
     if glued { (p, 0.88 + 0.24 * h, gap * 0.25) } else { (p, 0.8 + 0.35 * h, gap) }
 }
 
-const AXES: [V3; 3] = [vf(1.0, 0.0, 0.0), vf(0.0, 1.0, 0.0), vf(0.0, 0.0, 1.0)];
-
 /// The axes of a pattern whose x runs along `x`, a unit vector, and its z near `up`.
 #[inline(never)]
 fn grain(x: V3, up: V3) -> [V3; 3] {
@@ -776,7 +778,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
             iv = 0.15 * v;
             (if mortar(q) { rl(1.0) } else { iv }, g.mul(rl(0.45)))
         } else {
-            (pattern(k, p, m.shader_scale), V3::zero())
+            (pattern(k, p, m.shader_scale, fp * m.shader_scale > rl(0.08)), V3::zero())
         };
         base = m.color.lerp(m.color2, s).mul(pt * (1.0 - 0.8 * gap));
         rough += (0.9 - rough) * gap;
@@ -845,9 +847,9 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
                 v3(at(vf(1.0, 0.0, 0.0)), at(vf(0.0, 1.0, 0.0)), at(vf(0.0, 0.0, 1.0)))
             } else {
                 v3(
-                    (pattern(k, p.add(v3(e, rl(0.0), rl(0.0))), m.shader_scale) - s) / e,
-                    (pattern(k, p.add(v3(rl(0.0), e, rl(0.0))), m.shader_scale) - s) / e,
-                    (pattern(k, p.add(v3(rl(0.0), rl(0.0), e)), m.shader_scale) - s) / e,
+                    (pattern(k, p.add(v3(e, rl(0.0), rl(0.0))), m.shader_scale, false) - s) / e,
+                    (pattern(k, p.add(v3(rl(0.0), e, rl(0.0))), m.shader_scale, false) - s) / e,
+                    (pattern(k, p.add(v3(rl(0.0), rl(0.0), e)), m.shader_scale, false) - s) / e,
                 )
             };
             let g = ax[0].mul(g.x).add(ax[1].mul(g.y)).add(ax[2].mul(g.z));
@@ -2513,7 +2515,7 @@ fn next(i: usize) -> usize {
 /// from `from` on, a copy of its material `mt`, so that patterns can follow the piece and pieces can
 /// differ. `like` takes what is the same for pieces that look alike, 0 for those too simple to tell.
 #[inline(never)]
-fn pieces(m: &Mesh, ts: &Vec<u32>, tris: &Vec<Tri>, first: usize, attrs: &mut Vec<TriAttr>, from: usize, mt: &Material, at: Place, unit: Real, mats: &mut Vec<Material>, tex: &mut Vec<Place>, like: &mut Vec<u64>) {
+fn pieces(m: &Mesh, vs: &Vec<V3>, ts: &Vec<u32>, tris: &Vec<Tri>, first: usize, attrs: &mut Vec<TriAttr>, from: usize, mt: &Material, at: Place, unit: Real, mats: &mut Vec<Material>, tex: &mut Vec<Place>, like: &mut Vec<u64>) {
     let base = mats.len();
     let n = ts.iter().fold(0, |n, i| n.max(*i)) as usize + 1;
     let mut root = shells_of(ts, n);
@@ -2549,7 +2551,7 @@ fn pieces(m: &Mesh, ts: &Vec<u32>, tris: &Vec<Tri>, first: usize, attrs: &mut Ve
             }
             let p = tex.at_mut(s.minus(1));
             for b in f {
-                let e = m.verts.at(*b as usize).sub(*m.verts.at(a as usize));
+                let e = vs.at(*b as usize).sub(*vs.at(a as usize));
                 if e.len2() > p.2.len2() * 1.001 {
                     p.2 = e;
                 }
@@ -2628,6 +2630,28 @@ fn blend(r: &mut Vec<f32>, o: &Vec<f32>, w: usize, k: Real) {
     }
 }
 
+/// The vertices of `m` as they were before bind() bent it and, for a look that `turns` with it, before rot() turned it,
+/// none if neither did.
+#[inline(never)]
+fn at_rest(m: &Mesh, turns: bool) -> Vec<V3> {
+    let ax = if turns { m.mat.axes() } else { AXES };
+    let bind = m.mat.bind().filter(|b| b.mark == crate::rig::mark(&m.verts, 0));
+    if bind.is_none() && ax == AXES {
+        return Vec::new();
+    }
+    let mut x = Vec::with_capacity(m.verts.len());
+    let mut i = 0;
+    while i < m.verts.len() {
+        let mut p = *m.verts.at(i);
+        if let Some(b) = bind {
+            p = b.rest.at(i).p;
+        }
+        x.put(v3(p.dot(ax[0]), p.dot(ax[1]), p.dot(ax[2])));
+        i = i.plus(1);
+    }
+    x
+}
+
 /// Adds the corners that the triangles `idx` had at `vs`, before bind() bent the part, to `edges`, after
 /// its other records, which start at `eb` (u32::MAX: none yet), and to `flat`.
 #[inline(never)]
@@ -2699,23 +2723,16 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let unit = unit_mm(&sc.units) * 0.001;
     for m in parts {
         let sh = shade(m);
-        // A part that bind() bent is looked up as it was before.
-        let mut unbent = None;
-        if let Some(b) = m.mat.bind().filter(|b| b.mark == crate::rig::mark(&m.verts, 0)) {
-            let mut x = (**m).clone();
-            for (p, r) in x.verts.iter_mut().zip(b.rest.iter()) {
-                *p = r.p;
-            }
-            unbent = Some(x);
-        }
-        let bent = unbent.is_some();
-        let body = unbent.as_ref().unwrap_or(*m);
-        let (plo, phi) = body.bbox();
-        let mi = mats.len().u32_in();
         let mut mt = (*m.mat).clone();
         if rs.photo && mt.fin == 0 {
             mt.fin = mt.finish_kind();
         }
+        // A part that bind() bent or rot() turned is looked up as it was before.
+        let unbent = at_rest(*m, mt.turns());
+        let bent = !unbent.is_empty();
+        let vs = if bent { &unbent } else { &m.verts };
+        let (plo, phi) = extent(vs);
+        let mi = mats.len().u32_in();
         if mt.fx.x == rl(0.0) {
             mt.fx.x = rs.round;
             // No edge is a knife's: each catches a little light, over 1 mm on a cup and 8 mm on a table.
@@ -2757,12 +2774,12 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         eb = uv_records(&mut mt, &sh.uv, eb, &mut edges);
         let mut flat: Vec<Tri> = Vec::new();
         if bent {
-            eb = rest_records(&mut mt, &sh.idx, &body.verts, eb, &mut edges, &mut flat);
+            eb = rest_records(&mut mt, &sh.idx, vs, eb, &mut edges, &mut flat);
         }
         let from = tris.len();
         add_tris(&sh, mi, eb, &mut tris, &mut attrs, &mut lo, &mut hi);
         let at = (plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5, AXES[0], AXES[2]);
-        pieces(body, &sh.idx, if bent { &flat } else { &tris }, if bent { 0 } else { from }, &mut attrs, from, &mt, at, unit, &mut mats, &mut tex, &mut alike);
+        pieces(m, vs, &sh.idx, if bent { &flat } else { &tris }, if bent { 0 } else { from }, &mut attrs, from, &mt, at, unit, &mut mats, &mut tex, &mut alike);
     }
     differ(&mut mats, &alike);
     if tris.is_empty() {

@@ -154,7 +154,7 @@ FIELD_EXEMPT = {
 # Fields Metal does not handle yet. Each pending entry is reported and does not fail.
 FIELD_PENDING = {
     "Material.ti": "clearcoat_tex= and normal_tex= stop with an error that says to use --cpu",
-    "Material.more": "pictures on by UVs stop with an error that says to use --cpu; bones are only exported",
+    "Material.more": "pictures on by UVs stop with an error that says to use --cpu; bones are only exported, and where bind() and rot() took the part reaches Metal as Material.rest",
 }
 
 

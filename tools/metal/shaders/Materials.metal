@@ -74,7 +74,7 @@ inline bool mat_mortar(float3 q) {
     return tile.x < 0.06f || fract(q.z) < 0.12f || (tile.y < 0.06f && abs(q.y) > 1e-9f);
 }
 
-inline float mat_pattern(uint kind, float3 q) {
+inline float mat_pattern(uint kind, float3 q, bool far = false) {
     switch (kind) {
         case SH_CHECKER: {
             float3 cell = floor(q);
@@ -93,6 +93,7 @@ inline float mat_pattern(uint kind, float3 q) {
             float ring = fract(f);
             float late = ring*ring*ring * (1.0f - smoothstep(0.9f, 1.0f, ring))
                 * (0.4f + 0.6f*mat_hash(long(floor(f)), 5, 9));
+            if (far) return 0.75f*late + 0.16f;  // the mean of the fibres
             float fibre = 0.6f*mat_noise(q*float3(0.8f, 24.0f, 24.0f)).w
                 + 0.4f*mat_noise(q*float3(2.0f, 80.0f, 80.0f)).w;
             float pore = smoothstep(0.7f, 0.85f, mat_noise(q*float3(7.0f, 130.0f, 130.0f)).w);
@@ -264,7 +265,7 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
             stone = 0.15f * noise.w;
             s = mat_mortar(q) ? 1.0f : stone;
         } else {
-            s = mat_pattern(kind, q);
+            s = mat_pattern(kind, q, fp*scale > 0.08f);
         }
         out.base = mix(m.color.xyz, m.secondary.xyz, s) * (board.x * (1.0f - 0.8f*board.y));
         out.rough = mix(out.rough, 0.9f, board.y);

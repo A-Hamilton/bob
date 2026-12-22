@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Patterns, noise and boxed pictures stay on a part that bind() bends."""
+"""Patterns and noise stay on a part that bind() bends or rot() turns."""
 from pathlib import Path
+import math
 import runpy
 import unittest
 
@@ -20,6 +21,13 @@ s = hand[1]/0.3
 camera(at=(0.2*c+s, 0.2*s-c, 0), look=(0.2*c, 0.2*s, 0), fov=6)
 render(size=(80,40), spp=32, ground=false, denoise=false, exposure=0, bloom=0)
 """
+# A box seen from a camera that goes round with it.
+TURN = """
+a = box(0.3,0.1,0.1) | %s | mat(%s)
+world(color=(1,1,1), strength=1)
+camera(at=(%f, %f, 0), look=(0,0,0), fov=20)
+render(size=(80,40), spp=32, ground=false, denoise=false, exposure=0, bloom=0)
+"""
 
 
 class Stick(unittest.TestCase):
@@ -36,6 +44,19 @@ class Stick(unittest.TestCase):
             moved, seen = self.apart(mat + ",roughness=1,wear=0,round=0")
             self.assertGreater(seen, 4, mat)
             self.assertLess(moved, seen / 4, mat)
+
+    def test_patterns_turn_with_the_part(self):
+        for mat in ('color=1,color2=0,shader="checker",scale=30', 'color=1,color2=0,shader="noise",scale=30',
+                    'color=1,color2=0,shader="stripes",scale=30', '"oak"'):
+            a = pixels(run(TURN % ("move(0,0,0)", mat, 0, -1), "a.png"))
+            for move in ("rot(0,0,30)", "rot(0,0,50) | rot(0,0,-20)", "rot(0,0,30) | add(box(0.01))"):
+                b = pixels(run(TURN % (move, mat, 0.5, -math.cos(math.radians(30))), "a.png"))
+                far = sum(abs(p[1] - q[1]) for x, y in zip(a, b) for p, q in zip(x, y)) / 3200
+                self.assertLess(far, 0.5, mat + " " + move)
+        flat = TURN % ("move(0,0,0)", 'color=1,color2=0,shader="checker",scale=30', 0.5, -math.cos(math.radians(30)))
+        copy = flat.replace("a =", "_a =").replace("world", "inst(_a, at=(0,0,0), rot=(0,0,30))\nworld")
+        turned = flat.replace("move(0,0,0)", "rot(0,0,30)")
+        self.assertEqual(pixels(run(copy, "a.png")), pixels(run(turned, "a.png")))
 
 
 if __name__ == "__main__":
