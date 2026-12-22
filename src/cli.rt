@@ -703,6 +703,25 @@ fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: us
     bad.map(|_| takes)
 }
 
+/// Warns of the shown parts that are not among the `chosen` ones, which --out writes.
+#[inline(never)]
+fn left_out(sc: &mut Scene, chosen: &Vec<(String, Mesh)>) {
+    let (mut left, mut n) = (String::new(), 0usize);
+    for (p, _) in &sc.parts {
+        if sc.shown(p) && !chosen.iter().any(|c| is(&c.0, p)) {
+            n = n.plus(1);
+            if n < 4 {
+                put!(left, ' ', p);
+            } else if n == 4 {
+                put!(left, " ...");
+            }
+        }
+    }
+    if n > 0 {
+        sc.warn.put(cat!("--out left out", left, ": add --scene to write all parts"));
+    }
+}
+
 /// Runs the script `src` read from `o.script`. `tag` goes first in its JSON line (a batch names the
 /// script there).
 #[unconfined]
@@ -771,40 +790,51 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
                 load_images(&mut it.scene)?;
             }
             let takes = film(&mut it, &chosen, src, o, n, fps)?;
+            if n > 1 && takes.is_empty() { it.scene.warn.put(st("the GLB is a still of frame 0: only parts bound to a skeleton move there")); }
             export::glb(&refs, Some(&it.scene), &takes, fps)
         };
         write_file(path, &data)?;
         written.put(st(path));
     }
-    let mut render_stats = String::new();
-    let mut k = 0;
-    while k < n && !o.renders.is_empty() {
-        render_stats = render_frame(&mut it, &src, o, k, n, fps, &mut written)?;
-        k += 1;
+    if !o.scene && !o.outs.is_empty() {
+        left_out(&mut it.scene, &chosen);
     }
+    // The report is about frame 0, the one that --out writes, so it comes before the renders.
+    let mut spent = t0.elapsed().as_secs_f64();
     let found = std::mem::take(&mut it.scene.warn);
+    let log = std::mem::take(&mut it.scene.log);
     let sc = &it.scene;
-    let total = (rl(t0.elapsed().as_secs_f64()) * 1000.0).0;
-    if o.quiet {
-        // What went wrong while building and writing; the checks of the parts are left out.
-        for w in &found {
-            complain_as("warning: ", w);
-        }
-        return Ok(());
-    }
-    let mut warns = warnings(sc, found);
+    let mut warns = if o.quiet { found } else { warnings(sc, found) };
     if sc.has_coat_map() && o.outs.iter().any(|p| ends_with_ci(p, ".glb")) {
         warns.put(st("GLB export omits clearcoat_tex (CPU render only)"));
     }
     let mut pj = String::new();
     let mut lines: Vec<Line> = Vec::new();
     for (n, m) in &sc.parts {
-        if o.json {
+        if o.quiet {
+            // Only what went wrong while building and writing.
+        } else if o.json {
             put!(pj, Sep);
             put!(pj, part_json(n, m, o.full).0);
         } else {
             lines.put(line_of(n, m));
         }
+    }
+    let t1 = std::time::Instant::now();
+    let mut render_stats = String::new();
+    let mut k = 0;
+    while k < n && !o.renders.is_empty() {
+        render_stats = render_frame(&mut it, &src, o, k, n, fps, &mut written)?;
+        k += 1;
+    }
+    spent += t1.elapsed().as_secs_f64();
+    let sc = &it.scene;
+    let total = (rl(spent) * 1000.0).0;
+    if o.quiet {
+        for w in &warns {
+            complain_as("warning: ", w);
+        }
+        return Ok(());
     }
     if o.json {
         let list = |key: &str, xs: &Vec<String>| -> String {
@@ -840,14 +870,14 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         } else {
             String::new()
         };
-        say_s(cat!('{', tag, "\"ok\":true,\"elapsed_ms\":", &head, ",\"parts\":{", pj, "}", &lights, &list("warnings", &warns), &list("log", &sc.log), &list("written", &written), &vj, &rs, "}\n"));
+        say_s(cat!('{', tag, "\"ok\":true,\"elapsed_ms\":", &head, ",\"parts\":{", pj, "}", &lights, &list("warnings", &warns), &list("log", &log), &list("written", &written), &vj, &rs, "}\n"));
     } else {
         for w in &warns {
             complain_as("warning: ", w);
         }
         say_s(cat!("OK [", Fixed(rl(total), 2), "ms] parts=", sc.parts.len(), '\n'));
         say_parts(&lines);
-        for l in &sc.log {
+        for l in &log {
             say_s(cat!(l, '\n'));
         }
         if !render_stats.is_empty() {

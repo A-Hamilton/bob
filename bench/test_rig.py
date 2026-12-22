@@ -357,11 +357,12 @@ class Gltf(unittest.TestCase):
                 self.assertLess(gap(g.skin("body"), obj(src)[0]), 2e-6)
 
     def test_examples(self):
-        for name, parts in (("bird_flight", 6), ("walk_cycle", 12)):
+        path = "warning: --out left out path: add --scene to write all parts\n"
+        for name, parts, said in (("bird_flight", 6, ""), ("walk_cycle", 12, path)):
             with self.subTest(name=name):
                 src = (Path(__file__).parent.parent / "examples" / (name + ".pipe")).read_text()
                 g = Glb(src)
-                self.assertEqual((g.errors, g.out.stderr), ([], ""))
+                self.assertEqual((g.errors, g.out.stderr), ([], said))
                 self.assertEqual(sum("skin" in n for n in g.doc["nodes"]), parts)
                 self.assertEqual((len(g.doc["nodes"]) > parts, len(g.doc["skins"]), len(g.doc["animations"])), (True, 1, 1))
 
