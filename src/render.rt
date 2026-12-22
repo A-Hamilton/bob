@@ -2267,6 +2267,16 @@ fn add_tris(sh: &Shaded, mi: u32, eb: u32, tris: &mut Vec<Tri>, attrs: &mut Vec<
     }
 }
 
+/// Adds the row `o` of the moments before to the row `r`, and scales the sum by `k`.
+#[inline(never)]
+fn blend(r: &mut Vec<f32>, o: &Vec<f32>, w: usize, k: Real) {
+    for (i, (p, q)) in r.iter_mut().zip(o.iter()).enumerate() {
+        // The variance of a mean falls once more.
+        let k = if i / w % 4 == 3 { k * k } else { k };
+        *p = ((rl(f64::from(*p)) + f64::from(*q)) * k).to_f32();
+    }
+}
+
 /// Adds the UVs `uv` of a part with pictures to `edges`, after the records of its rounded edges, which
 /// start at `eb`, or after as many empty ones. Gives where those are. `tscale` says how many.
 #[inline(never)]
@@ -2283,8 +2293,10 @@ fn uv_records(mt: &mut Material, uv: &Vec<V3>, eb: u32, edges: &mut Vec<V3>) -> 
 }
 
 /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
-/// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
-pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
+/// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock. `sum` holds the
+/// rows of the moments of a frame before this one; the image is empty until the `last`.
+#[inline(never)]
+pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C, sum: &mut Rows, moment: usize, last: bool) -> Image {
     let rs = &sc.render;
     let w = if rs.width < 8 { 8 } else { rs.width };
     let h = if rs.height < 8 { 8 } else { rs.height };
@@ -2425,10 +2437,18 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let mut rows = {
         let ctx_ref = &ctx;
         let cam_ref = &cam;
-        let seed = sc.render.seed;
+        let seed = sc.render.seed.wrapping_add((moment as u64).wrapping_mul(0x5851_F42D_4C95_7F2D));
         let row = |y: usize| vec![render_row(ctx_ref, cam_ref, seed, w, h, spp, aspect, y)];
         par_rows(h, 1, threads, &row)
     };
+    for (r, o) in rows.iter_mut().zip(sum.iter()) {
+        // The last makes it the mean of the moments.
+        blend(r, o, w, if last { rl(1.0) / moment.plus(1).f64() } else { rl(1.0) });
+    }
+    if !last {
+        std::mem::swap(sum, &mut rows);
+        rows.clear();
+    }
     discard(ctx);
     discard(env);
     discard(bvh);
@@ -2438,6 +2458,8 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     discard(opaque);
     discard(rlights);
     let t_trace = clock() - t_start;
+    let spp = spp.times(moment.plus(1));
+    let h = if last { h } else { 0 };
     let mut a: Vec<u8> = Vec::new();
     if rs.transparent {
         for r in &rows {
@@ -2446,7 +2468,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             }
         }
     }
-    if rs.denoise && spp < 4096 {
+    if h > 0 && rs.denoise && spp < 4096 {
         rows = denoise(rows, w, h, threads);
     }
     let mut color = Vec::with_capacity(w.times(h));
@@ -2464,10 +2486,10 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     // Bloom: auto turns on at night (a dark world with no sun).
     let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
     // Transparent: no glow or lens, which would spread colour over pixels with alpha 0.
-    if bl > rl(0.0) && !rs.transparent {
+    if h > 0 && bl > rl(0.0) && !rs.transparent {
         color = bloom(&color, w, h, fmin(bl, rl(1.0)), rl(1.0) / exp);
     }
-    if rs.lens > rl(0.0) && !rs.transparent {
+    if h > 0 && rs.lens > rl(0.0) && !rs.transparent {
         color = lens(&color, w, h, rs.lens, cam.tan_half, sc.render.seed);
     }
     // Tone map and encode rows in parallel.
@@ -2683,7 +2705,7 @@ fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
 /// Images are rows of planes: all of a row's x, then its y and so on, then room to load lanes
 /// past the end. A render has 12: colour and its variance, albedo and its, normal and its (see
 /// `render_row`), then coverage if transparent.
-type Rows = Vec<Vec<f32>>;
+pub type Rows = Vec<Vec<f32>>;
 
 /// The three planes from `i`, `w` apart, as a V3.
 fn pixel(row: &Vec<f32>, i: usize, w: usize) -> V3 {

@@ -10,11 +10,11 @@ use crate::conv::{Strict, ToF64};
 use crate::lang::Value;
 use crate::math::*;
 use crate::mesh::*;
-use crate::text::{is, st};
+use crate::text::{is, st, which};
 use std::sync::Arc;
 
 /// A unit quaternion.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quat {
     pub w: Real,
     pub v: V3,
@@ -42,7 +42,7 @@ impl Quat {
     }
 
     #[inline(never)]
-    fn unit(self) -> Quat {
+    pub fn unit(self) -> Quat {
         let l = 1.0 / (self.w * self.w + self.v.len2()).sqrt();
         Quat { w: self.w * l, v: self.v.mul(l) }
     }
@@ -75,6 +75,14 @@ impl Quat {
             return Quat { w: rl(0.0), v: perp(a) };
         }
         Quat { w, v: a.cross(b) }.unit()
+    }
+
+    /// The turn a part `k` of the way from this one to `o`, the short way round.
+    #[inline(never)]
+    pub fn toward(self, o: Quat, k: Real) -> Quat {
+        let k = if self.w * o.w + self.v.dot(o.v) < rl(0.0) { -k } else { k };
+        let j = 1.0 - k.abs();
+        Quat { w: self.w * j + o.w * k, v: self.v.mul(j).add(o.v.mul(k)) }.unit()
     }
 
     /// The same turn, half as far.
@@ -127,13 +135,15 @@ pub struct Bone {
 #[derive(Drop, Debug)]
 pub struct Rig {
     pub names: String,
+    /// Whose names for the bones a GLB has: 0 Bob's, 1 those of humanoid, 2 mixamo, 3 unreal.
+    pub like: usize,
     pub bones: Vec<Bone>,
 }
 
 impl Clone for Rig {
     #[inline(never)]
     fn clone(&self) -> Rig {
-        Rig { names: st(&self.names), bones: self.bones.clone() }
+        Rig { names: st(&self.names), like: self.like, bones: self.bones.clone() }
     }
 }
 
@@ -174,6 +184,48 @@ impl Rig {
     pub fn set(&mut self, i: usize, head: V3, tail: V3, up: usize) {
         let b = Bone { head, tail, up, q: Quat::one(), mv: V3::zero(), on: true, motion: Motion::NONE, half: Motion::NONE };
         if i < self.bones.len() { *self.get_mut(i) = b } else { self.bones.put(b) }
+    }
+
+    /// The parent of the bones that a pose shifts: ROOT, or the bone `root` that rests at the origin.
+    #[inline(never)]
+    pub fn base(&self) -> usize {
+        if is(self.name(0), "root") && self.bones.first().is_some_and(|b| b.head.len() == rl(0.0)) { 0 } else { ROOT }
+    }
+
+    /// Goes a part `k` of the way to the pose `o`.
+    #[inline(never)]
+    pub fn toward(&mut self, o: &Rig, k: Real) {
+        for (b, y) in self.bones.iter_mut().zip(o.bones.iter()) {
+            b.q = b.q.toward(y.q, k);
+            b.mv = b.mv.lerp(y.mv, k);
+        }
+        self.settle();
+    }
+
+    /// Shifts the pose by `p`.
+    #[inline(never)]
+    pub fn shift(&mut self, p: V3) {
+        let up = self.base();
+        for b in self.bones.iter_mut() {
+            if b.up == up {
+                b.mv = b.mv.add(p);
+            }
+        }
+    }
+
+    /// The name of bone `i` in a GLB.
+    #[inline(never)]
+    pub fn alias(&self, i: usize) -> String {
+        let n = self.name(i);
+        let side = which(n.span(n.len().saturating_sub(2), n.len()), "_l _r");
+        let stem = if side < 2 { n.span(0, n.len().minus(2)) } else { n };
+        let k = which(stem, ALIASES[0]);
+        if k == usize::MAX || self.like == 0 {
+            return st(n);
+        }
+        let w = ALIASES[self.like % 4].split_whitespace().nth(k).unwrap_or(stem);
+        let (l, r) = if self.like == 3 { ("", ["_l", "_r", ""]) } else { (["Left", "Right", ""][side.min(2)], ["", "", ""]) };
+        cat!(if self.like == 2 { "mixamorig:" } else { "" }, l, w, r[side.min(2)])
     }
 
     /// Works out where the pose takes every bone. Gives the first bone without a length.
@@ -220,6 +272,30 @@ impl Rig {
         b.head = p;
         if last {
             b.tail = old.tail.add(p.sub(old.head));
+        }
+    }
+
+    /// The length of the two bones above bone `i`, or 0 without them.
+    #[inline(never)]
+    pub fn limb(&self, i: usize) -> Real {
+        let b = self.get(i);
+        match self.bones.get(b.up).map(|k| (k.head, self.bones.get(k.up))) {
+            Some((k, Some(h))) => b.head.sub(k).len() + k.sub(h.head).len(),
+            _ => rl(0.0),
+        }
+    }
+
+    /// Moves the end of bone `i` to `to`: by a turn that way or, with `slide`, by a shift.
+    #[inline(never)]
+    pub fn aim(&mut self, i: usize, to: V3, slide: bool) {
+        let (h, t) = (self.posed(i, rl(0.0)), self.posed(i, rl(1.0)));
+        let up = self.get(i).up;
+        let q = if up == ROOT { Quat::one() } else { self.get(up).motion.q }.inv();
+        let b = self.get_mut(i);
+        if slide {
+            b.mv = b.mv.add(q.turn(to.sub(t)));
+        } else {
+            b.q = q.mul(Quat::between(t.sub(h), to.sub(h)).mul(b.motion.q));
         }
     }
 
@@ -284,6 +360,14 @@ pub fn preset(name: &str) -> &'static str {
     }
 }
 
+/// Names of bones: Bob's, those of Unity's humanoid (also Godot's and VRM's), Mixamo's and Unreal's.
+const ALIASES: [&str; 4] = [
+    "hips spine chest neck head shoulder arm forearm hand thigh shin foot toes",
+    "Hips Spine Chest Neck Head Shoulder UpperArm LowerArm Hand UpperLeg LowerLeg Foot Toes",
+    "Hips Spine Spine1 Neck Head Shoulder Arm ForeArm Hand UpLeg Leg Foot ToeBase",
+    "pelvis spine_01 spine_02 neck_01 head clavicle upperarm lowerarm hand thigh calf foot ball",
+];
+
 /// The bones and shares that move a vertex: the shares add to 1. Numbers from the bone count up are
 /// half bones.
 #[derive(Clone, Copy, Debug)]
@@ -321,7 +405,7 @@ pub fn key(rig: &Value, h: u64, posed: bool) -> u64 {
     let mut h = h;
     if let Value::Rig(r) = rig {
         for b in &r.bones {
-            for p in [b.head, b.tail, V3::splat(rl(b.up.min(255).f64()) + if b.on { 0.5 } else { 0.0 }), b.q.v, V3::splat(b.q.w), b.mv].iter().take(if posed { 6 } else { 3 }) {
+            for p in [b.head, b.tail, V3::splat(rl(b.up.min(255).f64()) + if b.on && !posed { 0.5 } else { 0.0 }), b.q.v, V3::splat(b.q.w), b.mv].iter().take(if posed { 6 } else { 3 }) {
                 h = mix(h, *p);
             }
         }
@@ -475,7 +559,7 @@ mod heat {
     /// thick, however fine the mesh, and never cross the air between two limbs.
     #[inline(never)]
     pub fn weights(m: &Mesh, rig: &Rig) -> Vec<Rest> {
-        let mut v = vec![Rest { p: V3::zero(), n: V3::zero(), own: (0, rl(0.0)), hot: true, s: NONE }; m.verts.len()];
+        let mut v = vec![Rest { p: V3::zero(), n: V3::zero(), own: (0, rl(0.0)), hot: false, s: NONE }; m.verts.len()];
         // Normals, the enclosed volume (to tell inside out meshes) and, for each corner of a face,
         // the next vertex around it: on a closed mesh, each vertex's neighbours, once each.
         let mut near = lists(v.len());
@@ -497,15 +581,17 @@ mod heat {
                 last = *i;
             }
         }
+        let face = rig.find("head", false).unwrap_or(ROOT);
         let flip = if vol < rl(0.0) { rl(-4.0) } else { rl(4.0) };
         let mut i = 0;
         while i < v.len() {
             let r = v.at_mut(i);
             r.p = *m.verts.at(i);
             r.n = r.n.norm().mul(flip);
-            r.owned(rig, near.at(i).len());
+            r.owned(rig, face);
             i += 1;
         }
+        islands(&mut v, &near, rig.bones.len());
         // Sweeps over the vertices, forth and back, until nothing moves much.
         let mut heat = vec![rl(0.0); rig.bones.len()];
         let mut round = 0;
@@ -547,15 +633,20 @@ mod heat {
             o
         }
 
-        /// Gives the vertex, with `k` neighbours, to the bone it is nearest to.
+        /// Gives the vertex to the bone it is nearest to; `face` is the head.
         #[inline(never)]
-        fn owned(&mut self, rig: &Rig, k: usize) {
+        fn owned(&mut self, rig: &Rig, face: usize) {
             let mut best = (0, rl(1e300), rl(1.0));
             let mut i = 0;
-            while i < rig.bones.len().times(2) {
-                let b = rig.get(i / 2);
-                let (mut n, mut a, mut d) = (i / 2, b.head, b.tail.sub(b.head));
-                if i % 2 == 1 {
+            let all = rig.bones.len().times(2);
+            while i < all || (i == all && face != ROOT) {
+                let j = if i < all { i / 2 } else { face };
+                let b = rig.get(j);
+                let (mut n, mut a, mut d) = (j, b.head, b.tail.sub(b.head));
+                if i == all {
+                    // An upright head has a jaw in front of the neck.
+                    d = v3(rl(0.0), d.z * -0.7, d.z * -0.3);
+                } else if i % 2 == 1 {
                     // What joins a bone to a child that starts away from it: a hip, a shoulder.
                     n = b.up;
                     if n != ROOT {
@@ -575,9 +666,51 @@ mod heat {
                 }
                 i += 1;
             }
-            self.own = (best.0, rl(k.f64()) * 0.5 / (best.2 + 1e-18));
+            self.own = (best.0, best.2);
             self.s.b[0] = best.0;
             self.s.w[0] = rl(1.0);
+        }
+    }
+
+    /// Turns the squared distance of each vertex to its bone into the heat that it gets from it. In a
+    /// fold (a mouth, between toes) every bone near is in front of the surface, so one far off has it,
+    /// as a patch cut off from the rest that this bone has: there the skin around it counts instead.
+    #[inline(never)]
+    fn islands(v: &mut Vec<Rest>, near: &Vec<Vec<u32>>, bones: usize) {
+        let mut best = vec![rl(1e300); bones];
+        for r in v.iter() {
+            let b = best.at_mut(r.own.0 as usize);
+            *b = fmin(*b, r.own.1);
+        }
+        for i in 0..v.len() {
+            if v.at(i).hot {
+                continue;
+            }
+            let own = v.at(i).own.0;
+            let mut patch = vec![i as u32];
+            v.at_mut(i).hot = true;
+            let mut d = v.at(i).own.1;
+            let mut k = 0;
+            while k < patch.len() {
+                for j in near.at(*patch.at(k) as usize) {
+                    let r = v.at_mut(*j as usize);
+                    if !r.hot && r.own.0 == own {
+                        r.hot = true;
+                        d = fmin(d, r.own.1);
+                        patch.put(*j);
+                    }
+                }
+                k = k.plus(1);
+            }
+            let far = d > *best.at(own as usize) * 2.0;
+            let heat = if far { rl(0.0005) } else { rl(0.5) };
+            for j in &patch {
+                let r = v.at_mut(*j as usize);
+                r.own.1 = rl(near.at(*j as usize).len().f64()) * heat / (r.own.1 + 1e-18);
+                if far {
+                    r.s = NONE;
+                }
+            }
         }
     }
 
