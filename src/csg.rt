@@ -935,11 +935,11 @@ pub fn boolean_in(mut a: Mesh, b: &Mesh, op: Op) -> Mesh {
     // and 1e-3 of its size, which breaks near coincidences.
     let (lo, hi) = b.bbox();
     let e = hi.sub(lo).len();
-    let mut r = boolean_near(&mut a, b, &[(lo, hi)], op, 0);
+    let mut r = boolean_near(&mut a, b, &[b], op, 0);
     let mut s = 1e-5 * e;
     while r == Err(true) && s < 2e-3 * e {
         let t = b.transformed(&Mat::translate(vf(0.31, 0.57, 0.76).mul(s)));
-        r = boolean_near(&mut a, &t, &[t.bbox()], op, 0);
+        r = boolean_near(&mut a, &t, &[&t], op, 0);
         discard(t);
         s *= 10.0;
     }
@@ -955,7 +955,7 @@ pub fn boolean_in(mut a: Mesh, b: &Mesh, op: Op) -> Mesh {
 /// boolean of those faces and the ones that touch them replaces them. Err(false) if that does
 /// not apply; Err(true), with the same faces in `a`, if the new ones do not close up with the rest.
 #[inline(never)]
-pub fn boolean_near(a: &mut Mesh, b: &Mesh, boxes: &[(V3, V3)], op: Op, same: usize) -> Result<(), bool> {
+pub fn boolean_near(a: &mut Mesh, b: &Mesh, tools: &[&Mesh], op: Op, same: usize) -> Result<(), bool> {
     let nv = a.verts.len();
     if (same == 0 && a.faces.len() < 4096) || b.faces.is_empty() || op == Op::Intersect {
         return Err(false);
@@ -963,7 +963,7 @@ pub fn boolean_near(a: &mut Mesh, b: &Mesh, boxes: &[(V3, V3)], op: Op, same: us
     let ((alo, ahi), (blo, bhi)) = (a.bbox(), b.bbox());
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
     let mut outer = flags(nv, false);
-    let (mut p, ray) = near_split(a, boxes, (blo, bhi), 1e-6 * scale, ahi.sub(alo).max(V3::splat(rl(1e-9))).len(), &mut outer, same).ok_or(false)?;
+    let (mut p, ray) = near_split(a, tools, (blo, bhi), 1e-6 * scale, ahi.sub(alo).max(V3::splat(rl(1e-9))).len(), &mut outer, same).ok_or(false)?;
     p.verts = std::mem::take(&mut a.verts);
     let polys = local_polys(&p, b, op, &ray, scale, false, same == 1);
     a.verts = std::mem::take(&mut p.verts);
@@ -1065,18 +1065,37 @@ pub fn boolean_near(a: &mut Mesh, b: &Mesh, boxes: &[(V3, V3)], op: Op, same: us
     if ok { Ok(()) } else { Err(shape != Some(false)) }
 }
 
-/// Moves to a new mesh the faces of `a` whose box meets one of `boxes`, up to 8 that together
-/// hold the tool and fill lo..hi, and unless `same` is 1 those that touch them, and marks the corners of the others in `outer`. Gives it with a RayGrid of the
+/// Moves to a new mesh the faces of `a` whose box meets that of one of `tools`, up to 8 that
+/// together fill lo..hi, and unless `same` is 1 those that touch them, and marks the corners of the others in `outer`. Gives it with a RayGrid of the
 /// faces that a ray along +x from inside the tool's box can meet, or None if too many faces
 /// are near.
 #[inline(never)]
-fn near_split(a: &mut Mesh, boxes: &[(V3, V3)], (lo, hi): (V3, V3), pad: Real, s: Real, outer: &mut Vec<bool>, same: usize) -> Option<(Mesh, RayGrid)> {
+fn near_split(a: &mut Mesh, tools: &[&Mesh], (lo, hi): (V3, V3), pad: Real, s: Real, outer: &mut Vec<bool>, same: usize) -> Option<(Mesh, RayGrid)> {
     let nf = a.faces.len();
-    let mut near = flags(nf, false);
+    let mut close = flags(nf, false);
     let mut seen = flags(a.verts.len(), false);
     // For each box a byte with a bit for each side of it a corner is beyond. A face's box meets it when its corners
     // share no bit, and meets the part of space at +x of it when they share none but the last.
-    let grown: Vec<(V3, V3)> = boxes.iter().map(|(l, h)| (l.sub(V3::splat(pad)), h.add(V3::splat(pad)))).collect();
+    let grown: Vec<(V3, V3)> = tools.iter().map(|t| {
+        let (l, h) = t.bbox();
+        (l.sub(V3::splat(pad)), h.add(V3::splat(pad)))
+    }).collect();
+    // The planes of each tool's faces with all of it behind them: a face in front of one is
+    // not near.
+    let mut walls: Vec<Vec<(V3, Real)>> = Vec::new();
+    for t in tools {
+        let mut w = Vec::new();
+        if same != 0 {
+            for f in &t.faces {
+                let n = t.face_normal(f);
+                let d = n.dot((*t.verts.at((*f.at(0)) as usize))) + pad;
+                if t.verts.iter().all(|p| n.dot(*p) <= d) {
+                    w.put((n, d));
+                }
+            }
+        }
+        walls.put(w);
+    }
     // Whether a byte is 0.
     let clear = |c: u64| c.wrapping_sub(0x0101010101010101) & !c & 0x8080808080808080 != 0;
     let mut code: Vec<u64> = Vec::with_capacity(a.verts.len());
@@ -1104,8 +1123,13 @@ fn near_split(a: &mut Mesh, boxes: &[(V3, V3)], (lo, hi): (V3, V3), pad: Real, s
                 t.put(((*a.verts.at((*f.at(0)) as usize)), (*a.verts.at((*f.at(i.minus(1))) as usize)), (*a.verts.at((*f.at(i)) as usize))));
                 i += 1;
             }
-            if clear(c) {
-                (*near.at_mut(fi)) = true;
+            let mut near = false;
+            for w in walls.iter().rev() {
+                near = near || c & 0xff == 0 && !w.iter().any(|(n, d)| f.iter().all(|v| n.dot((*a.verts.at(*v as usize))) > *d));
+                c >>= 8;
+            }
+            if near {
+                (*close.at_mut(fi)) = true;
                 cnt = cnt.plus(1);
                 for v in f {
                     (*seen.at_mut(*v as usize)) = true;
@@ -1122,7 +1146,7 @@ fn near_split(a: &mut Mesh, boxes: &[(V3, V3)], (lo, hi): (V3, V3), pad: Real, s
     let mut fi = 0;
     while fi < nf {
         let f = a.faces.at(fi);
-        let mut stay = !(*near.at(fi));
+        let mut stay = !(*close.at(fi));
         for v in f {
             stay = stay && (same == 1 || !(*seen.at(*v as usize)));
         }
@@ -3422,8 +3446,16 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
 fn chain_region(edges: Vec<(V3, V3)>, np: V3, eps: Real, tol: Real, pinch: bool) -> Option<Vec<Vec<V3>>> {
     // Weld endpoints and chain loops.
     let mut pts: Vec<V3> = Vec::new();
-    let mut grid = PGrid::with_capacity(tol * 4.0, edges.len() * 2);
+    let few = pinch && edges.len() < 64;
+    let mut grid = PGrid::with_capacity(tol * 4.0, if few { 0 } else { edges.len() * 2 });
     let id_of = |v: V3, pts: &mut Vec<V3>, grid: &mut PGrid| -> u32 {
+        if few {
+            let i = pts.iter().position(|p| p.sub(v).len2() <= tol * tol).unwrap_or(pts.len());
+            if i == pts.len() {
+                pts.put(v);
+            }
+            return i.u32_in();
+        }
         let (x0, y0, z0) = grid.key(v.sub(V3::splat(tol)));
         let (x1, y1, z1) = grid.key(v.add(V3::splat(tol)));
         let mut x = x0;
@@ -3514,10 +3546,12 @@ fn part_pinches(de: &mut Vec<(u32, u32)>, pts: &mut Vec<V3>, n: V3) {
     while i < de.len() {
         let (a, v) = (*de.at(i));
         i = i.plus(1);
+        if de.iter().filter(|e| e.0 == v).count() < 2 {
+            continue;
+        }
         let p = (*pts.at(v as usize));
         let u = (*pts.at(a as usize)).sub(p);
-        let mut best = (rl(0.0), usize::MAX);
-        let mut outs = 0;
+        let mut best = (rl(7.0), usize::MAX);
         for (j, e) in de.iter().enumerate() {
             if e.0 == v {
                 let d = (*pts.at(e.1 as usize)).sub(p);
@@ -3525,17 +3559,16 @@ fn part_pinches(de: &mut Vec<(u32, u32)>, pts: &mut Vec<V3>, n: V3) {
                 if t <= rl(0.0) {
                     t = t + 6.283185307179586;
                 }
-                if outs == 0 || t < best.0 {
+                if t < best.0 {
                     best = (t, j);
                 }
-                outs = outs.plus(1);
             }
         }
-        if outs > 1 {
+        if let Some(e) = de.get_mut(best.1) {
             let c = pts.len().u32_in();
             pts.put(p);
+            e.0 = c;
             (*de.at_mut(i.minus(1))).1 = c;
-            (*de.at_mut(best.1)).0 = c;
         }
     }
 }
