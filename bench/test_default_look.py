@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""The look of a part that says little: shading without smooth(), colours in material names, the
+default camera and the exposure."""
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+import zlib
+
+BOB = Path(os.environ.get("BOB", Path(__file__).resolve().parents[1] / "bazel-bin/bob")).resolve()
+
+
+def run(script, name):
+    with TemporaryDirectory() as directory:
+        out = Path(directory) / name
+        subprocess.run([str(BOB), "eval", "-q", "--render" if name.endswith("png") else "--out", str(out), "-"],
+                       input=script, text=True, capture_output=True, timeout=60, check=True)
+        return out.read_bytes()
+
+
+def tilts(script):
+    """How far the corner normals of the GLB lean from their faces, in degrees: (face, tilt)."""
+    data = run(script, "a.glb")
+    n = struct.unpack_from("<I", data, 12)[0]
+    j, body = json.loads(data[20:20 + n]), data[28 + n:]
+    mesh = j["meshes"][0]["primitives"][0]
+
+    def read(i):
+        a = j["accessors"][i]
+        view = j["bufferViews"][a["bufferView"]]
+        k, t = {"SCALAR": 1, "VEC3": 3}[a["type"]], {5126: "f", 5125: "I", 5123: "H", 5121: "B"}[a["componentType"]]
+        x = struct.unpack_from("<%d%s" % (a["count"] * k, t), body, view.get("byteOffset", 0) + a.get("byteOffset", 0))
+        return [x[i:i + k] for i in range(0, len(x), k)] if k > 1 else x
+
+    pos, nor, ids = read(mesh["attributes"]["POSITION"]), read(mesh["attributes"]["NORMAL"]), read(mesh["indices"])
+    for i in range(0, len(ids), 3):
+        a, b, c = (pos[k] for k in ids[i:i + 3])
+        u, v = [q - p for p, q in zip(a, b)], [q - p for p, q in zip(a, c)]
+        f = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+        size = math.hypot(*f)
+        for k in ids[i:i + 3]:
+            cos = sum(p * q for p, q in zip(f, nor[k])) / size
+            yield tuple(x / size for x in f), math.degrees(math.acos(max(-1, min(1, cos))))
+
+
+def picture(script):
+    """The rows of RGB pixels of a small quick render."""
+    data = run(script + "\nrender(size=(80,60),spp=16,seed=3)\n", "a.png")
+    w, h = struct.unpack_from(">II", data, 16)
+    i, z = 8, b""
+    while i < len(data):
+        n, kind = struct.unpack_from(">I4s", data, i)
+        if kind == b"IDAT":
+            z += data[i + 8:i + 8 + n]
+        i += 12 + n
+    raw, rows, last = zlib.decompress(z), [], bytes(3 * w)
+    for y in range(h):
+        kind, line = raw[y * (3 * w + 1)], bytearray(raw[y * (3 * w + 1) + 1:(y + 1) * (3 * w + 1)])
+        for x in range(3 * w):
+            a, b, c = line[x - 3] if x > 2 else 0, last[x], last[x - 3] if x > 2 else 0
+            p = a + b - c
+            paeth = min((abs(p - a), 0, a), (abs(p - b), 1, b), (abs(p - c), 2, c))[2]
+            line[x] = (line[x] + (0, a, b, (a + b) // 2, paeth)[kind]) & 255
+        rows.append([tuple(line[x:x + 3]) for x in range(0, 3 * w, 3)])
+        last = bytes(line)
+    return rows
+
+
+class DefaultLook(unittest.TestCase):
+    def test_edges_stay_sharp(self):
+        for shape in ("box(1)", "box(1) | bevel(all,0.1)", "polygon(8,1,1)", 'text3d("BOB",0.5,0.1)',
+                      "extrude2d([(-2,0),(2,0),(0,0.5)],3)", "cyl(1,2) | flat()", "cyl(1,2) | smooth(0)"):
+            with self.subTest(shape=shape):
+                self.assertLess(max(t for _, t in tilts("a = " + shape)), 0.05)
+        self.assertLess(max(t for _, t in tilts("flat()\na = cyl(1,2)")), 0.05)
+
+    def test_round_sides_are_smooth_and_their_caps_flat(self):
+        # GLB is Y up.
+        for shape in ("cyl(1,2)", "cyl(1,2) | cut(box(1,1,3))"):
+            with self.subTest(shape=shape):
+                t = list(tilts("a = " + shape))
+                self.assertLess(max(x for f, x in t if abs(f[1]) > 0.99), 0.05)
+                self.assertGreater(max(x for f, x in t if abs(f[1]) < 0.01), 4)
+
+    def test_colour_words_in_names(self):
+        def colour(mat):
+            data = run("a = box(1) | mat(%s)" % mat, "a.glb")
+            return json.loads(data[20:20 + struct.unpack_from("<I", data, 12)[0]])["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][:3]
+        r, g, b = colour('"red_plastic"')
+        self.assertGreater(r, 4 * max(g, b))
+        r, g, b = colour('"Navy Blue paint"')
+        self.assertGreater(b, 2 * r)
+        self.assertLess(colour('"dark red"')[0], colour('"red"')[0])
+        # The words of a metal's name leave its colour, and a colour that is given counts.
+        self.assertEqual(colour('"dark_steel"'), colour('"steel"'))
+        self.assertEqual(colour('"red", color=(0,0,1)'), [0, 0, 1])
+        # Words, not letters: a "coloured" thing has no red.
+        self.assertEqual(colour('"coloured"'), colour('"thing"'))
+
+    def test_the_part_fills_the_picture(self):
+        for shape in ("sphere(1)", "box(0.1,0.1,3)", "box(5,1,0.1) | move(40,0,7)"):
+            with self.subTest(shape=shape):
+                rows = picture('a = %s | mat("neon", color=(1,0,0))\nworld(color=(0,0,0))\nrender(ground=false,bloom=0)' % shape)
+                hit = [(x, y) for y, r in enumerate(rows) for x, p in enumerate(r) if p[0] > 40]
+                x, y = [p[0] for p in hit], [p[1] for p in hit]
+                wide, high = (max(x) - min(x) + 1) / 80, (max(y) - min(y) + 1) / 60
+                self.assertAlmostEqual(max(wide, high), 0.8, delta=0.05)
+                self.assertAlmostEqual((max(x) + min(x)) / 2, 39.5, delta=4)
+                self.assertAlmostEqual((max(y) + min(y)) / 2, 29.5, delta=4)
+
+    def test_too_much_light_is_exposed_for(self):
+        def mean(end):
+            rows = picture('a = box(1)\ncamera((3,-3,2),(0,0,0))\nworld(color=(1,1,1),strength=4)\n' + end)
+            return sum(sum(p) for r in rows for p in r) / (3 * 80 * 60)
+        self.assertGreater(mean("render(exposure=0)"), 245)
+        self.assertLess(mean(""), 215)
+
+
+if __name__ == "__main__":
+    unittest.main()
