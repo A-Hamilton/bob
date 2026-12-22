@@ -269,8 +269,8 @@ pub enum Expr {
     Comp(Box<Expr>, Vec<String>, Box<Expr>, Option<Box<Expr>>),
     /// A comprehension whose items are lists, joined into one list (nested `for`).
     Flat(Box<Expr>),
-    /// An OP_ operator on two operands.
-    Bin(u8, Box<Expr>, Box<Expr>),
+    /// An OP_ operator on two operands, and where it is.
+    Bin(u8, Box<Expr>, Box<Expr>, Pos),
     Neg(Box<Expr>),
     Not(Box<Expr>),
     /// A call, and where its name is.
@@ -519,8 +519,9 @@ impl Parser {
             }
             let a = self.postfix();
             if self.op_at(OP_POW, OP_POW).is_some() {
+                let at = self.at();
                 self.next();
-                return Expr::Bin(OP_POW, bx(a), bx(self.deeper(6)));
+                return Expr::Bin(OP_POW, bx(a), bx(self.deeper(6)), at);
             }
             return a;
         }
@@ -535,9 +536,10 @@ impl Parser {
                 _ => None,
             };
             let Some(op) = op else { return a };
+            let at = self.at();
             self.next();
             let b = self.binary(k.plus(1));
-            a = Expr::Bin(op, bx(a), bx(b));
+            a = Expr::Bin(op, bx(a), bx(b), at);
             if k == 3 {
                 return a;
             }
@@ -1142,6 +1144,19 @@ pub struct Interp {
     asked: Option<Value>,
     /// Whether the statement has called inst(), which gives a count, not a part.
     inst: bool,
+    /// Whether to put parts in `kept`: when the script runs for several frames, and not inside a
+    /// function or a comprehension, where a place in the script has more than one value.
+    pub keep: bool,
+    /// Parts that come out the same in every frame, each with the variables that hold a part and were
+    /// read for it, and where the script makes them.
+    kept: Vec<(String, Mesh)>,
+    kept_at: Vec<u64>,
+    /// Set by what may differ from frame to frame (the time, and variables made with it, `moved`) and
+    /// by what does more than give a value: an expression that ends without it can be kept.
+    timed: bool,
+    moved: String,
+    /// The variables with a part that were read.
+    read: String,
 }
 
 #[derive(Drop)]
@@ -1853,7 +1868,7 @@ pub fn once(warn: &mut Vec<String>, w: String) {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), moving: false, swings: Vec::new(), pick: 0, clip: 0, again: 0, asked: None, inst: false }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), moving: false, swings: Vec::new(), pick: 0, clip: 0, again: 0, asked: None, inst: false, keep: false, kept: Vec::new(), kept_at: Vec::new(), timed: false, moved: String::new(), read: String::new() }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -1865,6 +1880,8 @@ impl Interp {
         std::mem::swap(&mut self.binds, &mut old.binds);
         std::mem::swap(&mut self.swings, &mut old.swings);
         std::mem::swap(&mut self.moves, &mut old.moves);
+        std::mem::swap(&mut self.kept, &mut old.kept);
+        std::mem::swap(&mut self.kept_at, &mut old.kept_at);
         self.pick = old.pick;
         self.held = old.held;
     }
@@ -1940,6 +1957,73 @@ impl Interp {
         }
     }
 
+    /// Notes whether the variable `name`, just set, is one that may differ in the next frame.
+    #[inline(never)]
+    fn note_moved(&mut self, name: &str) {
+        if self.timed {
+            put!(self.moved, name, ' ');
+        }
+    }
+
+    /// Notes that the variable `n`, which holds a part, is read.
+    #[inline(never)]
+    fn note_read(&mut self, n: &str) {
+        if self.scene.part(n).is_some() && self.scene.shown(n) {
+            self.scene.used.put(st(n));
+        }
+        if self.keep {
+            put!(self.read, n, ' ');
+        }
+    }
+
+    /// `eval_inner` of the call or operator at `at`, or the part that it gave in another frame if nothing
+    /// that went into it can differ.
+    #[inline(never)]
+    fn eval_kept(&mut self, e: &Expr, at: Pos) -> Result<Value, String> {
+        let at = pkey(at.0.u32(), at.1.u32());
+        let n = self.kept.len();
+        let (mut i, mut size) = (0, 0usize);
+        while i < n {
+            if *self.kept_at.at(i) == at {
+                let (read, m) = self.kept.at(i);
+                let (read, v) = (st(read), mesh_val(m.clone()));
+                let mut from = 0;
+                while let Some(to) = find(&read, " ", from) {
+                    self.note_read(read.as_str().span(from, to));
+                    from = to.plus(1);
+                }
+                return Ok(v);
+            }
+            size = size.plus(self.kept.at(i).1.verts.len());
+            i = i.plus(1);
+        }
+        let timed = std::mem::replace(&mut self.timed, false);
+        let mut read = std::mem::take(&mut self.read);
+        // An empty list shows every warning, also one that is there already.
+        let mut warn = std::mem::take(&mut self.scene.warn);
+        let r = self.eval_inner(e);
+        if let Ok(Value::Mesh(m)) = &r {
+            if !self.timed && self.scene.warn.is_empty() && self.missing_assets.is_empty() && size.plus(m.verts.len()) < 1 << 19 {
+                // It takes the place of those it is made of.
+                while self.kept.len() > n {
+                    discard(self.kept.pop());
+                    self.kept_at.pop();
+                }
+                self.kept.put((st(&self.read), (**m).clone()));
+                self.kept_at.put(at);
+            }
+        }
+        std::mem::swap(&mut warn, &mut self.scene.warn);
+        warn.reverse();
+        while let Some(w) = warn.pop() {
+            once(&mut self.scene.warn, w);
+        }
+        put!(read, self.read);
+        self.read = read;
+        self.timed = self.timed || timed;
+        r
+    }
+
     /// Runs a parsed script (see `parse`).
     pub fn run(&mut self, mut prog: Vec<Stmt>) -> Result<(), String> {
         // Taken from the end of a reversed list, which keeps the code for a partly used
@@ -1953,6 +2037,7 @@ impl Interp {
                 Stmt::Assign(name, e, line) => {
                     self.line = line;
                     self.inst = false;
+                    self.timed = false;
                     let e = std::rc::Rc::new(e);
                     self.done.put((crate::text::st(&name), e.clone()));
                     let v = self.stmt_value(&e, line, true)?;
@@ -1983,10 +2068,12 @@ impl Interp {
                     } else {
                         self.set_var(&name, v);
                     }
+                    self.note_moved(&name);
                 }
                 Stmt::Expr(e, line) => {
                     self.line = line;
                     self.inst = false;
+                    self.timed = false;
                     let v = self.stmt_value(&e, line, false)?;
                     if is_meshes(&v) && self.scene.parts.is_empty() {
                         let mut mm = to_mesh(&v).unwrap();
@@ -1995,6 +2082,7 @@ impl Interp {
                         }
                         self.scene.set_part("result", mm.clone(), None);
                         self.set_var("result", mesh_val(mm));
+                        self.note_moved("result");
                     }
                 }
             }
@@ -2007,7 +2095,11 @@ impl Interp {
             return Err(st("recursion too deep"));
         }
         self.eval_depth = self.eval_depth.plus(1);
-        let r = self.eval_inner(e);
+        let r = match e {
+            // What comes with --set is on the first line of a text of its own.
+            Expr::Call(_, _, _, at) | Expr::Bin(_, _, _, at) if self.keep && at.0 > 1 => self.eval_kept(e, *at),
+            _ => self.eval_inner(e),
+        };
         self.eval_depth = self.eval_depth.minus(1);
         r
     }
@@ -2017,11 +2109,10 @@ impl Interp {
             Expr::Num(v) => Ok(Value::Num(*v)),
             Expr::Str(s) => Ok(Value::Str(st(s))),
             Expr::Name(n) => {
+                self.timed = self.timed || which(n, &self.moved) != usize::MAX;
                 if let Some(v) = self.lookup(n) {
                     if let Value::Mesh(_) = v {
-                        if self.scene.part(n).is_some() && self.scene.shown(n) {
-                            self.scene.used.put(st(n));
-                        }
+                        self.note_read(n);
                     }
                     return Ok(v);
                 }
@@ -2030,7 +2121,9 @@ impl Interp {
                 }
                 // The time names: seconds, the frame, the number of frames and frames a second.
                 let [f, nf, fps] = self.time;
-                match which(n.as_str(), "t frame frames fps") {
+                let k = which(n.as_str(), "t frame frames fps");
+                self.timed = self.timed || k < 4;
+                match k {
                     /* t */ 0 => return Ok(Value::Num(f / fps)),
                     /* frame */ 1 => return Ok(Value::Num(f)),
                     /* frames */ 2 => return Ok(Value::Num(nf)),
@@ -2061,6 +2154,7 @@ impl Interp {
                 };
                 let mark = self.vars.len();
                 let mut out = Vec::new();
+                let keep = std::mem::replace(&mut self.keep, false);
                 for x in xs {
                     if vars.len() == 1 {
                         self.vars.put((st(&vars[0]), x));
@@ -2077,19 +2171,20 @@ impl Interp {
                             _ => return Err(st("cannot unpack a non-list in a comprehension")),
                         }
                     }
-                    let keep = match filt {
+                    let pass = match filt {
                         Some(f) => {
                             let c = self.eval(f)?;
                             truthy(&c)
                         }
                         None => true,
                     };
-                    if keep {
+                    if pass {
                         let v = self.eval(elem)?;
                         out.put(v);
                     }
                     self.vars.truncate(mark);
                 }
+                self.keep = keep;
                 Ok(Value::List(out))
             }
             Expr::Flat(inner) => match self.eval(inner)? {
@@ -2150,7 +2245,7 @@ impl Interp {
                     (a, _) => Err(cat!("cannot index a ", a.kind())),
                 }
             }
-            Expr::Bin(op, a, b) => {
+            Expr::Bin(op, a, b, _) => {
                 if *op == OP_AND {
                     let av = self.eval(a)?;
                     if !truthy(&av) {
@@ -2185,6 +2280,7 @@ impl Interp {
                 }
                 // A part that is only measured is still shown and written.
                 if among(name, " volume bbox section clearance print ") {
+                    self.timed = true;
                     self.unuse(mark);
                 }
                 if let (true, Some(Expr::Name(n))) = (is(name, "inst") || is(name, "instance"), args.first()) {
@@ -2224,6 +2320,7 @@ impl Interp {
                     i -= 1;
                     let (k, v) = self.vars.at(i);
                     if is(k, n) {
+                        self.timed = self.timed || which(n, &self.moved) != usize::MAX;
                         path.put(i);
                         return Ok(matches!(v, Value::List(_)));
                     }
@@ -2305,7 +2402,10 @@ impl Interp {
         let mut i = 0;
         while i < self.funcs.len() {
             if is(&self.funcs[i].name, name) {
-                return self.call_user(i, a);
+                let keep = std::mem::replace(&mut self.keep, false);
+                let r = self.call_user(i, a);
+                self.keep = keep;
+                return r;
             }
             i += 1;
         }
@@ -2349,6 +2449,7 @@ impl Interp {
     /// frames go through one after the other. `clip` is the one that runs, and t starts at 0 in each.
     #[inline(never)]
     fn clips(&mut self, a: &Args) -> Result<Value, String> {
+        self.timed = true;
         a.used.set(!0);
         let once = items_or(a.kw("once"));
         let first = self.scene.clips.is_empty();
@@ -2397,6 +2498,7 @@ impl Interp {
         self.time = [f, self.scene.clips.at(i).frames(fps), fps];
         let name = st(&self.scene.clips.at(i).name);
         self.set_var("clip", Value::Str(name));
+        self.note_moved("clip");
         Ok(Value::None)
     }
 
@@ -2433,11 +2535,14 @@ impl Interp {
         // The script's own functions stay out of it.
         std::mem::swap(&mut self.funcs, &mut self.moves);
         self.moving = true;
+        let keep = std::mem::replace(&mut self.keep, false);
         if self.funcs.is_empty() {
             self.run(parse(&unpacked(0, packed::ANIM))?)?;
         }
         let v = self.eval_text(&cat!('_', name, "()"));
         self.moving = false;
+        self.keep = keep;
+        self.timed = true;
         std::mem::swap(&mut self.funcs, &mut self.moves);
         self.vars.truncate(mark);
         let v = v?;
@@ -2466,6 +2571,7 @@ impl Interp {
     /// rendered before; `swings` only saves the time to work them out twice.
     #[inline(never)]
     fn jiggle(&mut self, a: &Args) -> Result<Value, String> {
+        self.timed = true;
         let mut v = a.get(0, "rig").unwrap_or(&Value::None).clone();
         if self.again == 1 {
             return Ok(v);
@@ -2549,6 +2655,7 @@ impl Interp {
     #[inline(never)]
     fn pose_then(&mut self) -> Result<Value, String> {
         let done = std::mem::take(&mut self.done);
+        let keep = std::mem::replace(&mut self.keep, false);
         self.again = 1;
         let mut r = Ok(Value::None);
         for (i, (name, e)) in done.iter().enumerate() {
@@ -2562,6 +2669,7 @@ impl Interp {
             }
         }
         self.done = done;
+        self.keep = keep;
         match self.asked.take() {
             Some(v) => {
                 self.err_at = None;
@@ -2678,7 +2786,12 @@ impl Interp {
     #[inline(never)]
     fn eval_text(&mut self, s: &str) -> Result<Value, String> {
         match parse(s)?.first() {
-            Some(Stmt::Expr(e, _)) => self.eval(e),
+            Some(Stmt::Expr(e, _)) => {
+                let keep = std::mem::replace(&mut self.keep, false);
+                let v = self.eval(e);
+                self.keep = keep;
+                v
+            }
             _ => Ok(Value::None),
         }
     }
@@ -2713,6 +2826,7 @@ impl Interp {
     /// part | bind(pose, bones=): the part bent with the skeleton, or with those bones only.
     #[inline(never)]
     fn bind(&mut self, a: &Args) -> Result<Value, String> {
+        self.timed = true;
         let mut out = mesh_val(a.mesh(0, "part")?);
         if let Value::Mesh(m) = &mut out {
             self.bend(m, a.get(1, "rig").unwrap_or(&Value::None).clone(), a)?;
@@ -2776,7 +2890,10 @@ impl Interp {
         if let Some(m) = self.part_op(name, a)? {
             return Ok(mesh_val(m));
         }
-        match which(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor photo") {
+        let k = which(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor photo");
+        // All but the booleans and join() may change more than a part.
+        self.timed = self.timed || k > 5 && k != 12;
+        match k {
             /* add union */ 0 | 1 => {
                 if a.pos.len() == 1 && a.kw("at").is_none() {
                     return Ok(mesh_val(a.mesh(0, "parts")?));
@@ -2797,8 +2914,10 @@ impl Interp {
                 if n > nb && shells(&tool) == 1 {
                     let (lo, hi) = tool.bbox();
                     self.loose = Some(lo.lerp(hi, rl(0.5)));
+                    self.timed = true;
                 } else if n < nb {
                     self.loose = None;
+                    self.timed = true;
                 }
                 Ok(mesh_val(r))
             }
@@ -3327,6 +3446,8 @@ impl Interp {
                     self.note(cat!("mat(\"", m.mat.name, "\") is no preset, so it looks plain; give color= etc. (see `bob spec materials`)"));
                 }
                 // Sculta's faces= paints only some faces; Bob has one material a part.
+                // Which picture has which number depends on what came before.
+                self.timed = self.timed || m.mat.ti != [0; 5];
                 if a.kw("faces").is_some() {
                     self.note(cat!("mat(faces=) is not supported: the material covers the whole part"));
                 }
