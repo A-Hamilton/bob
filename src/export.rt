@@ -204,14 +204,9 @@ pub fn shade(m: &Mesh) -> Shaded {
 }
 
 /// +0 and -0 are the same coordinate; keep +0 so later bit compares match.
-#[inline(never)]
-fn zero(x: Real) -> Real {
-    if x == rl(0.0) { rl(0.0) } else { x }
-}
-
-#[inline(never)]
+#[inline(always)]
 fn canon(v: V3) -> V3 {
-    v3(zero(v.x), zero(v.y), zero(v.z))
+    v.add(V3::zero())
 }
 
 /// Coplanar boolean fragments can disagree in the last bits of a face normal.
@@ -262,57 +257,47 @@ fn tex_path<'a>(scene: Option<&'a Scene>, ti: u8) -> &'a str {
 #[inline(never)]
 fn weld(sh: &Shaded, src: &mut Vec<u32>) -> Shaded {
     let n = sh.pos.len();
-    let mut keys: Vec<u64> = room(n);
-    let mut i = 0;
-    while i < n {
-        let k = mix(mix(0, canon((*sh.pos.at(i)))), snap_nrm((*sh.nrm.at(i))));
-        keys.put(sh.uv.get(i).map_or(k, |t| mix(k, *t)));
-        i += 1;
+    let mut cap = 64;
+    while cap < n {
+        cap = cap.times(2);
     }
-    // A run of equal keys is in ascending corner order: each corner joins the first earlier one equal to it.
-    let ord = sort_order(&keys);
-    let mut rep = iota(n);
-    let mut s = 0;
-    while s < n {
-        let mut e = s.plus(1);
-        while e < n && (*keys.at((*ord.at(e)))) == (*keys.at((*ord.at(s)))) {
-            e += 1;
-        }
-        let mut j = s.plus(1);
-        while j < e {
-            let c = (*ord.at(j));
-            let mut k = s;
-            while k < j {
-                let d = (*ord.at(k));
-                if (*rep.at(d)) == d && same(canon((*sh.pos.at(d))), canon((*sh.pos.at(c)))) && same(snap_nrm((*sh.nrm.at(d))), snap_nrm((*sh.nrm.at(c)))) && src.get(d) == src.get(c) && (sh.uv.is_empty() || same(*sh.uv.at(d), *sh.uv.at(c))) {
-                    (*rep.at_mut(c)) = d;
-                    break;
-                }
-                k += 1;
-            }
-            j += 1;
-        }
-        s = e;
-    }
-    // Corner i is the i-th in shade's soup, and rep[i] <= i: rep becomes the new vertex numbers.
+    // The last of the new vertices in each bucket, and for each of them the one before it there.
+    let mut last = filled32(cap, u32::MAX);
+    let mut before: Vec<u32> = Vec::new();
     let mut out = Shaded { pos: Vec::new(), nrm: Vec::new(), idx: room(n), uv: Vec::new() };
     let mut i = 0;
     while i < n {
-        let r = (*rep.at(i));
-        (*rep.at_mut(i)) = if r == i {
-            out.pos.put(canon((*sh.pos.at(i))));
-            out.nrm.put(snap_nrm((*sh.nrm.at(i))));
-            if let Some(t) = sh.uv.get(i) {
+        let (p, q, t) = (canon((*sh.pos.at(i))), snap_nrm((*sh.nrm.at(i))), sh.uv.get(i));
+        let mut k = mix(mix(0, p), q);
+        if let Some(t) = t {
+            k = mix(k, *t);
+        }
+        // Each product carries what differs up, not down.
+        let k = (k >> 40) as usize & cap.minus(1);
+        let mut c = (*last.at(k));
+        while c != u32::MAX {
+            let d = c as usize;
+            if same((*out.pos.at(d)), p) && same((*out.nrm.at(d)), q) && src.get(d) == src.get(i) && t.map_or(true, |t| same(*out.uv.at(d), *t)) {
+                break;
+            }
+            c = (*before.at(d));
+        }
+        if c == u32::MAX {
+            let d = before.len();
+            c = d.u32_in();
+            before.put((*last.at(k)));
+            (*last.at_mut(k)) = c;
+            out.pos.put(p);
+            out.nrm.put(q);
+            if let Some(t) = t {
                 out.uv.put(*t);
             }
+            // At most i of them so far: the corners to come still have theirs.
             if let Some(v) = src.get(i).copied() {
-                *src.at_mut(out.pos.len().minus(1)) = v;
+                *src.at_mut(d) = v;
             }
-            out.pos.len().minus(1)
-        } else {
-            (*rep.at(r))
-        };
-        out.idx.put((*rep.at(i)).u32());
+        }
+        out.idx.put(c);
         i += 1;
     }
     out
@@ -452,7 +437,7 @@ fn put_channel(s: &mut String, x: Real) {
 /// An attribute with a length in millimetres, to a nanometre.
 #[inline(never)]
 fn put_length(s: &mut String, key: &str, x: Real) {
-    put!(*s, key, zero((x * 1e6).round() / 1e6), '"');
+    put!(*s, key, (x * 1e6).round() / 1e6 + 0.0, '"');
 }
 
 /// Core 3MF: each part is an object with its name and base colour, in millimetres, Z up. Copies made
