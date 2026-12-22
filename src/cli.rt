@@ -6,6 +6,7 @@ use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::num::parse_f64;
+use crate::uv::{self, byte, decode_png, shrink};
 use crate::text::{find, is, parse_i64, parse_usize, st, Fixed, Piece, Quoted, Sep, which};
 use crate::{export, render};
 use crate::conv::{Strict, ToF64, ToUsize};
@@ -480,25 +481,28 @@ fn load_images(sc: &mut Scene) -> Result<(), String> {
     if sc.tex.iter().any(|f| f.trim().is_empty()) {
         return Err(st("expected a non-empty texture path"));
     }
+    if !sc.images.is_empty() {
+        return Ok(());
+    }
     sc.tex.put(st(&sc.world.hdri));
-    for f in &sc.tex {
+    let small = sc.uv_maps();
+    for (i, f) in sc.tex.iter().enumerate() {
         if !f.is_empty() {
-            match std::fs::read(f).ok().and_then(|d| decode_hdr(&d)) {
-                Some((w, h, px)) => sc.images.put(Img { w, h, px }),
-                None => return Err(cat!("can't read the picture ", f, " (Radiance .hdr)")),
+            let d = std::fs::read(f).map_err(|e| cat!("can't read the picture ", f, ": ", &e))?;
+            let png = d.starts_with(b"\x89PNG");
+            let color = |m: &Material| m.ti[0] as usize == i.plus(1);
+            let got = if png { decode_png(&d, sc.parts.iter().any(|p| color(&p.1.mat)) || color(&sc.render.ground_mat)) } else { decode_hdr(&d) };
+            let Some((w, h, px)) = got else {
+                return Err(cat!("can't read the picture ", f, ": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)"));
+            };
+            let mut im = Img { w, h, px };
+            if small {
+                shrink(&mut im);
             }
+            sc.images.put(im);
         }
     }
     Ok(())
-}
-
-/// The byte at `i`, or 0 past the end.
-#[inline(never)]
-fn byte(b: &[u8], i: usize) -> usize {
-    match b.get(i) {
-        Some(c) => *c as usize,
-        None => 0,
-    }
 }
 
 /// Radiance .hdr (run-length scanlines, as every current tool writes them), in linear light.
@@ -658,12 +662,14 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
 fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<Vec<export::Take>, String> {
     let mut takes: Vec<export::Take> = Vec::new();
     for (name, m) in parts {
-        if let Some(b) = &m.mat.rig {
+        if let Some(b) = m.mat.bind() {
             if b.mark == crate::rig::mark(&m.verts, 0) {
                 let mut rest = m.clone();
+                rest.hold();
                 for (p, r) in rest.verts.iter_mut().zip(b.rest.iter()) {
                     *p = r.p;
                 }
+                rest.drape(None);
                 takes.put(export::Take { name: st(name), rest, poses: Vec::new(), key: 0 });
             } else {
                 complain_as("warning: ", &cat!(name, ": changed after bind(), so the GLB has it as a still; bind last"));
@@ -683,7 +689,7 @@ fn film(it: &mut Interp, parts: &Vec<(String, Mesh)>, src: &str, o: &Opts, n: us
             }
         }
         for t in takes.iter_mut() {
-            let now = if k == 0 { t.rest.mat.rig.as_ref() } else { it.scene.part(&t.name).and_then(|m| m.mat.rig.as_ref()) };
+            let now = if k == 0 { t.rest.mat.bind() } else { it.scene.part(&t.name).and_then(|m| m.mat.bind()) };
             let p = match now {
                 Some(b) if k == 0 || crate::rig::alike(&b.rig, t.poses.at(0)) => &b.rig,
                 _ => t.poses.at(k.minus(1)),
@@ -726,10 +732,10 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
     // Which parts to export.
     let mut chosen: Vec<(String, Mesh)> = Vec::new();
     // The parts bound to a skeleton go out together, body, eyes and clothes, in place of the last part.
-    let bound = sc.parts.iter().any(|p| p.1.mat.rig.is_some() && sc.shown(&p.0));
+    let bound = sc.parts.iter().any(|p| p.1.mat.bind().is_some() && sc.shown(&p.0));
     if o.scene || bound {
         for (n, m) in &sc.parts {
-            if o.scene || (m.mat.rig.is_some() && sc.shown(n)) {
+            if o.scene || (m.mat.bind().is_some() && sc.shown(n)) {
                 chosen.put((st(n), m.clone()));
             }
         }
@@ -761,6 +767,9 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         } else if is(fmt, "3mf") {
             export::mf3(&refs, &it.scene.units)?
         } else {
+            if it.scene.uv_maps() {
+                load_images(&mut it.scene)?;
+            }
             let takes = film(&mut it, &chosen, src, o, n, fps)?;
             export::glb(&refs, Some(&it.scene), &takes, fps)
         };
@@ -859,10 +868,10 @@ fn read_u32(b: &[u8], i: usize) -> u32 {
     (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
 }
 
-/// The point in a line of a mesh file, the numbers among its words after the first: three, or with
-/// `more` the first three of more.
+/// The first three numbers among the words of a line of a mesh file after the first, 0 for those it
+/// doesn't have, and how many it has.
 #[inline(never)]
-fn line_point(line: &str, more: bool) -> Option<V3> {
+fn line_point(line: &str) -> (V3, usize) {
     let mut xs = [rl(0.0); 3];
     let mut n = 0;
     for t in line.split_whitespace().skip(1) {
@@ -873,19 +882,15 @@ fn line_point(line: &str, more: bool) -> Option<V3> {
             n = n.plus(1);
         }
     }
-    if n == 3 || (more && n > 3) { Some(v3(xs[0], xs[1], xs[2])) } else { None }
+    (v3(xs[0], xs[1], xs[2]), n)
 }
 
-/// The corners in the `f` line of an OBJ file that has `n` vertices so far.
+/// The corners in the `f` line of an OBJ file that has `n` vertices so far, or, with `k` 1, `n` UVs.
 #[inline(never)]
-fn line_face(line: &str, n: usize) -> Vec<u32> {
+fn line_face(line: &str, n: usize, k: usize) -> Vec<u32> {
     let mut f = Vec::new();
     for tok in line.split_whitespace().skip(1) {
-        let first = match tok.find('/') {
-            Some(p) => &tok[..p],
-            None => tok,
-        };
-        if let Some(i) = parse_i64(first) {
+        if let Some(i) = tok.split('/').nth(k).and_then(parse_i64) {
             let idx = if i < 0 { i.saturating_add(n.min(u32::MAX as usize) as i64) } else { i - 1 };
             if idx >= 0 && idx <= u32::MAX as i64 {
                 f.put(idx as u32);
@@ -905,6 +910,8 @@ pub fn wide_f32(bits: u32) -> f64 {
 fn load_mesh(path: &str) -> Result<Mesh, String> {
     let data = std::fs::read(path).map_err(|e| read_failed(path, &e))?;
     let mut m = Mesh::new();
+    // Its UVs, as `More::uv` has them.
+    let (mut on, mut vt, mut has): (Vec<V3>, Vec<V3>, bool) = (Vec::new(), Vec::new(), false);
     let stl = is_stl(path);
     if stl && (data.len() >= 84 && !data.starts_with(b"solid") || (data.len() >= 84 && 84 + 50 * read_u32(&data, 80) as usize == data.len())) {
         // A header may claim more faces than the file holds; read the ones it has.
@@ -931,7 +938,8 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
         for line in text.lines() {
             let w = line.split_whitespace().next().unwrap_or("");
             if if stl { w.starts_with("vertex") } else { is(w, "v") } {
-                if let Some(p) = line_point(line, !stl) {
+                let (p, n) = line_point(line);
+                if n == 3 || (n > 3 && !stl) {
                     let i = m.add_vert(p);
                     if stl {
                         f.put(i);
@@ -940,12 +948,20 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
             } else if stl && w.starts_with("endloop") {
                 m.faces.put(std::mem::take(&mut f));
             } else if !stl && is(w, "f") {
-                let f = line_face(line, m.verts.len());
+                let f = line_face(line, m.verts.len(), 0);
                 if f.len() >= 3 {
+                    if !vt.is_empty() {
+                        let g = line_face(line, vt.len(), 1);
+                        has = has || !g.is_empty();
+                        uv::face(&f, &g, &m.verts, &vt, &mut on);
+                    }
                     m.faces.put(f);
                 } else {
                     discard(f);
                 }
+            } else if !stl && is(w, "vt") {
+                let p = line_point(line).0;
+                vt.put(if p.len2() < rl(1e18) { v3(p.x, p.y, rl(1.0)) } else { V3::zero() });
             }
         }
         discard(f);
@@ -963,6 +979,12 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
     }
     let (lo, hi) = m.bbox();
     weld(&mut m, 1e-6 * fmax(rl(1.0), hi.sub(lo).len()));
+    if has {
+        m.mat.set(None, on);
+        // On its triangles, however its faces are cut into them.
+        m.hold();
+        m.drape(None);
+    }
     Ok(m)
 }
 
