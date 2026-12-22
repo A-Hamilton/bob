@@ -301,7 +301,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
             // Exactly one shared end: a neighbour, not the edge itself.
             let mut shared = 0usize;
             for (x, y) in [(qa, pa), (qa, pb), (qb, pa), (qb, pb)] {
-                if x.sub(*y).len() <= tol {
+                if near(*x, *y, tol) {
                     shared = shared.plus(1);
                 }
             }
@@ -433,7 +433,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
             return o;
         }
     }
-    let tris = tri_list(m);
+    let ray = RayGrid::new(m, lo, hi);
     let n = es.len();
     // A concave edge has solid just beside it on face 1's outside; like Sculta, it is
     // filled in rather than cut.
@@ -443,7 +443,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     while k < n {
         let (pa, pb, n1, n2) = (*es.at(k));
         let (w1, w2) = (*ws.at(k));
-        fills.put(inside(pa.add(pb).mul(rl(0.5)).add(n1.sub(n2).mul(fmin(w1, w2) * 0.01)), &tris));
+        fills.put(ray.inside(pa.add(pb).mul(rl(0.5)).add(n1.sub(n2).mul(fmin(w1, w2) * 0.01))));
         k = k.plus(1);
     }
     // Where a cut edge runs on along a flat face into one other cut edge, turning less than
@@ -508,7 +508,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
             let p = end_of(&es, end);
             let d = p.sub(end_of(&es, end ^ 1)).norm();
             let w = fmin((*ws.at(end / 2)).0, (*ws.at(end / 2)).1);
-            closed || fill || !(hollow.iter().any(|(a, b, _, _)| a.sub(p).len() <= tol || b.sub(p).len() <= tol) && inside(p.add(d.mul(w * 0.5)).sub(n1.add(n2).mul(w * 0.01)), &tris))
+            closed || fill || !(hollow.iter().any(|(a, b, _, _)| a.sub(p).len() <= tol || b.sub(p).len() <= tol) && ray.inside(p.add(d.mul(w * 0.5)).sub(n1.add(n2).mul(w * 0.01))))
         };
         let run = (runs((*ch.at(0)) ^ 1), runs((*ch.at(ch.len().minus(1)))));
         if let Some(c) = chain_cutter(&es, &ws, &ch, closed, segs, fill, run) {
@@ -540,47 +540,87 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     // every cut unchecked.
     let mut out = m.clone();
     let r0 = closed_shape(&out);
-    let mut work: Vec<Vec<usize>> = Vec::new();
-    for pass in [false, true] {
-        let first = work.len();
-        let mut i = cutters.len();
-        while i > 0 {
-            i -= 1;
-            if (*cutters.at(i)).1 == pass {
-                let (c, r) = ((*cutters.at(i)).2, (*cutters.at(i)).3);
-                match work.iter_mut().skip(first).find(|b| !b.iter().any(|j| near(c, (*cutters.at(*j)).2, r + (*cutters.at(*j)).3 + pad))) {
-                    Some(b) => b.put(i),
-                    None => work.put(vec![i]),
+    let mut quick = r0.is_some();
+    loop {
+        let mut work: Vec<Vec<usize>> = Vec::new();
+        for pass in [false, true] {
+            let first = work.len();
+            let mut i = cutters.len();
+            while i > 0 {
+                i -= 1;
+                if (*cutters.at(i)).1 == pass {
+                    let (c, r) = ((*cutters.at(i)).2, (*cutters.at(i)).3);
+                    match work.iter_mut().skip(first).find(|b| !b.iter().any(|j| near(c, (*cutters.at(*j)).2, r + (*cutters.at(*j)).3 + pad))) {
+                        Some(b) => b.put(i),
+                        None => work.put(vec![i]),
+                    }
                 }
             }
         }
-    }
-    while let Some(b) = work.pop() {
-        let mut c = Mesh::new();
-        for j in &b {
-            c.append(&(*cutters.at(*j)).0);
-        }
-        let op = if (*cutters.at((*b.at(0)))).1 { Op::Union } else { Op::Subtract };
-        let next = boolean(&out, &c, op);
-        discard(c);
-        if r0.is_none() || closed_shape(&next) == r0 {
-            discard(std::mem::replace(&mut out, next));
+        while let Some(mut b) = work.pop() {
+            let op = if (*cutters.at((*b.at(0)))).1 { Op::Union } else { Op::Subtract };
+            if quick {
+                // On the faces near the cutters only, a few at a time and then one at a time; the
+                // rest go the long way below.
+                let mut rest: Vec<usize> = Vec::new();
+                for some in b.chunks(8) {
+                    let mut c = Mesh::new();
+                    let mut tools: Vec<&Mesh> = Vec::new();
+                    for j in some {
+                        c.append(&(*cutters.at(*j)).0);
+                        tools.push(&(*cutters.at(*j)).0);
+                    }
+                    if boolean_near(&mut out, &c, &tools, op, true).is_err() {
+                        for j in some {
+                            // Left out if it splits the part, or opens or closes a tunnel.
+                            let t = &(*cutters.at(*j)).0;
+                            if boolean_near(&mut out, t, &[t], op, true) == Err(true) {
+                                rest.put(*j);
+                            }
+                        }
+                    }
+                    discard(c);
+                }
+                discard(std::mem::replace(&mut b, rest));
+                if b.is_empty() {
+                    continue;
+                }
+            }
+            let mut c = Mesh::new();
+            for j in &b {
+                c.append(&(*cutters.at(*j)).0);
+            }
+            let next = boolean(&out, &c, op);
+            discard(c);
+            if r0.is_none() || closed_shape(&next) == r0 {
+                discard(std::mem::replace(&mut out, next));
+                discard(b);
+                continue;
+            }
+            discard(next);
+            if b.len() > 1 {
+                let h = b.len() / 2;
+                work.put(b[h..].to_vec());
+                work.put(b[..h].to_vec());
+            }
             discard(b);
-            continue;
         }
-        discard(next);
-        if b.len() > 1 {
-            let h = b.len() / 2;
-            work.put(b[h..].to_vec());
-            work.put(b[..h].to_vec());
+        // Corners next to edges, and edges of four faces, can go unseen from close by. If the
+        // part does not hold once they are joined: all of it the long way.
+        if quick {
+            cleanup(&mut out);
         }
-        discard(b);
+        if !quick || closed_shape(&out) == r0 {
+            break;
+        }
+        quick = false;
+        out = m.clone();
     }
     out
 }
 
 /// Whether a and b are at most s apart.
-#[inline(never)]
+#[inline]
 fn near(a: V3, b: V3, s: Real) -> bool {
     let d = a.sub(b);
     d.dot(d) <= s * s
