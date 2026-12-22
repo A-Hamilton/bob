@@ -254,6 +254,17 @@ class Updates(Case):
         self.assertIn("not there", v.until(lambda s: s["status"] == "error")["error"]["message"])
 
     @unittest.skipIf(os.name == "nt", "needs a shell script as bob")
+    def test_slow_save_is_one_update(self):
+        v = self.live(TWO)
+        first = v.until(lambda s: s["status"] == "ok")
+        v.save("")
+        time.sleep(0.6)
+        v.save(TWO + "c = cyl(1, 1)\n")
+        s = v.until(lambda s: s["status"] == "ok" and s["rev"] > first["rev"])
+        self.assertEqual((s["rev"], "c" in s["parts"]), (first["rev"] + 1, True))
+        v.save("")  # one that stays empty shows as such
+        self.assertEqual(v.until(lambda s: s["status"] == "ok" and s["rev"] > first["rev"] + 1)["parts"], {})
+
     def test_new_save_stops_a_running_build(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d)

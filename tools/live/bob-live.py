@@ -245,7 +245,7 @@ class Preview:
 
     # The watcher: runs in the main thread until closed.
     def watch(self, stop):
-        seen, src, gone = None, None, None
+        seen, src, gone, blank = None, None, None, None
         while not stop.is_set():
             now = [stamp(self.script)] + [stamp(os.path.join(self.cwd, f)) for f in self.files]
             if now != seen:
@@ -266,9 +266,12 @@ class Preview:
                 except OSError:
                     stop.wait(POLL)
                     continue
-                if not text.strip() and src and time.time() - now[0][0] / 1e9 < 0.3:
-                    stop.wait(POLL)  # emptied before being written again
-                    continue
+                if not text.strip() and src:  # a save may empty the file first, long before the text on a busy computer
+                    blank = blank or time.monotonic()
+                    if time.monotonic() - blank < 1:
+                        stop.wait(POLL)
+                        continue
+                blank = None
                 files = named_files(text)
                 same = src == text and files == self.files and seen is not None and seen[1:] == now[1:]
                 self.files = files
