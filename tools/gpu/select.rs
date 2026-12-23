@@ -1,6 +1,8 @@
 //! Which renderer a scene gets: the cards, the choice on the command line, and what still needs the CPU.
 use super::bridge;
 use super::Mesh;
+use std::ffi::{c_char, c_void, CString};
+use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Without a flag, a GPU renders if there is one.
@@ -28,29 +30,48 @@ pub fn share(scripts: &[String]) -> Option<Result<(), String>> {
     if scripts.len() < 2 || scripts.iter().any(|s| s == "-") || std::env::var_os(MARK).is_some() {
         return None;
     }
-    let bob = std::env::current_exe().ok()?;
+    let text = |s: std::ffi::OsString| CString::new(std::os::unix::ffi::OsStringExt::into_vec(s)).ok();
+    let bob = text(std::env::current_exe().ok()?.into())?;
     // Who holds the lock on this file has the card: two at once would only slow each other down.
     let turn = std::env::temp_dir().join(format!("bob-gpu-{}", std::process::id()));
     std::fs::File::create(&turn).ok()?;
-    let both: Vec<_> = (0..2).map(|k| {
+    std::env::set_var(MARK, &turn);
+    let env: Vec<_> = std::env::vars_os().filter_map(|(k, v)| {
+        let mut s = k;
+        s.push("=");
+        s.push(v);
+        text(s)
+    }).collect();
+    let list = |v: &[CString]| -> Vec<*const c_char> { v.iter().map(|s| s.as_ptr()).chain([null()]).collect() };
+    let both = [0, 1].map(|k| {
         let mut n = 0;
-        let args = std::env::args().skip(1).filter(|a| {
+        let args: Vec<_> = std::env::args().filter(|a| {
             let script = scripts.contains(a);
             n += usize::from(script);
             !script || n % 2 == k
-        });
-        std::process::Command::new(&bob).args(args).env(MARK, &turn).spawn()
-    }).collect();
+        }).filter_map(|a| text(a.into())).collect();
+        let mut id = 0;
+        // SAFETY: both lists end in null, and all they point to lives until the call is over.
+        (unsafe { posix_spawn(&mut id, bob.as_ptr(), null(), null(), list(&args).as_ptr(), list(&env).as_ptr()) }, id)
+    });
     let mut result = Ok(());
-    for child in both {
-        match child.and_then(|mut c| c.wait()) {
-            Ok(s) if s.success() => {}
-            Ok(_) => result = Err(String::new()), // it has said why
-            Err(e) => result = Err(format!("cannot start another bob-gpu: {e}")),
+    for (error, id) in both {
+        let mut code = 0;
+        // SAFETY: `code` is one integer, and `id` the process that the call above has started.
+        if error != 0 {
+            result = Err(format!("cannot start another bob-gpu (error {error})"));
+        } else if unsafe { waitpid(id, &mut code, 0) } != id || code != 0 {
+            result = Err(String::new()); // it has said why
         }
     }
     let _ = std::fs::remove_file(turn);
     Some(result)
+}
+
+// Not std::process, which asks for a C library newer than that of many a Linux.
+extern "C" {
+    fn posix_spawn(id: *mut i32, path: *const c_char, files: *const c_void, how: *const c_void, args: *const *const c_char, env: *const *const c_char) -> i32;
+    fn waitpid(id: i32, code: *mut i32, options: i32) -> i32;
 }
 
 /// Waits until the other process of a shared batch is done with the card, and has it until this is dropped.

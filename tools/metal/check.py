@@ -166,8 +166,6 @@ FIELD_EXEMPT = {
 FIELD_PENDING = {
     "Material.ti": "clearcoat_tex= and normal_tex= stop with an error that says to use --cpu",
     "Material.more": "pictures on by UVs and fur (Ctx.hair) stop with an error that says to use --cpu; bones are only exported, and where bind() and rot() took the part reaches Metal as Material.rest",
-    "Ctx.air": "snow(), rain(), fog() and wind() stop with an error that says to use --cpu",
-    "Ctx.fall": "the same",
 }
 
 
