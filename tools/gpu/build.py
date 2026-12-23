@@ -31,9 +31,12 @@ gfx1200 gfx1201""".split()
 FLAGS = ["-std=c++17", f"-I{HERE / 'include'}", "-O3", "-Wall", "-Wno-unknown-attributes", "-Wno-unused-function",
          "-fno-strict-aliasing", "-fno-math-errno"]
 # Unrolled and copied into every caller, the patterns alone make megabytes, which the driver has to
-# compile on the first run. So those two are called, and loops stay loops.
+# compile on the first run. So those two are called, and loops stay loops. All else is one function:
+# what a path knows then stays in registers.
 CARD = ["--cuda-device-only", "-nogpulib", "-nogpuinc", "-fno-unroll-loops", "-ffp-contract=fast",
-        "-DCALLED=__attribute__((__noinline__)) inline", "-mllvm", "-inline-threshold=3000"]
+        "-DCALLED=__attribute__((__noinline__)) inline", "-mllvm", "-inline-threshold=200000"]
+# Division and square root to the last bit cost several times more on a card, and no picture needs them.
+NVIDIA = ["-fcuda-flush-denormals-to-zero", "-mllvm", "-nvptx-prec-divf32=0"]
 
 
 def clang():
@@ -41,10 +44,10 @@ def clang():
     return [name]
 
 
-def ptx(out):
+def ptx(out, arch="sm_52", flags=CARD + NVIDIA):
     """PTX for sm_52 (2014) runs on every later card: the driver compiles it for the one it finds."""
-    subprocess.run([*clang(), "-x", "cuda", *FLAGS, *CARD, "--cuda-gpu-arch=sm_52",
-                    "-S", HERE / "kernels.cpp", "-o", out], check=True)
+    subprocess.run([*clang(), "-x", "cuda", *FLAGS, *flags, f"--cuda-gpu-arch={arch}", "-S",
+                    HERE / "kernels.cpp", "-o", out], check=True)
 
 
 def amd(arch, out):

@@ -4,10 +4,8 @@
 #pragma once
 
 struct TreeNode {
-    float lo0[3], hi0[3], lo1[3], hi1[3];
-    uint child[2];  // a node, or with the top bit set a leaf: 2 bits count less one, 29 bits first
-    uint pad[2];
-};
+    float4 lo0, hi0, lo1, hi1;  // in the first two w: a child each. A node, or with the top bit set a
+};                              // leaf: 2 bits count less one, 29 bits first
 enum : uint { TREE_LEAF = 0x80000000u, TREE_NONE = 0xffffffffu, TREE_STACK = 32 };
 
 struct primitive_acceleration_structure {
@@ -25,8 +23,8 @@ enum class forced_opacity { opaque };
 enum class intersection_type { none, triangle };
 
 // The slabs of one box. The far side is moved out by the rounding of its own arithmetic.
-FN float tree_box(const device float *lo, const device float *hi, float3 o, float3 inv, float from, float to) {
-    float3 a = (float3(lo[0], lo[1], lo[2]) - o) * inv, b = (float3(hi[0], hi[1], hi[2]) - o) * inv;
+FN float tree_box(float3 lo, float3 hi, float3 o, float3 inv, float from, float to) {
+    float3 a = (lo - o) * inv, b = (hi - o) * inv;
     float enter = max(max(min(a.x, b.x), min(a.y, b.y)), max(min(a.z, b.z), from));
     float leave = min(min(max(a.x, b.x), max(a.y, b.y)), min(max(a.z, b.z), to));
     return enter <= leave * 1.0000004f ? enter : __builtin_huge_valf();
@@ -47,42 +45,54 @@ template <class> struct intersector {
 
     FN result intersect(ray r, primitive_acceleration_structure g) const {
         result best = {intersection_type::none, 0u, float2(0.0f), r.hi};
+        bool once = any;
+        walk(r, g, best, [once](uint, float) { return !once; });
+        return best;
+    }
+
+    // Calls `more` for each triangle on the way, in no order, until it says false.
+    template <class F> FN static void each(ray r, primitive_acceleration_structure g, F more) {
+        result best = {intersection_type::none, 0u, float2(0.0f), r.hi};
+        float all = r.hi;
+        walk(r, g, best, [&](uint tri, float distance) {
+            best.distance = all;
+            return more(tri, distance);
+        });
+    }
+
+private:
+    template <class F> FN static void walk(ray r, primitive_acceleration_structure g, thread result &best, F more) {
         float3 inv = float3(tree_inverse(r.d.x), tree_inverse(r.d.y), tree_inverse(r.d.z));
-        uint nodes[TREE_STACK];
-        float from[TREE_STACK];
+        uint2 stack[TREE_STACK];
         uint n = 0, at = 0;
         for (;;) {
             while (!(at & TREE_LEAF)) {
                 const device TreeNode &t = g.nodes[at];
-                float a = tree_box(t.lo0, t.hi0, r.o, inv, r.lo, best.distance);
-                float b = tree_box(t.lo1, t.hi1, r.o, inv, r.lo, best.distance);
+                float4 lo0 = t.lo0, hi0 = t.hi0, lo1 = t.lo1, hi1 = t.hi1;
+                float a = tree_box(lo0.xyz, hi0.xyz, r.o, inv, r.lo, best.distance);
+                float b = tree_box(lo1.xyz, hi1.xyz, r.o, inv, r.lo, best.distance);
+                uint c = as_type<uint>(lo0.w), d = as_type<uint>(hi0.w);
                 bool first = a <= b;
                 float near = first ? a : b, far = first ? b : a;
-                uint next = t.child[first ? 0 : 1], later = t.child[first ? 1 : 0];
-                if (near == __builtin_huge_valf()) {
-                    at = TREE_NONE;
-                    break;
-                }
-                if (far != __builtin_huge_valf()) {
-                    nodes[n] = later;
-                    from[n++] = far;
-                }
-                at = next;
+                at = first ? c : d;
+                if (near == __builtin_huge_valf()) at = TREE_NONE;
+                else if (far != __builtin_huge_valf()) stack[n++] = uint2(first ? d : c, as_type<uint>(far));
             }
             if (at != TREE_NONE) {
                 uint i = at & 0x1fffffffu, end = i + ((at >> 29) & 3u) + 1u;
                 for (; i < end; ++i) {
-                    if (corner(r, g.corners + 3u * i, best) && any) return best;
+                    if (corner(r, g.corners + 3u * i, best) && !more(best.primitive_id, best.distance)) return;
                 }
             }
-            do {
-                if (n == 0) return best;
-                at = nodes[--n];
-            } while (from[n] > best.distance);
+            for (;;) {
+                if (n == 0) return;
+                uint2 top = stack[--n];
+                at = top.x;
+                if (as_type<float>(top.y) <= best.distance) break;
+            }
         }
     }
 
-private:
     // The side of each edge the ray passes on. Neighbours compute the same value for the edge they
     // share, but for its sign, so no ray slips between them.
     FN static bool corner(const thread ray &r, const device float4 *v, thread result &best) {

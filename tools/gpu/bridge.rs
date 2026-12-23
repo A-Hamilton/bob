@@ -42,21 +42,22 @@ type Ptr = u64;
 
 /// `Job` in kernels.cpp.
 #[repr(C, align(16))]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Job {
-    inputs: [Ptr; 9],
+    config: [u32; 68],
+    /// The buffers of gpu.rs after the first, which is `config`.
+    inputs: [Ptr; 8],
     nodes: Ptr,
     corners: Ptr,
     outputs: Ptr,
     images: [Ptr; 4],
     out: Ptr,
-    pad: u64,
     settings: [f32; 4],
     batch: [u32; 4],
     size: [u32; 2],
     knobs: [u32; 2],
 }
-const _: () = assert!(std::mem::size_of::<Job>() == 192);
+const _: () = assert!(std::mem::size_of::<Job>() == 448);
 
 // ---- Shared libraries.
 #[cfg(unix)]
@@ -217,7 +218,9 @@ impl Driver {
         if self.cuda {
             let f: unsafe extern "C" fn(*mut u64, *const c_void, u32, *const i32, *const usize) -> i32 =
                 entry!(self.lib, "cuModuleLoadDataEx");
-            let code = [PTX, b"\0"].concat();
+            // For tuning: other kernels than those in the program.
+            let other = std::env::var_os("BOB_GPU_PTX").and_then(|p| std::fs::read(p).ok());
+            let code = [other.as_deref().unwrap_or(PTX), b"\0"].concat();
             let mut log = vec![0u8; 8192];
             // CU_JIT_ERROR_LOG_BUFFER and its size.
             let (keys, values) = ([5, 6], [log.as_mut_ptr() as usize, log.len()]);
@@ -362,9 +365,15 @@ pub fn ready() -> Result<(), String> {
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct Node {
-    boxes: [[f32; 6]; 2],
-    child: [u32; 2],
-    pad: [u32; 2],
+    /// The low corner of a child's box and its high one, for both children, with the children's
+    /// references as the fourth numbers of the first box.
+    boxes: [[f32; 4]; 4],
+}
+impl Node {
+    fn new(boxes: [[f32; 6]; 2], child: [u32; 2]) -> Node {
+        let side = |i: usize, k: usize, w: u32| [boxes[i][k], boxes[i][k + 1], boxes[i][k + 2], f32::from_bits(w)];
+        Node { boxes: [side(0, 0, child[0]), side(0, 3, child[1]), side(1, 0, 0), side(1, 3, 0)] }
+    }
 }
 const EMPTY: [f32; 6] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
 const LEAF: usize = 4;
@@ -444,7 +453,7 @@ fn grow(ids: &mut [u32], first: usize, depth: u32, items: &[[f32; 6]], tasks: us
         n / 2
     };
     let at = nodes.len();
-    nodes.push(Node { boxes: [EMPTY; 2], child: [0; 2], pad: [0; 2] });
+    nodes.push(Node::new([EMPTY; 2], [0; 2]));
     let (l, r) = ids.split_at_mut(mid);
     let (a, b) = if tasks > 1 && n > 1 << 14 {
         let mut more = Vec::new();
@@ -454,15 +463,20 @@ fn grow(ids: &mut [u32], first: usize, depth: u32, items: &[[f32; 6]], tasks: us
             let a = grow(l, first, depth - 1, items, tasks - tasks / 2, nodes);
             (a, t.join().expect("tree builder panicked"))
         });
-        let shift = |c: &mut u32| if *c >> 31 == 0 { *c += nodes.len() as u32 };
-        shift(&mut b.0);
-        more.iter_mut().flat_map(|m: &mut Node| &mut m.child).for_each(shift);
+        let shift = |c: u32| if c >> 31 == 0 { c + nodes.len() as u32 } else { c };
+        b.0 = shift(b.0);
+        for m in &mut more {
+            let m: &mut Node = m;
+            for i in 0..2 {
+                m.boxes[i][3] = f32::from_bits(shift(m.boxes[i][3].to_bits()));
+            }
+        }
         nodes.append(&mut more);
         (a, b)
     } else {
         (grow(l, first, depth - 1, items, 1, nodes), grow(r, first + mid, depth - 1, items, 1, nodes))
     };
-    nodes[at] = Node { boxes: [a.1, b.1], child: [a.0, b.0], pad: [0; 2] };
+    nodes[at] = Node::new([a.1, b.1], [a.0, b.0]);
     (at as u32, all)
 }
 
@@ -482,7 +496,7 @@ fn tree(corners: &[[f32; 4]]) -> (Vec<Node>, Vec<[f32; 4]>) {
         let (root, all) = grow(&mut ids, 0, 32, &items, tasks, &mut nodes);
         if nodes.is_empty() {
             // So few that the root is a leaf: the walk starts at a node.
-            nodes.push(Node { boxes: [all, EMPTY], child: [root, root], pad: [0; 2] });
+            nodes.push(Node::new([all, EMPTY], [root, root]));
         }
     }
     let mut out = Vec::with_capacity(corners.len());
@@ -542,7 +556,7 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
     let word = |i: usize| u32::from_ne_bytes([blobs[0][80 + i * 4], blobs[0][81 + i * 4], blobs[0][82 + i * 4], blobs[0][83 + i * 4]]);
     let (w, h, samples, bounces, triangles) = (word(0), word(1), word(2), word(3), word(7) as usize);
     let count = w as usize * h as usize;
-    if count == 0 || count > 1 << 25 || rgba.len() != count * 4 || blobs[1].len() < triangles * 48 || triangles >= 1 << 29 {
+    if count == 0 || count > 1 << 25 || rgba.len() != count * 4 || blobs[0].len() != 272 || blobs[1].len() < triangles * 48 || triangles >= 1 << 29 {
         return Err("invalid picture size or incomplete triangles".to_owned());
     }
     let start = Instant::now();
@@ -563,7 +577,11 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
         *t = c;
     }
 
-    let mut job = Job { settings, ..Job::default() };
+    let mut job = Job { config: [0; 68], inputs: [0; 8], nodes: 0, corners: 0, outputs: 0, images: [0; 4], out: 0, settings,
+        batch: [0; 4], size: [0; 2], knobs: [0; 2] };
+    for (to, from) in job.config.iter_mut().zip(blobs[0].chunks_exact(4)) {
+        *to = u32::from_ne_bytes([from[0], from[1], from[2], from[3]]);
+    }
     if gpu.held.len() != 3 || gpu.corners != blobs[1] {
         drop(Memory { driver: d, held: std::mem::take(&mut gpu.held) });
         let mut kept = Memory { driver: d, held: Vec::new() };
@@ -578,9 +596,9 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
     }
     (job.nodes, job.corners) = (gpu.held[1], gpu.held[2]);
     let mut memory = Memory { driver: d, held: Vec::new() };
-    const WHAT: [&str; 9] = ["the camera", "", "the normals", "the rounded edges", "the materials", "the lights", "the emitters", "the textures", "the pixels of the textures"];
-    for i in 0..9 {
-        job.inputs[i] = if i == 1 { gpu.held[0] } else { memory.put(blobs[i], WHAT[i])? };
+    const WHAT: [&str; 8] = ["", "the normals", "the rounded edges", "the materials", "the lights", "the emitters", "the textures", "the pixels of the textures"];
+    for i in 0..8 {
+        job.inputs[i] = if i == 0 { gpu.held[0] } else { memory.put(blobs[i + 1], WHAT[i])? };
     }
     job.outputs = memory.room(count * 64, "the samples")?;
     job.out = memory.room(count * 4, "the picture")?;
@@ -598,10 +616,12 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
     // A launch is kept to a fraction of a second, or a card that also draws the screen would freeze
     // it and be reset. Samples and pixels per launch do not change the picture.
     let start = Instant::now();
-    let mut budget = (1usize << 21) * 6 / bounces.max(6) as usize;
+    let mut budget = (1usize << 20) * 6 / bounces.max(6) as usize;
     let mut s = 0;
     while s < samples {
-        let batch = ((budget / count) as u32).clamp(1, 64).min(samples - s);
+        // Many samples of few rows rather than few of many: a lane that is done with one sample
+        // starts its next, so they wait less for each other.
+        let batch = 64.min(samples - s);
         let mut y = 0;
         while y < h {
             let rows = ((budget / (batch as usize * w as usize)) as u32).max(8).min(h - y);

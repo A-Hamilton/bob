@@ -143,214 +143,280 @@ struct Branch {
     uint bounce;
 };
 
+// One path of a sample: the segment it is on, what it has gathered, and the side ways still to go.
+struct Path {
+    float3 o, d, L, beta, tint, extinction, albedo, normal;
+    float pdf, blur, travel;
+    float seg;          // how far along the ray the cutouts it has passed reach
+    uint passes;        // and how many those were
+    uint bounce, queued, splits;
+    bool guide, opaque;
+    bool missed;        // nothing but a transparent background in this sample
+    Branch pending[3];
+};
+
+inline void path_start(thread Path &path, float3 o, float3 d) {
+    path.o = o;
+    path.d = d;
+    path.L = path.extinction = path.albedo = path.normal = 0.0f;
+    path.beta = path.tint = 1.0f;
+    path.pdf = path.blur = path.travel = path.seg = 0.0f;
+    path.passes = path.bounce = path.queued = path.splits = 0u;
+    path.guide = true;
+    path.opaque = path.missed = false;
+}
+
+// Follows the path to the next surface and on from there. False where this way ends.
+inline bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng) {
+    constant Config &cfg = *sc.cfg;
+    thread float3 &o = path.o, &d = path.d, &L = path.L, &beta = path.beta, &tint = path.tint;
+    thread float3 &extinction = path.extinction, &albedo = path.albedo, &normal = path.normal;
+    thread float &pdf = path.pdf, &blur = path.blur, &travel = path.travel, &seg = path.seg;
+    thread uint &passes = path.passes, &bounce = path.bounce, &queued = path.queued, &splits = path.splits;
+    thread bool &guide = path.guide, &opaque = path.opaque;
+    thread Branch *pending = path.pending;
+    uint nSamples = cfg.counts.y + uint(cfg.world.image.x > 0) + uint(cfg.counts.z > 0);
+    Hit s;
+    bool found = surface(sc, o, d, 1e30f, s, seg + 1e-7f);
+    float dist = found ? s.t - seg : 1e30f;
+    float3 start = o + d * seg;
+    if (any(extinction != 0.0f)) beta *= exp(-extinction * dist);
+    if (cfg.world.bottom.w > 0.0f) {
+        fog(cfg.world, start, d, dist, L, beta);
+        if (max3(beta) <= 0.0f) return false;
+    }
+    if (found && cfg.world.hdri.w > 0.0f && s.mat == cfg.counts.x) {
+        // The default ground runs out into the colour of the studio's backdrop.
+        float2 p = (o + d * s.t).xy - cfg.world.hdri.yz;
+        float r = length(p) / cfg.world.hdri.w;
+        float k = smoothstep(0.5f, 3.25f, r);
+        float3 glow = all(cfg.world.room.xyz == 0.0f)
+            ? mix(float3(0.55f), cfg.world.horizon.xyz, smoothstep(2.5f, 12.0f, r))
+            : sky(cfg.world, unit(float3(p, 0.0f)));
+        // The part sees less of the backdrop than the camera does.
+        L += beta * glow * ((blur > 0.0f ? 0.5f*k : k) * cfg.world.top.w);
+        beta *= 1.0f - k;
+    }
+    float cap = bounce >= 2 ? cfg.params.y : 0.0f;
+    bool counted = opaque && pdf == 0.0f;
+    if (!counted) {
+        for (uint i = 0; i < cfg.counts.y; ++i) {
+            const device Light &lt = sc.lights[i];
+            if (bounce == 0 && lt.le.w == 0.0f) continue;
+            float shape;
+            float lpdf = hit_light(lt,start,d,dist,seg,shape);
+            if (lpdf > 0.0f) {
+                float w = pdf > 0.0f ? power_heuristic(pdf,lpdf) : 1.0f;
+                L += limit_energy(beta * lt.le.xyz * (shape * w), cap);
+            }
+        }
+    }
+    if (!found) {
+        // Cutouts keep bounce at zero. Reflected and refracted sky still lights the object.
+        if (bounce == 0 && cfg.options.w != 0u) {
+            path.missed = true;
+            return false;
+        }
+        float3 skyColor = environment(cfg.world, d, sc.pixels);
+        if (cfg.world.image.x == 0u && cfg.world.hdri.w > 0.0f && blur > 0.0f) skyColor *= 0.5f;
+        if (cfg.world.image.x == 0u || !counted) {
+            float w = cfg.world.image.x > 0u && pdf > 0.0f
+                ? power_heuristic(pdf, env_pdf(cfg.world,d,sc.pixels)) : 1.0f;
+            L += limit_energy(beta * skyColor * w, cap);
+        }
+        if (guide) {
+            albedo = tint * skyColor;
+            normal = -d;
+        }
+        return false;
+    }
+
+    travel += dist;
+    const device RawMat &raw = sc.materials[s.mat];
+    float3 n = s.n;
+    float fp = travel * cfg.params.z * (1.0f + 300.0f * blur);
+    Mat m = material_at(sc, raw, s.p, n, s.tri, d, fp);
+    if (blur > 0.0f && m.transmission <= 0.0f) {
+        m.rough = max(m.rough,blur);
+        m.cc_a = max(m.cc_a,blur*blur);
+    }
+    if (dot(n,s.ng) < 0.0f) n = s.n;
+    float eps = epsilon_at(s.p);
+    if (m.alpha < 1.0f && (m.alpha <= 0.0f || rng.f() >= m.alpha)) {
+        if (++passes > 64) return false;
+        // Advance the same ray past the cutout. Restarting at the rounded
+        // hit point can count a large triangle twice and inflate coverage.
+        seg = max(s.t + eps, as_type<float>(as_type<uint>(s.t) + 1u));
+        return true;
+    }
+    if (raw.fx.z > 0.0f && bounce < 2) {
+        float r = clamp(raw.tex.w * 0.5f, 0.005f, 0.2f);
+        Hit occlusion;
+        if (surface(sc,s.p + s.ng * eps,sample_diffuse(n,rng),r,occlusion)) {
+            float k = saturate(raw.fx.z * 2.0f * (1.0f - occlusion.t/r));
+            m.base *= mix(float3(1),float3(0.3f,0.26f,0.2f),k);
+            m.rough = mix(m.rough,1.0f,k);
+        }
+    }
+    bool mirror = m.rough < 0.15f && (m.transmission > 0.5f || m.metallic > 0.5f || max3(m.base) < 0.03f);
+    if (guide && (!mirror || bounce >= 3)) {
+        albedo = tint*m.base;
+        normal = n;
+        guide = false;
+    }
+    if (max3(m.emit) > 0.0f && s.front && !counted) {
+        float w = 1.0f;
+        if (pdf > 0.0f && cfg.params.w > 0.0f) {
+            float dt = s.t;
+            float lpdf = lum(raw.emission.xyz)*dt*dt / (cfg.params.w*max(-dot(s.ng,d),1e-9f));
+            w = power_heuristic(pdf,lpdf);
+        }
+        L += limit_energy(beta*m.emit*w,cap);
+    }
+    if (bounce >= cfg.frame.w) return false;
+    passes = 0;
+    seg = 0.0f;
+    float3 wo = -d;
+    if (m.transmission > 0.0f && rng.f() < m.transmission * (1.0f - m.metallic)) {
+        // Follow the bumped normal for both smooth and rough dielectrics.
+        bool smooth = m.rough <= 0.03f;
+        float a = m.rough*m.rough;
+        float eta = s.front ? m.ior : 1.0f/m.ior;
+        float k = 1.0f/eta;
+        float3 h = smooth ? n : dielectric_normal(n,wo,a,rng);
+        float3 reflected, transmitted;
+        bool refl = false;
+        for (uint tries = 0; tries < 8; ++tries) {
+            float ci = dot(wo,h);
+            float fr = fresnel_dielectric(max(ci,0.0f),eta);
+            float c2 = 1.0f - k*k*(1.0f-ci*ci);
+            reflected = unit(h*(2.0f*ci)-wo);
+            transmitted = unit(d*k+h*(k*ci-sqrt(max(0.0f,c2))));
+            // Trace both directions for the first three sharp interactions.
+            if (!opaque && smooth && splits < 3u && fr > 0.0f && fr < 1.0f &&
+                c2 >= 0.0f && dot(reflected,s.ng) > 0.0f && dot(transmitted,s.ng) < 0.0f) {
+                pending[queued++] = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1};
+                ++splits;
+                beta *= (1.0f-fr);
+                break;
+            }
+            refl = c2 < 0.0f || rng.f() < fr;
+            float3 wi = refl ? reflected : transmitted;
+            // Resample a masked direction or one on the wrong side, as in render.rt.
+            if (refl == (dot(wi,s.ng) > 0.0f) &&
+                (smooth || rng.f() < smith_g1(abs(dot(wi,n)),a))) break;
+            if (!smooth) h = dielectric_normal(n,wo,a,rng);
+        }
+        if (refl) {
+            if (dot(reflected,s.ng) <= 0.0f) return false;
+            d = reflected;
+        } else {
+            if (dot(transmitted,s.ng) >= 0.0f) return false;
+            // Radiance scales by (n_i / n_t)^2 on transmission, including split paths.
+            beta *= k*k;
+            extinction = 0.0f;
+            if (s.front) {
+                if (raw.finish.w > 0.0f) extinction = -log(max(raw.color.xyz,1e-4f)) / raw.finish.w;
+                else beta *= m.base;
+                tint *= m.base;
+            }
+            d = transmitted;
+        }
+        o = s.p + d*eps;
+        pdf = 0.0f;
+        ++bounce;
+        return true;
+    }
+
+    if (guide) tint *= mix(float3(m.f0), m.base, m.metallic);
+    if (raw.fx.w > 0.0f && s.front && max3(raw.sssRadius.xyz) > travel * cfg.params.z * 4.0f && !scatter(sc,raw,m,s,n,wo,beta,rng)) return false;
+    float3 probs = lobe_probs(m,dot(n,wo));
+    float3 po = s.p + s.ng * epsilon_at(s.p);
+    for (uint j = 0; j < nSamples; ++j) {
+        float3 dl = direct_sample(sc,m,s.p,po,n,s.ng,wo,probs,rng,j);
+        L += limit_energy(beta*dl,bounce >= 1 ? cfg.params.y : 0.0f);
+    }
+
+    float r = rng.f();
+    float2 u = rng.pair();
+    float3 wi;
+    if (r < probs.x) {
+        blur = 0.6f;
+        wi = cosine_sample(n,u.x,u.y);
+    } else {
+        wi = sample_specular(m,n,wo,r>=probs.x+probs.y,u.x,u.y);
+    }
+    if (dot(wi,s.ng) <= 0.0f) return false;
+    pdf = pdf_opaque(m,n,wo,wi,probs);
+    if (pdf <= 1e-12f) return false;
+    beta *= eval_opaque(m,n,wo,wi) / pdf;
+    opaque = true;
+    o = po;
+    d = wi;
+    if (++bounce > 3) {
+        float q = clamp(max3(beta),0.05f,0.95f);
+        if (rng.f() > q) return false;
+        beta /= q;
+    }
+    beta = limit_energy(beta,20.0f);
+    return true;
+}
+
+// Turns to a way that a split at glass left for later, if there is one.
+inline bool path_next(thread Path &path) {
+    if (!path.queued) return false;
+    Branch branch = path.pending[--path.queued];
+    path.o = branch.origin;
+    path.d = branch.direction;
+    path.beta = branch.weight;
+    path.extinction = branch.extinction;
+    path.bounce = branch.bounce;
+    path.pdf = path.blur = path.seg = 0.0f;
+    path.passes = 0u;
+    path.opaque = path.guide = false;
+    return true;
+}
+
 // Keep the path loop out of the sample loop. With both inlined on an M5 Max,
 // accumulated guide normals varied between repeated runs of the same scene.
 // The repeatability test covers the final filtered image.
-__attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, float3 d,
-                         thread Rng &rng, thread float3 &albedo, thread float3 &normal) {
-    constant Config &cfg = *sc.cfg;
-    float3 L = 0.0f, beta = 1.0f, tint = 1.0f, extinction = 0.0f;
-    float pdf = 0.0f, blur = 0.0f, travel = 0.0f;
-    bool guide = true, opaque = false;
-    uint bounce = 0, queued = 0, splits = 0;
-    Branch pending[3];
-    uint nSamples = cfg.counts.y + uint(cfg.world.image.x > 0) + uint(cfg.counts.z > 0);
-    for (;;) {
-        float seg = 0.0f;
-        uint passes = 0;
-        for (;;) {
-            Hit s;
-            bool found = surface(sc, o, d, 1e30f, s, seg + 1e-7f);
-            float dist = found ? s.t - seg : 1e30f;
-            float3 start = o + d * seg;
-            if (any(extinction != 0.0f)) beta *= exp(-extinction * dist);
-            if (cfg.world.bottom.w > 0.0f) {
-                fog(cfg.world, start, d, dist, L, beta);
-                if (max3(beta) <= 0.0f) break;
-            }
-            if (found && cfg.world.hdri.w > 0.0f && s.mat == cfg.counts.x) {
-                // The default ground runs out into the colour of the studio's backdrop.
-                float2 p = (o + d * s.t).xy - cfg.world.hdri.yz;
-                float r = length(p) / cfg.world.hdri.w;
-                float k = smoothstep(0.5f, 3.25f, r);
-                float3 glow = all(cfg.world.room.xyz == 0.0f)
-                    ? mix(float3(0.55f), cfg.world.horizon.xyz, smoothstep(2.5f, 12.0f, r))
-                    : sky(cfg.world, unit(float3(p, 0.0f)));
-                // The part sees less of the backdrop than the camera does.
-                L += beta * glow * ((blur > 0.0f ? 0.5f*k : k) * cfg.world.top.w);
-                beta *= 1.0f - k;
-            }
-            float cap = bounce >= 2 ? cfg.params.y : 0.0f;
-            bool counted = opaque && pdf == 0.0f;
-            if (!counted) {
-                for (uint i = 0; i < cfg.counts.y; ++i) {
-                    const device Light &lt = sc.lights[i];
-                    if (bounce == 0 && lt.le.w == 0.0f) continue;
-                    float shape;
-                    float lpdf = hit_light(lt,start,d,dist,seg,shape);
-                    if (lpdf > 0.0f) {
-                        float w = pdf > 0.0f ? power_heuristic(pdf,lpdf) : 1.0f;
-                        L += limit_energy(beta * lt.le.xyz * (shape * w), cap);
-                    }
-                }
-            }
-            if (!found) {
-                // Cutouts keep bounce at zero. Reflected and refracted sky still lights the object.
-                if (bounce == 0 && cfg.options.w != 0u) return float4(0.0f);
-                float3 skyColor = environment(cfg.world, d, sc.pixels);
-                if (cfg.world.image.x == 0u && cfg.world.hdri.w > 0.0f && blur > 0.0f) skyColor *= 0.5f;
-                if (cfg.world.image.x == 0u || !counted) {
-                    float w = cfg.world.image.x > 0u && pdf > 0.0f
-                        ? power_heuristic(pdf, env_pdf(cfg.world,d,sc.pixels)) : 1.0f;
-                    L += limit_energy(beta * skyColor * w, cap);
-                }
-                if (guide) {
-                    albedo = tint * skyColor;
-                    normal = -d;
-                }
-                break;
-            }
+__attribute__((noinline)) void trace_path(const thread Scene &sc, thread Path &path, thread Rng &rng) {
+    do {
+        while (path_step(sc, path, rng)) {}
+    } while (path_next(path));
+}
 
-            travel += dist;
-            const device RawMat &raw = sc.materials[s.mat];
-            float3 n = s.n;
-            float fp = travel * cfg.params.z * (1.0f + 300.0f * blur);
-            Mat m = material_at(sc, raw, s.p, n, s.tri, d, fp);
-            if (blur > 0.0f && m.transmission <= 0.0f) {
-                m.rough = max(m.rough,blur);
-                m.cc_a = max(m.cc_a,blur*blur);
-            }
-            if (dot(n,s.ng) < 0.0f) n = s.n;
-            float eps = epsilon_at(s.p);
-            if (m.alpha < 1.0f && (m.alpha <= 0.0f || rng.f() >= m.alpha)) {
-                if (++passes > 64) break;
-                // Advance the same ray past the cutout. Restarting at the rounded
-                // hit point can count a large triangle twice and inflate coverage.
-                seg = max(s.t + eps, as_type<float>(as_type<uint>(s.t) + 1u));
-                continue;
-            }
-            if (raw.fx.z > 0.0f && bounce < 2) {
-                float r = clamp(raw.tex.w * 0.5f, 0.005f, 0.2f);
-                Hit occlusion;
-                if (surface(sc,s.p + s.ng * eps,sample_diffuse(n,rng),r,occlusion)) {
-                    float k = saturate(raw.fx.z * 2.0f * (1.0f - occlusion.t/r));
-                    m.base *= mix(float3(1),float3(0.3f,0.26f,0.2f),k);
-                    m.rough = mix(m.rough,1.0f,k);
-                }
-            }
-            bool mirror = m.rough < 0.15f && (m.transmission > 0.5f || m.metallic > 0.5f || max3(m.base) < 0.03f);
-            if (guide && (!mirror || bounce >= 3)) {
-                albedo = tint*m.base;
-                normal = n;
-                guide = false;
-            }
-            if (max3(m.emit) > 0.0f && s.front && !counted) {
-                float w = 1.0f;
-                if (pdf > 0.0f && cfg.params.w > 0.0f) {
-                    float dt = s.t;
-                    float lpdf = lum(raw.emission.xyz)*dt*dt / (cfg.params.w*max(-dot(s.ng,d),1e-9f));
-                    w = power_heuristic(pdf,lpdf);
-                }
-                L += limit_energy(beta*m.emit*w,cap);
-            }
-            if (bounce >= cfg.frame.w) break;
-            passes = 0;
-            seg = 0.0f;
-            float3 wo = -d;
-            if (m.transmission > 0.0f && rng.f() < m.transmission * (1.0f - m.metallic)) {
-                // Follow the bumped normal for both smooth and rough dielectrics.
-                bool smooth = m.rough <= 0.03f;
-                float a = m.rough*m.rough;
-                float eta = s.front ? m.ior : 1.0f/m.ior;
-                float k = 1.0f/eta;
-                float3 h = smooth ? n : dielectric_normal(n,wo,a,rng);
-                float3 reflected, transmitted;
-                bool refl = false;
-                for (uint tries = 0; tries < 8; ++tries) {
-                    float ci = dot(wo,h);
-                    float fr = fresnel_dielectric(max(ci,0.0f),eta);
-                    float c2 = 1.0f - k*k*(1.0f-ci*ci);
-                    reflected = unit(h*(2.0f*ci)-wo);
-                    transmitted = unit(d*k+h*(k*ci-sqrt(max(0.0f,c2))));
-                    // Trace both directions for the first three sharp interactions.
-                    if (!opaque && smooth && splits < 3u && fr > 0.0f && fr < 1.0f &&
-                        c2 >= 0.0f && dot(reflected,s.ng) > 0.0f && dot(transmitted,s.ng) < 0.0f) {
-                        pending[queued++] = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1};
-                        ++splits;
-                        beta *= (1.0f-fr);
-                        break;
-                    }
-                    refl = c2 < 0.0f || rng.f() < fr;
-                    float3 wi = refl ? reflected : transmitted;
-                    // Resample a masked direction or one on the wrong side, as in render.rt.
-                    if (refl == (dot(wi,s.ng) > 0.0f) &&
-                        (smooth || rng.f() < smith_g1(abs(dot(wi,n)),a))) break;
-                    if (!smooth) h = dielectric_normal(n,wo,a,rng);
-                }
-                if (refl) {
-                    if (dot(reflected,s.ng) <= 0.0f) break;
-                    d = reflected;
-                } else {
-                    if (dot(transmitted,s.ng) >= 0.0f) break;
-                    // Radiance scales by (n_i / n_t)^2 on transmission, including split paths.
-                    beta *= k*k;
-                    extinction = 0.0f;
-                    if (s.front) {
-                        if (raw.finish.w > 0.0f) extinction = -log(max(raw.color.xyz,1e-4f)) / raw.finish.w;
-                        else beta *= m.base;
-                        tint *= m.base;
-                    }
-                    d = transmitted;
-                }
-                o = s.p + d*eps;
-                pdf = 0.0f;
-                ++bounce;
-                continue;
-            }
-
-            if (guide) tint *= mix(float3(m.f0), m.base, m.metallic);
-            if (raw.fx.w > 0.0f && s.front && max3(raw.sssRadius.xyz) > travel * cfg.params.z * 4.0f && !scatter(sc,raw,m,s,n,wo,beta,rng)) break;
-            float3 probs = lobe_probs(m,dot(n,wo));
-            float3 po = s.p + s.ng * epsilon_at(s.p);
-            for (uint j = 0; j < nSamples; ++j) {
-                float3 dl = direct_sample(sc,m,s.p,po,n,s.ng,wo,probs,rng,j);
-                L += limit_energy(beta*dl,bounce >= 1 ? cfg.params.y : 0.0f);
-            }
-
-            float r = rng.f();
-            float2 u = rng.pair();
-            float3 wi;
-            if (r < probs.x) {
-                blur = 0.6f;
-                wi = cosine_sample(n,u.x,u.y);
-            } else {
-                wi = sample_specular(m,n,wo,r>=probs.x+probs.y,u.x,u.y);
-            }
-            if (dot(wi,s.ng) <= 0.0f) break;
-            pdf = pdf_opaque(m,n,wo,wi,probs);
-            if (pdf <= 1e-12f) break;
-            beta *= eval_opaque(m,n,wo,wi) / pdf;
-            opaque = true;
-            o = po;
-            d = wi;
-            if (++bounce > 3) {
-                float q = clamp(max3(beta),0.05f,0.95f);
-                if (rng.f() > q) break;
-                beta /= q;
-            }
-            beta = limit_energy(beta,20.0f);
+inline void camera_ray(constant Config &cfg, uint2 xy, float aspect, thread Rng &rng, thread Path &path) {
+    float2 uv = (float2(xy)+rng.pair()) / float2(cfg.frame.xy) * 2.0f - 1.0f;
+    float3 delta = cfg.right.xyz * (uv.x*aspect) - cfg.up.xyz * uv.y;
+    float3 o = cfg.pos.xyz;
+    float3 d = cfg.forward.xyz;
+    if (cfg.forward.w > 0.0f) {
+        o += delta * cfg.forward.w;
+    } else {
+        d = unit(d + delta * cfg.pos.w);
+        if (cfg.right.w > 0.0f) {
+            float3 focus = o + d * (cfg.up.w / dot(d,cfg.forward.xyz));
+            float radius = cfg.right.w * 0.5f * sqrt(rng.f());
+            float angle = 2.0f * PI * rng.f();
+            o += radius * (cfg.right.xyz*cos(angle) + cfg.up.xyz*sin(angle));
+            d = unit(focus - o);
         }
-        if (!queued) break;
-        Branch branch = pending[--queued];
-        o = branch.origin;
-        d = branch.direction;
-        beta = branch.weight;
-        extinction = branch.extinction;
-        bounce = branch.bounce;
-        pdf = blur = 0.0f;
-        opaque = guide = false;
     }
-    return float4(L, 1.0f);
+    path_start(path, o, d);
+}
+
+inline void add_sample(const thread Path &path, thread Output &sum, thread uint &hits) {
+    if (path.missed) return;
+    ++hits;
+    float3 c = path.L, albedo = path.albedo, normal = path.normal;
+    if (!all(isfinite(c))) c = 0.0f;
+    if (!all(isfinite(albedo))) albedo = 0.0f;
+    if (!all(isfinite(normal))) normal = 0.0f;
+    sum.color.xyz += c;
+    sum.squares.xyz += float3(dot(c,c), dot(albedo,albedo), dot(normal,normal));
+    sum.albedo.xyz += albedo;
+    sum.normal.xyz += normal;
 }
 
 kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
@@ -378,37 +444,31 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
     Rng rng;
     rng.init(cfg.options.xy,id,job.x,as_type<uint2>(float2(sum.albedo.w,sum.normal.w)));
     float aspect = float(cfg.frame.x)/float(cfg.frame.y);
+    Path path;
+#ifdef BOB_FLAT
+    // One loop over the segments of all samples, so that a thread that is done with a path goes on
+    // with its next sample while its neighbours in the group are still on theirs.
+    uint s = job.x;
+    bool under = false;
+    while (under || s < job.x + job.y) {
+        if (!under) {
+            rng.start(s);
+            camera_ray(cfg, xy, aspect, rng, path);
+            under = true;
+        }
+        if (path_step(sc, path, rng) || path_next(path)) continue;
+        add_sample(path, sum, hits);
+        under = false;
+        ++s;
+    }
+#else
     for (uint s = job.x; s < job.x + job.y; ++s) {
         rng.start(s);
-        float2 uv = (float2(xy)+rng.pair()) / float2(cfg.frame.xy) * 2.0f - 1.0f;
-        float3 delta = cfg.right.xyz * (uv.x*aspect) - cfg.up.xyz * uv.y;
-        float3 o = cfg.pos.xyz;
-        float3 d = cfg.forward.xyz;
-        if (cfg.forward.w > 0.0f) {
-            o += delta * cfg.forward.w;
-        } else {
-            d = unit(d + delta * cfg.pos.w);
-            if (cfg.right.w > 0.0f) {
-                float3 focus = o + d * (cfg.up.w / dot(d,cfg.forward.xyz));
-                float radius = cfg.right.w * 0.5f * sqrt(rng.f());
-                float angle = 2.0f * PI * rng.f();
-                o += radius * (cfg.right.xyz*cos(angle) + cfg.up.xyz*sin(angle));
-                d = unit(focus - o);
-            }
-        }
-        float3 albedo = 0.0f, normal = 0.0f;
-        float4 sample = trace_path(sc,o,d,rng,albedo,normal);
-        if (sample.w == 0.0f) continue;
-        ++hits;
-        float3 c = sample.xyz;
-        if (!all(isfinite(c))) c = 0.0f;
-        if (!all(isfinite(albedo))) albedo = 0.0f;
-        if (!all(isfinite(normal))) normal = 0.0f;
-        sum.color.xyz += c;
-        sum.squares.xyz += float3(dot(c,c), dot(albedo,albedo), dot(normal,normal));
-        sum.albedo.xyz += albedo;
-        sum.normal.xyz += normal;
+        camera_ray(cfg, xy, aspect, rng, path);
+        trace_path(sc, path, rng);
+        add_sample(path, sum, hits);
     }
+#endif
     if (job.x + job.y == cfg.frame.z) {
         // Average over hits only for straight (unassociated) alpha.
         sum.albedo.w = 1.0f / float(max(hits, 1u));

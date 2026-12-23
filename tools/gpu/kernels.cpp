@@ -7,6 +7,13 @@
 #define noinline always_inline
 #endif
 
+#ifndef BOB_NEST       // to measure what it gives
+#define BOB_FLAT       // Trace.metal: go on with the next sample as soon as a path ends
+#endif
+#ifndef BOB_MANY_WALKS
+#define BOB_ONE_WALK   // Intersect.metal: one walk through all the glass before a light
+#endif
+
 namespace {  // so that nothing is kept but the entries below
 
 #include "../metal/shaders/Shared.metal"
@@ -24,9 +31,10 @@ CALLED Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n, fl
 }
 #undef noinline
 
-// What a launch hands over, the same for every kernel. bridge.rs has it too.
+// What a launch hands over, the same for every kernel. bridge.rs has it too. The camera and the world
+// go along by value, because reading an argument costs next to nothing on a card.
 struct Job {
-    const Config *cfg;
+    Config cfg;
     const float4 *vertices;
     const Attr *attrs;
     const float4 *edges;
@@ -44,7 +52,7 @@ struct Job {
     uint2 size;             // of this launch in pixels
     uint2 knobs;
 };
-static_assert(sizeof(Job) == 192 && sizeof(Config) == 272 && sizeof(RawMat) == 224 && sizeof(Light) == 112
+static_assert(sizeof(Job) == 448 && sizeof(Config) == 272 && sizeof(RawMat) == 224 && sizeof(Light) == 112
               && sizeof(Output) == 64 && sizeof(TreeNode) == 64);
 
 // Work goes out in groups of 8 by 8 pixels.
@@ -72,15 +80,15 @@ static thread_local uint2 GROUP;
         uint2 p = GROUP * 8u + uint2(lane & 7u, lane >> 3);                   \
         if (p.x < j.size.x && p.y < j.size.y) call;                           \
     }
-ENTRY bob_trace(Job j) EACH_PIXEL(trace_pixels(*j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
+ENTRY bob_trace(Job j) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
                                                j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, p))
-ENTRY bob_prepare(Job j) EACH_PIXEL(denoise_prepare(*j.cfg, j.outputs, j.a, j.b, j.c, p))
-ENTRY bob_paint(Job j) EACH_PIXEL(denoise_paint(*j.cfg, j.outputs, j.a, j.b, j.knobs.x, p))
-ENTRY bob_filter(Job j) EACH_PIXEL(denoise_atrous(*j.cfg, j.outputs, j.a, j.b, j.c, j.knobs.x, j.knobs.y, p))
-ENTRY bob_resolve(Job j) EACH_PIXEL(resolve_color(*j.cfg, j.settings, j.outputs, j.a, p))
-ENTRY bob_bloom_start(Job j) EACH_PIXEL(bloom_start(*j.cfg, j.settings, j.a, j.b, p))
-ENTRY bob_bloom_pass(Job j) EACH_PIXEL(bloom_pass(*j.cfg, j.settings, j.a, j.b, j.c, j.knobs.x, p))
-ENTRY bob_finish(Job j) EACH_PIXEL(finish_image(*j.cfg, j.settings, j.a, (uchar4 *)j.out, p))
+ENTRY bob_prepare(Job j) EACH_PIXEL(denoise_prepare(j.cfg, j.outputs, j.a, j.b, j.c, p))
+ENTRY bob_paint(Job j) EACH_PIXEL(denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knobs.x, p))
+ENTRY bob_filter(Job j) EACH_PIXEL(denoise_atrous(j.cfg, j.outputs, j.a, j.b, j.c, j.knobs.x, j.knobs.y, p))
+ENTRY bob_resolve(Job j) EACH_PIXEL(resolve_color(j.cfg, j.settings, j.outputs, j.a, p))
+ENTRY bob_bloom_start(Job j) EACH_PIXEL(bloom_start(j.cfg, j.settings, j.a, j.b, p))
+ENTRY bob_bloom_pass(Job j) EACH_PIXEL(bloom_pass(j.cfg, j.settings, j.a, j.b, j.c, j.knobs.x, p))
+ENTRY bob_finish(Job j) EACH_PIXEL(finish_image(j.cfg, j.settings, j.a, (uchar4 *)j.out, p))
 
 #if defined(__CUDA__) || defined(__HIP__)
 #pragma clang force_cuda_host_device end

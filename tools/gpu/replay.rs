@@ -1,6 +1,6 @@
 //! Renders scenes that Bob has already packed (BOB_GPU_SAVE=file), through the same bridge.rs, on a
 //! machine that has a card and no Bob.   replay [--out DIR] [--against DIR] [--size WxH] [--spp N]
-//! [--copies N] FILE...   One line for each scene; a scene that fails does not stop the next.
+//! [--copies N] [--once] FILE...   One line for each scene; a scene that fails does not stop the next.
 mod bridge;
 use std::fs;
 
@@ -76,7 +76,7 @@ fn render(s: &Scene) -> Result<(Vec<u8>, Timings), String> {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let (mut out, mut against, mut size, mut spp, mut n, mut files) = (None, None, None, None, 1, Vec::new());
+    let (mut out, mut against, mut size, mut spp, mut n, mut once, mut files) = (None, None, None, None, 1, false, Vec::new());
     while let Some(a) = args.next() {
         match a.as_str() {
             "--out" => out = args.next(),
@@ -84,6 +84,7 @@ fn main() {
             "--size" => size = args.next().and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }),
             "--spp" => spp = args.next().and_then(|s| s.parse().ok()),
             "--copies" => n = args.next().and_then(|s| s.parse().ok()).unwrap_or(1),
+            "--once" => once = true,
             _ => files.push(a),
         }
     }
@@ -106,10 +107,9 @@ fn main() {
             if n > 1 {
                 copies(&mut s, n);
             }
-            let (first, _) = render(&s)?;
             let (picture, t) = render(&s)?;
             let mut notes = String::new();
-            if first != picture {
+            if !once && render(&s)?.0 != picture {
                 bad += 1;
                 notes += " FAIL: two runs differ";
             }
