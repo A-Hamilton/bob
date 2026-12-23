@@ -166,13 +166,13 @@ fn light(l: &RLight) -> [F4; 7] {
     ]
 }
 
-// Avoid silently turning a small object at a large world offset into a plane.
+// Avoid silently turning a small object at a large world offset into a line. One that only comes out
+// flat was thin already, as a plate turned by a hair, and looks the same.
 pub(super) fn check_bounds(lo: V3, hi: V3) -> Result<(), String> {
     let size = hi.sub(lo);
-    for axis in 0..3 {
-        if size.axis(axis) > size.max_comp() * 1e-9 && lo.axis(axis).to_f32() == hi.axis(axis).to_f32() {
-            return Err("Metal would flatten a mesh at these coordinates. Move the scene closer to the origin or use --cpu.".to_owned());
-        }
+    let lost = (0..3).filter(|&k| size.axis(k) > size.max_comp() * 1e-9 && lo.axis(k).to_f32() == hi.axis(k).to_f32()).count();
+    if lost > 1 {
+        return Err("Metal would flatten a mesh at these coordinates. Move the scene closer to the origin or use --cpu.".to_owned());
     }
     Ok(())
 }

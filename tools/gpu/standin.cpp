@@ -49,7 +49,12 @@ static bool inside(char *p, size_t n) {
 static int start(unsigned) { return 0; }
 static int count(int *n) { return *n = 1, 0; }
 static int name(char *s, int n, int) { return snprintf(s, n, "stand-in on the CPU, not a card"), 0; }
-static int memory(size_t *n, int) { return *n = size_t(8) << 30, 0; }
+// BOB_STANDIN_MB is how much it has: 8 GB without.
+static size_t room() {
+    const char *t = getenv("BOB_STANDIN_MB");
+    return size_t(t ? atoi(t) : 8192) << 20;
+}
+static int memory(size_t *n, int) { return *n = room(), 0; }
 static int attribute(int *v, int, int) { return *v = 1, 0; }
 static int version(int *v) { return *v = 12040, 0; }
 static int function(Kernel *f, void *, const char *s) {
@@ -60,8 +65,21 @@ static int function(Kernel *f, void *, const char *s) {
     auto i = kernels.find(s);
     return i == kernels.end() ? 500 : (*f = i->second, 0);
 }
+static size_t used() {
+    size_t n = 0;
+    for (auto &b : blocks) n += b.second;
+    return n;
+}
+static int info(size_t *free, size_t *all) {
+    std::lock_guard<std::mutex> g(lock);
+    return *all = room(), *free = *all - used(), 0;
+}
 static int alloc(char **p, size_t n) {
     if (!n) return 1;
+    {
+        std::lock_guard<std::mutex> g(lock);
+        if (used() + n > room()) return 2;
+    }
     *p = (char *)aligned_alloc(256, (n + 255) & ~size_t(255));
     memset(*p, 0xc5, n);  // a card's memory is not cleared either
     std::lock_guard<std::mutex> g(lock);
@@ -106,6 +124,7 @@ BOTH(cuDeviceTotalMem_v2, hipDeviceTotalMem, memory, (size_t *n, int d), n, d)
 BOTH(cuDeviceGetAttribute, hipDeviceGetAttribute, attribute, (int *v, int a, int d), v, a, d)
 BOTH(cuDriverGetVersion, hipRuntimeGetVersion, version, (int *v), v)
 BOTH(cuModuleGetFunction, hipModuleGetFunction, function, (Kernel *f, void *m, const char *s), f, m, s)
+BOTH(cuMemGetInfo_v2, hipMemGetInfo, info, (size_t *free, size_t *all), free, all)
 BOTH(cuMemAlloc_v2, hipMalloc, alloc, (char **p, size_t n), p, n)
 BOTH(cuMemFree_v2, hipFree, release, (char *p), p)
 BOTH(cuMemcpyHtoD_v2, hipMemcpyHtoD, upload, (char *a, const void *b, size_t n), a, b, n)

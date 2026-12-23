@@ -30,6 +30,7 @@ class Gpu(unittest.TestCase):
                 r = subprocess.run([BOB, "eval", "-", "-q", how, "--size", "96x54", "--spp", "16", "--render", path],
                                    input=script, text=True, capture_output=True, cwd=HERE / "scenes")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("on the CPU", r.stderr)
                 got.append(unpack(path.read_bytes()))
         off = [(x - y) ** 2 for a, b in zip(*got) for x, y in zip(a, b)]
         self.assertGreater(10 * math.log10(65025 * len(off) / max(sum(off), 1)), least)
@@ -50,6 +51,21 @@ class Gpu(unittest.TestCase):
             with self.subTest(how):
                 self.match('box(1) | mat("clay")\nq = sphere(0.4, at=(1.2,0,0.4)) | mat("gold")\n'
                            f"camera((3,-4,2), (0,0,0.3), fov=36)\nphoto({how})\n", 34)
+
+    def test_a_part_too_thin_for_single_precision(self):
+        # Turned by a hair, a flat plate is thicker than none, but not in the card's numbers.
+        self.match('ground = box(30,30,0.1,at=(100,103,-0.05)) | mat("concrete")\n'
+                   'plate = box(1.2,1e-9,0.5) | rot(0,0,0.0001) | move(99.4,100,0.5) | mat("steel")\n'
+                   'sheet = box(1,1e-6,1) | rot(0,0,0.0001) | move(100.8,100.6,0.5) | mat("red_plastic")\n'
+                   "camera((100,96,1.4), (100,100,0.5), fov=36)\n", 34)
+
+    def test_a_card_without_room_says_so(self):
+        if "BOB_GPU_LIB" not in os.environ:
+            self.skipTest("only the stand-in has as little memory as it is told")
+        r = subprocess.run([BOB, "eval", "-", "-q", "--gpu", "--size", "960x540", "--spp", "1", "--render", os.devnull], text=True, capture_output=True,
+                           input="p = box(1)\n", env={**os.environ, "BOB_STANDIN_MB": "20"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertRegex(r.stdout + r.stderr, r"no room for the samples, 33\.2 MB: 2\d of its 21 MB are free \(error 2")
 
     def test_a_batch_is_shared_by_two_processes(self):
         with TemporaryDirectory() as d:

@@ -217,7 +217,30 @@ impl Driver {
                 }
             }
         }
-        Err(format!("{what} (error {code}{}{word})", if word.is_empty() { "" } else { " " }))
+        // Most of these numbers are the same in both makers' headers.
+        let hint = match code {
+            2 => "\nAnother program may have the card's memory. A smaller picture or --cpu needs less.",
+            702 => "\nThe system stops a card that works too long without a pause. Set BOB_GPU_SLICE=50 for shorter pauses, or use --cpu.",
+            700 | 709 | 710 | 719 => "\nThe card gave up on this picture. Try again, or use --cpu.",
+            218 | 222 if self.cuda => "\nThe driver may be too old for these kernels: a newer one from NVIDIA should take them.",
+            _ => "",
+        };
+        Err(format!("{what} (error {code}{}{word}){hint}", if word.is_empty() { "" } else { " " }))
+    }
+
+    /// The free memory of the card in use, for a message.
+    fn free_memory(&self) -> String {
+        let p = library::find(self.lib, if self.cuda { "cuMemGetInfo_v2" } else { "hipMemGetInfo" });
+        if p.is_null() {
+            return String::new();
+        }
+        // SAFETY: both makers declare it so.
+        let f: unsafe extern "C" fn(*mut usize, *mut usize) -> i32 = unsafe { std::mem::transmute(p) };
+        let (mut free, mut all) = (0, 0);
+        if unsafe { f(&mut free, &mut all) } != 0 {
+            return String::new();
+        }
+        format!(": {:.0} of its {:.0} MB are free", free as f64 / 1e6, all as f64 / 1e6)
     }
 
     /// Makes device `id` the one the calls of this thread go to.
@@ -284,6 +307,11 @@ impl Driver {
         }
         b.windows(3).position(|w| w == b"gfx").map_or(String::new(), |i| text(&b[i..]))
     }
+}
+
+/// Whether to say what the card does and how long it takes: with BOB_GPU_TIMES set.
+fn told() -> bool {
+    std::env::var_os("BOB_GPU_TIMES").is_some()
 }
 
 fn text(buf: &[u8]) -> String {
@@ -590,8 +618,11 @@ struct Memory {
 impl Memory {
     fn room(&mut self, bytes: usize, what: &str) -> Result<Ptr, String> {
         let mut p = 0;
-        self.driver.ok(unsafe { (self.driver.alloc)(&mut p, bytes.max(256)) },
-            &format!("the card has no room for {what}, {:.1} MB", bytes as f64 / 1e6))?;
+        let code = unsafe { (self.driver.alloc)(&mut p, bytes.max(256)) };
+        if code != 0 {
+            let what = format!("the card has no room for {what}, {:.1} MB{}", bytes as f64 / 1e6, self.driver.free_memory());
+            self.driver.ok(code, &what)?;
+        }
         self.held.push(p);
         Ok(p)
     }
@@ -640,7 +671,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     let set = if !blobs[10].is_empty() { AIR } else if !blobs[9].is_empty() { FUR } else if !d.cuda || clear || triangles > 100_000 && !gpu.card.recent { PLAIN } else { INLINE };
     if gpu.kernels[set][0] == 0 {
         gpu.kernels[set] = d.load(set).map_err(|e| format!("{}: {e}", gpu.card.name))?;
-        if std::env::var_os("BOB_GPU_TIMES").is_some() {
+        if told() {
             eprintln!("gpu: kernels {set} ready after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
         }
     }
@@ -690,7 +721,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         }).collect();
         let (nodes, ids) = tree(&boxes);
         let (pieces, looks): (Vec<_>, Vec<_>) = ids.iter().map(|&i| i as usize * 3).map(|i| ([hair[i], hair[i + 1]], hair[i + 2])).unzip();
-        if std::env::var_os("BOB_GPU_TIMES").is_some() {
+        if told() {
             eprintln!("gpu: {} pieces of fur", pieces.len());
         }
         job.hair = [memory.put(bytes_of(&nodes), "the tree of the fur")?, memory.put(bytes_of(&pieces), "the fur")?,
@@ -733,21 +764,30 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     }
     timings.build_ms = start.elapsed().as_secs_f64() * 1e3;
 
+    let told = told();
+    let spent: [std::cell::Cell<(u32, f64, f64)>; 12] = Default::default();
     let run = |kernel: usize, job: &Job, wait: bool| {
+        let (t, wait) = (Instant::now(), wait || told);
         let mut args = [job as *const Job as *mut c_void];
         let (x, y) = ((job.size[0] + 7) / 8, (job.size[1] + 7) / 8);
         d.ok(unsafe { (d.launch)(kernels[kernel], x, y, 1, 64, 1, 1, 0, 0, args.as_mut_ptr(), null_mut()) }, KERNELS[kernel])?;
-        if wait { d.ok(unsafe { (d.wait)() }, KERNELS[kernel]) } else { Ok(()) }
+        if wait {
+            d.ok(unsafe { (d.wait)() }, KERNELS[kernel])?;
+        }
+        let (n, all, most) = spent[kernel].get();
+        let t = t.elapsed().as_secs_f64() * 1e3;
+        spent[kernel].set((n + 1, all + t, most.max(t)));
+        Ok::<(), String>(())
     };
 
     // A launch is kept to a fraction of a second, or a card that also draws the screen would freeze
     // it and be reset. Samples and pixels per launch do not change the picture.
     let turn = super::select::turn();
     let start = Instant::now();
-    let told = std::env::var_os("BOB_GPU_TIMES").is_some();
     let tell = |what: &str, n: usize| if told {
         eprintln!("gpu: {what} ({n}) done after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
     };
+    let most = std::env::var("BOB_GPU_SLICE").ok().and_then(|s| s.parse().ok()).unwrap_or(400.0) / 1e3;
     let mut budget = (1usize << 20) * 6 / bounces.max(6) as usize;
     let mut s = 0;
     while s < samples {
@@ -765,9 +805,9 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
             y += rows;
             let t = t.elapsed().as_secs_f64();
             // Within a pass the batch is fixed, so only the rows follow the new budget.
-            if t < 0.1 && budget < 1 << 28 {
+            if t < most / 4.0 && budget < 1 << 28 {
                 budget *= 2;
-            } else if t > 0.4 {
+            } else if t > most {
                 budget = (budget / 2).max(1 << 12);
             }
         }
@@ -852,6 +892,11 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     step(FINISH, [a, 0, 0, 0], [0; 2])?;
     d.ok(unsafe { (d.download)(rgba.as_mut_ptr().cast(), job.out, rgba.len()) }, "the picture did not come back")?;
     timings.finish_ms = start.elapsed().as_secs_f64() * 1e3;
+    if told {
+        for (name, (n, all, most)) in KERNELS.iter().zip(spent.map(|x| x.get())).filter(|x| x.1.0 > 0) {
+            eprintln!("gpu: {name} ran {n} times, {all:.1} ms, the longest {most:.1} ms");
+        }
+    }
     Ok(())
 }
 
