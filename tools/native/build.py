@@ -116,6 +116,9 @@ def compile(work, target, out, *more):
     # The oldest macOS that has all of Metal's ray tracing.
     env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "13.0"} if "apple" in target else None
     subprocess.run([*cmd, *more, "main.rs", "-o", "bob.out"], cwd=work, check=True, env=env)
+    if "apple" in target and platform.system() == "Darwin":
+        # A signature without a name. Apple Silicon starts nothing without one, and the linker leaves it out for Intel.
+        subprocess.run(["codesign", "--force", "--sign", "-", "bob.out"], cwd=work, check=True)
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(work / "bob.out", out)
     out.chmod(0o755)
