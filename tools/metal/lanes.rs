@@ -16,6 +16,8 @@ pub(super) struct Mask<const N: usize>([bool; N]);
 
 impl<const N: usize> Lanes<N> {
     pub(super) fn abs(self) -> Self { Self(self.0.map(f64::abs)) }
+    pub(super) fn sqrt(self) -> Self { Self(self.0.map(f64::sqrt)) }
+    pub(super) fn floor(self) -> Self { Self(self.0.map(f64::floor)) }
 }
 
 impl<const N: usize> Lanes<N, f32> {
