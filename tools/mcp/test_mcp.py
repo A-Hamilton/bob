@@ -542,6 +542,15 @@ def test_windows_paths(d):
             cmd, mode = m.find_bob()
             check(mode == "wsl" and cmd == ["wsl.exe", "-e", "sh", "-c", 'exec ~/.local/bin/bob "$@"', "bob"],
                   "win: %s is run as wsl.exe directly" % label)
+        m_exe = re.search(r"'(@\"%~dp0bob\.exe\"[^'\r\n]*)'", ps1)
+        check(m_exe is not None, "win: install.ps1 defines a bob.cmd for bob.exe")
+        exe = os.path.join(d, "bob.exe")
+        with open(shim, "w", encoding="ascii") as f:
+            f.write(m_exe.group(1) + "\r\n" if m_exe else "")
+        open(exe, "w").close()
+        cmd, mode = m.find_bob()
+        os.remove(exe)
+        check(mode == "native" and cmd == [exe], "win: that bob.cmd is passed over for bob.exe")
     finally:
         if old is None:
             os.environ.pop("BOB", None)
