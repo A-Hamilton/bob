@@ -153,3 +153,130 @@ mod system {
         }
     }
 }
+
+/// Memory. A model is many small lists that come and go, for which the heap of the system takes several times
+/// as long as the rest of the work. Blocks of up to 32 KB come from lists of free ones by size here, in a set
+/// that a thread shares only with others of its number modulo 64; larger blocks are the system's.
+#[cfg(windows)]
+mod memory {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const MOST: usize = 32768;
+    const CHUNK: usize = 1 << 18;
+
+    struct Lists {
+        busy: AtomicBool,
+        of: UnsafeCell<Free>,
+    }
+
+    struct Free {
+        /// The first free block of each size; it starts with the address of the next one.
+        first: [*mut u8; 41],
+        /// What is left of the last chunk.
+        at: *mut u8,
+        left: usize,
+    }
+
+    // SAFETY: `of` is used only between taking and giving back `busy`.
+    unsafe impl Sync for Lists {}
+
+    static SETS: [Lists; 64] = [const { Lists { busy: AtomicBool::new(false), of: UnsafeCell::new(Free { first: [std::ptr::null_mut(); 41], at: std::ptr::null_mut(), left: 0 }) } }; 64];
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    /// The number of the smallest size that holds `n` bytes, and that size: 16 to 64 in steps of 16, then four sizes
+    /// for each doubling. All are multiples of 16.
+    fn class(n: usize) -> (usize, usize) {
+        if n <= 64 {
+            let k = n.max(1).div_ceil(16);
+            return (k - 1, k * 16);
+        }
+        let top = (n - 1).ilog2() as usize;
+        let step = 1 << (top - 2);
+        let k = (n - 1 - (1 << top)) / step;
+        ((top - 6) * 4 + k + 4, (1 << top) + (k + 1) * step)
+    }
+
+    fn with<R>(f: impl FnOnce(&mut Free) -> R) -> R {
+        // SAFETY: the call has no conditions. Threads of Windows are numbered by fours.
+        let set = &SETS[(unsafe { GetCurrentThreadId() } / 4 % 64) as usize];
+        while set.busy.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            std::thread::yield_now();
+        }
+        // SAFETY: `busy` is ours.
+        let r = f(unsafe { &mut *set.of.get() });
+        set.busy.store(false, Ordering::Release);
+        r
+    }
+
+    fn small(l: &Layout) -> bool {
+        l.size() <= MOST && l.align() <= 16
+    }
+
+    struct Memory;
+
+    // SAFETY: a block goes back to the list of the size it was cut to, which `class` gives again from its layout. All
+    // blocks are cut at multiples of 16 from chunks aligned to 16.
+    unsafe impl GlobalAlloc for Memory {
+        #[inline(never)]
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            if !small(&l) {
+                return System.alloc(l);
+            }
+            let (k, size) = class(l.size());
+            with(|f| {
+                let p = f.first[k];
+                if !p.is_null() {
+                    f.first[k] = *(p as *const *mut u8);
+                    return p;
+                }
+                if f.left < size {
+                    let p = System.alloc(Layout::from_size_align_unchecked(CHUNK, 16));
+                    if p.is_null() {
+                        return p;
+                    }
+                    (f.at, f.left) = (p, CHUNK);
+                }
+                let p = f.at;
+                (f.at, f.left) = (p.add(size), f.left - size);
+                p
+            })
+        }
+
+        #[inline(never)]
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            if !small(&l) {
+                return System.dealloc(p, l);
+            }
+            let k = class(l.size()).0;
+            with(|f| {
+                *(p as *mut *mut u8) = f.first[k];
+                f.first[k] = p;
+            })
+        }
+
+        #[inline(never)]
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            let new = Layout::from_size_align_unchecked(n, l.align());
+            match (small(&l), small(&new)) {
+                (false, false) => return System.realloc(p, l, n),
+                (true, true) if class(l.size()).0 == class(n).0 => return p,
+                _ => {}
+            }
+            let q = self.alloc(new);
+            if !q.is_null() {
+                std::ptr::copy_nonoverlapping(p, q, l.size().min(n));
+                self.dealloc(p, l);
+            }
+            q
+        }
+    }
+
+    #[global_allocator]
+    static MEMORY: Memory = Memory;
+}

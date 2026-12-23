@@ -141,23 +141,27 @@ face topology.
 
 ## Does Bob run on Windows and macOS?
 
-The release program is a 64-bit Linux binary. Its compiler targets x86-64 Linux.
+Yes, each with a program of its own that needs nothing beside it. The installers fetch it and check it
+against the release's SHA256SUMS.
 
-- **Linux x86-64:** runs natively.
-- **Windows:** the PowerShell installer puts Bob in WSL, so `bob` works from PowerShell, cmd and
-  Git Bash.
-- **macOS:** the installer runs the Linux binary in Docker (Docker Desktop, OrbStack or Colima).
-  On Apple Silicon it uses QEMU inside Docker, because Docker's default Rosetta emulation gives
-  wrong bevels and hangs on cuts ([#34](https://github.com/bndrwe/bob/issues/34)). If you set up
-  Docker yourself, turn off "Use Rosetta".
-- **Apple Silicon without Docker, or with `BOB_NATIVE=1`:** the installer builds the experimental
-  [Metal](../tools/metal/README.md) version from source. That build needs Rust and Xcode's
-  Command Line Tools and is unproved. A separate experimental
-  [native CPU build](../tools/macos/README.md) also exists; the installer does not use it.
+- **Linux x86-64:** the main program, the one that is proved.
+- **Windows:** `bob.exe`, for PowerShell, cmd and Git Bash. If it does not run on a machine, the installer
+  puts the Linux program in WSL and `bob` calls that; `$env:BOB_WSL = '1'` asks for it.
+- **macOS:** one program for Apple Silicon, which renders with [Metal](../tools/metal/README.md) or on the
+  processor (`--cpu`), and one for Intel, on the processor. If neither runs, the installer compiles Bob where
+  Rust and Xcode's Command Line Tools are installed, and else runs the Linux program in Docker (Docker Desktop,
+  OrbStack or Colima). `BOB_NATIVE=0` asks for Docker. On Apple Silicon that uses QEMU, because Docker's default
+  Rosetta emulation gives wrong bevels and hangs on cuts ([#34](https://github.com/bndrwe/bob/issues/34)).
+
+The programs for Windows and macOS are the same sources compiled with rustc
+([tools/native](../tools/native/README.md)). They are not proved. `bob.exe` gives the same bytes as the Linux
+program; it has been tested under Wine and not on a Windows machine yet. The programs for macOS have not run on
+a Mac yet. A separate [CPU build with Rattle](../tools/macos/README.md) exists for Apple Silicon.
 
 ## What are the system requirements?
 
-- One static Linux x86-64 binary, 1,159,280 bytes, no shared libraries and no extra data files.
+- One program of about 1.2 MB (1,159,280 bytes on Linux), no libraries to install and no extra data files.
+- On Intel and AMD, a processor with AVX2: from about 2013 on.
 - Modeling is light. On Bob's published benchmark set (4-core machine) peak memory
   was 1.91 MB on average, and 1.2 to 3.5 MB per part.
 - The release renderer is a CPU path tracer. It uses every core by default (`render(threads=)`
@@ -166,10 +170,9 @@ The release program is a 64-bit Linux binary. Its compiler targets x86-64 Linux.
   `bob render --out f.png --size 1920x1080 scene.pipe`; for 4K, `--size 3840x2160` or
   `render(size=(3840,2160))` in the script. Image size is at most 8,192×4,096 pixels in all.
 - The Linux release binary does not publish a minimum RAM or OS version. Modeling fits on a small
-  Linux machine; a large render needs RAM for the image, the BVH and the mesh. The experimental
-  Metal build above needs macOS 13 or later.
-- The release binary on macOS and Windows runs through Docker or WSL as above; the native Apple
-  Silicon builds do not. The MCP server needs Python 3.8 or newer (standard library only).
+  Linux machine; a large render needs RAM for the image, the BVH and the mesh. The programs for
+  macOS need macOS 13 or later.
+- The MCP server needs Python 3.8 or newer (standard library only).
 
 ## How do triangle count and level of detail work?
 
