@@ -15,14 +15,17 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88). Setup and capability questions: [FAQ](docs/FAQ.md).
 
-- **Small:** one static binary of 1,163,344 bytes, no dependencies.
-- **Fast:** on Bob's 31-part benchmark set, up to 403x faster than Blender (192x on average) and
-  up to 2.5x faster than Sculta (1.8x on average) ([numbers and limits](#benchmarks)). Many cuts
+- **Small:** one static binary of 1,159,280 bytes, no dependencies.
+- **Fast:** on Bob's 31-part benchmark set, up to 409x faster than Blender (218x on average) and
+  up to 3.1x faster than Sculta (2.0x on average) ([numbers and limits](#benchmarks)). Many cuts
   on one big part stay fast: a 384x192 sphere with 268 overlapping crater cuts builds in about 2 s,
   every part watertight.
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
   scattering, photo textures, depth of field and lens effects. One line, `photo()`, puts the subject
   in a room with window light and a camera lens.
+- **Fur, weather and buildings:** `fur()` grows hair, grass or plush on any part, `snow()`, `rain()`,
+  `fog()` and `wind()` fill the air, and
+  `mat("windows")` puts lit rooms behind the glass of a whole street of houses.
 - **Moving characters:** skeletons, walk cycles, hair and straps that swing, and GLB files with
   named clips for game engines.
 - **Made for agents:** the core language fits on one screen (`bob spec`, about 1,000 tokens), and
@@ -180,6 +183,12 @@ More scenes are in [examples/](examples).
   and photo textures, HDR or PNG: colour, roughness, normal and bump maps on a loaded OBJ by its own
   UVs, through cuts, joins and poses and into the GLB, or boxed onto any mesh with none
   (`tools/totex.py` converts photos).
+- **Fur and grass:** `part | fur(length=, density=, curl=)` grows strands when the picture is made: coats, grass,
+  carpet or plush. They follow poses and bend in the `wind()`. GLB, STL and OBJ files leave the strands out.
+- **Weather:** `snow()`, `rain()` (it wets what faces up, with puddles) and `fog()` in real sizes and speeds,
+  lit by the lamps and the sun of the scene, with halos and beams. Fur and weather render on the CPU.
+- **Buildings:** `mat("windows")` puts rooms and lamps behind the glass, and `grime=` ages brick and concrete.
+  [buildings.pipe](examples/buildings.pipe) has a `building()` function to copy, which makes a whole house as separate parts.
 - **Photo look:** `photo()` sets a room with a window, a lens focused on the subject and film tone.
   Wood grain follows each piece, copies differ a little, and edges are slightly rounded
   ([breakfast_photo.pipe](examples/breakfast_photo.pipe)); `round=0`, `wear=0` and `vary=0` turn these off.
@@ -268,16 +277,16 @@ it is not the same job. Every engine starts, builds the part and saves a GLB.
 
 | | Bob | Sculta 0.4.8-dev | Blender 4.0.2 |
 |---|---|---|---|
-| Whole run (start, build, save GLB) | 3.36 ms | 6.16 ms (1.8x slower) | 644 ms (192x slower) |
-| Modeling step only | 1.13 ms | 2.66 ms (2.4x slower) | 30.0 ms (27x slower) |
-| Peak memory | 1.93 MB | 5.88 MB (3.0x more) | 219 MB (113x more) |
-| Cold start | 1.11 ms | 1.86 ms | 424 ms |
+| Whole run (start, build, save GLB) | 3.16 ms | 6.28 ms (2.0x slower) | 688 ms (218x slower) |
+| Modeling step only | 1.03 ms | 2.60 ms (2.5x slower) | 31.4 ms (30x slower) |
+| Peak memory | 1.83 MB | 6.18 MB (3.4x more) | 219 MB (120x more) |
+| Cold start | 0.94 ms | 1.81 ms | 452 ms |
 | Program size | 1.16 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
 | Script size (words and symbols) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
-Bob is faster than Sculta on all 31 parts (1.5x to 2.5x) and faster than Blender on every part's
-whole run (54x to 403x). The machine is shared, so single-part ratios carry some noise. These are
+Bob is faster than Sculta on all 31 parts (1.4x to 3.1x) and faster than Blender on every part's
+whole run (79x to 409x). The machine is shared, so single-part ratios carry some noise. These are
 Bob's own test parts, small and quick to build, so Blender's startup time dominates its numbers.
 
 On a 400-point outline Bob bevels in about 0.02 s, a plate with four 64-sided holes and
