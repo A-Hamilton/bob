@@ -215,6 +215,8 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
   and the camera. In Blender: File > Import > glTF. The GLB has no UVs (Bob boxes textures on in
   world space); for an engine that needs them, `python3 tools/glb_uv.py in.glb out.glb` adds them
   with the same box projection.
+  `python3 tools/glb_shapes.py` makes blendshapes (morph targets), such as a blink or a smile, from
+  versions of one model ([how](docs/FAQ.md)).
 - **3D printing and slicers:** use 3MF or STL. `bob eval --scene --out model.3mf part.pipe` keeps each
   part's name and colour and writes millimetres, so set `units("mm")` (the default is metres). Every
   part must be watertight. It holds no printer settings or bed layout. `bob inspect --json part.stl`

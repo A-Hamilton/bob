@@ -1196,7 +1196,7 @@ const WORDS: &str = " vertical horizontal top_rim bottom_rim outer_rim rim rims 
 const UNITS: &str = " m meter meters metre metres mm millimeter millimeters millimetre millimetres cm centimeter centimeters centimetre centimetres um micron microns micrometer micrometers micrometre micrometres in inch inches ft foot feet ";
 
 /// Sculta's other names for keywords, as " alias:name " pairs.
-const ALIASES: &str = " thickness:thick width:thick radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u z:teeth n:teeth m:module pa:pressure_angle bore_r:bore r_min:r_minor r_in:r_minor r0:r_minor r:r_minor r_maj:r_major r_out:r_major r1:r_major p:pitch n:turns p:part tag:name amount:amt r:r0 r:ro rough:roughness target:look position:at pos:at energy:power intensity:power ";
+const ALIASES: &str = " thickness:thick width:thick radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u z:teeth n:teeth m:module pa:pressure_angle bore_r:bore r_min:r_minor r_in:r_minor r0:r_minor r:r_minor r_maj:r_major r_out:r_major r1:r_major p:pitch n:turns p:part tag:name amount:amt r:r0 r:ro rough:roughness target:look position:at pos:at energy:power intensity:power deg:degree pts:points ";
 
 /// The round shapes, which take a diameter, d= or diameter=, in place of r= (or r0=, ro=).
 const ROUND: &str = " cyl cylinder cone sphere uvsphere icosphere pipe tube_cyl polygon ngon tube arc_tube ";
@@ -4383,6 +4383,46 @@ fn unit_arg(name: &str, x: Real) -> Result<Real, String> {
     Ok(clamp(x, rl(-1.0), rl(1.0)))
 }
 
+/// `segs` + 1 points, evenly spaced in the parameter, on the NURBS curve of the control points
+/// `c` with weights `w` (all positive). Its knots are uniform and clamped, so it starts at the
+/// first point and ends at the last. `degree` is from 1 to one less than the number of points.
+#[inline(never)]
+fn nurbs(c: &Vec<V3>, w: &Vec<Real>, degree: usize, segs: usize) -> Vec<V3> {
+    // The knots are 0 (degree + 1 times), 1, 2, ..., spans (degree + 1 times).
+    let spans = c.len().minus(degree);
+    let knot = |i: usize| clamp(rl(i.f64()) - degree.f64(), rl(0.0), rl(spans.f64()));
+    let mut out = Vec::with_capacity(segs.plus(1));
+    let mut i = 0;
+    while i <= segs {
+        let u = rl(i.f64()) * spans.f64() / segs.f64();
+        // The control points that shape the span u is in, blended by de Boor's algorithm.
+        let first = u.to_usize().min(spans.minus(1));
+        let mut p = Vec::new();
+        let mut j = 0;
+        while j <= degree {
+            p.put((*c.at(first.plus(j)), *w.at(first.plus(j))));
+            j = j.plus(1);
+        }
+        let mut left = degree;
+        while left > 0 {
+            let mut j = 0;
+            while j < left {
+                let (a, wa) = *p.at(j);
+                let (b, wb) = *p.at(j.plus(1));
+                let lo = knot(first.plus(j).plus(degree.minus(left)).plus(1));
+                let t = (u - lo) / (knot(first.plus(j).plus(degree).plus(1)) - lo);
+                let wt = wa + (wb - wa) * t;
+                *p.at_mut(j) = (a.lerp(b, t * wb / wt), wt);
+                j = j.plus(1);
+            }
+            left = left.minus(1);
+        }
+        out.put(p.at(0).0);
+        i = i.plus(1);
+    }
+    out
+}
+
 /// The functions of one number: `k` is the place of `name` in the list of `math_fn`.
 #[inline(never)]
 fn fn_of_x(k: usize, name: &str, a: &Args) -> Result<Option<Value>, String> {
@@ -4539,7 +4579,7 @@ fn pts_val(ps: &Vec<V3>) -> Value {
 
 fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
     // Those of one number come first: they are the ones that points are made with.
-    let k = which(name, "sqrt sin cos tan asin acos atan abs floor ceil round radians rad degrees deg exp log int ease float atan2 pow rand lerp clamp min max len sum range linspace resample spline bezier str zip keys");
+    let k = which(name, "sqrt sin cos tan asin acos atan abs floor ceil round radians rad degrees deg exp log int ease float atan2 pow rand lerp clamp min max len sum range linspace resample spline bezier str zip keys nurbs bspline");
     if k < 20 {
         return fn_of_x(k, name, a);
     }
@@ -4653,30 +4693,24 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
             let n = count_of(a, 1, w!("n"), rl(8.0), 1.0, 256.0)?;
             return Ok(Some(pts_val(&spline(&p, n, a.boolean(99, w!("closed"), false)))));
         }
-        /* bezier */ 13 => {
-            let c = match a.get(0, w!("points")).and_then(to_pts3) { Some(x) if x.len() > 1 => x, _ => return Err(st("bezier: needs 2 or more control points")) };
-            let n = count_of(a, 1, w!("segs"), rl(24.0), 4.0, 128.0)?;
-            let mut out = Vec::new();
-            let mut w: Vec<V3> = Vec::new();
-            let mut i = 0;
-            while i <= n {
-                w.clear();
-                w.extend_from_slice(&c);
-                let mut k = w.len();
-                while k > 1 {
-                    let mut j = 0;
-                    while j.plus(1) < k {
-                        *w.at_mut(j) = w.at(j).lerp(*w.at(j.plus(1)), rl(i.f64()) / n.f64());
-                        j = j.plus(1);
+        /* bezier nurbs bspline */ 13 | 17 | 18 => {
+            let c = match a.get(0, w!("points")).and_then(to_pts3) { Some(x) if x.len() > 1 => x, _ => return Err(cat!(a.fname, ": needs 2 or more control points")) };
+            let most = c.len().minus(1);
+            let mut w = vec![rl(1.0); c.len()];
+            // A Bezier curve is the B-spline of the highest degree its points allow.
+            let (degree, n) = if k == 33 {
+                (most, count_of(a, 1, w!("segs"), rl(24.0), 4.0, 128.0)?)
+            } else {
+                if let Some(v) = a.kw(w!("weights")) {
+                    w = nums(Some(v), rl(1.0)).unwrap_or(Vec::new());
+                    if w.len() != c.len() || w.iter().any(|x| !x.is_finite() || *x <= rl(0.0)) {
+                        return Err(bad_arg(&a.fname, "weights", "a list of positive numbers, one for each point", ""));
                     }
-                    k -= 1;
                 }
-                out.put(*w.at(0));
-                i = i.plus(1);
-            }
-            discard(c);
-            discard(w);
-            return Ok(Some(pts_val(&out)));
+                // Sculta's range of degrees.
+                (count_of(a, 1, w!("degree"), rl(3.0), 1.0, most.min(5).f64())?, count_of(a, 2, w!("segs"), rl(32.0), 4.0, 128.0)?)
+            };
+            return Ok(Some(pts_val(&nurbs(&c, &w, degree, n))));
         }
         /* str */ 14 => return Ok(Some(Value::Str(show(a.pos.get(0).unwrap_or(&Value::None))))),
         /* zip */ 15 => {
