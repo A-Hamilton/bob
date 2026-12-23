@@ -131,7 +131,7 @@ def prepare(work):
     (work / "render/gpu.rs").write_text(s, encoding="utf-8")
 
     edit(work / "render.rs",
-         ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, share, wanted};"),
+         ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, halves, wanted};"),
          ("    // The CPU adds up the moments of motion blur.\n    let metal = metal && last && moment == 0;",
           "    let metal = metal && select::can(parts, moment, last);"),
          ("    if metal {\n        return gpu::render(",
@@ -156,7 +156,7 @@ def prepare(work):
           "    } else {\n        Bvh::build(tris, attrs, true)\n    };"))
     edit(work / "cli.rs",
          ("    let nset = o.sets.len();\n    let mut r = Ok(());\n",
-          "    if o.metal && exts.iter().any(|e| e == \"png\") {\n        if let Some(r) = render::share(&scripts) {\n            return r;\n        }\n    }\n"
+          "    if o.metal && exts.iter().any(|e| e == \"png\") {\n        if let Some(r) = render::halves(&scripts) {\n            return r;\n        }\n    }\n"
           "    let nset = o.sets.len();\n    let mut r = Ok(());\n"),
          ("Opts { metal: true,", "Opts { metal: render::wanted(),"),
          ('                    "metal" | "gpu" => true,\n                    "cpu" => false,\n                    _ => return Err(st("--device expects metal or cpu")),',

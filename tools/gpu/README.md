@@ -2,7 +2,15 @@
 
 `bob-gpu` is one program for 64-bit Linux, WSL included, that traces Bob's pictures on the graphics
 card. It is a download of its own: the normal Bob does not change and does not grow. The machine
-needs the driver of the card and nothing else for NVIDIA, and ROCm's HIP library for AMD.
+needs the driver of the card and nothing else for NVIDIA, and ROCm's HIP library for AMD. The C
+library has to be glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9 and what came after.
+
+```sh
+curl -LO https://github.com/Bndrwe/bob/releases/download/v1.2/bob-gpu-linux-x86_64
+curl -LO https://github.com/Bndrwe/bob/releases/download/v1.2/SHA256SUMS-gpu
+sha256sum -c --ignore-missing SHA256SUMS-gpu
+mkdir -p ~/.local/bin && install -m 755 bob-gpu-linux-x86_64 ~/.local/bin/bob-gpu
+```
 
 ```sh
 bob-gpu devices                                  # the cards that it can use
@@ -34,10 +42,12 @@ walk them come ([#104](https://github.com/Bndrwe/bob/pull/104)), did run on a Ra
 
 ## Try your card
 
-Unpack `bob-gpu-test.tar.xz` and run, with Python 3.8 or later:
+Take `bob-gpu-test.tar.xz` from the [release](https://github.com/Bndrwe/bob/releases/tag/v1.2) and
+run it, with Python 3.8 or later:
 
 ```sh
-python3 check.py             # under 5 minutes: 14 scenes on the card and on the CPU, and how fast
+tar xf bob-gpu-test.tar.xz && cd bob-gpu-test
+python3 check.py             # under 5 minutes: 15 scenes on the card and on the CPU, and how fast
 python3 check.py --cards     # the same for every card of the machine
 python3 check.py --bench     # against Blender's Cycles on the same card: BLENDER=/path/to/blender
 ```
@@ -56,8 +66,8 @@ physical skies, fog, snow, rain, wet ground, depth of field, motion blur, transp
 denoiser, bloom and tone mapping. The models are made on the CPU. A frame goes to the CPU, with a
 note, when a part is too small for its distance from the origin: the card counts in single precision.
 
-Not the same as on the CPU: flakes of snow and a lamp's light in fog are lit by fewer picked samples,
-and the lights of a big scene are picked rather than all tried. The noise differs, the mean does not.
+Not the same as on the CPU: flakes of snow and a lamp's light in fog are lit by fewer picked samples.
+The noise differs, the mean does not.
 
 ## Against Cycles
 
