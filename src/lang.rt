@@ -698,7 +698,7 @@ pub enum Value {
     Num(Real),
     Str(String),
     List(Vec<Value>),
-    Mesh(Box<Mesh>),
+    Mesh(BoxMesh),
     Sym(String),
     Rig(Box<Rig>),
     None,
@@ -712,7 +712,7 @@ impl Clone for Value {
             Value::Num(x) => Value::Num(*x),
             Value::Str(s) => Value::Str(st(s)),
             Value::List(xs) => Value::List(xs.clone()),
-            Value::Mesh(m) => Value::Mesh(Box::new((**m).clone())),
+            Value::Mesh(m) => Value::Mesh(m.dup()),
             Value::Sym(s) => Value::Sym(st(s)),
             Value::Rig(r) => Value::Rig(r.clone()),
             Value::None => Value::None,
@@ -838,6 +838,30 @@ pub struct World {
     pub room: V3,
 }
 
+/// The weather: what falls through the air, the wind, and fog that the lights of the scene light.
+#[derive(Clone, Copy, Debug)]
+pub struct Air {
+    /// How much falls: 0 nothing, 1 a steady fall. How large it is: 1 as usual.
+    pub much: Real,
+    pub size: Real,
+    /// It is rain, not snow.
+    pub rain: bool,
+    /// In metres a second, and how uneven the wind is, 0..1.
+    pub wind: V3,
+    pub gust: Real,
+    /// The lights light the fog.
+    pub lit: bool,
+    /// How thick the snow is that blows along the ground (z = 0), as fog.
+    pub low: Real,
+    /// How wet the rain has made things, 0..1.
+    pub wet: Real,
+    /// The time in seconds, and frames a second: 0 without weather.
+    pub t: Real,
+    pub fps: Real,
+    /// In a render: metres to a unit.
+    pub unit: Real,
+}
+
 #[derive(Drop, Clone, Debug)]
 pub struct RenderSettings {
     pub width: usize,
@@ -883,7 +907,7 @@ pub struct RenderSettings {
 #[derive(Drop)]
 pub struct GlbInstances {
     pub groups: usize,
-    pub placements: Vec<Option<GlbPlacement>>,
+    pub placements: Vec<Option<Box<GlbPlacement>>>,
 }
 
 /// Only live parts retain the source mesh. Reassigning a name or calling del
@@ -891,18 +915,19 @@ pub struct GlbInstances {
 #[derive(Drop)]
 pub struct GlbPlacement {
     pub group: usize,
-    pub source: std::sync::Arc<Mesh>,
+    pub source: std::sync::Arc<BoxMesh>,
     pub transform: Mat,
 }
 
 #[derive(Drop)]
 pub struct Scene {
-    pub parts: Vec<(String, Mesh)>,
+    pub parts: Vec<(String, BoxMesh)>,
     pub glb_instances: Option<GlbInstances>,
     pub last: String,
     pub lights: Vec<Light>,
     pub camera: Camera,
     pub world: World,
+    pub air: Air,
     pub render: RenderSettings,
     pub units: String,
     pub log: Vec<String>,
@@ -998,6 +1023,7 @@ impl Scene {
                 sweep: V3::zero(),
                 room: V3::zero(),
             },
+            air: Air { much: rl(0.0), size: rl(1.0), rain: false, wind: V3::zero(), gust: rl(0.4), lit: false, low: rl(0.0), wet: rl(0.0), t: rl(0.0), fps: rl(0.0), unit: rl(1.0) },
             render: RenderSettings {
                 width: 640,
                 height: 480,
@@ -1066,7 +1092,7 @@ impl Scene {
     }
 
     #[inline(never)]
-    fn set_part(&mut self, name: &str, m: Mesh, placement: Option<GlbPlacement>) {
+    fn set_part(&mut self, name: &str, m: BoxMesh, placement: Option<Box<GlbPlacement>>) {
         self.used.retain(|u| !is(u, name));
         let mut i = 0;
         while i < self.parts.len() {
@@ -1126,7 +1152,7 @@ pub struct Interp {
     /// Where the innermost failed call is, for the error.
     err_at: Option<Pos>,
     /// Mesh files read by the CLI, keyed by their path.
-    pub assets: Vec<(String, Mesh)>,
+    pub assets: Vec<(String, BoxMesh)>,
     /// Mesh paths the script asked for that are not loaded yet, with their line.
     pub missing_assets: Vec<(String, usize)>,
     /// Whether a self-crossing outline is an error (`--strict`, the default) or a warning.
@@ -1160,7 +1186,7 @@ pub struct Interp {
     pub keep: bool,
     /// Parts that come out the same in every frame, each with the variables that hold a part and were
     /// read for it, and where the script makes them.
-    kept: Vec<(String, Mesh)>,
+    kept: Vec<(String, BoxMesh)>,
     kept_at: Vec<u64>,
     /// Set by what may differ from frame to frame (the time, and variables made with it, `moved`) and
     /// by what does more than give a value: an expression that ends without it can be kept.
@@ -1230,10 +1256,10 @@ impl Args {
     }
     /// mesh(0, name), moved out of the call rather than copied when it is a mesh.
     #[inline(never)]
-    fn base(&mut self, name: Word) -> Result<Mesh, String> {
+    fn base(&mut self, name: Word) -> Result<BoxMesh, String> {
         if self.get(0, name).is_some() && self.kw(name).is_none() {
             if let Some(Value::Mesh(m)) = self.pos.get_mut(0) {
-                return Ok(std::mem::replace(&mut **m, Mesh::new()));
+                return Ok(std::mem::replace(m, Mesh::new()));
             }
         }
         self.mesh(0, name)
@@ -1416,7 +1442,7 @@ impl Args {
             _ => dflt,
         }
     }
-    fn mesh(&self, i: usize, name: Word) -> Result<Mesh, String> {
+    fn mesh(&self, i: usize, name: Word) -> Result<BoxMesh, String> {
         match self.get(i, name) {
             Some(v) => match to_mesh(v) { Some(x) => Ok(x), None => Err(bad_arg(&self.fname, &name.text(), "a mesh", "")) },
             None => Err(cat!(self.fname, ": missing mesh argument '", name, '\'')),
@@ -1442,9 +1468,9 @@ fn named(p: &str, w: &str) -> bool {
 
 /// Appends the meshes in `v`, lists included, to `r` (the first one is copied, look and all).
 #[inline(never)]
-fn gather(v: &Value, r: &mut Mesh) {
+fn gather(v: &Value, r: &mut BoxMesh) {
     match v {
-        Value::Mesh(m) if r.verts.is_empty() => *r = (**m).clone(),
+        Value::Mesh(m) if r.verts.is_empty() => *r = m.dup(),
         Value::Mesh(m) => {
             r.uv_with(m);
             r.append(m);
@@ -1617,9 +1643,9 @@ fn is_meshes(v: &Value) -> bool {
     }
 }
 
-fn to_mesh(v: &Value) -> Option<Mesh> {
+fn to_mesh(v: &Value) -> Option<BoxMesh> {
     match v {
-        Value::Mesh(m) => Some((**m).clone()),
+        Value::Mesh(m) => Some(m.dup()),
         Value::List(xs) => {
             let mut parts = Vec::new();
             for x in xs {
@@ -1661,7 +1687,7 @@ fn to_pts3(v: &Value) -> Option<Vec<V3>> {
 
 /// loft(): Sculta's [(z, [(x, y), ...]), ...] or Bob's [[(x, y, z), ...], ...] sections.
 #[inline(never)]
-fn loft_prim(a: &Args) -> Result<Mesh, String> {
+fn loft_prim(a: &Args) -> Result<BoxMesh, String> {
     let xs = match a.get(0, w!("sections")) { Some(Value::List(xs)) => xs.clone(), _ => Vec::new() };
     let zs = z_sections(&xs);
     // Every keyword of either form is known, whichever form the sections take.
@@ -1710,7 +1736,7 @@ fn loft_prim(a: &Args) -> Result<Mesh, String> {
 
 /// sheet(rows, t=0.02, wrap_u=false): Sculta's thickened grid of points.
 #[inline(never)]
-fn sheet_prim(a: &Args) -> Result<Mesh, String> {
+fn sheet_prim(a: &Args) -> Result<BoxMesh, String> {
     let mut g = Vec::new();
     if let Some(Value::List(rows)) = a.get(0, w!("rows")) {
         for r in rows {
@@ -1808,8 +1834,8 @@ fn fmt_num(v: Real) -> String {
 
 /// A mesh value. One shared copy of the allocation instead of one at every operation.
 #[inline(never)]
-fn mesh_val(m: Mesh) -> Value {
-    Value::Mesh(Box::new(m))
+fn mesh_val(m: BoxMesh) -> Value {
+    Value::Mesh(m)
 }
 
 const OP_ADD: u8 = 0;
@@ -2025,7 +2051,7 @@ impl Interp {
         while i < n {
             if *self.kept_at.at(i) == at {
                 let (read, m) = self.kept.at(i);
-                let (read, v) = (st(read), mesh_val(m.clone()));
+                let (read, v) = (st(read), mesh_val(m.dup()));
                 let mut from = 0;
                 while let Some(to) = find(&read, " ", from) {
                     self.note_read(read.as_str().span(from, to));
@@ -2049,7 +2075,7 @@ impl Interp {
                     discard(self.kept.pop());
                     self.kept_at.pop();
                 }
-                self.kept.put((st(&self.read), (**m).clone()));
+                self.kept.put((st(&self.read), m.dup()));
                 self.kept_at.put(at);
             }
         }
@@ -2090,7 +2116,7 @@ impl Interp {
                         self.done.pop();
                     }
                     if let Value::Mesh(m) = v {
-                        let mut mm = *m;
+                        let mut mm = m;
                         if mm.smooth == rl(0.0) {
                             mm.smooth = self.scene.default_smooth;
                         }
@@ -2102,7 +2128,7 @@ impl Interp {
                                     self.note(cat!(&name, w!(" is "), n, " separate pieces: what was added near (", Fixed(c.x, 3), w!(", "), Fixed(c.y, 3), w!(", "), Fixed(c.z, 3), ") does not touch the rest"));
                                 }
                             }
-                            self.scene.set_part(&name, mm.clone(), None);
+                            self.scene.set_part(&name, mm.dup(), None);
                         }
                         self.loose = None;
                         self.set_var(&name, mesh_val(mm));
@@ -2121,7 +2147,7 @@ impl Interp {
                         if mm.smooth == rl(0.0) {
                             mm.smooth = self.scene.default_smooth;
                         }
-                        self.scene.set_part("result", mm.clone(), None);
+                        self.scene.set_part("result", mm.dup(), None);
                         self.set_var("result", mesh_val(mm));
                         self.note_moved("result");
                     }
@@ -2944,7 +2970,7 @@ impl Interp {
         if let Some(m) = self.part_op(name, a)? {
             return Ok(mesh_val(m));
         }
-        let k = which(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor photo");
+        let k = which(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor photo snow rain fog wind");
         // All but the booleans and join() may change more than a part.
         self.timed = self.timed || k > 5 && k != 12;
         match k {
@@ -3142,7 +3168,7 @@ impl Interp {
                     let s = *sc.at(i);
                     let t = Mat::translate(*at.at(i)).mul(&Mat::euler_deg(*rot.at(i))).mul(&Mat::scale(s));
                     let placement = if bake && stretch(s) { None } else {
-                        group.map(|id| GlbPlacement { group: id, source: source.clone(), transform: t })
+                        group.map(|id| Box::new(GlbPlacement { group: id, source: source.clone(), transform: t }))
                     };
                     let mut copy = source.transformed(&t);
                     copy.mat.turn(&Mat::euler_deg(*rot.at(i)));
@@ -3329,6 +3355,31 @@ impl Interp {
                 r.transparent = a.boolean(99, w!("transparent"), r.transparent);
                 Ok(Value::None)
             }
+            /* snow rain fog wind */ k if k > 32 && k < 37 => {
+                // What fog there is in a metre, whatever the units are.
+                let unit = crate::export::unit_mm(&self.scene.units) * 0.001;
+                let (r, w) = (&mut self.scene.air, &mut self.scene.world);
+                (r.t, r.fps) = (self.time[0] / self.time[2], self.time[2]);
+                // A number is a wind along x.
+                let (at, name) = if k == 36 { (0, w!("speed")) } else { (99, w!("wind")) };
+                r.wind = if let Some(Value::Num(x)) = a.get(at, name) { v3(*x, rl(0.0), rl(0.0)) } else { a.vec3(at, name, r.wind) };
+                if k < 36 {
+                    let much = a.num(0, w!("amount"), rl(if k == 35 { 0.02 } else { 1.0 }));
+                    r.lit = true;
+                    if k == 35 {
+                        w.fog = much * unit;
+                        w.fog_height = a.num(1, w!("height"), w.fog_height);
+                    } else {
+                        (r.much, r.rain) = (much, k == 34);
+                        r.size = a.num(1, w!("size"), r.size);
+                        r.wet = if r.rain { a.num(99, w!("wet"), rl(0.8)) } else { rl(0.0) };
+                        w.fog = a.num(99, w!("fog"), if w.fog == rl(0.0) { much * 0.008 } else { w.fog / unit }) * unit;
+                        r.low = a.num(99, w!("drift"), if r.rain { rl(0.0) } else { much * 0.015 * fmin(r.wind.len(), rl(10.0)) }) * unit;
+                    }
+                }
+                r.gust = a.num(99, w!("gust"), r.gust);
+                Ok(Value::None)
+            }
             /* ground floor */ 30 | 31 => {
                 let mut gm = self.scene.render.ground_mat.clone();
                 apply_material(&mut gm, &a, 0, &mut self.scene.tex)?;
@@ -3348,7 +3399,7 @@ impl Interp {
 
     /// The operations that take a part first and give back a changed part.
     /// An operation on the mesh in the first argument; None if `name` is not one.
-    fn part_op(&mut self, name: &str, a: &mut Args) -> Result<Option<Mesh>, String> {
+    fn part_op(&mut self, name: &str, a: &mut Args) -> Result<Option<BoxMesh>, String> {
         let k: u8 = match which(name, "move translate rot rotate scale mirror remesh array radial bevel chamfer fillet shell solidify hollow inset offset subsurf subdivide align align_z0 on mat material color shader deform bisect decimate lod fur hair") {
             /* move translate */ 0 | 1 => 0,
             /* rot rotate */ 2 | 3 => 1,
@@ -3597,13 +3648,13 @@ impl Interp {
     }
 
     /// The tool of add/intersect, placed at every point of at=.
-    fn tool(&mut self, a: &Args) -> Result<Mesh, String> {
+    fn tool(&mut self, a: &Args) -> Result<BoxMesh, String> {
         Ok(union_all(self.tools(a)?))
     }
 
     /// Each part of a list of tools, placed at every point of at=.
     #[inline(never)]
-    fn tools(&mut self, a: &Args) -> Result<Vec<Mesh>, String> {
+    fn tools(&mut self, a: &Args) -> Result<Vec<BoxMesh>, String> {
         let ps = match a.kw(w!("at")) {
             Some(v) => match placements(v) { Some(x) => x, None => return Err(bad_at(&a.fname)) },
             None => vec![V3::zero()],
@@ -3847,8 +3898,8 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
             m.color2 = v3(m.color2.x * c3.x / fmax(o.x, rl(1e-3)), m.color2.y * c3.y / fmax(o.y, rl(1e-3)), m.color2.z * c3.z / fmax(o.z, rl(1e-3)));
         }
         m.color = c3;
-        // An emissive preset glows in the colour given with it.
-        if preset_emit {
+        // An emissive preset glows in the colour given with it. That of windows is the wall's.
+        if preset_emit && k != SH_WINDOWS {
             m.emissive = c3;
         }
         if let Value::List(xs) = c {
@@ -3904,7 +3955,8 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         m.brush = if w!("spun").is(&b) { 1 } else if w!("sunburst").is(&b) { 2 } else { 0 };
     }
     discard(b);
-    m.snow = a.num(99, w!("plank"), m.snow);
+    m.snow = a.num(99, w!("grime"), a.num(99, w!("plank"), m.snow));
+    m.bump = a.num(99, w!("bay"), m.bump);
     m.vary = a.num(99, w!("vary"), m.vary);
     m.edge = a.col(99, w!("edge"), m.edge);
     m.sss = a.num(99, w!("subsurface"), m.sss);
@@ -3981,6 +4033,7 @@ fn look(m: &mut Material, name: &str) -> bool {
         m.color2 = vf(0.42, 0.39, 0.35);
         m.shader_scale = rl(-9.0);
         m.bump = rl(0.3);
+        m.snow = rl(0.5);
     } else if w!("clay").within(&n) {
         m.roughness = rl(0.85);
         m.color = vf(0.5, 0.2, 0.11);
@@ -4108,6 +4161,7 @@ fn preset(m: &mut Material, name: &str) -> bool {
         m.emissive = vf(1.0, 0.85, 0.62);
         m.emission_strength = rl(2.5);
         m.shader_scale = rl(-0.3);
+        m.snow = rl(0.3);
     } else if w!("emit").within(&n) || w!("neon").within(&n) || w!("lamp").within(&n) {
         m.emissive = m.color;
         m.emission_strength = rl(5.0);
@@ -4762,7 +4816,7 @@ fn segs_of(a: &Args, i: usize, dflt: Real) -> Result<usize, String> {
     count_of(a, i, w!("segs"), dflt, 3.0, 4096.0)
 }
 
-fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool, warn: &mut Vec<String>) -> Result<Option<Mesh>, String> {
+fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, BoxMesh)>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool, warn: &mut Vec<String>) -> Result<Option<BoxMesh>, String> {
     let m = match which(name, "box cube cyl cylinder cone sphere uvsphere icosphere torus pipe tube_cyl revolve lathe extrude2d prism polygon ngon tube sweep loft sheet arc_tube terrain text3d text plane gear thread helix load import") {
         /* box cube */ 0 | 1 => {
             let sx = a.num(0, w!("sx"), rl(1.0));
@@ -4968,10 +5022,10 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &m
             };
             let up = a.boolean(99, w!("yup"), false);
             let mut i = 0;
-            let mut found: Option<Mesh> = None;
+            let mut found: Option<BoxMesh> = None;
             while i < assets.len() {
                 if (*assets.at(i)).0 == path {
-                    found = Some((*assets.at(i)).1.clone());
+                    found = Some((*assets.at(i)).1.dup());
                     break;
                 }
                 i = i.up();
@@ -5003,7 +5057,7 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, Mesh)>, missing: &m
 /// thread along +z from 0 to pitch * turns (see make_thread), with Sculta's checks, 8 rings per
 /// pitch (8 to 2048 in all) and segs clamped to 12..96.
 #[inline(never)]
-fn thread_prim(a: &Args) -> Result<Mesh, String> {
+fn thread_prim(a: &Args) -> Result<BoxMesh, String> {
     let r0 = a.req(0, w!("r_minor"));
     let r1 = a.num(1, w!("r_major"), r0 * 1.15);
     let p = a.num(2, w!("pitch"), r0 * 0.3);
@@ -5086,7 +5140,7 @@ fn bore_touches_outline(outline: &Vec<(Real, Real)>, bore: &Vec<(Real, Real)>, r
 /// distance module * (z1 + z2) / 2, the second turned by 180 / z2 degrees when z2 is even.
 /// `bore` cuts a 32-sided hole of that radius, which must stay inside the tooth-root outline.
 #[inline(never)]
-fn gear_prim(a: &Args) -> Result<Mesh, String> {
+fn gear_prim(a: &Args) -> Result<BoxMesh, String> {
     let z = a.req(0, w!("teeth"));
     if !(z >= rl(4.0) && z <= rl(200.0)) || z != z.floor() {
         return Err(cat!("gear: teeth must be a whole number from 4 to 200, not ", fmt_num(z)));
@@ -5242,7 +5296,7 @@ fn orient_axis(m: &mut Mesh, ax: usize) {
 }
 
 /// Applies the shared placement keywords of primitives: rot=, z0=, at=.
-fn place(mut m: Mesh, a: &Args) -> Result<Mesh, String> {
+fn place(mut m: BoxMesh, a: &Args) -> Result<BoxMesh, String> {
     if let Some(r) = a.kw(w!("rot")) {
         let rv = match to_v3(r) { Some(x) => x, None => return Err(cat!(a.fname, ": rot= must be (rx, ry, rz)")) };
         m.turn(&Mat::euler_deg(rv));

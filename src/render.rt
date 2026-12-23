@@ -707,9 +707,13 @@ fn mortar(q: V3) -> bool {
 
 /// The point p in pattern space. Of bricks, a flat face with the normal n that lies exactly on a
 /// joint is moved half a brick along n: all of the face, say the ground at z = 0, would be mortar.
+/// A brick is 2 units long and lies flat: its height with the joint is 0.31 of its length.
 #[inline(never)]
 fn pattern_at(p: V3, scale: Real, n: V3, brick: bool) -> V3 {
-    let q = p.mul(scale).add(V3::splat(rl(1.234e-4)));
+    let mut q = p.mul(scale).add(V3::splat(rl(1.234e-4)));
+    if brick {
+        q.z = q.z * 1.6;
+    }
     let f = |x: Real, n: Real| if brick && n.abs() > rl(0.99999) && x - x.floor() < rl(2.5e-4) { x + 0.5 } else { x };
     v3(f(q.x, n.x), f(q.y, n.y), f(q.z, n.z))
 }
@@ -787,7 +791,7 @@ struct Mat {
     edge: V3,   // metal edge tint, zero = Schlick
     asp: Real,  // anisotropy: alpha along the brush frame's t is a / asp, along b a * asp
     bt: V3,     // brush: the rough direction t before projection, zero = the default frame
-    lam: u8, // 1: plain Lambert (where a subsurface walk leaves the surface), 2: a strand (see `strand`)
+    lam: u8, // 1: plain Lambert (where a subsurface walk leaves the surface), 2: a strand (see `strand`), 3: a flake or a drop
 }
 
 /// Floor boards `w` wide along x, 7 times as long, rows staggered: each board shifts the grain
@@ -824,8 +828,11 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
     let mut metallic = m.metallic;
     let mut emit = m.emissive.mul(m.emission_strength);
     let mut nn = n;
+    // How much of the surface is a window pane.
+    let mut gloss = rl(0.0);
     if m.sk != 0 {
         let k = m.sk;
+        let (mut far, mut lean) = (rl(0.0), V3::zero());
         let mut p = pw.sub(tex.0);
         // Wood and marble run along the piece, however it lies.
         let ax = if k == SH_WOOD || k == SH_MARBLE { grain(tex.2, tex.3) } else { AXES };
@@ -877,45 +884,28 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
         if m.lit > rl(0.0) {
             emit = emit.mul(s);
         }
+        // Bricks, stone and wall frames are never clean or even. Lengths go by the pattern of the preset.
+        let sm = m.shader_scale / if k == SH_BRICK { 9.0 } else if k == SH_WINDOWS { 0.3 } else { 4.0 };
+        if k == SH_BRICK {
+            far = smooth_step(rl(0.3), rl(1.5), fp * m.shader_scale);
+            (base, lean) = brick(m, q, s, iv * 3.0, far);
+        }
+        if m.snow > rl(0.0) && (k == SH_BRICK || k == SH_WINDOWS || k == SH_NOISE) {
+            base = base.mul(grime(pw.mul(sm), (p.z + tex.1) * sm, (tex.1 - p.z) * sm, n, m.snow));
+        }
         if k == SH_WINDOWS && n.z.abs() < rl(0.5) {
-            // Bays of `scale` per metre on the walls: a floor slab, then a strip of curtain glass
-            // with a mullion between bays. Offices are runs of 2 to 8 bays on one floor that are
-            // lit or dark together, a few floors lit end to end. Seen from far away (`fp`, the
-            // ray footprint, spans a bay or a floor), the pattern turns into its average: first
-            // the run, so floor bands stay, then the whole facade, a smooth glow, not speckle.
-            let side = n.x.abs() > n.y.abs();
-            let sc = m.shader_scale;
-            let u = (if side { p.y } else { p.x }) * sc;
-            let v = p.z * sc;
-            let (fu, fv) = (u - u.floor(), v - v.floor());
-            let (iu, iv) = (u.floor().to_i64_in(), v.floor().to_i64_in());
-            let f = (tex.0.x * 7.3 + tex.0.y * 3.1 + (if side { n.x } else { n.y * 2.0 }).signum() * 5.0).to_i64_in();
-            let lit = if m.lit > rl(0.0) { m.lit } else { rl(0.5) };
-            let g = (u / (2.0 + 7.0 * hash(iv, f, 7)).floor()).floor().to_i64_in();
-            let on = hash(g, iv, f) < lit || hash(iv, f, 3) < lit * 0.3;
-            let hb = hash(g, iv, f.plus(1));
-            let bright = 0.15 + 0.85 * hb * hb * hb;
-            let glass = fu > rl(0.1) && fu < rl(0.9) && fv > rl(0.3);
-            let ga = rl(0.56);
-            let a1 = smooth_step(rl(0.3), rl(1.5), fp * sc);
-            let a2 = smooth_step(rl(1.5), rl(6.0), fp * sc);
-            let hw = hash(iu, iv, f);
-            let e_det = if on && glass && hw > rl(0.1) { bright * (0.75 + 0.35 * fv) * (0.6 + 0.4 * hw) } else { rl(0.0) };
-            let e_run = if on { bright * ga * 0.73 } else { rl(0.0) };
-            let e = e_det + (e_run - e_det) * a1;
-            let e = e + ((lit + (1.0 - lit) * lit * 0.3) * 0.36 * ga * 0.73 - e) * a2;
-            let tint = vf(1.0, 0.72, 0.45).lerp(vf(0.82, 0.92, 1.0), 0.7 * hash(f, 1, 2) + 0.3 * hash(g, iv, 5));
-            emit = m.emissive.hadamard(tint).mul(m.emission_strength * e);
-            let gl = (if glass { rl(1.0) } else { rl(0.0) }) * (1.0 - a1) + ga * a1;
-            base = m.color.lerp(m.color2, gl);
-            metallic = metallic + (0.6 - metallic) * gl;
-            rough = rough + (0.05 - rough) * gl;
+            (base, emit, lean, gloss) = windows(m, p, tex, n, d, fp * m.shader_scale, base);
+            metallic *= 1.0 - gloss;
+            rough += (0.03 - rough) * gloss;
+        }
+        if lean != V3::zero() {
+            nn = n.add(lean).norm();
         }
         if k == SH_MARBLE || k == SH_WOOD {
             rough = clamp(rough + (s - 0.5) * 0.1, rl(0.02), rl(1.0));
         }
         // The grain of wood is too fine to be felt from afar, or in light scattered from it.
-        if m.bump > rl(0.0) && (k != SH_WOOD || fp * m.shader_scale < rl(0.2)) {
+        if m.bump > rl(0.0) && k != SH_WINDOWS && (k != SH_WOOD || fp * m.shader_scale < rl(0.2)) {
             let e = 0.5 / fmax(m.shader_scale, rl(1e-3)) * 0.05;
             let g = if k == SH_NOISE || k == SH_ALPINE || k == SH_RIPPLE {
                 gn.mul(m.shader_scale)
@@ -936,7 +926,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
             };
             let g = ax[0].mul(g.x).add(ax[1].mul(g.y)).add(ax[2].mul(g.z));
             let gt = g.sub(n.mul(g.dot(n)));
-            nn = n.sub(gt.mul(m.bump * 0.02 / fmax(m.shader_scale, rl(1e-3)) * m.shader_scale)).norm_in();
+            nn = nn.sub(gt.mul((1.0 - far) * m.bump * 0.02 / fmax(m.shader_scale, rl(1e-3)) * m.shader_scale)).norm_in();
         }
     }
     if m.fin > FN_NONE && fp * m.fin_k < rl(0.3) {
@@ -960,7 +950,8 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
             rough: clamp(rough, rl(0.02), rl(1.0)),
             transmission: clamp(m.transmission, rl(0.0), rl(1.0)),
             ior: fmax(m.ior, rl(1.0001)),
-            f0: head_on(m.ior),
+            // Coated glass mirrors more than plain, by how light it is.
+            f0: head_on(m.ior) + gloss * 0.6 * m.color2.lum(),
             clearcoat: clamp(coat, rl(0.0), rl(1.0)),
             sheen: clamp(m.sheen, rl(0.0), rl(1.0)),
             emit,
@@ -976,6 +967,128 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
         },
         nn,
     )
+}
+
+/// Another number from 0 to 1 out of the one that `hash` gave.
+#[inline(never)]
+fn again(x: Real) -> Real {
+    fract(x * 61.0)
+}
+
+#[inline(never)]
+fn fract(x: Real) -> Real {
+    x - x.floor()
+}
+
+/// `hash` of whole numbers.
+#[inline(never)]
+fn chance(x: Real, y: Real, z: Real) -> Real {
+    hash(x.to_i64(), y.to_i64(), z.to_i64())
+}
+
+/// The colour of bricks at q in pattern space, where the pattern has the value s (1: mortar) and its
+/// noise the value v, and how the normal leans: each brick has its own tone, some burnt dark, and
+/// lies a little askew. From `far` away they are one tone.
+#[inline(never)]
+fn brick(m: &Material, q: V3, s: Real, v: Real, far: Real) -> (V3, V3) {
+    let row = q.z.floor();
+    let at = |x: Real| ((x + row) * 0.5).floor();
+    let a = chance(at(q.x), at(q.y), row);
+    let b = again(a);
+    let k = if s >= rl(1.0) { 0.5 + v } else if b > rl(0.95) { rl(0.7) } else { 0.86 + 0.24 * a };
+    let s = fmin(s + 0.12 * b, rl(1.0));
+    let near = 1.0 - far;
+    (m.color.lerp(m.color2, s * near + 0.2 * far).mul(k * near + far), v3(a - 0.5, b - 0.5, a - b).mul(near * 0.05))
+}
+
+/// How much is left of the light on a wall at p, in metres, `up` above the foot of the part and `down`
+/// below its top: patches, streaks that rain draws from the top, and dirt splashed up at the foot.
+#[inline(never)]
+fn grime(p: V3, up: Real, down: Real, n: V3, k: Real) -> Real {
+    let v = noise_v(p.mul(rl(0.4))) - 0.5;
+    let mut t = -v * 0.6;
+    if n.z.abs() < rl(0.5) {
+        let s = smooth_step(rl(0.45), rl(0.9), noise_v(v3(p.x * 3.0, p.y * 3.0, p.z * 0.15)));
+        t += 0.55 * s * (0.25 + 1.0 / (1.0 + down * down)) + 0.4 * smooth_step(rl(1.5), rl(0.0), up + 2.0 * v);
+    }
+    1.0 - k * t
+}
+
+/// A wall of windows seen along d, for the windows shader; `fp` is the ray's footprint in floors.
+/// Floors count from the foot of the part, a bay is `bump` floors wide. The glass lies a little
+/// back from its frame, and behind it are rooms of 1 to 5 bays. A room is lit or dark as a whole, a
+/// few floors from end to end. From afar each room turns into its mean, so that bands of lit floors
+/// stay. Gives colour, light, lean of the normal, and how much of it is glass.
+#[inline(never)]
+fn windows(m: &Material, p: V3, tex: &Place, n: V3, d: V3, fp: Real, wall: V3) -> (V3, V3, V3, Real) {
+    let side = n.x.abs() > n.y.abs();
+    let (x, ex, nx) = if side { (p.y, d.y, n.x) } else { (p.x, d.x, n.y * 2.0) };
+    let bay = if m.bump > rl(0.0) { m.bump } else { rl(1.0) };
+    // In bays along the wall, floors up, and floors in from it.
+    let deep = fmax(-d.dot(n), rl(0.05));
+    let mut o = v3(x / bay * m.shader_scale, (p.z + tex.1) * m.shader_scale, rl(0.0));
+    let e = v3(ex / bay / deep + 1e-9, d.z / deep + 1e-9, rl(1.0));
+    let fl = o.y.floor();
+    let half = (o.x * 2.0).floor();
+    let hole = open(&o, fl, half);
+    o = o.add(e.mul(rl(0.03)));
+    let mut gl = if hole && open(&o, fl, half) { rl(1.0) } else { rl(0.0) };
+    let f = (tex.0.x * 7.3 + tex.0.y * 3.1 + nx.signum() * 5.0).trunc();
+    let lit = if m.lit > rl(0.0) { m.lit } else { rl(0.5) };
+    let all = chance(fl, f, rl(7.0));
+    let wide = (1.0 + 5.0 * all).floor();
+    let g = (o.x / wide).floor();
+    let on = chance(g, fl, f);
+    let r = again(on);
+    let bright = if on < lit || again(all) < lit * 0.3 { 0.2 + 0.8 * r * r } else { rl(0.0) };
+    let h = chance(half, fl, f);
+    // How the pane hangs and bends: no two quite alike.
+    let x = (h - 0.5) * 0.016 + (o.x * 2.0 - half - 0.5) * 0.006;
+    o.x = o.x - g * wide;
+    o.y = o.y - fl;
+    // Blinds, much alike in one room, most of them up.
+    let (mut c, mut light) = if fl > rl(0.0) && 1.0 - o.y < 0.68 * r + 0.45 * h - 0.54 { (rl(0.45), rl(0.35)) } else { inside(&o, &e, wide, bay, r) };
+    let a = smooth_step(rl(0.05), rl(0.7), fp);
+    gl = gl * (1.0 - a);
+    light = bright * (light * gl + 0.37 * a);
+    c = c * gl + 0.05 * a;
+    gl = gl + 0.64 * a;
+    let t = 0.4 * again(f * 0.017) + 0.5 * again(r);
+    let tint = v3(1.0 - 0.18 * t, 0.72 + 0.2 * t, 0.45 + 0.55 * t).mul(light * m.emission_strength);
+    let wall = wall.mul((1.0 - gl) * if hole { 0.5 } else { 1.0 });
+    (wall.add(m.color2.mul(c * 5.0)), m.emissive.hadamard(tint), v3(x, x, (again(h) - 0.5) * 0.016).mul(gl), gl)
+}
+
+/// Whether o lies in the pane `half` of floor `fl`: two to a bay, down to the ground on the lowest.
+#[inline(never)]
+fn open(o: &V3, fl: Real, half: Real) -> bool {
+    let up = o.y - fl;
+    (o.x * 2.0 - half - 0.5).abs() < rl(0.47) && up < rl(1.0) && up > rl(if fl > rl(0.0) { 0.3 } else { 0.05 })
+}
+
+/// What a ray from o on the glass along e meets in a room `wide` bays wide, one floor high: a wall,
+/// the ceiling with its lamps, the floor, the back, or the things that stand about. Gives its
+/// colour by day and its light when the lamps are on.
+#[inline(never)]
+fn inside(o: &V3, e: &V3, wide: Real, bay: Real, r: Real) -> (Real, Real) {
+    let up = e.y > rl(0.0);
+    let tu = ((if e.x > rl(0.0) { wide } else { rl(0.0) }) - o.x) / e.x;
+    let tv = (rl(if up { 0.96 } else { 0.1 }) - o.y) / e.y;
+    let mut t = fmin(fmin(tu, tv), 1.0 + 1.5 * r);
+    let mut shade = 0.45 + 0.35 * r;
+    if t == tv {
+        shade = rl(if up { 0.75 } else { 0.2 });
+        if up && fmax((fract((o.x + e.x * t) * bay * 2.0) - 0.5).abs() * 3.0, (fract(t * 1.6) - 0.5).abs()) < rl(0.36) {
+            shade = rl(5.0);
+        }
+    }
+    let deep = 0.25 + 0.4 * again(r);
+    let k = again(((o.x + e.x * deep) * bay * 5.0).floor() * 0.0137 + r);
+    if t > deep && o.y + e.y * deep < 0.13 + 0.25 * k * k {
+        t = deep;
+        shade = 0.1 + 0.4 * again(k);
+    }
+    (fmin(shade, rl(1.0)) * 0.4 / (1.0 + 4.0 * t * t), shade * (0.4 + 0.8 * fmax(o.y + e.y * t, rl(0.0))))
 }
 
 /// Photo textures on material m at world point p with normal n: colour times `color`,
@@ -1335,6 +1448,17 @@ fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3, lp: (Real, Real, Real), of: (V3, R
     p
 }
 
+/// How strongly things in the air send light on ahead (Henyey and Greenstein's g).
+const HG: f64 = 0.8;
+
+/// The share of the light met in the air that goes a way at cosine `c` from the one it had, for each unit
+/// of solid angle: `k` of it goes on ahead, the rest all round.
+#[inline(never)]
+fn ahead(c: Real, k: Real) -> Real {
+    let q = 1.0 + HG * HG - 2.0 * HG * c;
+    (1.0 - k + k * (1.0 - HG * HG) / (q * q.sqrt())) / (4.0 * PI)
+}
+
 /// The share of what enters a strand that is scattered all round in it.
 const DULL: f64 = 0.6;
 /// The share of light that goes on ahead through a white strand, on the average over its width.
@@ -1347,6 +1471,15 @@ const THROUGH: f64 = 0.5;
 /// and returns, and what it returns for the light is the share of it that goes on.
 #[inline(never)]
 fn strand(m: &Mat, wo: V3, wi: V3, rng: Option<&mut Rng>) -> (V3, V3) {
+    if m.lam > 2 {
+        // In the air: some of the light goes all round, some on ahead.
+        let Some(rng) = rng else { return (m.base.mul(ahead(-wi.dot(wo), m.rough)), wi) };
+        let (u, v, turn) = (rng.f(), rng.f(), 2.0 * PI * rng.f());
+        let c = if u < m.rough { let s = (1.0 - HG * HG) / (1.0 - HG + 2.0 * HG * v); (1.0 + HG * HG - s * s) / (2.0 * HG) } else { 2.0 * v - 1.0 };
+        let (t, b) = onb(wo);
+        let r = fmax(1.0 - c * c, rl(0.0)).sqrt();
+        return (V3::splat(rl(1.0)), t.mul(r * turn.cos()).add(b.mul(r * turn.sin())).sub(wo.mul(c)));
+    }
     let (c, one) = (m.base, rl(1.0));
     // Along the strand, across it to the viewer, and across both.
     let own = frame(m.bt, wo);
@@ -1362,7 +1495,10 @@ fn strand(m: &Mat, wo: V3, wi: V3, rng: Option<&mut Rng>) -> (V3, V3) {
     let tint = [V3::splat(one), c, c.hadamard(c), c];
     // The first three leave at their own angles along the strand, as the scales of hair tilt it, and round it:
     // the sine of the first and how wide it is spread, and the second.
-    let of = |p: usize| (so + co * (0.105 * p.f64_in() - 0.07), m.rough * 0.12 * (p.f64_in() + 1.0), (1.2 * go + PI) * p.f64_in() - 2.0 * go);
+    let of = |p: usize| {
+        let k = rl(p.f64_in());
+        (so + co * (k * 0.105 - 0.07), m.rough * 0.12 * (k + 1.0), (1.2 * go + PI) * k - 2.0 * go)
+    };
     if let Some(rng) = rng {
         let mut u = rng.f();
         let mut p = 0;
@@ -1779,10 +1915,17 @@ struct Ctx<'a> {
     clear: bool, // transparent: camera rays that miss count for alpha only
     part: bool, // and this is one of the moments of a frame: its colours are weighed by what it covers
     hair: Bvh, // the strands of all coats
+    air: Air,
+    fall: Rows, // the flakes or drops in the picture (see `drift`)
 }
 
 /// `Surf::on` counts the pieces of strands from here.
 const STRAND: usize = 1 << 40;
+/// What it is for a flake or a drop in the air.
+const AIR: usize = 1 << 50;
+/// A flake is not looked for: the last place of the stack has this number and how far along the next ray
+/// it is.
+const FLAKE: u32 = u32::MAX;
 
 impl<'a> Ctx<'a> {
     /// The (u, v) where a ray `fp` metres wide met a surface, with how much of the picture that
@@ -1835,11 +1978,13 @@ impl<'a> Ctx<'a> {
     /// What the strand hit at `s` is made of.
     #[inline(never)]
     fn hair(&self, s: &Surf) -> Mat {
-        let at = self.hair.attrs.at(s.on.0.minus(STRAND));
+        let flying = s.on.0 == AIR;
+        let at = if flying { &TriAttr { n0: V3::zero(), n1: V3::zero(), n2: V3::zero(), mat: 0, edge: 0 } } else { self.hair.attrs.at(s.on.0.minus(STRAND)) };
         Mat {
-            base: bright(at.n2.lerp(unpack(at.edge), s.on.1)),
+            // Lamps and the sun glint on a flake's many faces.
+            base: if flying { V3::splat(rl(if self.env.img.is_empty() { 2.5 } else { 1.0 })) } else { bright(at.n2.lerp(unpack(at.edge), s.on.1)) },
             metallic: rl(0.0),
-            rough: self.mats.at(s.mat).roughness,
+            rough: if flying { s.on.1 } else { self.mats.at(s.mat).roughness },
             transmission: rl(0.0),
             ior: rl(1.55),
             f0: rl(0.0),
@@ -1850,7 +1995,7 @@ impl<'a> Ctx<'a> {
             edge: V3::zero(),
             asp: rl(1.0),
             bt: s.ng,
-            lam: 2,
+            lam: if flying { 3 } else { 2 },
         }
     }
 }
@@ -1870,6 +2015,11 @@ pub fn turned(v: V3, from: &[V3; 3], to: &[V3; 3]) -> V3 {
 
 #[inline(never)]
 fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<(Real, Surf)> {
+    if st[63].0 == FLAKE {
+        let t = st[63].2;
+        st[63].0 = 0;
+        return Some((t, Surf { p: o.add(d.mul(t)), n: d.neg(), ng: d.neg(), front: false, mat: c.mats.len().minus(1), on: (AIR, rl(if c.air.rain { 0.85 } else { 0.45 }), rl(0.0)) }));
+    }
     let mut best_t = tmax;
     let mut surf: Option<Surf> = None;
     let mut dummy = V3::zero();
@@ -1995,7 +2145,7 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let mi = (*c.bvh.attrs.at(k)).mat as usize;
     let mt = &(*c.mats.at(mi));
     let plain = mt.ti[0] == 0 && (mt.sk == 0 || (mt.sk != SH_WINDOWS && mt.lit <= rl(0.0)));
-    let le = if plain { le } else { c.material(mi, q, ng, (k, r1 * (1.0 - r2), r1 * r2), ng, rl(0.0), rl(0.0)).0.emit };
+    let le = if plain { le } else { c.material(mi, q, ng, (k, r1 * (1.0 - r2), r1 * r2), wi, rl(1e3), rl(0.0)).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
@@ -2060,9 +2210,10 @@ fn walk(c: &Ctx, raw: &Material, alb: V3, p: V3, ng: V3, n: V3, wo: V3, ior: Rea
     None
 }
 
-/// Returns (radiance, denoiser albedo, denoiser normal, camera ray missed, or met fur). The guide
-/// buffers follow mirror-like bounces so reflections and refractions stay sharp.
-fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V3, V3, bool, bool) {
+/// Returns (radiance, denoiser albedo, denoiser normal, whether the camera ray met fur, and how far off). The guide
+/// buffers follow mirror-like bounces so reflections and refractions stay sharp. Last, how far the first
+/// thing met is. `st` may tell of a flake there (see `FLAKE`).
+fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V3, V3, bool, Real) {
     let mut l = V3::zero();
     let mut beta = V3::splat(rl(1.0));
     let mut albedo = V3::zero();
@@ -2078,11 +2229,12 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
     // specular chain (see below), traced after the current one ends.
     let mut pend: [Branch; 4] = [Branch { o: V3::zero(), d: V3::zero(), beta: V3::zero(), sig: (V3::zero(), rl(0.0)), bounce: 0 }; 4];
     let mut sig = (V3::zero(), rl(0.0)); // absorption of the medium the ray is in
-    let mut most = c.bounces;
+    // The light on a flake need not have come far.
+    let mut most = if st[63].0 == FLAKE { c.bounces.min(1) } else { c.bounces };
     let (mut fur, mut coat) = (false, false); // the last thing hit was a strand, and the first
     let mut np = 0usize;
     let mut splits = 0usize;
-    let mut miss = false;
+    let mut far = rl(-1.0);
     loop {
     let mut passes = 0usize;
     let mut seg_t = rl(0.0);
@@ -2098,14 +2250,15 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         // Homogeneous distance fog: world(fog=density per metre, fog_color=).
         let wd = c.world;
         if wd.fog > rl(0.0) {
-            // Height fog thins as exp(-z / fog_height); the integral along the ray is closed form.
-            let mut od = wd.fog * tmax;
-            if wd.fog_height > rl(0.0) {
-                let a = fmax(d.z * tmax / wd.fog_height, rl(-700.0));
-                od *= (-o.z / wd.fog_height).exp() * if a.abs() < rl(1e-6) { rl(1.0) } else { (1.0 - (-a).exp()) / a };
+            let mut od = murk(wd.fog, wd.fog_height, o, d, tmax);
+            if c.air.low > rl(0.0) {
+                od += sweep(c, o, d, tmax);
             }
             let tr = (-od).exp();
-            let fc = if wd.physical > rl(0.0) { sky(wd, v3(d.x, d.y, fmax(d.z, rl(0.03))).norm_in()) } else { wd.fog_color.mul(wd.strength) };
+            if c.air.lit && bounce == 0 {
+                l = l.add(beta.hadamard(halo(c, o, d, tmax, rng, st)));
+            }
+            let fc = if wd.physical > rl(0.0) || c.air.lit { sky(wd, v3(d.x, d.y, fmax(d.z, rl(0.03))).norm_in()) } else { wd.fog_color.mul(wd.strength) };
             l = l.add(beta.hadamard(fc.mul(1.0 - tr)));
             beta = beta.mul(tr);
             if tr < rl(1e-4) {
@@ -2147,7 +2300,9 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         let (th, s) = match hit {
             None => {
                 // Only the first segment has bounce 0 (split branches start at 1).
-                miss = miss || bounce == 0;
+                if bounce == 0 {
+                    far = rl(1e30);
+                }
                 let sk = if c.env.img.is_empty() {
                     let sk = sky(c.world, d).mul(if c.world.sweep.z > rl(0.0) && blur > rl(0.0) { rl(0.5) } else { rl(1.0) });
                     l = acc(l, beta.hadamard(sk), bounce >= 2, c.clamp);
@@ -2190,7 +2345,11 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             o = s.p.add(d.mul(eps));
             continue;
         }
+        if bounce == 0 {
+            far = travel;
+        }
         let (mut m, n) = if s.on.0 < STRAND { c.material(s.mat, s.p, s.n, s.on, d, travel * c.pix * (1.0 + 300.0 * blur), travel * c.pix) } else { (c.hair(&s), s.n) };
+        let n = if c.air.wet > rl(0.0) && m.lam == 0 { wet(&c.air, &mut m, s.p, n) } else { n };
         // Light reaches a strand from all round.
         let back = if m.lam > 1 { rl(-2.0) } else { rl(0.0) };
         if m.lam > 1 {
@@ -2483,7 +2642,348 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
     blur = rl(0.0);
     guide = false;
     }
-    (l, albedo, normal, miss, coat)
+    (l, albedo, normal, coat, far)
+}
+
+/// How much fog a ray meets on its first `t` metres. It thins as exp(-z / high), 0: it does not; the
+/// integral along the ray is closed form.
+#[inline(never)]
+fn murk(fog: Real, high: Real, o: V3, d: V3, t: Real) -> Real {
+    if high <= rl(0.0) {
+        return fog * t;
+    }
+    let a = fmax(d.z * t / high, rl(-700.0));
+    fog * t * (-o.z / high).exp() * if a.abs() < rl(1e-6) { rl(1.0) } else { (1.0 - (-a).exp()) / a }
+}
+
+/// The same for the snow that blows along the ground.
+#[inline(never)]
+fn sweep(c: &Ctx, o: V3, d: V3, t: Real) -> Real {
+    let a = &c.air;
+    let high = LOW / a.unit;
+    // Its streaks show where the ray comes down to it.
+    let at = if d.z < rl(-1e-6) { clamp((high * 0.7 - o.z) / d.z, rl(0.0), t) } else { t };
+    murk(a.low, high, o, d, fmin(t, 100.0 / a.unit)) * streaks(a, o.add(d.mul(at)))
+}
+
+/// How high snow blows along the ground, in metres.
+const LOW: f64 = 0.22;
+
+/// How thick what blows by at p is, 1 on the average: long streaks along the wind.
+#[inline(never)]
+fn streaks(a: &Air, p: V3) -> Real {
+    let q = p.mul(a.unit).sub(a.wind.mul(a.t));
+    let way = a.wind.norm();
+    let on = |k: Real| {
+        let q = v3(q.dot(way) * 0.5, (q.y * way.x - q.x * way.y) * 2.2, q.z * 3.0 - a.t).mul(k);
+        noise_v(q)
+    };
+    let n = on(rl(0.6)) + 0.5 * on(rl(1.9));
+    n * n * n * 2.0
+}
+
+/// The light that the fog along a ray sends on to its start, up to `tmax`, from all lights: for each one
+/// point, more likely the nearer to the light (Kulla and Fajardo 2012), so that a lamp has its halo and
+/// things in front of it cut beams out of that.
+#[inline(never)]
+fn halo(c: &Ctx, o: V3, d: V3, tmax: Real, rng: &mut Rng, st: &mut Stack) -> V3 {
+    let (wd, a) = (c.world, &c.air);
+    let mut l = V3::zero();
+    // A long way through fog this thick shows next to nothing of its end.
+    let end = fmin(tmax, 6.0 / wd.fog);
+    let n = c.lights.len();
+    let mut i = 0;
+    while i < n.plus((c.emit_total > rl(0.0)) as usize) {
+        // Things that glow count as one light, at a point picked for this ray.
+        let glow = if i < n { None } else { sample_emitter(c, o, rng) };
+        let lt = if i < n { Some(c.lights.at(i)) } else { None };
+        i = i.up();
+        let at = match (&glow, &lt) {
+            (Some(g), _) => o.add(g.0.mul(g.1)),
+            (_, Some(l)) if l.kind != L_SUN => l.pos,
+            (_, Some(_)) => o,
+            _ => continue,
+        };
+        let v = at.sub(o);
+        let mid = v.dot(d);
+        let h = fmax((v.len2() - mid * mid).abs().sqrt(), rl(0.02) / a.unit);
+        let (a0, a1) = ((-mid / h).atan(), ((end - mid) / h).atan());
+        let u = rng.f();
+        // The sun is as strong all along.
+        let sun = lt.is_some_and(|l| l.kind == L_SUN);
+        // More of them in front of the light, as it is mostly sent on ahead.
+        let y = h * (a0 + (a1 - a0) * u * u).tan();
+        let (t, w) = if sun { (end * u, end) } else { (mid + y, 2.0 * u * (a1 - a0) * (h * h + y * y) / h) };
+        let p = o.add(d.mul(t));
+        let (wi, dist, le) = match (glow, lt) {
+            (Some((_, r, le, pdf)), _) => {
+                let q = at.sub(p);
+                (q.norm(), q.len(), le.mul(r * r / fmax(pdf * q.len2(), rl(1e-9))))
+            }
+            (_, Some(l)) => match sample_light(l, p, rng) {
+                Some(s) => (s.wi, s.dist, s.radiance),
+                None => continue,
+            },
+            _ => continue,
+        };
+        // It drifts by in banks, which the wind takes along.
+        let q = p.mul(a.unit).sub(a.wind.mul(a.t));
+        let k = wd.fog * if wd.fog_height > rl(0.0) { (-p.z / wd.fog_height).exp() } else { rl(1.0) } * (0.4 + 1.2 * noise_v(q.hadamard(vf(0.7, 0.7, 1.2))));
+        let k = if a.low > rl(0.0) { k + 2.5 * a.low * (-p.z * a.unit / LOW).exp() * streaks(a, p) } else { k };
+        let k = k * w * (-murk(wd.fog, wd.fog_height, o, d, t) - murk(a.low, rl(LOW) / a.unit, o, d, t)).exp() * ahead(-wi.dot(d.neg()), rl(0.5));
+        l = l.add(le.mul(k).hadamard(shadow(c, p, wi, dist, st)));
+    }
+    l
+}
+
+// ------------------------------------------------------------------ weather
+
+/// Wets the surface at p, whose normal is n: water makes it darker and glossy, and stands in puddles where it
+/// is level, with rings where drops have just hit them. Gives the normal of the water.
+#[inline(never)]
+fn wet(a: &Air, m: &mut Mat, p: V3, n: V3) -> V3 {
+    let q = p.mul(a.unit);
+    let k = a.wet * smooth_step(rl(-0.2), rl(0.5), n.z);
+    let pool = smooth_step(rl(0.62), rl(0.50), fbm(q.mul(rl(1.3)), 3) + 0.25 * (1.0 - a.wet)) * smooth_step(rl(0.95), rl(0.99), n.z) * k;
+    m.base = m.base.mul(1.0 - 0.45 * k * (1.0 - m.metallic));
+    m.rough = (m.rough * (1.0 - 0.6 * k)) * (1.0 - pool) + 0.02 * pool;
+    if pool <= rl(0.0) {
+        return n;
+    }
+    // In each square of 9 cm one drop after the other, each at its own place.
+    let q = q.mul(rl(11.0));
+    let (x, y) = (q.x.floor(), q.y.floor());
+    let age = a.t * 2.2 + hash3(x.to_i64_in(), y.to_i64_in(), 0);
+    let drops = age.floor();
+    let age = age - drops;
+    let of = |k: i64| hash3(x.to_i64_in(), y.to_i64_in(), drops.to_i64_in().times(2).plus(k));
+    let v = v3(q.x - x - 0.3 - 0.4 * of(1), q.y - y - 0.3 - 0.4 * of(2), rl(0.0));
+    let r = v.len();
+    let ring = (r - age * 0.45) * 14.0;
+    let up = 0.25 * (1.0 - age) * (-ring * ring).exp() * round(ring * 2.0).1;
+    n.lerp(v3(rl(0.0), rl(0.0), rl(1.0)).add(v.norm().mul(up)), pool).norm()
+}
+
+/// The wind at the time `t` near p (in metres): how far its swirls have shifted what hangs in the air
+/// there from its way, and how fast it blows. All that the wind moves asks here.
+#[inline(never)]
+fn blow(a: &Air, p: V3, t: Real) -> (V3, V3) {
+    let mut now = (V3::zero(), a.wind);
+    let mut k = 1u32;
+    // Four waves that run through the air, each smaller, quicker and weaker than the one before.
+    while k < 5 {
+        swirl(a, p, t, rl(f64::from(k)), &mut now);
+        k = k.up();
+    }
+    now
+}
+
+/// Adds the wave `k` of the wind. It shoves its own way, more along the wind than across it.
+#[inline(never)]
+fn swirl(a: &Air, p: V3, t: Real, k: Real, now: &mut (V3, V3)) {
+    let s = a.wind.len();
+    let (c, z) = round(k * 2.4);
+    let way = v3(z, c, 0.5 * c * z).add(a.wind.mul(0.8 / (s + 0.5))).norm();
+    let w = k * (s * 0.3 + 0.8);
+    let (c, z) = round(v3(c, z, 0.6 * c).dot(p) * k * 0.5 - w * t + k * 1.7);
+    let much = a.gust * (0.35 + 0.45 * s) / k;
+    now.0 = now.0.sub(way.mul(much / w * z));
+    now.1 = now.1.add(way.mul(much * c));
+}
+
+/// Cosine and sine.
+#[inline(never)]
+fn round(x: Real) -> (Real, Real) {
+    (x.cos(), x.sin())
+}
+
+/// The numbers of a flake or drop in the picture, `KEPT` of them: where it is in pixels when the shutter
+/// opens and when it closes, how wide it is and how wide its edge, how much it hides, its depth, its light, and
+/// how uneven it is and where.
+const KEPT: usize = 12;
+
+/// The flakes or drops from `from` on, up to 1024, as the picture needs them. Each hangs in a block of air
+/// that goes with the camera and repeats, the larger the flake the larger the block: where it is comes from its number
+/// and the time alone, and those that leave the block have faded before they do.
+#[inline(never)]
+fn drift(c: &Ctx, cam: &Cam, from: usize, seed: u64, spp: usize, open: Real, w: usize, h: usize) -> Vec<f32> {
+    let a = &c.air;
+    let mut out = Vec::new();
+    let mut st: Stack = [(0, 0, rl(0.0)); 64];
+    let (wide, high) = (rl(w.f64_in()) * 0.5, rl(h.f64_in()) * 0.5);
+    let mut i = from;
+    while i < from.plus(1024) {
+        i = i.plus(1);
+        let mut s = hash32(i.u32_in());
+        // Its radius in metres: for each millimetre more there are a quarter as many. Those that can be seen from
+        // further off are more, as their block is larger: that takes four dice, not one.
+        let u = dice(&mut s) * dice(&mut s) * dice(&mut s) * dice(&mut s);
+        let r = fmin(-(u + 1e-12).ln() * if a.rain { 0.00034 } else { 0.0007 } * a.size, rl(if a.rain { 0.003 } else { 0.007 }) * a.size);
+        let block = r * if a.rain { 14000.0 } else { 7000.0 } / a.size.sqrt();
+        // Some are clumps of many.
+        let r = if a.rain || i.modulo(16) > 0 { r } else { r * 2.5 };
+        let (at, own) = (v3(dice(&mut s), dice(&mut s), dice(&mut s)), v3(dice(&mut s), dice(&mut s), dice(&mut s)));
+        let mm = r * 1000.0;
+        let fall = if a.rain { 9.7 - 9.5 * (-mm * 1.2).exp() } else { 0.55 + 0.35 * mm.sqrt() + 0.5 * own.x };
+        let eye = cam.pos.mul(a.unit);
+        let mid = eye.add(cam.fwd.mul(block * 0.42));
+        let go = a.wind.sub(v3(rl(0.0), rl(0.0), fall));
+        let q = at.mul(block).add(go.mul(a.t)).sub(mid).mul(1.0 / block);
+        let q = q.sub(v3((q.x + 0.5).floor(), (q.y + 0.5).floor(), (q.z + 0.5).floor()));
+        // It fades toward the sides of the block.
+        let side = fmax(fmax(q.x.abs(), q.y.abs()), q.z.abs());
+        let base = q.mul(block).add(mid);
+        // Off the picture by far.
+        let rel = base.sub(eye);
+        let z = rel.dot(cam.fwd);
+        let at_mid = cam.see(rel, a.unit);
+        let near = clamp(z / (cam.focus * a.unit) * 6.0 - 0.5, rl(0.0), rl(1.0));
+        let reach = 1.2 + at_mid.z * 0.5;
+        if side > rl(0.49) || near <= rl(0.0) || at_mid.y.abs() > reach || at_mid.x.abs() * high > reach * wide {
+            continue;
+        }
+        // Where it is at the time t: flakes swing and turn as they fall.
+        let swing = if a.rain { rl(0.0) } else { fmin(0.004 + 0.008 * mm, rl(0.03)) * (0.4 + own.y) };
+        let pace = 4.0 + 7.0 * own.z;
+        let mut way = [V3::zero(); 3];
+        let mut p = base;
+        let mut j = 0usize;
+        while j < 3 {
+            // When the shutter opens, when it closes and half way.
+            let dt = open * [-0.5, 0.5, 0.0][j % 3];
+            let t = a.t + dt;
+            p = base.add(go.mul(dt));
+            let (c, s) = round(pace * t + own.x * 40.0);
+            p = p.add(blow(a, p, t).0).add(v3(c, s, 0.3 * c * s).mul(swing));
+            way[j % 3] = cam.see(p.sub(eye), a.unit);
+            j = j.up();
+        }
+        let [V3 { x: x0, y: y0, .. }, V3 { x: x1, y: y1, .. }, V3 { z: k, .. }] = way;
+        let (x0, y0, x1, y1, k) = (wide + x0 * high, high - y0 * high, wide + x1 * high, high - y1 * high, k * high);
+        let z = p.sub(eye).dot(cam.fwd);
+        let size = r * k;
+        let blur = if cam.ortho { rl(0.0) } else { cam.aperture.max(rl(0.0)) * 0.5 * a.unit * (z / (cam.focus * a.unit) - 1.0).abs() * k };
+        let (rad, edge) = (fmax(size, blur), fmin(size, blur) + 0.55);
+        let far = rad + edge;
+        if fmax(x0, x1) + far < rl(0.0) || fmin(x0, x1) - far > wide * 2.0 || fmax(y0, y1) + far < rl(0.0) || fmin(y0, y1) - far > high * 2.0 {
+            continue;
+        }
+        // As dense as a flake is, spread over what it blurs to. One close by hides little.
+        let spread = cover(rad, edge, rl(0.0), rl(0.0), rl(-1.0)) / 3.0;
+        let thick = fmin(size * size / spread, rl(1.0)) * if a.rain { 0.8 } else { 0.9 } * near * clamp(5.0 - 10.0 * side, rl(0.0), rl(1.0));
+        let thick = fmin(thick, high * 0.012 / rad);
+        if thick < rl(0.002) {
+            continue;
+        }
+        let at = p.mul(1.0 / a.unit);
+        let (o, d) = if cam.ortho { (at.sub(cam.fwd.mul(z / a.unit)), cam.fwd) } else { (cam.pos, at.sub(cam.pos).norm()) };
+        let far_off = at.sub(o).len();
+        // Hidden, unless something of it may look out past what hides it.
+        if far < rl(3.0) && c.bvh.traverse(o, d, far_off, None, &mut V3::zero(), &mut st).is_some() {
+            continue;
+        }
+        let spp = if far < rl(3.0) { 1 } else { spp };
+        let mut rng = Rng::new(seed ^ i as u64, i as u64);
+        let mut l = V3::zero();
+        let mut n = 0;
+        while n < spp {
+            rng.start(n.u32_in());
+            st[63] = (FLAKE, 0, far_off);
+            l = l.add(trace(c, o, d, &mut rng, &mut st).0);
+            n = n.up();
+        }
+        // It turns its flat side to the light and away.
+        let gleam = 1.0 + 0.5 * round(pace * a.t * 1.3 + own.y * 40.0).1;
+        let l = l.mul(gleam / rl(spp.f64_in()));
+        let odd = if a.rain { rl(0.0) } else { size / (size + blur + 1.0) };
+        for x in [x0, y0, x1, y1, rad, edge, thick, z / a.unit, l.x, l.y, l.z, odd + (own.x * 1000.0).floor()] {
+            out.put(x.to_f32());
+        }
+    }
+    out
+}
+
+/// The three discs, one on the other, that a soft disc is made of: for how much of a way of length 3 `long` each
+/// covers a point `u` along it and `v` off it, added up. Without a way, long = -1: the squares of their radii.
+#[inline(never)]
+fn cover(r: Real, edge: Real, u: Real, v: Real, long: Real) -> Real {
+    let mut on = rl(0.0);
+    let mut k = 0usize;
+    while k < 3 {
+        let at = rl(k.f64_in());
+        let r = fmax(r + edge * (0.8 * at - 0.8), edge * (0.3 + 0.3 * at));
+        let half = fmax(r * r - v * v, rl(0.0));
+        on += if long < rl(0.0) { half } else { fmax(fmin(u + half.sqrt(), long) - fmax(u - half.sqrt(), rl(0.0)), rl(0.0)) };
+        k = k.up();
+    }
+    on
+}
+
+/// What falls, over row `y`: its colour, times how much it hides, and what it lets through. `far` has the depth of
+/// each of a pixel's `spp` samples, as things hide what is behind them.
+#[inline(never)]
+fn strew(fall: &Rows, far: &Vec<f32>, spp: usize, w: usize, y: usize, out: &mut Vec<f32>) {
+    let mut sum = filled(w.times(5), 0.0f32);
+    let y = rl(y.f64_in()) + 0.5;
+    for some in fall {
+        let mut i = 0;
+        while i.plus(KEPT) <= some.len() {
+            let mut f = [rl(0.0); KEPT];
+            for (to, from) in f.iter_mut().zip(some.span(i, i.plus(KEPT))) {
+                *to = rl(f64::from(*from));
+            }
+            i = i.plus(KEPT);
+            let [x0, y0, x1, y1, rad, edge, thick, depth, _, _, _, odd] = f;
+            let wide = rad + edge;
+            if (y - (y0 + y1) * 0.5).abs() > (y1 - y0).abs() * 0.5 + wide {
+                continue;
+            }
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let long = fmax((dx * dx + dy * dy).sqrt(), rl(1e-3));
+            let (cx, cy) = (dx / long, dy / long);
+            let mut x = fmax(fmin(x0, x1) - wide, rl(0.0)).to_usize_in();
+            let end = fmin(fmax(x0, x1) + wide + 1.0, rl(w.f64_in())).to_usize_in();
+            let turn = odd.floor();
+            let odd = odd - turn;
+            while x < end {
+                let (qx, qy) = (rl(x.f64_in()) + 0.5 - x0, y - y0);
+                let (u, v) = (qx * cx + qy * cy, qy * cx - qx * cy);
+                // One seen large and sharp is a clump of no even shape.
+                let big = if odd > rl(0.4) {
+                    let a = v.atan2(u - clamp(u, rl(0.0), long));
+                    1.0 - odd * (0.22 * round(3.0 * a + turn).1 + 0.14 * round(5.0 * a + turn * 1.7).1)
+                } else {
+                    rl(1.0)
+                };
+                // The part of the time that it is here.
+                let mut on = cover(rad, edge, u * big, v * big, long * big) / (3.0 * long * big) * thick;
+                if on > rl(0.0) {
+                    let mut n = 0usize;
+                    for d in far.span(x.times(spp), x.plus(1).times(spp)) {
+                        n = n.plus((f64::from(*d) > depth.get()) as usize);
+                    }
+                    on = on * rl(n.f64_in()) / rl(spp.f64_in());
+                    let mut k = 0;
+                    while k < 5 {
+                        let q = sum.at_mut(w.times(k).plus(x));
+                        let old = rl(f64::from(*q));
+                        // Last what they hide together.
+                        *q = (old + if k < 3 { on * f[k.plus(8) % KEPT] } else if k < 4 { on } else { (1.0 - old) * on }).to_f32();
+                        k = k.up();
+                    }
+                }
+                x = x.up();
+            }
+        }
+    }
+    let mut x = 0;
+    while x < w {
+        let of = |k: usize| rl(f64::from(*sum.at(w.times(k).plus(x))));
+        let hides = of(4);
+        set_pixel(out, x.plus(w.times(16)), w, pixel(&sum, x, w).mul(hides / fmax(of(3), rl(1e-9))), rl(0.0));
+        *out.at_mut(x.plus(w.times(13))) = (1.0 - hides).to_f32();
+        x = x.up();
+    }
 }
 
 // ------------------------------------------------------------------ camera
@@ -2502,6 +3002,14 @@ pub struct Cam {
 }
 
 impl Cam {
+    /// Where the picture has what is `rel` metres from the camera, right and up, the picture going from -1
+    /// to 1 from bottom to top; and how large a metre there is on it.
+    #[inline(never)]
+    fn see(&self, rel: V3, unit: Real) -> V3 {
+        let k = if self.ortho { unit / self.ortho_h } else { 1.0 / (fmax(rel.dot(self.fwd), rl(1e-4)) * self.tan_half) };
+        v3(rel.dot(self.right) * k, rel.dot(self.up) * k, k)
+    }
+
     /// The ray through (px, py), each -1 to 1 across the frame, from the middle of the lens.
     #[inline(never)]
     fn ray(&self, px: Real, py: Real, aspect: Real) -> (V3, V3) {
@@ -2850,6 +3358,14 @@ fn differ(mats: &mut Vec<Material>, like: &Vec<u64>) {
     }
 }
 
+/// Lamps behind windows hardly show by day: the more light the sun throws on the ground, the weaker.
+#[inline(never)]
+fn by_day(m: &mut Material, sun: &Light) {
+    if m.sk == SH_WINDOWS {
+        m.emission_strength = m.emission_strength / fmax(1.0 - 8.0 * sun.dir.z * sun.power * sun.color.lum(), rl(1.0));
+    }
+}
+
 /// Adds the row `o` of the moments before to the row `r`, and scales the sum by `k`; the last time, the
 /// colours of a transparent picture by what the moments cover (`Ctx::part`).
 #[inline(never)]
@@ -2858,7 +3374,7 @@ fn blend(r: &mut Vec<f32>, o: &Vec<f32>, w: usize, k: Real) {
     while i < o.len() {
         let j = at.plus(i % w);
         let sum = |i: usize| rl(f64::from(*r.at(i))) + f64::from(*o.at(i));
-        let k = if i < at && k < rl(1.0) && o.len() > at.plus(w) { 1.0 / fmax(sum(j), rl(1e-9)) } else { k };
+        let k = if i < at && k < rl(1.0) && o.len() > at.plus(w) && sum(j) > rl(0.0) { 1.0 / sum(j) } else { k };
         // The variance of a mean falls once more.
         let k = if i.over(w).modulo(4) == 3 { k * k } else { k };
         let x = (sum(i) * k).to_f32();
@@ -3000,7 +3516,7 @@ fn thin(x: f64x4) -> V3 {
 #[inline(never)]
 fn dot(a: f64x4, b: f64x4) -> Real {
     let x = (a * b).to_array();
-    rl(x[0] + x[1] + x[2])
+    rl(x[0]) + rl(x[1]) + rl(x[2])
 }
 
 /// The part of x across n.
@@ -3037,6 +3553,7 @@ fn dark(c: V3, k: Real) -> f64x4 {
 #[inline(never)]
 fn grow(c: &mut Ctx, cam: &Cam) {
     let (mut tris, mut attrs) = (Vec::new(), Vec::new());
+    let air = c.air.wind != V3::zero();
     let mut i = 0;
     while i < c.bvh.tris.len() {
         let at = c.bvh.attrs.at(i);
@@ -3058,7 +3575,7 @@ fn grow(c: &mut Ctx, cam: &Cam) {
                 k = k.plus(1);
                 let q = thin(q - q.floor());
                 let (u, v) = if q.x + q.y > rl(1.0) { (1.0 - q.x, 1.0 - q.y) } else { (q.x, q.y) };
-                let mut s = s ^ hash32(k as u32);
+                let mut s = s ^ hash32(k.u32_in());
                 let last = dice(&mut s);
                 let root = on(&now, u, v);
                 let far = if cam.ortho { cam.ortho_h / cam.tan_half } else { root.sub(cam.pos).len() };
@@ -3097,6 +3614,16 @@ fn grow(c: &mut Ctx, cam: &Cam) {
                 let base = dark(skin, 1.0 + vary.y);
                 let tip = dark(tip, 1.0 + vary.y) - base;
                 let (b1, b2) = onb(thin(d));
+                // The wind lays it over, the more the longer it is, and it trembles.
+                let bend = if air {
+                    let s = blow(&c.air, root.mul(c.air.unit), c.air.t).1;
+                    let k = 0.2 * s.len();
+                    let k = k * (1.0 + 0.25 * (c.air.t * (18.0 + 14.0 * vary.x) + vary.z * 30.0).sin());
+                    let x = wide(turned(s.norm(), &to, &from));
+                    mad(x, n, 0.15 - fmin(dot(x, n), rl(0.0))) * real(1.4 * k / (1.0 + k))
+                } else {
+                    d
+                };
                 let long = length * (1.0 + vary.x);
                 // Enough of them to look round.
                 let segs = fmin(2.0 + length / (6.0 * pixel), 4.0 + curl * 10.0).to_usize();
@@ -3109,7 +3636,7 @@ fn grow(c: &mut Ctx, cam: &Cam) {
                     // Out, toward its lock and round and round, and more and more the way that they lie.
                     let coil = wide(b1.mul(a.cos()).add(b2.mul(a.sin())));
                     let p = mad(mad(d * real(long * y), mad(pull, coil, long * curl * 0.12), y * (1.9 - y)), lie, long * 0.25 * y * y);
-                    // Here wind could add to it.
+                    let p = if air { unit(mad(p, bend, long * y * y)) * real(long * y) } else { p };
                     let e = root.add(turned(thin(p), &from, &to)).sub(p0);
                     // The way at the end, about as on a curve through both ends.
                     let end = unit(mad(unit(wide(e)) * f64x4::splat(1.5), way, rl(-0.5)));
@@ -3237,6 +3764,11 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     } else {
         None
     };
+    if sc.air.much > rl(0.0) {
+        // Flakes and drops have the last one.
+        mats.put(Material::default_mat());
+        tex.put((V3::zero(), rl(1.0), AXES[0], AXES[2]));
+    }
     let mut cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
     if rs.photo {
         photograph(&mut cam, sc, &bvh, rl(w.f64_in()) / h.f64_in(), unit);
@@ -3288,13 +3820,16 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
             sc.world.sun_strength,
             sc.world.sun_size,
         );
+        for m in &mut mats {
+            by_day(m, &ws);
+        }
         rlights.put(prep_light(&ws, true, 0));
     }
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
     // Light crosses a glass of water through six surfaces or more before it reaches a lamp.
     let bounces = if rs.deep && mats.iter().any(|m| m.transmission > rl(0.5)) { 12 } else { rs.bounces };
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent, part: false, hair: Bvh::build(Vec::new(), Vec::new(), true) };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent, part: false, hair: Bvh::build(Vec::new(), Vec::new(), true), air: Air { unit, ..sc.air }, fall: Vec::new() };
     if sc.furry() {
         grow(&mut ctx, &cam);
     }
@@ -3333,6 +3868,19 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     }
     let exp = (rl(2.0).powf(rs.exposure) * held.gain).get();
     ctx.part = rs.transparent && !(last && moment == 0);
+    if sc.air.much > rl(0.0) {
+        // A quarter of a frame's time, for rain half, or the part of it that this moment is.
+        let open = if rs.shutter > rl(0.0) { rs.shutter } else { rl(if sc.air.rain { 0.5 } else { 0.25 }) } / sc.air.fps;
+        let n = (sc.air.much * if sc.air.rain { 200.0 } else { 600.0 }).to_usize().min(100000);
+        // One path a flake: what comes to it by way of other things must not flash.
+        ctx.clamp = 0.4 / rl(exp);
+        let ctx_ref = &ctx;
+        let cam_ref = &cam;
+        let some = |k: usize| vec![drift(ctx_ref, cam_ref, k.times(1024), moment as u64, if rs.shutter > rl(0.0) { 1 } else { 6 }, open, w, h)];
+        let fall = par_rows(n, 1, threads, &some);
+        ctx.fall = fall;
+        ctx.clamp = rs.clamp;
+    }
     // Render rows interleaved across threads.
     let mut rows = {
         let ctx_ref = &ctx;
@@ -3367,19 +3915,43 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
             }
         }
     }
+    let mut fall = Vec::new();
+    if h > 0 && sc.air.much > rl(0.0) {
+        // What falls is not noise.
+        for r in rows.iter() {
+            let mut q = filled(w.times(5), 0.0f32);
+            copy(&mut q, 0, r, w.times(16), w.times(3));
+            copy(&mut q, w.times(4), r, w.times(13), w);
+            fall.put(q);
+        }
+    }
     if h > 0 && rs.denoise && spp < 4096 {
         rows = denoise(rows, w, h, threads);
     }
     let mut color = room(w.times(h));
-    for r in rows.iter_mut() {
+    for (y, r) in rows.iter_mut().enumerate() {
         // Each row is freed once it is copied, so the frame is never held twice.
         let r = std::mem::take(r);
         let mut x = 0;
         while x < w {
-            color.put(pixel(&r, x, w));
+            let mut c = pixel(&r, x, w);
+            if let Some(q) = fall.get(y) {
+                let mut by = rl(f64::from(*q.at(w.times(4).plus(x))));
+                let mut all = rl(1.0);
+                if let Some(v) = a.get_mut(y.times(w).plus(x)) {
+                    // Over nothing it is there on its own.
+                    let had = rl(f64::from(*v)) / 255.0;
+                    all = 1.0 - (1.0 - had) * by;
+                    by = by * had;
+                    *v = (all * 255.0 + 0.5).to_usize_in().min(255) as u8;
+                }
+                c = c.mul(by).add(pixel(q, x, w)).mul(1.0 / fmax(all, rl(1e-9)));
+            }
+            color.put(c);
             x = x.up();
         }
     }
+    discard(fall);
     let t_dn = clock() - t_start;
     // Bloom: auto turns on at night (a dark world with no sun).
     let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
@@ -3964,7 +4536,9 @@ const KEEP: f64 = 0.7;
 /// One row of the image: colour, albedo and normal, each with its variance, then coverage.
 #[inline(never)]
 fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, y: usize) -> Vec<f32> {
-    let mut rc = filled(w.times(if ctx_ref.clear { 13 } else { 12 }).plus(8), 0.0f32);
+    let falls = !ctx_ref.fall.is_empty();
+    let mut rc = filled(w.times(if falls { 20 } else if ctx_ref.clear { 13 } else { 12 }).plus(8), 0.0f32);
+    let mut far = Vec::new();
     // BVH traversal stack, set up once per row.
     let mut st: Stack = [(0, 0, rl(0.0)); 64];
     let mut x = 0;
@@ -3989,10 +4563,14 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
                 o = cam_ref.pos.add(cam_ref.right.mul(r * phi.cos())).add(cam_ref.up.mul(r * phi.sin()));
                 d = fp.sub(o).norm_in();
             }
-            let (c, a, n, miss, fur) = trace(ctx_ref, o, d, &mut rng, &mut st);
+            let (c, a, n, fur, z) = trace(ctx_ref, o, d, &mut rng, &mut st);
+            if falls {
+                // Where fog hides all, nothing else does.
+                far.put(if z < rl(0.0) { f32::MAX } else { (z * d.dot(cam_ref.fwd)).to_f32() });
+            }
             furry = furry.plus(fur as usize);
             // Transparent: the colour is the mean of the rays that hit (straight alpha).
-            if !(miss && ctx_ref.clear) {
+            if !(ctx_ref.clear && z > rl(1e29)) {
                 let ok = |c: V3| if c.x.is_finite() && c.y.is_finite() && c.z.is_finite() { c } else { V3::zero() };
                 let (cc, a, n) = (ok(c), ok(a), ok(n));
                 acc = acc.add(cc);
@@ -4017,6 +4595,9 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
             (*rc.at_mut(x.plus(w.times(12)))) = (rl(hits.f64_in()) / spp.f64_in()).to_f32();
         }
         x = x.up();
+    }
+    if falls {
+        strew(&ctx_ref.fall, &far, spp, w, y, &mut rc);
     }
     rc
 }

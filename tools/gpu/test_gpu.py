@@ -10,7 +10,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "bench"))
-from test_fur import picture_of  # noqa: E402
+from test_fur import unpack  # noqa: E402
 
 BOB = Path(os.environ.get("BOB", HERE.parents[1] / "target/bob-gpu")).resolve()
 if "BOB_GPU_LIB" in os.environ:  # the pictures are made in another folder
@@ -27,7 +27,7 @@ class Gpu(unittest.TestCase):
                 r = subprocess.run([BOB, "eval", "-", "-q", how, "--size", "96x54", "--spp", "16", "--render", path],
                                    input=script, text=True, capture_output=True, cwd=HERE / "scenes")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                got.append(picture_of(path.read_bytes()))
+                got.append(unpack(path.read_bytes()))
         off = [(x - y) ** 2 for a, b in zip(*got) for x, y in zip(a, b)]
         self.assertGreater(10 * math.log10(65025 * len(off) / max(sum(off), 1)), least)
 

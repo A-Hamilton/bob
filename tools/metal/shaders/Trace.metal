@@ -71,7 +71,7 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
     float3 le = raw.emission.xyz;
     if (raw.pattern.x != 0.0f || raw.images.x > 0) {
         float3 n = ng;
-        le = material_at(sc, raw, q, n, e.tri, ng, 0.0f, 0.0f).emit;
+        le = material_at(sc, raw, q, n, e.tri, wi, 1000.0f, 0.0f).emit;
     }
     return {wi, dist * (1.0f - 1e-5f), le / pdf, pdf};
 }
