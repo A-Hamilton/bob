@@ -732,6 +732,54 @@ pub fn pierced(m: &Mesh) -> bool {
     hit
 }
 
+/// The outside of a closed surface that passes through itself: its faces are cut where they cross,
+/// and only the pieces stay that have the solid behind them and none in front. What the surface
+/// runs around inside out, as where two offset walls have passed each other, is not solid.
+#[inline(never)]
+pub fn untangle(m: &Mesh) -> BoxMesh {
+    let (lo, hi) = m.bbox();
+    // The tolerances of local_polys.
+    let size = fmax(hi.sub(lo).len(), rl(1e-12));
+    let eps = 1e-9 * size;
+    let seps = EPS * fmin(rl(1.0), size);
+    // Faces that the offset left warped have no one plane to be cut in, but their triangles do.
+    let t = tri_copy(m);
+    let (mut ps, _, boxes) = both(&t, &Mesh::new());
+    let mut grid = Grid::new(boxes.clone());
+    let ray = RayGrid::new(&t, lo, hi);
+    discard(t);
+    let mut out: Vec<Poly> = Vec::new();
+    let mut near: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < ps.len() {
+        let p = &ps.at(i).0;
+        let b = *boxes.at(i);
+        grid.query(b.0, b.1, eps, &mut near);
+        let mut crossing: Vec<&Poly> = Vec::new();
+        for j in &near {
+            let j = *j as usize;
+            if j != i && may_cross(p, &b, &ps.at(j).0, boxes.at(j), eps) {
+                crossing.put(&ps.at(j).0);
+            }
+        }
+        for f in split_local(p.clone(), &crossing, eps, seps) {
+            let c = centroid(&f);
+            let d = f.n.mul(eps * 10.0);
+            if ray.wound(c.sub(d)) && !ray.wound(c.add(d)) {
+                out.put(f);
+            }
+        }
+        discard(crossing);
+        i = i.up();
+    }
+    discard(near);
+    discard(ray);
+    discard(grid);
+    discard(boxes);
+    let out = merge_fragments(out, &mut ps, true);
+    from_polys(out, &m.mat, m.smooth, rl(0.0), Vec::new())
+}
+
 /// Splits the polygons of `m` into those near the other solid (candidates
 /// for exact clipping) and those whole inside or outside it.
 /// Returns (all polys, candidate flags, inside flags).
@@ -3022,11 +3070,23 @@ impl RayGrid {
     }
 
     pub fn inside(&self, p0: V3) -> bool {
+        let (o, i) = self.hits(p0);
+        o.plus(i) % 2 == 1
+    }
+
+    /// Whether more of the surface goes around p0 the right way than inside out.
+    fn wound(&self, p0: V3) -> bool {
+        let (o, i) = self.hits(p0);
+        o > i
+    }
+
+    /// How many triangles the ray from p0 leaves the solid through, and how many it enters through.
+    fn hits(&self, p0: V3) -> (usize, usize) {
         // Symbolic-ish perturbation keeps the ray off edges and vertices.
         let p = v3(p0.x, p0.y + self.off.0, p0.z + self.off.1);
         let y = cell_of(p.y, self.lo.y, self.cy, self.n.0);
         let z = cell_of(p.z, self.lo.z, self.cz, self.n.1);
-        let mut cnt = 0;
+        let (mut leaves, mut enters) = (0usize, 0usize);
         let cell = z.times(self.n.0).plus(y);
         let mut k = (*self.start.at(cell));
         let end = (*self.start.at(cell.plus(1)));
@@ -3053,10 +3113,14 @@ impl RayGrid {
             }
             let x = a.x - (n.y * (p.y - a.y) + n.z * (p.z - a.z)) / n.x;
             if x > p.x {
-                cnt = cnt.plus(1);
+                if n.x > rl(0.0) {
+                    leaves = leaves.plus(1);
+                } else {
+                    enters = enters.plus(1);
+                }
             }
         }
-        cnt % 2 == 1
+        (leaves, enters)
     }
 }
 
