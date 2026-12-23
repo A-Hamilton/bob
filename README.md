@@ -185,7 +185,8 @@ More scenes are in [examples/](examples).
   sets the image size, up to 8192x4096 pixels in all.
   `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
   backdrop, while the sky still lights the model. Experimental GPU builds, [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on
-  Windows and [Metal](tools/metal/README.md) for Apple Silicon, render a subset of scenes.
+  Windows, [Metal](tools/metal/README.md) for Apple Silicon and [ROCm/HIP](tools/rocm/README.md) for AMD RDNA 3
+  cards on Linux and WSL, render a subset of scenes.
 - **Animation:** anything can move, with keyframes, paths and motion blur; Bob writes PNG frames, a
   looping GIF, a Y4M video or an animated GLB
   ([below](#animation)).
@@ -291,7 +292,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
   unproved Metal build instead. You can also [build native CPU Bob](tools/macos/README.md)
   from source on Apple Silicon. This build is experimental and unproved.
 - **Renders on:** the CPU, on every core. Experimental GPU builds cover a subset of scenes:
-  [Metal on Apple Silicon](tools/metal/README.md) and
+  [Metal on Apple Silicon](tools/metal/README.md), [ROCm/HIP for AMD RDNA 3](tools/rocm/README.md) and
   [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
 - **Imports:** OBJ and STL, with `load("file.obj")` (`yup=true` turns Y-up files).
 - **Exports:** GLB, OBJ, STL and 3MF.

@@ -1,4 +1,4 @@
-//! Stable Rust subset of the lane operations used by the CPU renderer.
+//! Stable Rust subset of the lane operations used by the CPU renderer and by the search in names.
 //! Keep lane order, comparisons (including NaNs) and mask bits identical to std::simd.
 #![allow(non_camel_case_types)]
 use std::array::from_fn;
@@ -7,6 +7,7 @@ use std::ops::{Add, BitAnd, Div, Mul, Neg, Not, Sub};
 pub(super) type f32x8 = Lanes<8, f32>;
 pub(super) type f64x2 = Lanes<2>;
 pub(super) type f64x4 = Lanes<4>;
+pub(super) type u8x32 = Lanes<32, u8>;
 
 #[derive(Clone, Copy)]
 pub(super) struct Lanes<const N: usize, T = f64>([T; N]);
@@ -28,6 +29,8 @@ impl<const N: usize, T: Copy + PartialOrd> Lanes<N, T> {
     pub(super) fn splat(x: T) -> Self { Self([x; N]) }
     pub(super) fn from_array(xs: [T; N]) -> Self { Self(xs) }
     pub(super) fn to_array(self) -> [T; N] { self.0 }
+    pub(super) fn simd_eq(self, b: Self) -> Mask<N> { Mask(from_fn(|i| self.0[i] == b.0[i])) }
+    pub(super) fn simd_ne(self, b: Self) -> Mask<N> { Mask(from_fn(|i| self.0[i] != b.0[i])) }
     pub(super) fn simd_lt(self, b: Self) -> Mask<N> { Mask(from_fn(|i| self.0[i] < b.0[i])) }
     pub(super) fn simd_le(self, b: Self) -> Mask<N> { Mask(from_fn(|i| self.0[i] <= b.0[i])) }
     pub(super) fn simd_gt(self, b: Self) -> Mask<N> { b.simd_lt(self) }

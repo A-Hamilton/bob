@@ -2039,31 +2039,28 @@ pub fn sample_path(path: &[V3], intervals: usize, cubic: bool) -> Vec<V3> {
 
 // ------------------------------------------------------------- diagnostics
 
-/// Spatial hash of points.
+/// Spatial hash of points: a chain for each bucket of cells, the point put in last at its head.
 #[derive(Drop)]
 pub struct PGrid {
     pub h: Real,
-    keys: Vec<(i64, i64, i64)>,
-    slot: Vec<u32>,
-    /// The first and last point of each key, and each point with the one after it in its cell
-    /// (u32::MAX for none).
-    ends: Vec<(u32, u32)>,
+    /// The first entry of each bucket, or u32::MAX.
+    head: Vec<u32>,
+    /// The id of each point, and the entry after it in its bucket or u32::MAX.
     pts: Vec<(u32, u32)>,
     mask: usize,
 }
 
 impl PGrid {
-    pub fn new(h: Real) -> PGrid {
-        PGrid::with_capacity(h, 64)
-    }
+    /// For about `n` points: more are found just as well, but through longer chains.
     pub fn with_capacity(h: Real, n: usize) -> PGrid {
         let mut cap = 64;
         while cap < n.times(2) {
             calm();
             cap = cap.times(2);
         }
-        PGrid { h: if h > rl(0.0) { h } else { rl(1.0) }, keys: Vec::new(), slot: filled32(cap, u32::MAX), ends: Vec::new(), pts: room(n), mask: cap.minus(1) }
+        PGrid { h: if h > rl(0.0) { h } else { rl(1.0) }, head: filled32(cap, u32::MAX), pts: room(n), mask: cap.minus(1) }
     }
+    #[inline(always)]
     pub fn key(&self, p: V3) -> (i64, i64, i64) {
         PGrid::cell(p, self.h)
     }
@@ -2073,11 +2070,9 @@ impl PGrid {
         (f(p.x), f(p.y), f(p.z))
     }
     /// The cell that x is in along any axis.
+    #[inline(always)]
     pub fn along(x: Real, h: Real) -> i64 {
-        // The cast rounds toward zero, which is one too high below zero.
-        let x = x / h;
-        let k = x.to_i64_in();
-        if x < rl(0.0) && rl(k.f64_in()) != x { k.minus(1) } else { k }
+        (x / h).floor().to_i64_in()
     }
     /// For `join` at `eps`, with cells so large that few points have neighbours in the next.
     pub fn for_weld(eps: Real, n: usize) -> PGrid {
@@ -2089,67 +2084,63 @@ impl PGrid {
     pub fn join(&mut self, p: V3, eps: Real, pts: &mut Vec<V3>) -> u32 {
         // Moved, since many points have a 0, which would be where cells meet.
         let o = eps * 24.0;
-        let (lo, hi) = (self.key(p.add(V3::splat(o - eps))), self.key(p.add(V3::splat(o + eps))));
-        let mut found = u32::MAX;
-        let mut x = lo.0;
-        while x <= hi.0 {
-            let mut y = lo.1;
-            while y <= hi.1 {
-                let mut z = lo.2;
-                while z <= hi.2 {
-                    calm();
-                    let mut c = self.first((x, y, z));
-                    while c != u32::MAX {
-                        calm();
-                        let (id, more) = self.next(c);
-                        c = more;
-                        let q = (*pts.at(id as usize));
-                        if q.sub(p).len2() <= eps * eps && (found == u32::MAX || (PGrid::cell(q, eps * 4.0), id) < (PGrid::cell((*pts.at(found as usize)), eps * 4.0), found)) {
-                            found = id;
-                        }
-                    }
-                    z = z.plus(1);
-                }
-                y = y.plus(1);
+        let h = self.h;
+        // The cells from p - eps to p + eps along an axis. The box is a 32nd of a cell wide.
+        let f = |x: Real| {
+            let q = (x + (o - eps)) / h;
+            let lo = q.floor();
+            let k = lo.to_i64_in();
+            (k, if q - lo < rl(0.9) { k } else { PGrid::along(x + (o + eps), h) })
+        };
+        let (xs, ys, zs) = (f(p.x), f(p.y), f(p.z));
+        let one = xs.0 == xs.1 && ys.0 == ys.1 && zs.0 == zs.1;
+        let k = (xs.0, ys.0, zs.0);
+        let mut found = self.near(k, p, eps, pts, u32::MAX);
+        // With two cells along some axes, each corner of the box is in one.
+        let mut i = if one { 8u32 } else { 1 };
+        while i < 8 {
+            let c = |bit: u32, (a, b): (i64, i64)| if i & bit == 0 { a } else { b };
+            if (i & 1 == 0 || xs.0 != xs.1) && (i & 2 == 0 || ys.0 != ys.1) && (i & 4 == 0 || zs.0 != zs.1) {
+                found = self.near((c(1, xs), c(2, ys), c(4, zs)), p, eps, pts, found);
             }
-            x = x.plus(1);
+            i = i.up();
         }
         if found == u32::MAX {
-            found = pts.len().u32();
+            found = pts.len().u32_in();
             pts.put(p);
-            self.insert_at(if lo == hi { lo } else { self.key(p.add(V3::splat(o))) }, found);
+            self.insert_at(if one { k } else { self.key(p.add(V3::splat(o))) }, found);
         }
         found
     }
-    fn hash(k: (i64, i64, i64)) -> usize {
+    /// Of `found` and the points of cell k that are within `eps` of p, the one `join` takes.
+    #[inline(never)]
+    fn near(&self, k: (i64, i64, i64), p: V3, eps: Real, pts: &Vec<V3>, mut found: u32) -> u32 {
+        let mut c = self.first(k);
+        while c != u32::MAX {
+            let (id, more) = self.next(c);
+            c = more;
+            let q = (*pts.at(id as usize));
+            if q.sub(p).len2() <= eps * eps && (found == u32::MAX || (PGrid::cell(q, eps * 4.0), id) < (PGrid::cell((*pts.at(found as usize)), eps * 4.0), found)) {
+                found = id;
+            }
+        }
+        found
+    }
+    #[inline(always)]
+    fn hash(&self, k: (i64, i64, i64)) -> usize {
         let mut h = k.0.cast_unsigned().wrapping_mul(0x9E3779B97F4A7C15);
         h ^= k.1.cast_unsigned().wrapping_mul(0xC2B2AE3D27D4EB4F);
         h ^= k.2.cast_unsigned().wrapping_mul(0x165667B19E3779F9);
         h ^= h >> 29;
-        h as usize
+        h as usize & self.mask
     }
-    #[inline]
-    fn find(&self, k: (i64, i64, i64)) -> usize {
-        let mut i = PGrid::hash(k) & self.mask;
-        // The table is never more than half full, so this ends at a free slot; the count only
-        // bounds the walk if that ever failed to hold.
-        let mut n = 0;
-        loop {
-            let s = (*self.slot.at(i));
-            if s == u32::MAX || (*self.keys.at(s as usize)) == k || n > self.mask {
-                return i;
-            }
-            i = (i.plus(1)) & self.mask;
-            n = n.plus(1);
-        }
-    }
-    /// The first point of cell k, for `next`, or u32::MAX.
-    #[inline]
+    /// The first entry of the bucket of cell k, for `next`, or u32::MAX. Points of other cells can
+    /// be in it too.
+    #[inline(always)]
     pub fn first(&self, k: (i64, i64, i64)) -> u32 {
-        let s = (*self.slot.at(self.find(k)));
-        if s == u32::MAX { s } else { (*self.ends.at(s as usize)).0 }
+        (*self.head.at(self.hash(k)))
     }
-    /// The id of point i of a cell, and the next point there or u32::MAX.
+    /// The id of entry i of a bucket, and the next entry there or u32::MAX.
     #[inline(always)]
     pub fn next(&self, i: u32) -> (u32, u32) {
         (*self.pts.at(i as usize))
@@ -2158,32 +2149,12 @@ impl PGrid {
         self.insert_at(self.key(p), id);
     }
     /// `insert` for a point whose key is k.
-    #[inline(never)]
+    #[inline(always)]
     fn insert_at(&mut self, k: (i64, i64, i64), id: u32) {
-        let i = self.find(k);
-        let s = (*self.slot.at(i));
+        let at = self.hash(k);
         let e = self.pts.len().u32_in();
-        self.pts.push((id, u32::MAX));
-        if s != u32::MAX {
-            let last = (*self.ends.at(s as usize)).1;
-            (*self.pts.at_mut(last as usize)).1 = e;
-            (*self.ends.at_mut(s as usize)).1 = e;
-            return;
-        }
-        (*self.slot.at_mut(i)) = self.keys.len().u32();
-        self.keys.push(k);
-        self.ends.push((e, e));
-        if self.keys.len() * 2 > self.slot.len() {
-            let cap = self.slot.len() * 2;
-            self.slot = filled32(cap, u32::MAX);
-            self.mask = cap.minus(1);
-            let mut j = 0;
-            while j < self.keys.len() {
-                let pos = self.find(self.keys[j]);
-                (*self.slot.at_mut(pos)) = j.u32();
-                j += 1;
-            }
-        }
+        self.pts.put((id, (*self.head.at(at))));
+        (*self.head.at_mut(at)) = e;
     }
 }
 
