@@ -91,8 +91,8 @@ mod library {
     }
     // The driver's own folders under WSL and the usual ones of ROCm may not be on the search path.
     pub const CUDA: &[&str] = &["libcuda.so.1", "/usr/lib/wsl/lib/libcuda.so.1", "libcuda.so"];
-    pub const HIP: &[&str] = &["libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so.5", "libamdhip64.so",
-        "/opt/rocm/lib/libamdhip64.so"];
+    pub const HIP: &[&str] = &["libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so.5", "/opt/rocm/lib/libamdhip64.so",
+        "libamdhip64.so"];
     pub fn open(name: &str) -> *mut c_void {
         let name = CString::new(name).unwrap_or_default();
         unsafe { dlopen(name.as_ptr(), 2) } // RTLD_NOW
@@ -107,14 +107,16 @@ mod library {
     use super::*;
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+        fn LoadLibraryExA(name: *const c_char, file: *mut c_void, flags: u32) -> *mut c_void;
         fn GetProcAddress(lib: *mut c_void, name: *const c_char) -> *mut c_void;
     }
     pub const CUDA: &[&str] = &["nvcuda.dll"];
     pub const HIP: &[&str] = &["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"];
     pub fn open(name: &str) -> *mut c_void {
+        // The drivers are in Windows' own folder, and are taken from nowhere else.
+        let flags = if name.contains(['/', '\\']) { 0 } else { 0x800 };
         let name = CString::new(name).unwrap_or_default();
-        unsafe { LoadLibraryA(name.as_ptr()) }
+        unsafe { LoadLibraryExA(name.as_ptr(), null_mut(), flags) }
     }
     pub fn find(lib: *mut c_void, name: &str) -> *mut c_void {
         let name = CString::new(name).unwrap_or_default();
@@ -167,8 +169,8 @@ impl Driver {
             None => names.iter().map(|n| library::open(n)).find(|p| !p.is_null()).unwrap_or(null_mut()),
         };
         if lib.is_null() {
-            return Err(format!("{maker}: no {} on this machine", if cuda { "libcuda (it comes with the NVIDIA driver)" }
-                else { "libamdhip64 (it comes with ROCm, or the Adrenalin driver on Windows)" }));
+            let from = if cuda { "NVIDIA's driver" } else if cfg!(windows) { "AMD's Adrenalin driver" } else { "ROCm" };
+            return Err(format!("{maker}: no {} on this machine (it comes with {from})", names.last().unwrap_or(&"library")));
         }
         let start: unsafe extern "C" fn(u32) -> i32 = entry!(lib, if cuda { "cuInit" } else { "hipInit" });
         let n = |c, h| if cuda { c } else { h };
@@ -262,7 +264,7 @@ impl Driver {
         self.ok(unsafe { set(ctx) }, "cannot use the card")
     }
 
-    fn load(&self, set: usize) -> Result<[u64; 12], String> {
+    fn load(&self, id: i32, set: usize) -> Result<[u64; 12], String> {
         let (ptx, amd) = CODE[set];
         let mut module = 0u64;
         if self.cuda {
@@ -278,6 +280,13 @@ impl Driver {
             self.ok(e, "the driver did not take the kernels").map_err(|m| format!("{m}\n{}", text(&log).trim_end()))?;
         } else {
             let f: unsafe extern "C" fn(*mut u64, *const c_void) -> i32 = entry!(self.lib, "hipModuleLoadData");
+            // The code for this kind of card by itself, as every version of the runtime takes it. If the kind is
+            // not known, all of them: then the runtime picks.
+            let kind = self.kind(id);
+            let kind = kind.split(':').next().unwrap_or_default();
+            let amd = if kind.is_empty() { amd } else {
+                object(amd, kind).ok_or_else(|| format!("this kind of AMD card ({kind}) has no kernels in this build"))?
+            };
             // The runtime reads the file in place, and wants it on a page of its own.
             let mut room = vec![0u8; amd.len() + 4096];
             let at = room.as_ptr().align_offset(4096);
@@ -316,6 +325,20 @@ impl Driver {
 /// Whether to say what the card does and how long it takes: with BOB_GPU_TIMES set.
 fn told() -> bool {
     std::env::var_os("BOB_GPU_TIMES").is_some()
+}
+
+/// From clang's offload bundle the file for one kind of card.
+fn object<'a>(bundle: &'a [u8], kind: &str) -> Option<&'a [u8]> {
+    let number = |at: usize| Some(u64::from_le_bytes(bundle.get(at..at + 8)?.try_into().ok()?) as usize);
+    let mut at = 32;
+    for _ in 0..number(24)? {
+        let (from, size, name) = (number(at)?, number(at + 8)?, number(at + 16)?);
+        at += 24 + name;
+        if bundle.get(at - name..at)?.ends_with(format!("--{kind}").as_bytes()) {
+            return bundle.get(from..from + size);
+        }
+    }
+    None
 }
 
 fn text(buf: &[u8]) -> String {
@@ -652,7 +675,7 @@ impl Loaded {
         let name = |e| format!("{}: {e}", self.card.name);
         d.select(self.card.id).map_err(name)?;
         if self.kernels[set][0] == 0 {
-            self.kernels[set] = d.load(set).map_err(name)?;
+            self.kernels[set] = d.load(self.card.id, set).map_err(name)?;
             if told() {
                 eprintln!("gpu: kernels {set} ready after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
             }

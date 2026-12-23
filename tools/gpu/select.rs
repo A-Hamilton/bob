@@ -1,5 +1,6 @@
 //! Which renderer a scene gets: the cards, the choice on the command line, and what still needs the CPU.
 use super::bridge;
+use crate::process;
 use super::{Held, Image, Mesh, Real, Rows, Scene};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -63,17 +64,17 @@ pub fn halves(scripts: &[String]) -> Option<Result<(), String>> {
     let several = (team.len() * 2).min(scripts.len());
     let all: Vec<_> = (0..several).map(|k| {
         let mut n = 0;
-        let args = std::env::args().skip(1).filter(|a| {
+        let args = process::args().into_iter().filter(|a| {
             let script = scripts.contains(a);
             n += usize::from(script);
             !script || (n - 1) % several == k
         }).collect();
         std::env::set_var(MARK, format!("{} {}", team[k % team.len()], turns[k % team.len()].display()));
-        process::start(args)
+        process::start(args, None)
     }).collect();
     let mut result = Ok(());
     for one in all {
-        match one.map(process::done) {
+        match one.map(|p| p.end(None) == Some(true)) {
             Err(e) => result = Err(format!("cannot start another bob-gpu: {e}")),
             Ok(false) => result = Err(String::new()), // it has said why
             Ok(true) => {}
@@ -83,46 +84,6 @@ pub fn halves(scripts: &[String]) -> Option<Result<(), String>> {
         let _ = std::fs::remove_file(turn);
     }
     Some(result)
-}
-
-/// This program once more, with other arguments. Not std::process on Linux, where that asks for a C
-/// library newer than that of many a machine.
-#[cfg(unix)]
-mod process {
-    use std::ffi::{c_char, c_void, CString};
-    use std::ptr::null;
-    extern "C" {
-        static environ: *const *const c_char;
-        fn posix_spawn(id: *mut i32, path: *const c_char, files: *const c_void, how: *const c_void, args: *const *const c_char, env: *const *const c_char) -> i32;
-        fn waitpid(id: i32, code: *mut i32, options: i32) -> i32;
-    }
-    pub fn start(args: Vec<String>) -> std::io::Result<i32> {
-        let bob = std::env::current_exe()?.into_os_string();
-        let bob = CString::new(std::os::unix::ffi::OsStringExt::into_vec(bob))?;
-        let args = args.into_iter().map(CString::new).collect::<Result<Vec<_>, _>>()?;
-        let list: Vec<_> = [&bob].into_iter().chain(&args).map(|s| s.as_ptr()).chain([null()]).collect();
-        let mut id = 0;
-        // SAFETY: the list ends in null, and all it points to lives until the call is over. Nothing
-        // else in the program changes the environment at this time.
-        match unsafe { posix_spawn(&mut id, bob.as_ptr(), null(), null(), list.as_ptr(), environ) } {
-            0 => Ok(id),
-            e => Err(std::io::Error::from_raw_os_error(e)),
-        }
-    }
-    pub fn done(id: i32) -> bool {
-        let mut code = 0;
-        // SAFETY: `code` is one integer, and `id` a process that `start` has started.
-        unsafe { waitpid(id, &mut code, 0) == id && code == 0 }
-    }
-}
-#[cfg(windows)]
-mod process {
-    pub fn start(args: Vec<String>) -> std::io::Result<std::process::Child> {
-        std::process::Command::new(std::env::current_exe()?).args(args).spawn()
-    }
-    pub fn done(mut child: std::process::Child) -> bool {
-        child.wait().is_ok_and(|code| code.success())
-    }
 }
 
 /// Waits until the other process of a shared batch is done with the card, and has it until this is dropped.

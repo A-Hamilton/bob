@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Build Bob for NVIDIA and AMD cards on 64-bit Linux, WSL included. Nothing is installed.
+"""Build Bob for NVIDIA and AMD cards, one program for both makers. Nothing is installed.
 
-    python3 tools/gpu/build.py             target/bob-gpu, one program for both makers
-    python3 tools/gpu/build.py --standin   and target/libstandin.so, for the checks without a card
+    python3 tools/gpu/build.py             target/bob-gpu, for 64-bit Linux, WSL included
+    python3 tools/gpu/build.py windows     target/bob-gpu.exe
+    python3 tools/gpu/build.py --standin   and libstandin.so or standin.dll, for the checks without a card
     python3 tools/gpu/build.py --pack      and target/bob-gpu-test.tar.xz: all that check.py needs on another machine
 
-Needs rustc, clang and lld (18 or later) and patch; no card, no CUDA, no ROCm. Set CLANG to name
-another clang, BOB_AMD_ARCH to build for fewer kinds of AMD card.
+Needs Linux with rustc, clang and lld (18 or later) and patch; no card, no CUDA, no ROCm. For Windows also
+`rustup target add x86_64-pc-windows-gnu`. Set CLANG to name another clang, BOB_AMD_ARCH to build for fewer
+kinds of AMD card.
 """
+import importlib.util
 import lzma
 import os
 import re
@@ -24,6 +27,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 METAL = HERE.parent / "metal"
 OUT = ROOT / "target"
+
+spec = importlib.util.spec_from_file_location("native", HERE.parent / "native/build.py")
+native = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(native)
 
 # Every kind of AMD card clang 18 has a name for, from Vega on. RDNA 2 is gfx103x, RDNA 3 gfx110x,
 # RDNA 4 gfx120x.
@@ -105,7 +112,7 @@ def edit(path, *changes):
     path.write_text(s, encoding="utf-8")
 
 
-def prepare(work):
+def prepare(work, windows):
     """The Rust sources: Bob's modules, translated and patched as for Metal, then a few words for GPUs."""
     sys.path.insert(0, str(METAL))
     from compat import translate
@@ -118,6 +125,12 @@ def prepare(work):
     shutil.copy(METAL / "frames.rs", work / "cli")
     shutil.copy(HERE / "bridge.rs", work / "render")
     shutil.copy(HERE / "select.rs", work / "render")
+    for f in ("check.rs", "process.rs"):
+        shutil.copy(HERE / f, work)
+    shutil.copytree(HERE / "scenes", work / "scenes")
+    sys.path.insert(0, str(HERE))
+    from check import waves
+    (work / "scenes/waves.hdr").write_bytes(waves())
 
     # The packing of the scene is Metal's, with another name in its messages and no shader source.
     s = (METAL / "gpu.rs").read_text(encoding="utf-8")
@@ -164,15 +177,25 @@ def prepare(work):
          ("render and eval accept --gpu (default) or --cpu",
           "render and eval accept --gpu (the default when there is a card), --device N or --cpu"),
          ('            say(&format!("metal  {} (ray tracing)\\n", render::device()?));', "            say(&render::devices());"),
+         ('        _ if is(&args[1], "devices") => {', '        _ if is(&args[1], "check") => crate::check::run(&args[2..], VERSION, PROJECT_URL),\n        _ if is(&args[1], "devices") => {'),
          ('    if o.metal && sc.has_coat_map() {\n        return Err(st("Metal does not support clearcoat_tex; use --cpu"));\n    }\n'
           '    if o.metal && sc.uv_maps() {\n        return Err(st("Metal does not support pictures on by UVs; use --cpu"));\n    }\n'
           '    if o.metal && sc.furry() {\n        return Err(st("Metal does not support fur; use --cpu"));\n    }\n'
           '    if o.metal && sc.air.fps > rl(0.0) {\n        return Err(st("Metal does not support snow, rain, lit fog and wind; use --cpu"));\n    }\n', ""))
+    edit(work / "main.rs", ("mod anim;", "mod anim;\nmod check;\nmod process;"))
+    edit(work / "export.rs", ("fn crc_table()", "pub fn crc_table()"), ("fn crc(", "pub fn crc("))
+    native.host(work)
+    if windows:
+        native.words(work)
+        native.windows(work)
 
 
 def main():
+    windows = "windows" in sys.argv
     if not sys.platform.startswith("linux"):
         sys.exit("Run this build on Linux (on Windows, inside WSL).")
+    target = native.TARGETS["windows" if windows else "linux"][0]
+    program = OUT / ("bob-gpu.exe" if windows else "bob-gpu")
     for tool in ("rustc", "patch", *clang()):
         if not shutil.which(tool):
             sys.exit(f"Missing {tool}. See tools/gpu/README.md.")
@@ -181,16 +204,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix="gpu-", dir=OUT) as tmp:
         work = Path(tmp)
         (work / "src").mkdir()
-        prepare(work / "src")
+        prepare(work / "src", windows)
         kernels(work, jobs)
         for f in [*work.glob("*.ptx"), *work.glob("*.amd")]:
             f.replace(work / "src/render" / f.name)
         if "--standin" in sys.argv:
-            standin(OUT / "libstandin.so")
-        subprocess.run(["rustc", "--edition=2021", "-O", "-C", "strip=symbols", "-C", f"codegen-units={min(jobs, 16)}",
-                        "main.rs", "-o", "bob-gpu"], cwd=work / "src", check=True)
-        (work / "src/bob-gpu").replace(OUT / "bob-gpu")
-    print(f"Built {OUT / 'bob-gpu'}, {(OUT / 'bob-gpu').stat().st_size} bytes")
+            standin(work, target, OUT / ("standin.dll" if windows else "libstandin.so"))
+        native.compile(work / "src", target, program)
+    print(f"Built {program}, {program.stat().st_size} bytes")
     if "--pack" in sys.argv:
         pack(OUT / "bob-gpu-test.tar.xz")
 
@@ -208,13 +229,15 @@ def pack(out):
     print(f"Packed {out}, {out.stat().st_size} bytes")
 
 
-def standin(out):
-    flags = [*clang(), *FLAGS, "-DCALLED=inline", "-fPIC", *os.environ.get("BOB_STANDIN_FLAGS", "").split()]
-    with tempfile.TemporaryDirectory() as work:
-        more = [Path(work) / f"{name}.o" for name in SETS if SETS[name]]
-        for path in more:
-            subprocess.run([*flags, *SETS[path.stem], "-c", HERE / "standin.cpp", "-o", path], check=True)
-        subprocess.run([*flags, "-shared", HERE / "standin.cpp", *more, "-o", out], check=True)
+def standin(work, target, out):
+    """The library in place of a driver, see standin.rs."""
+    objects = []
+    for name, flags in SETS.items():
+        objects += [work / f"standin.{name}.o"]
+        subprocess.run([*clang(), f"--target={target.replace('pc-windows-gnu', 'w64-mingw32')}", *FLAGS, "-DCALLED=inline", "-fPIC", f"-DSTANDIN=standin_{name}", *flags,
+                        *os.environ.get("BOB_STANDIN_FLAGS", "").split(), "-c", HERE / "standin.cpp", "-o", objects[-1]], check=True)
+    shutil.copy(HERE / "standin.rs", work / "main.rs")
+    native.compile(work, target, out, "--crate-type=cdylib", *(f"-Clink-arg={o}" for o in objects), "-lm")
 
 
 if __name__ == "__main__":
