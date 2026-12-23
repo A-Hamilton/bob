@@ -104,6 +104,17 @@ inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, float3 
     return f * ls.radiance * weight;
 }
 
+// What a light may give at p, against the others. In a surface that shines, what it mirrors counts more.
+inline float light_share(const device Light &l, const thread Mat &m, float3 p, float3 n, float3 wo) {
+#ifdef BOB_FUR
+    if (m.strand) return light_guess(l, p, n, true);
+#endif
+    float share = light_guess(l, p, n, false);
+    if (m.lam || m.rough > 0.4f || share <= 0.0f) return share;
+    float3 wi = uint(l.pos.w) == 3u ? -l.dir.xyz : unit(l.pos.xyz - p);
+    return share * (1.0f + 3.0f * max3(eval_opaque(m, n, wo, wi)) / max(dot(n, wi), 0.05f));
+}
+
 inline float3 sample_diffuse(float3 n, thread Rng &rng) {
     float2 r = rng.pair();
     return cosine_sample(n,r.x,r.y);
@@ -398,10 +409,42 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
 #ifdef BOB_FUR
     // Deep in fur one light, picked at random, stands for all.
     uint lights = cfg.counts.y, pick = 0u;
-    bool few = m.strand && bounce > 0u;
+    bool few = m.strand && bounce > 0u && lights <= 4u;
     if (few) pick = uint(rng.f() * float(lights));
 #endif
-    for (uint j = 0; j < nSamples; ++j) {
+    // Of more than four lights some are picked, by how much of the light at this place is about theirs:
+    // two at the first surface, one after that, where the sky and the glowing triangles take turns too.
+    uint picks = 0u, from = 0u;
+    float guessed = 0.0f, passed = 0.0f, mark = 0.0f;
+    bool turns = false;
+    if (cfg.counts.y > 4u) {
+        picks = bounce == 0u ? 2u : 1u;
+        turns = bounce > 0u && nSamples == cfg.counts.y + 2u;
+        nSamples = nSamples - cfg.counts.y + picks - uint(turns);
+        for (uint i = 0; i < cfg.counts.y; ++i) guessed += light_share(sc.lights[i], m, s.p, n, wo);
+        mark = rng.f();
+    }
+    for (uint i = 0; i < nSamples; ++i) {
+        uint j = i;
+        float many = 1.0f;
+        if (i < picks) {
+            // Evenly spread marks, so that two picks are seldom the same.
+            float want = (float(i) + mark) / float(picks) * guessed, share = 0.0f;
+            for (; from < cfg.counts.y; ++from) {
+                share = light_share(sc.lights[from], m, s.p, n, wo);
+                if (passed + share > want) break;
+                passed += share;
+            }
+            if (from == cfg.counts.y) continue;
+            j = from;
+            many = guessed / (share * float(picks));
+        } else if (picks > 0u) {
+            j = i - picks + cfg.counts.y;
+            if (turns) {
+                j += uint(rng.f() < 0.5f);
+                many = 2.0f;
+            }
+        }
         float3 way;
         float dist;
 #ifdef BOB_FUR
@@ -413,7 +456,8 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
 #endif
         if (max3(light) <= 0.0f) continue;
         light *= visibility(sc, po, way, dist);
-        if (max3(light) > 0.0f) L += limit_energy(light, bounce >= 1 ? cfg.params.y : 0.0f);
+        // One light in place of many counts for them only after the limit.
+        if (max3(light) > 0.0f) L += limit_energy(light, bounce >= 1 ? cfg.params.y : 0.0f) * many;
     }
 
     float r = rng.f();

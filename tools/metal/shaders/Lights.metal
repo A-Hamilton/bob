@@ -68,6 +68,30 @@ inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng
     return {wi, dist - 1e-4f, l.color.xyz * intensity, 0.0f};
 }
 
+// About how much light a source sends to p on a surface that faces n, or that takes light from all
+// round, with nothing in the way: never 0 where sample_light and the surface could give some.
+inline float light_guess(const device Light &l, float3 p, float3 n, bool round) {
+    uint kind = uint(l.pos.w);
+    float bright = l.color.x + l.color.y + l.color.z;
+    if (kind == 3u) return bright * l.color.w * (round ? 1.0f : saturate(sqrt(2.0f * sun_cap(l)) - dot(n, l.dir.xyz)));
+    float3 d = l.pos.xyz - p;
+    float reach = l.tangent.w;
+    float power = l.color.w * bright / (4.0f * PI);
+    if (kind == 2u) {
+        // All of it shines to one side of its plane.
+        float cosine = -dot(d, l.dir.xyz);
+        if (cosine <= 0.0f) return 0.0f;
+        reach = 0.5f * length(float2(l.dir.w, l.shape.z));
+        power = (l.le.x + l.le.y + l.le.z) * l.dir.w * l.shape.z * (cosine + 0.1f*reach) / sqrt(dot(d, d) + reach*reach);
+    }
+    float dist2 = max(dot(d, d), 1e-8f) + reach*reach, dist = sqrt(dist2);
+    if (kind == 1u) {
+        float s = saturate((-dot(d, l.dir.xyz) / dist - l.shape.x) / max(l.shape.y - l.shape.x, 1e-6f));
+        power *= 0.02f + s;
+    }
+    return power / dist2 * (round ? 1.0f : saturate((dot(n, d) + reach) / dist));
+}
+
 // For MIS when a BSDF ray hits a source, return the competing light PDF.
 // The radiance is l.le.xyz times `shape`, and the caller handles camera visibility.
 inline float hit_light(const device Light &l, float3 o, float3 d, float tmax, float seg_t, thread float &shape) {

@@ -42,6 +42,20 @@ class Gpu(unittest.TestCase):
         self.match('ball = sphere(0.3, at=(0,0,0.3)) | mat("clay")\nlamp = sphere(0.1, segs=64, rings=64, at=(0,-0.5,0.9)) | mat(emissive="#ffd9a0", emission=8)\n'
                    + lamps + "camera((0,-3,1.5), (0,0,0.4), fov=36)\n", 40)
 
+    def test_a_batch_is_shared_by_two_processes(self):
+        with TemporaryDirectory() as d:
+            names = [f"s{i}.pipe" for i in range(3)]
+            for i, name in enumerate(names):
+                (Path(d) / name).write_text(f"p = box(1,1,{i + 1})\n")
+            run = lambda *a: subprocess.run([BOB, "eval", *a, "--gpu", "--size", "48x27", "--spp", "4"], text=True, capture_output=True, cwd=d)
+            r = run(*names, "none.pipe", "--out-dir", ".", "--ext", "png")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(r.stdout.count('"ok":true'), 3, r.stdout + r.stderr)
+            self.assertEqual((r.stdout + r.stderr).count('"ok":false'), 1)
+            for i, name in enumerate(names):
+                self.assertEqual(run(name, "--render", "one.png").returncode, 0)
+                self.assertEqual((Path(d) / f"s{i}.png").read_bytes(), (Path(d) / "one.png").read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

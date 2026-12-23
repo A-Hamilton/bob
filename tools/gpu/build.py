@@ -128,7 +128,7 @@ def prepare(work):
     (work / "render/gpu.rs").write_text(s, encoding="utf-8")
 
     edit(work / "render.rs",
-         ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, wanted};"),
+         ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, share, wanted};"),
          ("    // The CPU adds up the moments of motion blur.\n    let metal = metal && last && moment == 0;",
           "    let metal = metal && select::can(parts, moment, last);"),
          # As the tree of the triangles, Bob's own of the strands is only for measuring the light.
@@ -136,6 +136,9 @@ def prepare(work):
           "    c.hair = if c.bvh.quads.is_empty() {\n        Bvh { pairs: Vec::new(), quads: Vec::new(), root: (0, 0), tris, attrs, hair: true }\n"
           "    } else {\n        Bvh::build(tris, attrs, true)\n    };"))
     edit(work / "cli.rs",
+         ("    let nset = o.sets.len();\n    let mut r = Ok(());\n",
+          "    if o.metal && exts.iter().any(|e| e == \"png\") {\n        if let Some(r) = render::share(&scripts) {\n            return r;\n        }\n    }\n"
+          "    let nset = o.sets.len();\n    let mut r = Ok(());\n"),
          ("Opts { metal: true,", "Opts { metal: render::wanted(),"),
          ('                    "metal" | "gpu" => true,\n                    "cpu" => false,\n                    _ => return Err(st("--device expects metal or cpu")),',
           '                    "gpu" => true,\n                    "cpu" => false,\n                    n => { render::choose(n)?; true }'),

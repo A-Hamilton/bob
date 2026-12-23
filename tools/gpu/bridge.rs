@@ -286,6 +286,8 @@ struct Card {
     name: String,
     detail: String,
     score: f64,
+    /// Whether the step inlined is faster with many triangles too: on an A10 it is, on a T4 it is not.
+    recent: bool,
 }
 
 /// Every card of both makers, and why a maker has none.
@@ -333,6 +335,7 @@ fn cards() -> (Vec<Card>, Vec<String>) {
                 name: format!("{maker} {}", text(&b).trim_start_matches("NVIDIA ").trim_start_matches("AMD ")),
                 detail: format!("{}{:.0} GB, {api}", if kind.is_empty() { kind } else { kind + ", " }, memory as f64 / 1_073_741_824.0),
                 score: units * clock * if cuda { 2.0 } else { 1.0 } * if shared > 0.0 { 0.01 } else { 1.0 } + memory as f64 * 1e-12,
+                recent: cuda && ask(75) >= 8.0, // the major number of its compute capability
             });
         }
     }
@@ -593,7 +596,7 @@ fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     // RawMat: its fourth vector has the metal and the glass.
     let number = |m: &[u8], i: usize| f32::from_ne_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
     let clear = blobs[4].chunks_exact(224).any(|m| number(m, 56) > 0.0 && number(m, 48) < 1.0);
-    let set = if !blobs[9].is_empty() { FUR } else if !d.cuda || clear || triangles > 100_000 { PLAIN } else { INLINE };
+    let set = if !blobs[9].is_empty() { FUR } else if !d.cuda || clear || triangles > 100_000 && !gpu.card.recent { PLAIN } else { INLINE };
     if gpu.kernels[set][0] == 0 {
         gpu.kernels[set] = d.load(set).map_err(|e| format!("{}: {e}", gpu.card.name))?;
         if std::env::var_os("BOB_GPU_TIMES").is_some() {
@@ -678,6 +681,7 @@ fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
 
     // A launch is kept to a fraction of a second, or a card that also draws the screen would freeze
     // it and be reset. Samples and pixels per launch do not change the picture.
+    let turn = super::select::turn();
     let start = Instant::now();
     let mut budget = (1usize << 20) * 6 / bounces.max(6) as usize;
     let mut s = 0;
@@ -709,6 +713,7 @@ fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         run(MOMENTS, &job, true)?;
     }
     timings.trace_ms = start.elapsed().as_secs_f64() * 1e3;
+    drop(turn);
     if !last {
         gpu.sums = std::mem::take(&mut sums.held);
         return Ok(());
