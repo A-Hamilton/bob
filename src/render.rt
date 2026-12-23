@@ -542,7 +542,7 @@ fn pass_through(m: &Material, ng: V3, d: V3, t: Real) -> V3 {
 /// Three numbers from 0 to 1, in ten bits each.
 #[inline(never)]
 fn pack(c: f64x4) -> u32 {
-    let c = (low(c, f64x4::splat(1.0)) * f64x4::splat(1023.0)).to_array();
+    let c = (c * f64x4::splat(1023.0)).to_array();
     let f = |x: f64| rl(x).to_usize() as u32;
     f(c[0]) | f(c[1]) << 10 | f(c[2]) << 20
 }
@@ -3003,13 +3003,13 @@ fn waves(x: f64x4) -> f64x4 {
 }
 
 /// How dark (see `unpack`) a strand has to be for the coat to have the colour `c`: light goes from strand
-/// to strand before it comes out, and each takes some. Measured, with light from all round.
+/// to strand before it comes out, and each takes some. Measured, with light from all round. `k` times that.
 #[inline(never)]
-fn dark(c: V3) -> f64x4 {
+fn dark(c: V3, k: Real) -> f64x4 {
     let one = f64x4::splat(1.0);
     let c = low(wide(c), one);
     let y = (one - c) / (one + c);
-    y * (f64x4::splat(0.87) + f64x4::splat(0.13) * y * y)
+    low(y * (f64x4::splat(0.87) + f64x4::splat(0.13) * y * y) * f64x4::splat(k.get()), one)
 }
 
 /// Makes the strands of all coats as `cam` needs them: those far off are fewer and wider, so that none is
@@ -3034,25 +3034,27 @@ fn grow(c: &mut Ctx, cam: &Cam) {
             let start = toss(&mut s);
             let mut k = 0usize;
             while k < n {
-                // Spread evenly over the triangle, and so are the first of them.
-                let q = mad(start, wide(vf(0.8191725134, 0.6710436067, 0.5497004779)), rl(k.f64_in()));
+                // Spread evenly over the triangle.
+                let q = mad(start, wide(vf(0.7548776662, 0.5698402910, 0.0)), rl(k.f64_in()));
                 k = k.plus(1);
                 let q = thin(q - q.floor());
                 let (u, v) = if q.x + q.y > rl(1.0) { (1.0 - q.x, 1.0 - q.y) } else { (q.x, q.y) };
+                let mut s = s ^ hash32(k as u32);
+                let last = dice(&mut s);
                 let root = on(&now, u, v);
                 let far = if cam.ortho { cam.ortho_h / cam.tan_half } else { root.sub(cam.pos).len() };
-                let some = fmin(thick / (0.5 * c.pix * far), rl(1.0));
-                if q.z > some {
+                let pixel = c.pix * far;
+                let some = fmin(thick / (0.5 * pixel), rl(1.0));
+                if last > some {
                     continue;
                 }
                 let n = on(&[at.n0, at.n1, at.n2], u, v).norm();
                 let skin = if f.color.x < rl(0.0) { c.material(at.mat as usize, root, n, (i, u, v), n.neg(), rl(0.0), rl(0.0)).0.base } else { f.color };
                 let tip = if f.tip.x < rl(0.0) { skin } else { f.tip };
                 // Those about to go get thinner first.
-                let r = 0.5 * thick / some * if some < rl(1.0) { fmin(5.5 * (1.0 - q.z / some), rl(1.1)) } else { rl(1.0) };
+                let r = 0.5 * thick / some * if some < rl(1.0) { fmin(5.5 * (1.0 - last / some), rl(1.1)) } else { rl(1.0) };
                 // From here on the part is at rest: the strand is made there, and put on the part as it is.
                 let (p, n) = (wide(on(&rest, u, v).sub(f.mid)), wide(turned(n, &to, &from)));
-                let mut s = s ^ hash32(k as u32);
                 let real = |x: Real| f64x4::splat(x.get());
                 // How it differs from others, by itself and with its lock, a small one in a large one: its
                 // way, its length, tone and turn, and where the hairs of the lock are drawn to.
@@ -3062,7 +3064,7 @@ fn grow(c: &mut Ctx, cam: &Cam) {
                 let mut size = length * 0.22;
                 while size < length {
                     let q = p * real(1.0 / size);
-                    let q = mad(q, waves(q), rl(0.25)).floor();
+                    let q = mad(q, waves(q * f64x4::splat(0.6)), rl(0.8)).floor();
                     let z = waves(q * f64x4::splat(7.37));
                     pull = mad(pull, mad(q + f64x4::splat(0.5), z, rl(0.4)) * real(size) - p, clump * 0.45);
                     lean = mad(lean, z, clump * 0.4);
@@ -3072,12 +3074,12 @@ fn grow(c: &mut Ctx, cam: &Cam) {
                 let (pull, vary) = (flat(pull, n), thin(vary));
                 let lie = wide(f.lie);
                 let d = unit(mad(flat(mad(lie * real(1.0 - lift), lean, rl(0.4)), n), n, 0.05 + lift));
-                let tone = real(1.0 + vary.y);
-                let base = dark(skin) * tone;
-                let tip = dark(tip) * tone - base;
+                let base = dark(skin, 1.0 + vary.y);
+                let tip = dark(tip, 1.0 + vary.y) - base;
                 let (b1, b2) = onb(thin(d));
                 let long = length * (1.0 + vary.x);
-                let segs = 4usize.plus((curl * 10.0).to_usize());
+                // Enough of them to look round.
+                let segs = fmin(2.0 + length / (6.0 * pixel), 4.0 + curl * 10.0).to_usize();
                 let (mut p0, mut way, mut x) = (root, wide(turned(thin(d), &from, &to)), rl(0.0));
                 let mut j = 0;
                 while j < segs {
