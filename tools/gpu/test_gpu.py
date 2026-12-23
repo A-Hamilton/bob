@@ -45,6 +45,12 @@ class Gpu(unittest.TestCase):
         self.match('ball = sphere(0.3, at=(0,0,0.3)) | mat("clay")\nlamp = sphere(0.1, segs=64, rings=64, at=(0,-0.5,0.9)) | mat(emissive="#ffd9a0", emission=8)\n'
                    + lamps + "camera((0,-3,1.5), (0,0,0.4), fov=36)\n", 40)
 
+    def test_a_photo_finds_its_focus_without_measuring_the_light(self):
+        for how in ("exposure=0.5", "shutter=0.5, fps=10", 'tonemap="none"', 'tonemap="none", studio=true', "transparent=true, exposure=1"):
+            with self.subTest(how):
+                self.match('box(1) | mat("clay")\nq = sphere(0.4, at=(1.2,0,0.4)) | mat("gold")\n'
+                           f"camera((3,-4,2), (0,0,0.3), fov=36)\nphoto({how})\n", 34)
+
     def test_a_batch_is_shared_by_two_processes(self):
         with TemporaryDirectory() as d:
             names = [f"s{i}.pipe" for i in range(3)]

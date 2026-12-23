@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Does the graphics card of this machine draw Bob's pictures as the CPU does, and how fast?
 
-    python3 check.py                    the fastest card, under 5 minutes
+    python3 check.py [SCENE..]          the fastest card, under 5 minutes; SCENE is the name of a file in scenes/
     python3 check.py --cards            every card that `bob-gpu devices` lists
     python3 check.py --bench [SCENE..]  speed and noise of Bob on the card, Bob on the CPU and Blender's Cycles
                                         on the same card; BLENDER names its program, CYCLES_DEVICE=OPTIX another way
@@ -107,16 +107,19 @@ def cards():
     return re.findall(r"^(\d+) +(.*?)(  used by --gpu)?$", out, re.M)
 
 
-def check(card, name, tmp):
+def check(card, name, names, tmp):
     how = ["--device", card]
     (tmp / "waves.hdr").write_bytes(waves())
     say(f"-- {name} against this machine's CPU, {SIZE[0]}x{SIZE[1]}, {SPP} samples, no denoiser")
+    plain = None
     for script in sorted((HERE / "scenes").glob("*.pipe")):
+        if names and script.stem not in names:
+            continue
         try:
             cpu, gpu = tmp / f"{script.stem}-cpu.png", tmp / f"{script.stem}-card.png"
             plain = tmp / f"{script.stem}.pipe"
             if not plain.exists():
-                plain.write_text(re.sub(r"^render\(size=\(\d+, *\d+\), spp=\d+", f"render(size=({SIZE[0]},{SIZE[1]}), spp={SPP}, denoise=false", script.read_text(), flags=re.M))
+                plain.write_text(re.sub(r"^(render|photo)\(size=\(\d+, *\d+\), spp=\d+", rf"\1(size=({SIZE[0]},{SIZE[1]}), spp={SPP}, denoise=false", script.read_text(), flags=re.M))
                 for f in script.parent.iterdir():
                     if f.suffix in (".png", ".hdr", ".obj") and not (tmp / f.name).exists():
                         (tmp / f.name).symlink_to(f)
@@ -132,11 +135,11 @@ def check(card, name, tmp):
         except (RuntimeError, StopIteration, OSError) as e:
             failures.append(f"{name}: {script.stem}: {e!r}")
             say(f"FAIL {script.stem}: {e!r}")
-    big = [HERE / f"scenes/{s}.pipe" for s in ("still", "room", "fur", "rain")]
+    big = [HERE / f"scenes/{s}.pipe" for s in ("still", "room", "fur", "rain") if not names or s in names]
     try:
         same = [tmp / f"same{i}.png" for i in range(2)]
         for p in same:
-            bob(tmp / "room.pipe", p, how)
+            bob(plain, p, how)
         say("the same scene twice: " + ("the same picture" if same[0].read_bytes() == same[1].read_bytes() else "NOT the same picture"))
         for s in big:
             line, took, whole = bob(s, same[0], how, "--size", "1920x1080", "--spp", "64")
@@ -204,7 +207,7 @@ def main():
     start = time.time()
     words = [a for a in sys.argv[1:] if not a.startswith("-")]
     unknown = {a for a in sys.argv[1:] if a.startswith("-")} - {"--cards", "--bench"}
-    if unknown or not set(words) <= {"cup", "interior", "still"}:
+    if unknown or not set(words) <= ({"cup", "interior", "still"} if "--bench" in sys.argv else {p.stem for p in (HERE / "scenes").glob("*.pipe")}):
         sys.exit(__doc__)
     try:
         say(f"{platform.platform()}, {len(os.sched_getaffinity(0))} cores")
@@ -218,7 +221,7 @@ def main():
                 if "--bench" in sys.argv:
                     bench(card, name, words or ["still", "cup", "interior"], Path(tmp))
                 else:
-                    check(card, name, Path(tmp))
+                    check(card, name, words, Path(tmp))
     except (RuntimeError, OSError) as e:
         failures.append(repr(e))
     head = f"{'PASSED' if not failures else str(len(failures)) + ' FAILED'} in {time.time() - start:.0f} s"
