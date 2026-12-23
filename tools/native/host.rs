@@ -15,6 +15,47 @@ pub fn start(run: fn()) {
 
 pub use system::{cores, place};
 
+/// The arguments, with the scripts that a pattern such as `*.pipe` or `parts\*.pipe` stands for: the shells of
+/// Windows pass it on as it is. One that fits nothing stays, so that the error names it.
+#[cfg(windows)]
+pub fn args() -> Vec<String> {
+    let mut out = Vec::new();
+    for a in std::env::args_os() {
+        let a = a.to_string_lossy().into_owned();
+        let cut = a.rfind(['/', '\\', ':']).map_or(0, |i| i + 1);
+        let (dir, name) = a.split_at(cut);
+        let mut some = Vec::new();
+        if name.contains(['*', '?']) && name.ends_with(".pipe") {
+            for f in std::fs::read_dir(if dir.is_empty() { "." } else { dir }).into_iter().flatten().flatten() {
+                let f = f.file_name().to_string_lossy().into_owned();
+                if fits(name, &f) {
+                    let path = [dir, &f[..]].concat();
+                    let at = some.partition_point(|p| *p < path);
+                    some.insert(at, path);
+                }
+            }
+        }
+        if some.is_empty() {
+            some.push(a);
+        }
+        out.append(&mut some);
+    }
+    out
+}
+
+/// Whether the name fits the pattern: `*` stands for any characters, `?` for one.
+#[cfg(windows)]
+fn fits(p: &str, s: &str) -> bool {
+    let (mut q, mut t) = (p.chars(), s.chars());
+    match (q.next(), t.next()) {
+        (None, None) => true,
+        (Some('*'), c) => fits(q.as_str(), s) || (c.is_some() && fits(p, t.as_str())),
+        (Some('?'), Some(_)) => fits(q.as_str(), t.as_str()),
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b) && fits(q.as_str(), t.as_str()),
+        _ => false,
+    }
+}
+
 /// The text of a script. Editors and shells on Windows also write UTF-16.
 pub fn text(b: Vec<u8>) -> std::io::Result<String> {
     let wide = |of: fn([u8; 2]) -> u16| String::from_utf16(&b[2..].chunks_exact(2).map(|c| of([c[0], c[1]])).collect::<Vec<_>>()).ok();

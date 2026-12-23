@@ -64,11 +64,17 @@ def host(work):
     edit(work / "render.rs", ("scope.spawn(move || {\n", "scope.spawn(move || {\n                crate::host::place(t);\n"))
 
 
+def words(work):
+    """The system's own words for its errors: those in text.rs are Linux's, by Linux's numbers."""
+    edit(work / "text.rs", ("""Some(code) => put!(*out, errno_text(code), " (os error ", code, ')'),""", "Some(_) => out.push_str(&e.to_string()),"))
+
+
 def windows(work):
-    """Folders of Windows end in a backslash as well."""
+    """Folders of Windows end in a backslash as well, and patterns such as *.pipe are left to the program."""
     edit(work / "cli.rs",
          ("b'/' => (lo, hi)", "b'/' | b'\\\\' => (lo, hi)"),
-         (".contains('/')", ".contains(['/', '\\\\'])"))
+         (".contains('/')", ".contains(['/', '\\\\'])"),
+         ("std::env::args().collect()", "crate::host::args()"))
 
 
 def mingw(sysroot, target):
@@ -131,6 +137,8 @@ def build(name, out=None):
             (work / "render").mkdir()
             shutil.copy(HERE.parent / "metal/lanes.rs", work / "render")
         host(work)
+        if name != "linux":
+            words(work)
         if name == "windows":
             windows(work)
         compile(work, target, out, *more)
