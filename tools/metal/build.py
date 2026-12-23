@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from compat import convert
+from compat import translate
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -18,11 +18,7 @@ OUT = ROOT / "target" / "bob-metal"
 def prepare(work):
     # All edits apply to temporary Rust files. Bob's Rattle inputs and its
     # Bazel build, proofs and release binary are never modified.
-    modules = {p.stem: p for p in (ROOT / "src").glob("*.rt")}
-    modules["kernel"] = ROOT / "kernel/src/lib.rt"
-    for name, path in modules.items():
-        code = convert(name, path.read_text(encoding="utf-8"))
-        (work / f"{name}.rs").write_text(code, encoding="utf-8")
+    translate(work)
     # Keep the integration points visible together. Fail on context drift.
     for patch in ("dispatch.patch", "frames.patch", "view.patch"):
         subprocess.run(["patch", "-p0", "-f", "-F0", "-s", "-i", HERE / patch],
