@@ -49,7 +49,7 @@ class Case(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
 
     def release(self, folder, programs, sums=None):
-        """Puts programs and their SHA256SUMS in a folder; `sums` gives others than the right ones."""
+        """Puts programs and their SHA256SUMS in a folder; `sums` gives others than the right ones, or None for no line."""
         d = self.dir / folder
         shutil.rmtree(d, True)
         d.mkdir()
@@ -57,7 +57,9 @@ class Case(unittest.TestCase):
         for name, text in programs.items():
             data = text if isinstance(text, bytes) else text.encode()
             (d / name).write_bytes(data)
-            lines.append("%s  %s\n" % ((sums or {}).get(name, hashlib.sha256(data).hexdigest()), name))
+            digest = (sums or {}).get(name, hashlib.sha256(data).hexdigest())
+            if digest:
+                lines.append("%s  %s\n" % (digest, name))
         (d / "SHA256SUMS").write_text("".join(lines), newline="\n")
 
     def tool(self, name, text):
@@ -131,6 +133,7 @@ class Shell(Case):
 
     def test_mac_falls_back_to_docker(self):
         for programs, sums in (({FILES[0]: PROGRAM % "x"}, None),  # a release without programs for Macs
+                               ({FILES[0]: PROGRAM % "x", "bob-macos-arm64": PROGRAM % "y"}, {"bob-macos-arm64": None}),
                                ({FILES[0]: PROGRAM % "x", "bob-macos-arm64": BROKEN}, None),
                                ({FILES[0]: PROGRAM % "x", "bob-macos-arm64": PROGRAM % "bad"}, {"bob-macos-arm64": "0" * 64})):
             self.release("release", programs, sums)
@@ -229,6 +232,7 @@ class PowerShell(Case):
     @unittest.skipIf(WINDOWS, "WSL is made up here")
     def test_wsl_is_the_way_back(self):
         for programs, sums in (({FILES[0]: PROGRAM % "x"}, None), ({FILES[0]: PROGRAM % "x", FILES[3]: BROKEN}, None),
+                               ({FILES[0]: PROGRAM % "x", FILES[3]: PROGRAM % "y"}, {FILES[3]: None}),
                                ({FILES[0]: PROGRAM % "x", FILES[3]: PROGRAM % "bad"}, {FILES[3]: "0" * 64})):
             self.release("release", programs, sums)
             self.assertIn("bob 9 wsl installed in", self.install(wsl=True))

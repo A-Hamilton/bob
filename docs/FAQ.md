@@ -154,9 +154,9 @@ against the release's SHA256SUMS.
   Rosetta emulation gives wrong bevels and hangs on cuts ([#34](https://github.com/bndrwe/bob/issues/34)).
 
 The programs for Windows and macOS are the same sources compiled with rustc
-([tools/native](../tools/native/README.md)). They are not proved. `bob.exe` gives the same bytes as the Linux
-program; it has been tested under Wine and not on a Windows machine yet. The programs for macOS have not run on
-a Mac yet. A separate [CPU build with Rattle](../tools/macos/README.md) exists for Apple Silicon.
+([tools/native](../tools/native/README.md)). They are not proved, and experimental until people have used them.
+GitHub's Windows machines and Macs test them for each release: a program is only put on it if it gives the same
+models as the Linux program, byte for byte, and passes the other tests. A separate [CPU build with Rattle](../tools/macos/README.md) exists for Apple Silicon.
 
 ## What are the system requirements?
 

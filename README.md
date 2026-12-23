@@ -110,9 +110,11 @@ irm https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.ps1 | iex
 Each system gets one small program of its own that needs nothing beside it, checked against the release's
 SHA256SUMS: 64-bit Linux, Windows (`bob.exe`) and macOS, with [Metal](tools/metal/README.md) on Apple
 Silicon. The Linux file is the one that is proved. The others are [the same sources](tools/native/README.md)
-compiled with rustc, and `bob.exe` gives the same bytes. Where there is no program that runs, the installers
-go back to the Linux file, in WSL on Windows and in Docker on a Mac. They also save `skills/bob/SKILL.md` as a
-Claude Code skill; for other agents, put it wherever the agent reads its instructions.
+compiled with rustc, and experimental until people have used them. GitHub's machines build and test them for each
+release, and only a program that gives the same models as the Linux file, byte for byte, is put on it. Where
+there is none that runs, the installers go back to the Linux file, in WSL on Windows and in Docker on a Mac. They
+also save `skills/bob/SKILL.md` as a Claude Code skill; for other agents, put it wherever the agent reads its
+instructions.
 
 To render on a graphics card, add `bob-gpu` (experimental). It is a program of its own next to `bob`
 and needs only the card's driver, or on Linux with an AMD card ROCm's HIP library. For Linux
@@ -135,7 +137,7 @@ kept in [`dist/`](dist) and published as a release automatically.
 ```sh
 curl -LO https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64
 curl -LO https://github.com/bndrwe/bob/releases/latest/download/SHA256SUMS
-sha256sum -c SHA256SUMS && chmod +x bob-linux-x86_64
+sha256sum -c --ignore-missing SHA256SUMS && chmod +x bob-linux-x86_64
 ```
 
 </details>
@@ -311,8 +313,8 @@ Prerequisites are in [bench/README.md](bench/README.md).
 ## Compatibility
 
 - **Runs on:** 64-bit Linux, Windows and macOS 13 or later, on Intel and AMD processors from about 2013 on
-  (AVX2) and on Apple Silicon. `bob.exe` has been tested under Wine and not on a Windows machine yet; the
-  programs for macOS have not run on a Mac yet ([details](tools/native/README.md)).
+  (AVX2) and on Apple Silicon. The programs for Windows and macOS are built and tested on GitHub's machines and
+  experimental until people have used them ([details](tools/native/README.md)).
 - **Renders on:** the CPU, on every core. Experimental GPU builds: [NVIDIA and AMD on Linux and Windows](tools/gpu/README.md)
   (a separate download, `bob-gpu`),
   [Metal on Apple Silicon](tools/metal/README.md) and [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).

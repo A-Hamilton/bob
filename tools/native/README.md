@@ -20,15 +20,27 @@ static.rust-lang.org and checks their checksum.
 | [compare.py](compare.py) | Whether a program gives what the Linux file gives, byte for byte |
 | [test_program.py](test_program.py) | Names of files, encodings, patterns, exit codes, Ctrl+C |
 | [test_install.py](test_install.py) | Both installers against a release in a local folder |
-| [ci.yml](ci.yml) | Build and tests on GitHub's machines. Not switched on: copy it to `.github/workflows` and start it by hand |
 
-## What has run where
+## On a release
+
+The [release workflow](../../.github/workflows/release.yml) publishes the Linux file and then builds the others and
+`bob-gpu` on GitHub's machines. Each one is tested on a system of its own kind (Windows, a Mac with Apple Silicon, a
+Mac with an Intel processor): the exports of every case, task and example against those of the Linux file, two
+pictures by the processor, the regression cases, files and encodings, the MCP server, the live view and the installer.
+A program that fails one of them is not attached; the others are. The log names the test, and the program is among
+the artifacts of the run. After a fix on `main`, start the workflow by hand with the tag of the release (Actions >
+release > Run workflow): it does that part again.
+
+The programs are experimental until people have used them. Please [report](https://github.com/Bndrwe/bob/issues) what
+does not work.
+
+## What has run elsewhere
 
 | Program | Built | Run |
 |---|---|---|
-| `bob-windows-x86_64.exe` | on Linux | under Wine 9.0 on Linux, which is not Windows: the exports of all 247 cases, tasks and examples and two pictures are the same bytes as from the Linux file, and all 174 cases pass. Never on a Windows machine |
-| `bob-macos-arm64` | not yet with Metal. Without it, it links on Linux against a list of macOS's names | never |
-| `bob-macos-x86_64` | links on Linux in the same way | never |
+| `bob-windows-x86_64.exe` | on Linux | under Wine 9.0 on Linux, which is not Windows: the exports of all 247 cases, tasks and examples and two pictures are the same bytes as from the Linux file, and all 174 cases pass |
+| `bob-macos-arm64` | without Metal, on Linux, against a list of macOS's names | not at all |
+| `bob-macos-x86_64` | in the same way | not at all |
 
 What one can expect to differ: the words of the system's errors, and pictures traced with Metal, which are close to
 those of the processor but not the same bytes. `--cpu` gives the processor's.
