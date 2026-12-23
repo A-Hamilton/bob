@@ -3,12 +3,15 @@
 
     python3 tools/native/build.py              for this system
     python3 tools/native/build.py windows      target/bob-windows-x86_64.exe, from any system
+    python3 tools/native/build.py macos        target/bob-macos-arm64, with Metal; only on a Mac, with Xcode's Command Line Tools
+    python3 tools/native/build.py macos-intel  target/bob-macos-x86_64, on the processor alone; only on a Mac
     python3 tools/native/build.py linux        target/bob-linux-rust: the same code on Linux, for tests
 
 Needs rustc 1.97; for another system than this one also `rustup target add` of its target. Set RUSTC to name
 another rustc, BOB_SYSROOT for a folder with other targets.
 """
 import hashlib
+import importlib.util
 import os
 import platform
 import shutil
@@ -27,6 +30,8 @@ from compat import translate  # noqa: E402
 
 TARGETS = {
     "windows": ("x86_64-pc-windows-gnu", "bob-windows-x86_64.exe"),
+    "macos": ("aarch64-apple-darwin", "bob-macos-arm64"),
+    "macos-intel": ("x86_64-apple-darwin", "bob-macos-x86_64"),
     "linux": ("x86_64-unknown-linux-gnu", "bob-linux-rust"),
 }
 # Windows' own libraries as rustc's makers pack them for its GNU target: only names to link against.
@@ -102,28 +107,44 @@ def compile(work, target, out, *more):
         # The stack of the first thread, 1 MB otherwise: a script may call itself, as on Linux.
         cmd += ["-C", "linker=rust-lld", "-C", "link-self-contained=yes", "-L", mingw(sysroot, target),
                 "-C", "link-arg=--stack=16777216", "-C", "link-arg=--gc-sections"]
-    subprocess.run([*cmd, *more, "main.rs", "-o", "bob.out"], cwd=work, check=True)
+    # The oldest macOS that has all of Metal's ray tracing.
+    env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "13.0"} if "apple" in target else None
+    subprocess.run([*cmd, *more, "main.rs", "-o", "bob.out"], cwd=work, check=True, env=env)
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(work / "bob.out", out)
     out.chmod(0o755)
 
 
-def main():
-    here = {"Windows": "windows", "Linux": "linux"}.get(platform.system())
-    name = sys.argv[1] if len(sys.argv) > 1 else here
-    if name not in TARGETS:
-        sys.exit(__doc__)
+def build(name, out=None):
     target, file = TARGETS[name]
+    out = out or OUT / file
     with tempfile.TemporaryDirectory(prefix="native-") as tmp:
-        work = Path(tmp)
-        translate(work)
-        (work / "render").mkdir()
-        shutil.copy(HERE.parent / "metal/lanes.rs", work / "render")
+        work, more = Path(tmp), []
+        if name == "macos":
+            spec = importlib.util.spec_from_file_location("metal", HERE.parent / "metal/build.py")
+            metal = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(metal)
+            metal.prepare(work)
+            more = metal.objects(work)
+        else:
+            translate(work)
+            (work / "render").mkdir()
+            shutil.copy(HERE.parent / "metal/lanes.rs", work / "render")
         host(work)
         if name == "windows":
             windows(work)
-        compile(work, target, OUT / file)
-    print(f"Built {OUT / file}, {(OUT / file).stat().st_size} bytes")
+        compile(work, target, out, *more)
+    print(f"Built {out}, {out.stat().st_size} bytes")
+
+
+def main():
+    here = {"Windows": "windows", "Linux": "linux"}.get(platform.system(), "macos" if platform.machine() == "arm64" else "macos-intel")
+    name = sys.argv[1] if len(sys.argv) > 1 else here
+    if name not in TARGETS:
+        sys.exit(__doc__)
+    if name.startswith("macos") and platform.system() != "Darwin":
+        sys.exit("The programs for macOS are linked against Apple's SDK, so they are built on a Mac.")
+    build(name)
 
 
 if __name__ == "__main__":
