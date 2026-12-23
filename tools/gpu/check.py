@@ -75,6 +75,14 @@ def pixels(path):
     return w, h, bytes(out)
 
 
+def waves():
+    """The normal map of scenes/flag.pipe, as a Radiance .hdr."""
+    line = [math.cos(math.pi * i / 4) * 0.35 for i in range(16)]
+    long = [[math.sqrt(1 + x * x + y * y) for x in line] for y in line]
+    return b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 16 +X 16\n" + bytes(
+        v for j, y in enumerate(line) for i, x in enumerate(line) for v in (*(int((c / long[j][i] + 1) * 128) for c in (-x, -y, 0.99)), 128))
+
+
 def rmse(a, b):
     return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)) / len(a))
 
@@ -101,6 +109,7 @@ def cards():
 
 def check(card, name, tmp):
     how = ["--device", card]
+    (tmp / "waves.hdr").write_bytes(waves())
     say(f"-- {name} against this machine's CPU, {SIZE[0]}x{SIZE[1]}, {SPP} samples, no denoiser")
     for script in sorted((HERE / "scenes").glob("*.pipe")):
         try:
