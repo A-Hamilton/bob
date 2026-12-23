@@ -102,6 +102,18 @@ four weights that add to 1.
   collapsing. The clips move it. A clip from another program does not, so joints bend less smoothly then.
 - Tested in three.js and in Godot 4.5, where a name that ends in `_loop` makes a clip repeat. Not
   tested in Unity or Unreal, which need a glTF importer.
+- For a face that blinks and talks, give the script a value for each shape and save one version of the
+  model for each. `tools/glb_shapes.py` joins them into one GLB with blendshapes (morph targets), and
+  keeps the skeleton and the clips:
+
+  ```
+  bob eval --scene --out face.glb face.pipe
+  bob eval --scene --set blink=1 --out blink.glb face.pipe
+  python3 tools/glb_shapes.py face.glb out.glb blink=blink.glb
+  ```
+
+  The value may only move points, as in `scale(1, 0.4, 1.25 - 1.15*blink)`. One that changes how many
+  there are, or that a cut or `remesh()` depends on, is reported and nothing is written.
 
 For parts that you want to turn yourself in another program, `group("arm/hand", ["hand"],
 pivot=(x,y,z))` names a hierarchy and puts each group's origin on a joint. A `--scene` GLB then has
