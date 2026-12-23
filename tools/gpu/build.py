@@ -4,21 +4,19 @@
     python3 tools/gpu/build.py             target/bob-gpu, for 64-bit Linux, WSL included
     python3 tools/gpu/build.py windows     target/bob-gpu.exe
     python3 tools/gpu/build.py --standin   and libstandin.so or standin.dll, for the checks without a card
-    python3 tools/gpu/build.py --pack      and target/bob-gpu-test.tar.xz: all that check.py needs on another machine
 
 Needs Linux with rustc, clang and lld (18 or later) and patch; no card, no CUDA, no ROCm. For Windows also
 `rustup target add x86_64-pc-windows-gnu`. Set CLANG to name another clang, BOB_AMD_ARCH to build for fewer
 kinds of AMD card: names that are first in a line of AMD below.
 """
 import importlib.util
-import lzma
+import math
 import os
 import re
 import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -136,8 +134,6 @@ def prepare(work, windows):
     for f in ("check.rs", "process.rs"):
         shutil.copy(HERE / f, work)
     shutil.copytree(HERE / "scenes", work / "scenes")
-    sys.path.insert(0, str(HERE))
-    from check import waves
     (work / "scenes/waves.hdr").write_bytes(waves())
 
     # The packing of the scene is Metal's, with another name in its messages and no shader source.
@@ -220,21 +216,14 @@ def main():
             standin(work, target, OUT / ("standin.dll" if windows else "libstandin.so"))
         native.compile(work / "src", target, program)
     print(f"Built {program}, {program.stat().st_size} bytes")
-    if "--pack" in sys.argv:
-        pack(OUT / "bob-gpu-test.tar.xz")
 
 
-def pack(out):
-    equal = ROOT / "docs/render_compare/equal_time"
-    files = {"bob-gpu": OUT / "bob-gpu", "LICENSE": ROOT / "LICENSE", "README.md": HERE / "README.md", "check.py": HERE / "check.py",
-             **{f"scenes/{p.name}": p for p in (HERE / "scenes").iterdir()},
-             **{f"bench/{p.name}": p for p in equal.iterdir() if p.suffix in (".pipe", ".json") or p.name == "cycles_scene.py"},
-             # From bench/photoreal/fetch_hdr.sh; without them two of the scenes of --bench are left out.
-             **{f"bench/{p.name}": p for p in (ROOT / "bench/photoreal/hdr").glob("*.hdr") if p.name in ("venice_sunset_1k.hdr", "san_giuseppe_bridge_2k.hdr")}}
-    with tarfile.open(out, "w:xz", preset=9 | lzma.PRESET_EXTREME, dereference=True) as tar:
-        for name in sorted(files):
-            tar.add(files[name], "bob-gpu-test/" + name)
-    print(f"Packed {out}, {out.stat().st_size} bytes")
+def waves():
+    """The normal map of scenes/flag.pipe, as a Radiance .hdr."""
+    line = [math.cos(math.pi * i / 4) * 0.35 for i in range(16)]
+    long = [[math.sqrt(1 + x * x + y * y) for x in line] for y in line]
+    return b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 16 +X 16\n" + bytes(
+        v for j, y in enumerate(line) for i, x in enumerate(line) for v in (*(int((c / long[j][i] + 1) * 128) for c in (-x, -y, 0.99)), 128))
 
 
 def standin(work, target, out):

@@ -12,7 +12,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "bench"))
 from test_fur import unpack  # noqa: E402
-from check import waves  # noqa: E402
+import build  # noqa: E402
 
 BOB = Path(os.environ.get("BOB", HERE.parents[1] / "target/bob-gpu")).resolve()
 if "BOB_GPU_LIB" in os.environ:  # the pictures are made in another folder
@@ -24,7 +24,7 @@ class Gpu(unittest.TestCase):
         """Both pictures of a script, which may use the files in scenes/, are alike to `least` dB."""
         got = []
         with TemporaryDirectory() as d:
-            (Path(d) / "waves.hdr").write_bytes(waves())
+            (Path(d) / "waves.hdr").write_bytes(build.waves())
             script = script.replace("waves.hdr", f"{d}/waves.hdr")
             for how in ("--gpu", "--cpu"):
                 path = Path(d) / "a.png"
@@ -86,7 +86,6 @@ class Gpu(unittest.TestCase):
                 self.assertEqual(Path(d, "b.png").read_bytes(), Path(d, "c.png").read_bytes())
 
     def test_kinds_of_amd_cards_that_share_their_code(self):
-        import build
         if not shutil.which(build.clang()[0]):
             self.skipTest("no clang")
         with TemporaryDirectory() as d:
