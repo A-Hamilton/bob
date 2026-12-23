@@ -607,35 +607,6 @@ impl Grid {
         let (n, c) = (self.n, self.size);
         (cell_of(p.x, self.lo.x, c.x / n.0.f64_in(), n.0), cell_of(p.y, self.lo.y, c.y / n.1.f64_in(), n.1), cell_of(p.z, self.lo.z, c.z / n.2.f64_in(), n.2))
     }
-    #[inline(never)]
-    fn any_overlap(&self, lo: V3, hi: V3, pad: Real) -> bool {
-        if !boxes_overlap(lo, hi, self.lo, self.lo.add(self.size), pad) {
-            return false;
-        }
-        let (x0, y0, z0) = self.coord(lo.sub(V3::splat(pad)));
-        let (x1, y1, z1) = self.coord(hi.add(V3::splat(pad)));
-        let n = self.n;
-        let mut z = z0;
-        while z <= z1 {
-            let mut y = y0;
-            while y <= y1 {
-                let mut x = x0;
-                while x <= x1 {
-                    let c = (z.times(n.1).plus(y)).times(n.0).plus(x);
-                    for i in self.idx.span((*self.start.at(c)), (*self.start.at(c.plus(1)))) {
-                        let (a, b) = (*self.boxes.at(*i as usize));
-                        if boxes_overlap(lo, hi, a, b, pad) {
-                            return true;
-                        }
-                    }
-                    x = x.plus(1);
-                }
-                y = y.plus(1);
-            }
-            z = z.plus(1);
-        }
-        false
-    }
 }
 
 /// Whether the edge from u to v passes through triangle t, by more than eps on both sides.
@@ -697,13 +668,21 @@ pub fn crossings(ts: &Vec<(V3, V3, V3)>, eps: Real) -> Vec<usize> {
 }
 
 pub fn tri_list(m: &Mesh) -> Vec<(V3, V3, V3)> {
-    tris_near(m, V3::zero(), V3::zero(), rl(1e300))
+    tris_in(m, V3::zero(), V3::zero(), rl(1e300))
 }
 
-/// Those of m's triangles whose boxes are within `pad` of the box lo..hi.
+/// tris_near of a mesh.
 #[inline(never)]
-pub fn tris_near(m: &Mesh, lo: V3, hi: V3, pad: Real) -> Vec<(V3, V3, V3)> {
-    let (vs, ts) = m.tri_mesh();
+pub fn tris_in(m: &Mesh, lo: V3, hi: V3, pad: Real) -> Vec<(V3, V3, V3)> {
+    let t = m.tri_mesh();
+    let out = tris_near(&t, lo, hi, pad);
+    discard(t);
+    out
+}
+
+/// Those of a tri_mesh's triangles whose boxes are within `pad` of the box lo..hi.
+#[inline(never)]
+pub fn tris_near((vs, ts): &(Vec<V3>, Vec<[u32; 3]>), lo: V3, hi: V3, pad: Real) -> Vec<(V3, V3, V3)> {
     let all = pad >= rl(1e300);
     let mut out = room(if all { ts.len() } else { 0 });
     for t in ts {
@@ -712,7 +691,6 @@ pub fn tris_near(m: &Mesh, lo: V3, hi: V3, pad: Real) -> Vec<(V3, V3, V3)> {
             out.push((a, b, c));
         }
     }
-    discard(vs);
     out
 }
 
@@ -754,19 +732,22 @@ pub fn pierced(m: &Mesh) -> bool {
 /// Splits the polygons of `m` into those near the other solid (candidates
 /// for exact clipping) and those whole inside or outside it.
 /// Returns (all polys, candidate flags, inside flags).
-fn classify(m: &Mesh, polys: &[(Poly, usize)], other_grid: &Grid, ray: &RayGrid, pad: Real) -> (Vec<bool>, Vec<bool>) {
+fn classify(m: &Mesh, polys: &[(Poly, usize)], other_grid: &mut Grid, ray: &RayGrid, pad: Real) -> (Vec<bool>, Vec<bool>) {
     let n = polys.len();
     let mut cand = filled(n, false);
     let mut face_cand = filled(m.faces.len(), false);
+    let mut near = Vec::new();
     let mut i = 0;
     while i < n {
         let (lo, hi) = poly_box(&polys[i].0);
-        if other_grid.any_overlap(lo, hi, pad) {
+        other_grid.candidates(lo, hi, pad, None, &mut near);
+        if !near.is_empty() {
             (*cand.at_mut(i)) = true;
             (*face_cand.at_mut((*polys.at(i)).1)) = true;
         }
         i += 1;
     }
+    discard(near);
     // Components of non-candidate faces share one inside/outside answer.
     let nv = m.verts.len();
     let mut parent: Vec<usize> = iota(nv);
@@ -1206,27 +1187,37 @@ pub fn drop_unused(m: &mut Mesh) {
 /// edge repeats.
 #[inline(never)]
 fn open_dir(fs: &Vec<Vec<u32>>, o: &mut Vec<u64>) -> bool {
+    // Both ways along an edge next to each other: its smaller end, the other one, then the way.
     let mut k: Vec<u64> = Vec::new();
     for f in fs {
-        let mut i = 0;
-        while i < f.len() {
-            k.put(pkey((*f.at(i)), (*f.at((i.plus(1)) % f.len()))));
-            i = i.up();
+        let mut a = f.last().copied().unwrap_or(0);
+        for b in f {
+            k.put(if a < *b { pkey(a, *b) << 1 } else { pkey(*b, a) << 1 | 1 });
+            a = *b;
         }
     }
     sort_keys(&mut k);
     let mut i = 0;
     while i < k.len() {
-        let e = (*k.at(i));
-        if i > 0 && (*k.at(i.minus(1))) == e {
+        let e = *k.at(i);
+        i = i.plus(1);
+        let next = if i < k.len() { *k.at(i) } else { u64::MAX };
+        if next == e {
             return false;
         }
-        if k.binary_search(&((e << 32) | (e >> 32))).is_err() {
-            o.put(e);
+        if next == e ^ 1 {
+            // The other way too, and once.
+            i = i.plus(1);
+            if i < k.len() && *k.at(i) == next {
+                return false;
+            }
+        } else if e >> 33 != e >> 1 & 0xffff_ffff {
+            let (a, b) = (e >> 33, e >> 1 & 0xffff_ffff);
+            o.put(if e & 1 == 0 { a << 32 | b } else { b << 32 | a });
         }
-        i = i.up();
     }
     discard(k);
+    sort_keys(o);
     true
 }
 
@@ -1432,16 +1423,16 @@ fn boolean_impl(a: &Mesh, b: &Mesh, op: Op) -> BoxMesh {
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
     let pad = 1e-6 * scale;
     let (mut originals, na, boxes) = both(a, b);
-    let grid_a = Grid::new(boxes.span(0, na).to_vec());
-    let grid_b = Grid::new(boxes.span(na, boxes.len()).to_vec());
+    let mut grid_a = Grid::new(boxes.span(0, na).to_vec());
+    let mut grid_b = Grid::new(boxes.span(na, boxes.len()).to_vec());
     discard(boxes);
     let (pa, pb) = (originals.span(0, na), originals.span(na, originals.len()));
     let rays = RayGrid::new(b, alo, ahi);
-    let (cand_a, in_a) = classify(a, pa, &grid_b, &rays, pad);
+    let (cand_a, in_a) = classify(a, pa, &mut grid_b, &rays, pad);
     discard(rays);
     discard(grid_b);
     let rays = RayGrid::new(a, blo, bhi);
-    let (cand_b, in_b) = classify(b, pb, &grid_a, &rays, pad);
+    let (cand_b, in_b) = classify(b, pb, &mut grid_a, &rays, pad);
     discard(rays);
     discard(grid_a);
     let mut out: Vec<Poly> = Vec::new();
@@ -1845,7 +1836,7 @@ pub fn area2(l: &Vec<(Real, Real)>) -> Real {
     s * 0.5
 }
 
-fn cross2(o: (Real, Real), a: (Real, Real), b: (Real, Real)) -> Real {
+pub fn cross2(o: (Real, Real), a: (Real, Real), b: (Real, Real)) -> Real {
     (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
 }
 
@@ -2940,7 +2931,7 @@ impl RayGrid {
         let (mlo, mhi) = m.bbox();
         let s = mhi.sub(mlo).max(V3::splat(rl(1e-9))).len();
         let end = v3(fmax(hi.x, mhi.x), hi.y, hi.z);
-        let ts = tris_near(m, lo, end, s * 1e-6);
+        let ts = tris_in(m, lo, end, s * 1e-6);
         // Cells over what m fills of the box: a ray that misses m counts nothing in any cell.
         RayGrid::of(ts, lo.max(mlo), hi.min(mhi), s)
     }
@@ -3292,7 +3283,7 @@ fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relativ
             let far = !boxes_overlap(pbx.0, pbx.1, lo, hi, pad);
             near.clear();
             if !far {
-                grid.candidates(pbx.0, pbx.1, pad, &mut near);
+                grid.candidates(pbx.0, pbx.1, pad, None, &mut near);
                 // Only the planes that may cut this face need to be in source order.
                 near.retain(|j| {
                     let j = (*ids.at(*j as usize)) as usize;
@@ -3345,12 +3336,13 @@ fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relativ
 impl Grid {
     /// Puts in `out`, in order, the boxes that meet lo..hi grown by `pad`.
     pub fn query(&mut self, lo: V3, hi: V3, pad: Real, out: &mut Vec<u32>) {
-        self.candidates(lo, hi, pad, out);
+        self.candidates(lo, hi, pad, None, out);
         sort_dedup_u32(out);
     }
 
-    /// The same boxes once each, in cell order.
-    pub fn candidates(&mut self, lo: V3, hi: V3, pad: Real, out: &mut Vec<u32>) {
+    /// The same boxes once each, in cell order. With `next`, those that it has no entry for leave
+    /// their cells for good, which then end at the first u32::MAX.
+    pub fn candidates(&mut self, lo: V3, hi: V3, pad: Real, next: Option<&Vec<usize>>, out: &mut Vec<u32>) {
         out.clear();
         if self.turn == u32::MAX {
             self.turn = 0;
@@ -3360,32 +3352,49 @@ impl Grid {
         if !boxes_overlap(lo, hi, self.lo, self.lo.add(self.size), pad) {
             return;
         }
-        let (x0, y0, z0) = self.coord(lo.sub(V3::splat(pad)));
+        let low = lo.sub(V3::splat(pad));
+        let (x0, y0, z0) = self.coord(low);
         let (x1, y1, z1) = self.coord(hi.add(V3::splat(pad)));
         let n = self.n;
         let mut z = z0;
         while z <= z1 {
             let mut y = y0;
             while y <= y1 {
-                let mut x = x0;
-                while x <= x1 {
-                    let c = (z.times(n.1).plus(y)).times(n.0).plus(x);
-                    let mut k = (*self.start.at(c));
-                    let end = (*self.start.at(c.plus(1)));
+                let mut c = z.times(n.1).plus(y).times(n.0).plus(x0);
+                let last = c.plus(x1.minus(x0));
+                let mut k = *self.start.at(c);
+                while c <= last {
+                    c = c.plus(1);
+                    let end = *self.start.at(c);
+                    let mut w = k;
                     while k < end {
-                        let i = (*self.idx.at(k));
+                        let i = *self.idx.at(k);
+                        if i == u32::MAX {
+                            break;
+                        }
                         k = k.plus(1);
+                        if let Some(next) = next {
+                            if *next.at(i as usize) == usize::MAX {
+                                continue;
+                            }
+                            *self.idx.at_mut(w) = i;
+                            w = w.plus(1);
+                        }
                         // A box in several cells is looked at once.
-                        if (*self.seen.at(i as usize)) == self.turn {
+                        let s = self.seen.at_mut(i as usize);
+                        if *s == self.turn {
                             continue;
                         }
-                        (*self.seen.at_mut(i as usize)) = self.turn;
-                        let (a, b) = (*self.boxes.at(i as usize));
-                        if boxes_overlap(lo, hi, a, b, pad) {
-                            out.push(i);
+                        *s = self.turn;
+                        let (a, b) = self.boxes.at(i as usize);
+                        if a.x - pad <= hi.x && b.x >= low.x && a.y - pad <= hi.y && b.y >= low.y && a.z - pad <= hi.z && b.z >= low.z {
+                            out.put(i);
                         }
                     }
-                    x = x.plus(1);
+                    if w < k && next.is_some() {
+                        *self.idx.at_mut(w) = u32::MAX;
+                    }
+                    k = end;
                 }
                 y = y.plus(1);
             }

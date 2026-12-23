@@ -1,7 +1,7 @@
 // Bob-Pipe: a Sculta-Pipe compatible declarative language, plus scene
 // commands for lights, cameras, world shading and rendering.
 
-use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
+use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
 use core::cell::Cell;
 use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
 use crate::csg::*;
@@ -3204,7 +3204,7 @@ impl Interp {
             /* clearance */ 18 => {
                 let m1 = a.base(w!("a"))?;
                 let m2 = a.mesh(1, w!("b"))?;
-                let d = clearance(&m1, &m2, rl(1e300), rl(0.0));
+                let d = part_clearance(&m1, &m2);
                 discard(m1);
                 discard(m2);
                 self.scene.log.put(cat!(w!("clearance: "), Fixed(d, 4)));
@@ -4195,6 +4195,10 @@ pub fn warnings(sc: &Scene, mut out: Vec<String>) -> Vec<String> {
     }
     let (mut near, mut pairs) = (String::new(), 0usize);
     let few = ps.iter().filter(|p| sc.shown(&p.0)).count() <= 8;
+    let mut tris = Vec::new();
+    while tris.len() < ps.len() {
+        tris.put((Vec::new(), Vec::new()));
+    }
     let mut i = 0;
     while few && i < ps.len() {
         let (na, a) = ps.at(i);
@@ -4209,7 +4213,13 @@ pub fn warnings(sc: &Scene, mut out: Vec<String>) -> Vec<String> {
                 && boxes_overlap(al, ah, bl, bh, t)
                 && a.verts.len().times(b.verts.len()) < 1000000
             {
-                let d = clearance(a, b, t, t * 1e-4);
+                // Each part is cut into triangles once.
+                for k in [i, j] {
+                    if tris.at(k).0.is_empty() {
+                        discard(std::mem::replace(tris.at_mut(k), ps.at(k).1.tri_mesh()));
+                    }
+                }
+                let d = clearance(tris.at(i), tris.at(j), t, t * 1e-4);
                 if d > t * 1e-4 && d < t && !any_inside(a, b) && !any_inside(b, a) {
                     pairs = pairs.up();
                     if pairs < 4 {
@@ -4223,6 +4233,7 @@ pub fn warnings(sc: &Scene, mut out: Vec<String>) -> Vec<String> {
         }
         i = i.up();
     }
+    discard(tris);
     if pairs > 0 {
         put!(near, "; join them with add() or move one");
         out.put(near);
@@ -4233,23 +4244,38 @@ pub fn warnings(sc: &Scene, mut out: Vec<String>) -> Vec<String> {
 /// Whether four faces, enough for a solid, have the corners of another one and face the same way.
 #[inline(never)]
 fn twice(m: &Mesh) -> bool {
-    let mut ks: Vec<u64> = room(m.faces.len());
+    let mut hs: Vec<u64> = room(m.verts.len());
+    for p in &m.verts {
+        hs.put(rig::mix(0, *p));
+    }
+    // The sums of the faces so far, each at the first free place from the one its top bits name.
+    let bits = 65u32.minus((m.faces.len() as u64).leading_zeros());
+    let mut set: Vec<u64> = filled(1usize.lsh(bits), 0);
+    let mut n = 0;
     for f in &m.faces {
-        let (mut h, mut j) = (0u64, f.len().minus(1));
-        for (i, v) in f.iter().enumerate() {
-            h = h.wrapping_add(rig::mix(rig::mix(0, *m.verts.at(*f.at(j) as usize)), *m.verts.at(*v as usize)));
-            j = i;
+        let (mut h, mut a) = (1u64, *hs.at(f.last().copied().unwrap_or(0) as usize));
+        for v in f {
+            let b = *hs.at(*v as usize);
+            let e = (a.rotate_left(21) ^ b).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h = h.wrapping_add(e ^ e >> 32);
+            a = b;
         }
-        ks.put(h);
-    }
-    sort_keys(&mut ks);
-    let (mut n, mut i) = (0, 1);
-    while i < ks.len() && n < 4 {
-        if *ks.at(i) == *ks.at(i.minus(1)) {
+        let mut i = (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64u32.minus(bits) & 63)) as usize;
+        let mut tries = 0;
+        while tries < set.len() && *set.at(i) != 0 && *set.at(i) != h {
+            i = i.plus(1) & set.len().minus(1);
+            tries = tries.plus(1);
+        }
+        if *set.at(i) == h {
             n += 1;
+            if n == 4 {
+                break;
+            }
         }
-        i += 1;
+        *set.at_mut(i) = h;
     }
+    discard(hs);
+    discard(set);
     n == 4
 }
 
@@ -4261,23 +4287,31 @@ fn any_inside(p: &Mesh, q: &Mesh) -> bool {
     p.verts.iter().any(|v| boxes_overlap(*v, *v, lo, hi, rl(0.0)) && g.inside(*v))
 }
 
+#[inline(never)]
+fn part_clearance(a: &Mesh, b: &Mesh) -> Real {
+    let (a, b) = (a.tri_mesh(), b.tri_mesh());
+    let d = clearance(&a, &b, rl(1e300), rl(0.0));
+    discard(a);
+    discard(b);
+    d
+}
+
 /// The smallest distance from a vertex of either mesh to a triangle of the other, or `cap`
 /// if none is smaller. It stops at the first one that is no more than `enough`.
-fn clearance(a: &Mesh, b: &Mesh, cap: Real, enough: Real) -> Real {
+fn clearance(a: &(Vec<V3>, Vec<[u32; 3]>), b: &(Vec<V3>, Vec<[u32; 3]>), cap: Real, enough: Real) -> Real {
     let mut best = cap;
     for (p, q) in [(a, b), (b, a)] {
         // The part of q within reach of p.
-        let (plo, phi) = p.bbox();
+        let (plo, phi) = extent(&p.0);
         let ts = tris_near(q, plo, phi, best * (1.0 + 1e-9));
-        let vs = p.tri_mesh().0;
         let mut boxes = room(ts.len());
         for (x, y, z) in &ts {
             boxes.put(crate::csg::tri_box(*x, *y, *z));
         }
         let mut grid = Grid::new(boxes);
         let mut near = Vec::new();
-        let (lo, hi) = q.bbox();
-        for v in &vs {
+        let (lo, hi) = extent(&q.0);
+        for v in &p.0 {
             // No triangle outside this box can be nearer.
             let mut r = best * (1.0 + 1e-9);
             if best == rl(1e300) && !ts.is_empty() {
@@ -4300,7 +4334,6 @@ fn clearance(a: &Mesh, b: &Mesh, cap: Real, enough: Real) -> Real {
             }
         }
         discard(ts);
-        discard(vs);
         discard(near);
         discard(grid);
     }
