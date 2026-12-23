@@ -155,6 +155,7 @@ FIELD_EXEMPT = {
     "Ctx.emit_tri": "the shaders find emitters from emit_cdf",
     "Ctx.emit_le": "the shaders read emission from the material",
     "Ctx.emit_ng": "the shaders take normals from the triangle",
+    "Ctx.part": "how the CPU adds up the moments of motion blur",
     "Env.w": "the HDRI image's own width",
     "Env.h": "the HDRI image's own height",
     "Env.img": "the HDRI is the last image",
@@ -163,8 +164,7 @@ FIELD_EXEMPT = {
 # Fields Metal does not handle yet. Each pending entry is reported and does not fail.
 FIELD_PENDING = {
     "Material.ti": "clearcoat_tex= and normal_tex= stop with an error that says to use --cpu",
-    "Material.more": "pictures on by UVs and fur stop with an error that says to use --cpu; bones are only exported, and where bind() and rot() took the part reaches Metal as Material.rest",
-    "Ctx.hair": "fur stops with an error that says to use --cpu",
+    "Material.more": "pictures on by UVs and fur (Ctx.hair) stop with an error that says to use --cpu; bones are only exported, and where bind() and rot() took the part reaches Metal as Material.rest",
 }
 
 

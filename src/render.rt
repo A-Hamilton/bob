@@ -1777,6 +1777,7 @@ struct Ctx<'a> {
     edges: &'a Vec<V3>,
     imgs: &'a Vec<Img>,
     clear: bool, // transparent: camera rays that miss count for alpha only
+    part: bool, // and this is one of the moments of a frame: its colours are weighed by what it covers
     hair: Bvh, // the strands of all coats
 }
 
@@ -2846,13 +2847,20 @@ fn differ(mats: &mut Vec<Material>, like: &Vec<u64>) {
     }
 }
 
-/// Adds the row `o` of the moments before to the row `r`, and scales the sum by `k`.
+/// Adds the row `o` of the moments before to the row `r`, and scales the sum by `k`; the last time, the
+/// colours of a transparent picture by what the moments cover (`Ctx::part`).
 #[inline(never)]
 fn blend(r: &mut Vec<f32>, o: &Vec<f32>, w: usize, k: Real) {
-    for (i, (p, q)) in r.iter_mut().zip(o.iter()).enumerate() {
+    let (at, mut i) = (w.times(12), 0);
+    while i < o.len() {
+        let j = at.plus(i % w);
+        let sum = |i: usize| rl(f64::from(*r.at(i))) + f64::from(*o.at(i));
+        let k = if i < at && k < rl(1.0) && o.len() > at.plus(w) { 1.0 / fmax(sum(j), rl(1e-9)) } else { k };
         // The variance of a mean falls once more.
         let k = if i.over(w).modulo(4) == 3 { k * k } else { k };
-        *p = ((rl(f64::from(*p)) + f64::from(*q)) * k).to_f32();
+        let x = (sum(i) * k).to_f32();
+        *r.at_mut(i) = x;
+        i = i.up();
     }
 }
 
@@ -3283,7 +3291,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
     // Light crosses a glass of water through six surfaces or more before it reaches a lamp.
     let bounces = if rs.deep && mats.iter().any(|m| m.transmission > rl(0.5)) { 12 } else { rs.bounces };
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent, hair: Bvh::build(Vec::new(), Vec::new(), true) };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent, part: false, hair: Bvh::build(Vec::new(), Vec::new(), true) };
     if sc.furry() {
         grow(&mut ctx, &cam);
     }
@@ -3321,6 +3329,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         held.gain = clamp((clamp(lev, rl(low), rl(top)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5));
     }
     let exp = (rl(2.0).powf(rs.exposure) * held.gain).get();
+    ctx.part = rs.transparent && !(last && moment == 0);
     // Render rows interleaved across threads.
     let mut rows = {
         let ctx_ref = &ctx;
@@ -3996,9 +4005,11 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
         let of = |s: Real, m: V3| fmax(s * inv - m.mul(inv).len2(), rl(0.0)) * inv;
         // Most of what differs from sample to sample in fur is the hairs, not noise.
         let hair = rl(1.0) - KEEP * inv * furry.f64_in();
-        set_pixel(&mut rc, x, w, acc.mul(inv), of(l2.x, acc) * hair);
-        set_pixel(&mut rc, x.plus(w.times(4)), w, aa.mul(inv), of(l2.y, aa));
-        set_pixel(&mut rc, x.plus(w.times(8)), w, an.mul(inv), of(l2.z, an));
+        let c = if ctx_ref.part { rl(hits.f64_in()) / spp.f64_in() } else { rl(1.0) };
+        let mut put = |k: usize, m: V3, v: Real| set_pixel(&mut rc, x.plus(w.times(k)), w, m.mul(inv).mul(c), v * c * c);
+        put(0, acc, of(l2.x, acc) * hair);
+        put(4, aa, of(l2.y, aa));
+        put(8, an, of(l2.z, an));
         if ctx_ref.clear {
             (*rc.at_mut(x.plus(w.times(12)))) = (rl(hits.f64_in()) / spp.f64_in()).to_f32();
         }

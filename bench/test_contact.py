@@ -58,6 +58,18 @@ render(size=(64,36), spp=8, denoise=false, threads=2)
             self.assertLess(apart(touching, sunk), 0.5, at)
             self.assertGreater(apart(touching, above), 5, at)
 
+    def test_a_moving_part_keeps_its_colour_at_the_edges(self):
+        # The moments of motion blur in which the part is elsewhere used to darken it, as if black were behind it.
+        got = pixels("""ball = sphere(0.3, at=(-0.6 + 7*t,0,0.3), segs=48) | mat(color=(0.9,0.6,0.4), roughness=1)
+world(color=(1,1,1))
+camera((0,-3.5,0.3), (0,0,0.3), fov=35)
+render(size=(96,54), spp=32, frames=1, fps=10, shutter=0.5, transparent=true, denoise=false, threads=2)
+""")
+        whole = [p[0] for p in got if p[3] == 255]
+        edge = [p[0] for p in got if 40 < p[3] < 200]
+        self.assertGreater(len(edge), 100)
+        self.assertGreater(sum(edge) / len(edge), 0.85 * sum(whole) / len(whole))
+
 
 if __name__ == "__main__":
     unittest.main()
