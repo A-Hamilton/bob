@@ -52,6 +52,7 @@ def convert(name: str, source: str) -> str:
         edit("use std::simd::cmp::SimdPartialEq;", '#[path = "render/lanes.rs"]\nmod wide;')
         edit("use std::simd::u8x32;", "use wide::u8x32;")
     elif name == "math":
+        edit("use std::simd::u32x8;", '#[path = "render/lanes.rs"]\nmod lanes;\nuse lanes::u32x8;')
         # Rattle's Drop bound means "owns a destructor"; Rust's Drop trait does not.
         edit("pub fn discard<T: Drop>(x: T)", "pub fn discard<T>(x: T)")
         # What `put` promises to the prover.

@@ -1,6 +1,7 @@
 // Small linear-algebra kit: 3-vectors and 4x4 affine transforms.
 
 pub use crate::real::{rl, Real};
+use std::simd::u32x8;
 use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
 use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
 
@@ -242,10 +243,11 @@ pub struct Rng {
     key: u32,
     idx: u32,
     dim: u32,
-    nxt: u32,
     /// Per pair of dimensions, the pixel's scrambles (which don't depend on the sample): the
-    /// index shuffle, then the seeds of the first and second point.
-    seeds: [(u32, u32, u32); 12],
+    /// index shuffle, then the seeds of the first and second point. In lanes, for two rounds.
+    seeds: [[u32x8; 3]; 2],
+    /// The points of this round, first and second, with their bytes swapped.
+    now: [[u32; 8]; 2],
 }
 
 const LD: u32 = 24;
@@ -262,32 +264,39 @@ pub fn hash32(mut x: u32) -> u32 {
     x ^ (x >> 16)
 }
 
-/// Laine-Karras hash of v + seed: with bits reversed around it, a nested uniform (Owen)
-/// scramble in base 2.
+/// Laine-Karras hash of v + seed, with the bits of each byte reversed after it: when all bits are reversed
+/// around it, a nested uniform (Owen) scramble in base 2.
 #[inline(always)]
-fn lk(v: u32, seed: u32) -> u32 {
-    let mut v = v.wrapping_add(seed);
-    v ^= v.wrapping_mul(0x6c50_b47c);
-    v ^= v.wrapping_mul(0xb82f_1e52);
-    v ^= v.wrapping_mul(0xc7af_e638);
-    v ^ v.wrapping_mul(0x8d22_f6e6)
+fn lk(v: u32x8, seed: u32x8) -> u32x8 {
+    let mut v = v + seed;
+    v ^= v * u32x8::splat(0x6c50_b47c);
+    v ^= v * u32x8::splat(0xb82f_1e52);
+    v ^= v * u32x8::splat(0xc7af_e638);
+    v ^= v * u32x8::splat(0x8d22_f6e6);
+    let swap = |v: u32x8, n: u32, m: u32| (v & u32x8::splat(m)) << u32x8::splat(n) | v >> u32x8::splat(n) & u32x8::splat(m);
+    swap(swap(swap(v, 1, 0x5555_5555), 2, 0x3333_3333), 4, 0x0f0f_0f0f)
 }
 
-/// The scrambles of pixel `key` for dimensions d and d + 1.
-#[inline(never)]
-fn seeds(key: u32, d: u32) -> (u32, u32, u32) {
-    let ps = hash32(key ^ hash32(d));
-    (ps, hash32(ps), hash32(ps ^ 0x5bd1_e995))
+/// `hash32` in lanes.
+#[inline(always)]
+fn hashes(mut x: u32x8) -> u32x8 {
+    let by = |n: u32| u32x8::splat(n);
+    x ^= x >> by(16);
+    x *= by(0x7feb_352d);
+    x ^= x >> by(15);
+    x *= by(0x846c_a68b);
+    x ^ x >> by(16)
 }
 
 impl Rng {
     #[inline(never)]
     pub fn new(seed: u64, stream: u64) -> Rng {
-        let mut r = Rng { state: 0, inc: (stream << 1) | 1, key: ((seed ^ (seed >> 32)) & 0xffff_ffff) as u32, idx: 0, dim: LD, nxt: 0, seeds: [(0, 0, 0); 12] };
-        let mut p = 0;
-        while p < 12 {
-            r.seeds[p] = seeds(r.key, (p as u32) * 2);
-            p = p.up();
+        let mut r = Rng { state: 0, inc: (stream << 1) | 1, key: ((seed ^ (seed >> 32)) & 0xffff_ffff) as u32, idx: 0, dim: LD, seeds: [[u32x8::splat(0); 3]; 2], now: [[0; 8]; 2] };
+        let mut d = u32x8::from_array([0, 2, 4, 6, 8, 10, 12, 14]);
+        for q in &mut r.seeds {
+            let ps = hashes(u32x8::splat(r.key) ^ hashes(d));
+            *q = [ps, hashes(ps), hashes(ps ^ u32x8::splat(0x5bd1_e995))];
+            d += u32x8::splat(16);
         }
         r.next_u32();
         r.state = r.state.wrapping_add(seed);
@@ -310,28 +319,28 @@ impl Rng {
         self.idx = rev32(i);
         self.dim = 0;
     }
+    /// The points of the next 16 dimensions: many paths use most of the first.
+    #[inline(never)]
+    fn round(&mut self, k: usize) {
+        let [ps, s1, s2] = self.seeds[k % 2];
+        let up = |y: u32x8, n: u32, m: u32| y ^ y >> u32x8::splat(n) & u32x8::splat(m);
+        // Shuffle the sample index per pixel and pair, then scramble both points.
+        let z = lk(u32x8::splat(self.idx), ps);
+        let z = u32x8::from_array(z.to_array().map(u32::swap_bytes));
+        // Second Sobol dimension (Pascal matrix): bit k of the reversed result is the
+        // XOR of index bits j with k a subset of j, a superset transform over 5 bits.
+        let y = up(up(up(up(up(z, 1, 0x5555_5555), 2, 0x3333_3333), 4, 0x0f0f_0f0f), 8, 0x00ff_00ff), 16, !0);
+        self.now = [lk(z, s1).to_array(), lk(y, s2).to_array()];
+    }
     #[inline(never)]
     pub fn f(&mut self) -> Real {
-        let d = self.dim;
-        let u = if d < LD {
-            self.dim = d + 1;
-            if d & 1 == 1 {
-                self.nxt
-            } else {
-                // Shuffle the sample index per pixel and pair, then scramble both points.
-                let (ps, s1, s2) = (*self.seeds.at((d / 2) as usize));
-                let z = rev32(lk(self.idx, ps));
-                // Second Sobol dimension (Pascal matrix): bit k of the reversed result is the
-                // XOR of index bits j with k a subset of j, a superset transform over 5 bits.
-                let mut y = z;
-                y ^= (y >> 1) & 0x5555_5555;
-                y ^= (y >> 2) & 0x3333_3333;
-                y ^= (y >> 4) & 0x0f0f_0f0f;
-                y ^= (y >> 8) & 0x00ff_00ff;
-                y ^= y >> 16;
-                self.nxt = rev32(lk(y, s2));
-                rev32(lk(z, s1))
+        let d = self.dim as usize;
+        let u = if d < LD as usize {
+            if d % 16 == 0 {
+                self.round(d / 16);
             }
+            self.dim = self.dim.wrapping_add(1);
+            self.now[d % 2][d / 2 % 8].swap_bytes()
         } else {
             self.next_u32()
         };
