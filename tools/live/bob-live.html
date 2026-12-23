@@ -312,9 +312,20 @@ function readGLB(buf) {
     if (a.bufferView === undefined) out = new T(a.count * k);
     else if (v.byteStride && v.byteStride !== size * k) {
       out = new T(a.count * k);
-      for (let j = 0; j < a.count; j++) out.set(new T(buf.slice(off + j * v.byteStride, off + j * v.byteStride + size * k)), j * k);
+      const step = v.byteStride, width = size * k;
+      if (Number.isInteger(step) && step > 0 && Number.isInteger(off) && off >= 0 &&
+          Number.isInteger(a.count) && off + (a.count - 1) * step + width <= buf.byteLength) {
+        // Copy interleaved attributes as bytes, including unaligned floats and their exact bit patterns.
+        const src = new Uint8Array(buf), dst = new Uint8Array(out.buffer);
+        for (let j = 0, p = off; j < dst.length; j += width, p += step)
+          for (let c = 0; c < width; c++) dst[j + c] = src[p + c];
+      } else for (let j = 0; j < a.count; j++) out.set(new T(buf.slice(off + j * step, off + j * step + width)), j * k);
     } else out = off % size ? new T(buf.slice(off, off + a.count * k * size)) : new T(buf, off, a.count * k);
-    if (a.normalized && T !== Float32Array) { const m = 2 ** (8 * size - (T === Int8Array || T === Int16Array ? 1 : 0)) - 1; out = Float32Array.from(out, x => Math.max(x / m, -1)); }
+    if (a.normalized && T !== Float32Array) {
+      const m = 2 ** (8 * size - (T === Int8Array || T === Int16Array ? 1 : 0)) - 1, floats = new Float32Array(out.length);
+      for (let j = 0; j < out.length; j++) floats[j] = Math.max(out[j] / m, -1);
+      out = floats;
+    }
     return cache[i] = out;
   };
   return g;
@@ -496,7 +507,7 @@ function lights(s, h) {
   // Indoors little sky gets in: a few rays from the script's camera, when it stands inside the scene, say how much.
   const eye = (s.nodes.find(n => n.camera !== undefined) || {}).world, at = eye && eye.slice(12, 15);
   if (at && !h.world?.color && at.every((x, i) => x > s.lo[i] && x < s.hi[i]) && s.parts.reduce((a, n) => a + n.tris, 0) < 4e5) {
-    let open = 0; for (let i = 0; i < 40; i++) { const y = 1 - (i + .5) / 40, r = Math.sqrt(1 - y * y), a = i * 2.39996; if (!cast(s, at, [r * Math.cos(a), y, r * Math.sin(a)])) open += 1 / 40; }
+    let open = 0; for (let i = 0; i < 40; i++) { const y = 1 - (i + .5) / 40, r = Math.sqrt(1 - y * y), a = i * 2.39996; if (!cast(s, at, [r * Math.cos(a), y, r * Math.sin(a)], true)) open += 1 / 40; }
     const k = .04 + .96 * open; sh.forEach((c, i) => { sh[i] = mulv(c, k); }); faces.forEach(f => f.forEach((x, i) => { f[i] = x * k; })); s.up = mulv(s.up, k);
   }
   s.sh = sh.flat(); s.env = faces;
@@ -653,7 +664,7 @@ function pick(x, y) { // the part and point under a spot on the canvas, by ray a
   const d = norm(add(add(fwd, r, ((x - b.left) / b.width * 2 - 1) * t * asp), u, (1 - (y - b.top) / b.height * 2) * t));
   return cast(scene, eyeOf(cam), d);
 }
-function cast(s, eye, d) {
+function cast(s, eye, d, anyHit = false) {
   let best = 1 / 0, hit = null;
   for (const q of s.batches) for (const n of q.items) if (n.show) for (const c of q.skin ? [ID] : n.copies || [ID]) {
     const inv = q.skin ? ID : invert(mul(n.world, c)), o = point(inv, eye), e = vector(inv, d), P = q.skin ? skinned(s, q) : q.p.pos, I = q.p.idx;
@@ -663,7 +674,11 @@ function cast(s, eye, d) {
       const px = e[1] * vz - e[2] * vy, py = e[2] * vx - e[0] * vz, pz = e[0] * vy - e[1] * vx, det = ux * px + uy * py + uz * pz; if (!det) continue;
       const sx = o[0] - ax, sy = o[1] - ay, sz = o[2] - az, f = (sx * px + sy * py + sz * pz) / det; if (f < 0 || f > 1) continue;
       const qx = sy * uz - sz * uy, qy = sz * ux - sx * uz, qz = sx * uy - sy * ux, g = (e[0] * qx + e[1] * qy + e[2] * qz) / det; if (g < 0 || f + g > 1) continue;
-      const w = (vx * qx + vy * qy + vz * qz) / det; if (w > 0 && w < best) { best = w; hit = n; }
+      const w = (vx * qx + vy * qy + vz * qz) / det;
+      if (w > 0 && w < best) {
+        if (anyHit) return true; // Sky visibility only needs to know whether the ray is blocked.
+        best = w; hit = n;
+      }
     }
   }
   return hit && {n: hit, at: add(eye, d, best)};
