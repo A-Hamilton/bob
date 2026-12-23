@@ -28,7 +28,7 @@ fn set(b: &mut [u8], i: usize, v: u32) {
 fn read(path: &str) -> Result<Scene, String> {
     let b = fs::read(path).map_err(|e| e.to_string())?;
     let (mut parts, mut at) = (Vec::new(), 0);
-    for _ in 0..9 {
+    for _ in 0..10 {
         let n = u64::from_le_bytes(b.get(at..at + 8).ok_or("cut short")?.try_into().map_err(|_| "cut short")?) as usize;
         parts.push(b.get(at + 8..at + 8 + n).ok_or("cut short")?.to_vec());
         at += 8 + n;

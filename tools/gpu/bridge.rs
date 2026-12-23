@@ -9,9 +9,15 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 /// Made by build.py beside this file: PTX for every NVIDIA card (the driver compiles it), and one
-/// file with a code object for each kind of AMD card.
-static PTX: &[u8] = include_bytes!("kernels.ptx");
-static AMD: &[u8] = include_bytes!("kernels.amd");
+/// file with a code object for each kind of AMD card. A scene loads one of three sets: the plain one,
+/// that with the strands of fur, and one for NVIDIA cards and simple scenes with the step of a path
+/// inlined into its loop. That is quicker until lanes wait for each other, as they do with glass, water
+/// and very many triangles.
+static CODE: [(&[u8], &[u8]); 3] = [(include_bytes!("kernels.ptx"), include_bytes!("kernels.amd")),
+    (include_bytes!("fur.ptx"), include_bytes!("fur.amd")), (include_bytes!("inline.ptx"), &[])];
+const PLAIN: usize = 0;
+const FUR: usize = 1;
+const INLINE: usize = 2;
 
 const KERNELS: [&str; 9] = ["bob_trace", "bob_prepare", "bob_paint", "bob_filter", "bob_resolve", "bob_bloom_start", "bob_bloom_pass",
     "bob_finish", "bob_moment"];
@@ -55,15 +61,17 @@ struct Job {
     inputs: [Ptr; 8],
     nodes: Ptr,
     corners: Ptr,
+    /// The tree of the strands of fur, their pieces and the looks of these.
+    hair: [Ptr; 3],
     outputs: Ptr,
     images: [Ptr; 4],
     out: Ptr,
+    size: [u32; 2],
     settings: [f32; 4],
     batch: [u32; 4],
-    size: [u32; 2],
     knobs: [u32; 2],
 }
-const _: () = assert!(std::mem::size_of::<Job>() == 448);
+const _: () = assert!(std::mem::size_of::<Job>() == 480);
 
 // ---- Shared libraries.
 #[cfg(unix)]
@@ -219,14 +227,15 @@ impl Driver {
         self.ok(unsafe { set(ctx) }, "cannot use the card")
     }
 
-    fn load(&self) -> Result<[u64; 9], String> {
+    fn load(&self, set: usize) -> Result<[u64; 9], String> {
+        let (ptx, amd) = CODE[set];
         let mut module = 0u64;
         if self.cuda {
             let f: unsafe extern "C" fn(*mut u64, *const c_void, u32, *const i32, *const usize) -> i32 =
                 entry!(self.lib, "cuModuleLoadDataEx");
             // For tuning: other kernels than those in the program.
             let other = std::env::var_os("BOB_GPU_PTX").and_then(|p| std::fs::read(p).ok());
-            let code = [other.as_deref().unwrap_or(PTX), b"\0"].concat();
+            let code = [other.as_deref().unwrap_or(ptx), b"\0"].concat();
             let mut log = vec![0u8; 8192];
             // CU_JIT_ERROR_LOG_BUFFER and its size.
             let (keys, values) = ([5, 6], [log.as_mut_ptr() as usize, log.len()]);
@@ -235,15 +244,16 @@ impl Driver {
         } else {
             let f: unsafe extern "C" fn(*mut u64, *const c_void) -> i32 = entry!(self.lib, "hipModuleLoadData");
             // The runtime reads the file in place, and wants it on a page of its own.
-            let mut room = vec![0u8; AMD.len() + 4096];
+            let mut room = vec![0u8; amd.len() + 4096];
             let at = room.as_ptr().align_offset(4096);
-            room[at..at + AMD.len()].copy_from_slice(AMD);
+            room[at..at + amd.len()].copy_from_slice(amd);
             let e = unsafe { f(&mut module, room[at..].as_ptr().cast()) };
             std::mem::forget(room);
             self.ok(e, if e == 209 { "this kind of AMD card has no kernels in this build" } else { "the driver did not take the kernels" })?;
         }
         let mut found = [0; 9];
         for (f, name) in found.iter_mut().zip(KERNELS) {
+            let name = if set == FUR && name == "bob_trace" { "bob_trace_fur" } else { name };
             let c = CString::new(name).unwrap_or_default();
             self.ok(unsafe { (self.function)(f, module, c.as_ptr()) }, name)?;
         }
@@ -486,37 +496,39 @@ fn grow(ids: &mut [u32], first: usize, depth: u32, items: &[[f32; 6]], tasks: us
     (at as u32, all)
 }
 
-/// The nodes, and the corners in the order of the leaves, each triangle's number beside its first.
-fn tree(corners: &[[f32; 4]]) -> (Vec<Node>, Vec<[f32; 4]>) {
-    let items: Vec<[f32; 6]> = corners.chunks_exact(3).map(|t| {
-        let mut b = EMPTY;
-        for p in t {
-            join(&mut b, &[p[0], p[1], p[2], p[0], p[1], p[2]]);
-        }
-        b
-    }).collect();
+/// The tree over things in these boxes, and their numbers in the order of its leaves.
+fn tree(items: &[[f32; 6]]) -> (Vec<Node>, Vec<u32>) {
     let mut ids: Vec<u32> = (0..items.len() as u32).collect();
     let mut nodes = Vec::with_capacity(items.len() / 2 + 1);
     let tasks = std::thread::available_parallelism().map_or(1, |n| n.get());
     if !ids.is_empty() {
-        let (root, all) = grow(&mut ids, 0, 32, &items, tasks, &mut nodes);
+        let (root, all) = grow(&mut ids, 0, 32, items, tasks, &mut nodes);
         if nodes.is_empty() {
             // So few that the root is a leaf: the walk starts at a node.
             nodes.push(Node::new([all, EMPTY], [root, root]));
         }
     }
-    let mut out = Vec::with_capacity(corners.len());
-    for &i in &ids {
-        let t = &corners[i as usize * 3..i as usize * 3 + 3];
-        out.extend([[t[0][0], t[0][1], t[0][2], f32::from_bits(i)], t[1], t[2]]);
+    (nodes, ids)
+}
+
+/// The box round points that are `r` wide.
+fn around(points: &[[f32; 4]], r: f32) -> [f32; 6] {
+    let mut b = EMPTY;
+    for p in points {
+        join(&mut b, &[p[0] - r, p[1] - r, p[2] - r, p[0] + r, p[1] + r, p[2] + r]);
     }
-    (nodes, out)
+    b
+}
+
+fn vectors(bytes: &[u8]) -> Vec<[f32; 4]> {
+    bytes.chunks_exact(16).map(|c| [0, 4, 8, 12].map(|i| f32::from_ne_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]))).collect()
 }
 
 // ---- Rendering.
 struct Loaded {
     card: Card,
-    kernels: [u64; 9],
+    /// Of the sets of `CODE`; 0 for those not loaded yet.
+    kernels: [[u64; 9]; 3],
     /// The last geometry, kept for the next frame: its corners as given, and its buffers.
     corners: Vec<u8>,
     held: Vec<Ptr>,
@@ -560,7 +572,7 @@ fn bytes_of<T>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
-fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8], timings: &mut Timings) -> Result<(), String> {
+fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8], timings: &mut Timings) -> Result<(), String> {
     // Config.frame and Config.counts follow five float4s in Shared.metal.
     let word = |i: usize| u32::from_ne_bytes([blobs[0][80 + i * 4], blobs[0][81 + i * 4], blobs[0][82 + i * 4], blobs[0][83 + i * 4]]);
     let (w, h, samples, bounces, triangles) = (word(0), word(1), word(2), word(3), word(7) as usize);
@@ -573,20 +585,27 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
     if slot.is_none() {
         let card = pick()?;
         card.driver.select(card.id)?;
-        let kernels = card.driver.load().map_err(|e| format!("{}: {e}", card.name))?;
-        *slot = Some(Loaded { card, kernels, corners: Vec::new(), held: Vec::new(), sums: Vec::new(), summed: 0 });
-        if std::env::var_os("BOB_GPU_TIMES").is_some() {
-            eprintln!("gpu: kernels ready after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
-        }
+        *slot = Some(Loaded { card, kernels: [[0; 9]; 3], corners: Vec::new(), held: Vec::new(), sums: Vec::new(), summed: 0 });
     }
     let Some(gpu) = slot.as_mut() else { return Err("no usable GPU".to_owned()) };
     let d = gpu.card.driver;
     d.select(gpu.card.id)?;
+    // RawMat: its fourth vector has the metal and the glass.
+    let number = |m: &[u8], i: usize| f32::from_ne_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
+    let clear = blobs[4].chunks_exact(224).any(|m| number(m, 56) > 0.0 && number(m, 48) < 1.0);
+    let set = if !blobs[9].is_empty() { FUR } else if !d.cuda || clear || triangles > 100_000 { PLAIN } else { INLINE };
+    if gpu.kernels[set][0] == 0 {
+        gpu.kernels[set] = d.load(set).map_err(|e| format!("{}: {e}", gpu.card.name))?;
+        if std::env::var_os("BOB_GPU_TIMES").is_some() {
+            eprintln!("gpu: kernels {set} ready after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    let kernels = gpu.kernels[set];
     for (t, c) in timings.name.iter_mut().zip(gpu.card.name.bytes()) {
         *t = c;
     }
 
-    let mut job = Job { config: [0; 68], inputs: [0; 8], nodes: 0, corners: 0, outputs: 0, images: [0; 4], out: 0, settings,
+    let mut job = Job { config: [0; 68], inputs: [0; 8], nodes: 0, corners: 0, hair: [0; 3], outputs: 0, images: [0; 4], out: 0, settings,
         batch: [0; 4], size: [0; 2], knobs: [0; 2] };
     for (to, from) in job.config.iter_mut().zip(blobs[0].chunks_exact(4)) {
         *to = u32::from_ne_bytes([from[0], from[1], from[2], from[3]]);
@@ -594,9 +613,14 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
     if gpu.held.len() != 3 || gpu.corners != blobs[1] {
         drop(Memory { driver: d, held: std::mem::take(&mut gpu.held) });
         let mut kept = Memory { driver: d, held: Vec::new() };
-        let corners: Vec<[f32; 4]> = blobs[1][..triangles * 48].chunks_exact(16)
-            .map(|c| [0, 4, 8, 12].map(|i| f32::from_ne_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]))).collect();
-        let (nodes, order) = tree(&corners);
+        let corners = vectors(&blobs[1][..triangles * 48]);
+        let (nodes, ids) = tree(&corners.chunks_exact(3).map(|t| around(t, 0.0)).collect::<Vec<_>>());
+        // In the order of the leaves, each triangle's number beside its first corner.
+        let mut order = Vec::with_capacity(corners.len());
+        for i in ids {
+            let t = &corners[i as usize * 3..i as usize * 3 + 3];
+            order.extend([[t[0][0], t[0][1], t[0][2], f32::from_bits(i)], t[1], t[2]]);
+        }
         kept.put(blobs[1], "the triangles")?;
         kept.put(bytes_of(&nodes), "the tree")?;
         kept.put(bytes_of(&order), "the triangles of the tree")?;
@@ -608,6 +632,22 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
     const WHAT: [&str; 8] = ["", "the normals", "the rounded edges", "the materials", "the lights", "the emitters", "the textures", "the pixels of the textures"];
     for i in 0..8 {
         job.inputs[i] = if i == 0 { gpu.held[0] } else { memory.put(blobs[i + 1], WHAT[i])? };
+    }
+    if !blobs[9].is_empty() {
+        // Strands change with every view (`grow` in render.rt), so nothing is kept.
+        let hair = vectors(blobs[9]);
+        if hair.len() / 3 >= 1 << 29 {
+            return Err("more strands than fit on a card".to_owned());
+        }
+        let boxes: Vec<_> = hair.chunks_exact(3).map(|p| {
+            let (a, e) = (p[0], p[1]);
+            let far = a[0].abs().max(a[1].abs()).max(a[2].abs());
+            around(&[a, [a[0] + e[0], a[1] + e[1], a[2] + e[2], 0.0]], a[3].max(a[3] + e[3]) + far * 5e-7)
+        }).collect();
+        let (nodes, ids) = tree(&boxes);
+        let (pieces, looks): (Vec<_>, Vec<_>) = ids.iter().map(|&i| i as usize * 3).map(|i| ([hair[i], hair[i + 1]], hair[i + 2])).unzip();
+        job.hair = [memory.put(bytes_of(&nodes), "the tree of the fur")?, memory.put(bytes_of(&pieces), "the fur")?,
+            memory.put(bytes_of(&looks), "the colours of the fur")?];
     }
     // Motion blur: every moment is a scene of its own, with other random numbers. The sums stay on the card.
     let (moment, last) = MOMENT.get();
@@ -632,7 +672,7 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
     let run = |kernel: usize, job: &Job, wait: bool| {
         let mut args = [job as *const Job as *mut c_void];
         let (x, y) = ((job.size[0] + 7) / 8, (job.size[1] + 7) / 8);
-        d.ok(unsafe { (d.launch)(gpu.kernels[kernel], x, y, 1, 64, 1, 1, 0, 0, args.as_mut_ptr(), null_mut()) }, KERNELS[kernel])?;
+        d.ok(unsafe { (d.launch)(kernels[kernel], x, y, 1, 64, 1, 1, 0, 0, args.as_mut_ptr(), null_mut()) }, KERNELS[kernel])?;
         if wait { d.ok(unsafe { (d.wait)() }, KERNELS[kernel]) } else { Ok(()) }
     };
 
@@ -719,12 +759,12 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
 }
 
 /// # Safety
-/// The pointers are those of ../metal/gpu.rs: nine buffers, four settings, a picture of the size in
+/// The pointers are those of ../metal/gpu.rs: ten buffers, four settings, a picture of the size in
 /// the first buffer, and `error` with room for `error_cap` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bob_render(_: *const c_char, buffers: *const Blob, settings: *const f32, denoise: u32, rgba: *mut u8,
     timings: *mut Timings, error: *mut u8, error_cap: usize) -> i32 {
-    let mut blobs: [&[u8]; 9] = [&[]; 9];
+    let mut blobs: [&[u8]; 10] = [&[]; 10];
     for (i, b) in blobs.iter_mut().enumerate() {
         let from = &*buffers.add(i);
         if from.length > 0 {
@@ -764,7 +804,7 @@ pub unsafe extern "C" fn bob_device(name: *mut u8, capacity: usize) -> i32 {
 }
 
 /// Writes a packed scene, which ../gpu/replay.rs renders on a machine without Bob.
-fn save(path: &std::ffi::OsStr, blobs: &[&[u8]; 9], settings: [f32; 4], denoise: u32) {
+fn save(path: &std::ffi::OsStr, blobs: &[&[u8]; 10], settings: [f32; 4], denoise: u32) {
     let mut b = Vec::new();
     for x in blobs {
         b.extend((x.len() as u64).to_le_bytes());

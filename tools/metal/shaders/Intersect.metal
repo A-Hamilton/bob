@@ -18,7 +18,15 @@ struct Hit {
     float t;
     uint mat, tri;
     bool front;
+#ifdef BOB_FUR
+    bool strand;        // then tri is the piece, and ng the way it goes
+    float along, off;
+#endif
 };
+
+#ifdef BOB_FUR
+#include "../../gpu/fur.h"
+#endif
 
 inline float epsilon_at(float3 p) { return 1e-5f * (1.0f + length(p)); }
 
@@ -37,6 +45,9 @@ inline float3 geometric_normal(const thread Scene &sc, uint tri) {
 
 inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thread Hit &s,
                     float minT = 1e-7f) {
+#ifdef BOB_FUR
+    s.strand = false;
+#endif
     float floorT = floor_distance(*sc.cfg, o, d, maxT);
     if (floorT < minT) floorT = maxT;
     // Ties go to the ground, as on the CPU: a part standing on it (water in a basin, a glass) is in
@@ -52,6 +63,9 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
         isect.enter_first();
 #endif
         auto h = isect.intersect(ray(o, d, minT, reach), sc.geometry);
+#ifdef BOB_FUR
+        if (strand_hit(sc, o, d, minT, h.type != intersection_type::none ? h.distance : reach, s)) return true;
+#endif
         if (h.type != intersection_type::none) {
             uint tri = h.primitive_id;
             const device Attr &at = sc.attrs[tri];
@@ -114,12 +128,17 @@ inline float3 passes(const thread Scene &sc, uint tri, float3 d, float distance)
 
 // Opaque scenes only need one any-hit query. Otherwise follow consecutive
 // hits to account for cutouts and the Fresnel loss through glass.
+#ifdef BOB_FUR
+#define PAST_FUR(tr) strand_shadow(sc, o, d, maxT, tr)
+#else
+#define PAST_FUR(tr) tr
+#endif
 inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT) {
     if (floor_distance(*sc.cfg, o, d, maxT) < maxT) {
         const device RawMat &gm = sc.materials[sc.cfg->counts.x];
         if (gm.color.w >= 1.0f && (gm.pbr.z <= 0.0f || gm.pbr.x >= 1.0f)) return 0.0f;
     }
-    if (sc.cfg->counts.w == 0u) return 1.0f;
+    if (sc.cfg->counts.w == 0u) return PAST_FUR(1.0f);
     bool opaque = sc.cfg->options.z != 0;
     intersector<triangle_data> isect;
     isect.assume_geometry_type(geometry_type::triangle);
@@ -131,11 +150,11 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT)
     // one surface per triangle, even through many layers of cutout glass.
     for (uint i = 0; i < sc.cfg->counts.w && lo < maxT; ++i) {
         auto h = isect.intersect(ray(o, d, lo, maxT), sc.geometry);
-        if (h.type == intersection_type::none) return tr;
+        if (h.type == intersection_type::none) return PAST_FUR(tr);
         if (opaque) return 0.0f;
         tr *= passes(sc, h.primitive_id, d, h.distance);
         if (max3(tr) < 1e-3f) return 0.0f;
         lo = as_type<float>(as_type<uint>(h.distance) + 1u); // next positive float
     }
-    return tr;
+    return PAST_FUR(tr);
 }

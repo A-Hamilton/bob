@@ -5,12 +5,6 @@ inline float3 limit_energy(float3 v, float cap) {
     return cap > 0.0f && peak > cap ? v * (cap / peak) : v;
 }
 
-// Directions that turn with the triangle whose sides are e1 and e2.
-inline float3x3 triangle_frame(float3 e1, float3 e2) {
-    float3 x = unit(e1), z = unit(cross(e1, e2));
-    return float3x3(x, cross(z, x), z);
-}
-
 // eval_material() at p on triangle tri. A part that bind() bent has it as it was before the bend, so
 // that patterns stay on it. The direction of brushed grooves does not turn back, unlike on the CPU.
 inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 p, thread float3 &n,
@@ -97,12 +91,16 @@ inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, float3 
     } else {
         ls = emissive_sample(sc,p,rng);
     }
+    wi = ls.wi;
+    dist = ls.dist;
+#ifdef BOB_FUR
+    // Light reaches a strand from all round, and no way that it scatters has a density.
+    if (m.strand) return ls.dist > 0.0f ? strand_light(m, wo, ls.wi) * ls.radiance : float3(0.0f);
+#endif
     if (ls.dist <= 0.0f || dot(ls.wi,ng) <= 0.0f) return 0.0f;
     float3 f = eval_opaque(m, n, wo, ls.wi);
     if (max3(f) <= 0.0f) return 0.0f;
     float weight = ls.pdf > 0.0f ? power_heuristic(ls.pdf, pdf_opaque(m,n,wo,ls.wi,probs)) : 1.0f;
-    wi = ls.wi;
-    dist = ls.dist;
     return f * ls.radiance * weight;
 }
 
@@ -172,6 +170,10 @@ struct Path {
     uint bounce, queued, splits;
     bool guide, opaque;
     bool missed;        // nothing but a transparent background in this sample
+#ifdef BOB_FUR
+    bool fur, coat;     // the last thing met was a strand, and the first
+    uint more;          // strands met: light coats are light by what goes from strand to strand
+#endif
     Branch split;       // the last of those
 };
 
@@ -184,6 +186,10 @@ inline void path_start(thread Path &path, float3 o, float3 d) {
     path.passes = path.bounce = path.queued = path.splits = 0u;
     path.guide = true;
     path.opaque = path.missed = false;
+#ifdef BOB_FUR
+    path.fur = path.coat = false;
+    path.more = 0u;
+#endif
 }
 
 // Follows the path to the next surface. False where there is none and this way ends.
@@ -265,7 +271,18 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
     const device RawMat &raw = sc.materials[s.mat];
     float3 n = s.n;
     float fp = travel * cfg.params.z * (1.0f + 300.0f * blur);
+    uint most = cfg.frame.w;
+#ifdef BOB_FUR
+    Mat m;
+    if (s.strand) {
+        m = strand_material(sc, s);
+    } else {
+        m = material_at(sc, raw, s.p, n, s.tri, d, fp, travel * cfg.params.z);
+        m.strand = false;
+    }
+#else
     Mat m = material_at(sc, raw, s.p, n, s.tri, d, fp, travel * cfg.params.z);
+#endif
     if (blur > 0.0f && m.transmission <= 0.0f) {
         m.rough = max(m.rough,blur);
         m.cc_a = max(m.cc_a,blur*blur);
@@ -279,6 +296,15 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
         seg = max(s.t + eps, as_type<float>(as_type<uint>(s.t) + 1u));
         return true;
     }
+#ifdef BOB_FUR
+    if (s.strand) {
+        // What comes through this strand to the one before has been counted there, by visibility().
+        if (path.fur) m.asp = 0.0f;
+        ++path.more;
+    }
+    path.fur = s.strand;
+    most += path.more;
+#endif
     if (raw.fx.z > 0.0f && bounce < 2) {
         float r = clamp(raw.tex.w * 0.5f, 0.005f, 0.2f);
         Hit occlusion;
@@ -293,6 +319,9 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
         albedo = tint*m.base;
         normal = n;
         guide = false;
+#ifdef BOB_FUR
+        path.coat = s.strand;
+#endif
     }
     if (max3(m.emit) > 0.0f && s.front && !counted) {
         float w = 1.0f;
@@ -303,7 +332,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
         }
         L += limit_energy(beta*m.emit*w,cap);
     }
-    if (bounce >= cfg.frame.w) return false;
+    if (bounce >= most) return false;
     passes = 0;
     seg = 0.0f;
     float3 wo = -d;
@@ -363,28 +392,50 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
     if (raw.fx.w > 0.0f && s.front && max3(raw.sssRadius.xyz) > travel * cfg.params.z * 4.0f && !scatter(sc,raw,m,s,n,wo,beta,rng)) return false;
     float3 probs = lobe_probs(m,dot(n,wo));
     float3 po = s.p + s.ng * epsilon_at(s.p);
+#ifdef BOB_FUR
+    // Deep in fur one light, picked at random, stands for all.
+    uint lights = cfg.counts.y, pick = 0u;
+    bool few = m.strand && bounce > 0u;
+    if (few) pick = uint(rng.f() * float(lights));
+#endif
     for (uint j = 0; j < nSamples; ++j) {
         float3 way;
         float dist;
+#ifdef BOB_FUR
+        if (few && j < lights && j != pick) continue;
+#endif
         float3 light = beta * direct_sample(sc,m,s.p,n,s.ng,wo,probs,rng,j,way,dist);
+#ifdef BOB_FUR
+        if (few && j < lights) light *= float(lights);
+#endif
         if (max3(light) <= 0.0f) continue;
         light *= visibility(sc, po, way, dist);
         if (max3(light) > 0.0f) L += limit_energy(light, bounce >= 1 ? cfg.params.y : 0.0f);
     }
 
     float r = rng.f();
-    float2 u = rng.pair();
     float3 wi;
-    if (r < probs.x) {
+#ifdef BOB_FUR
+    if (m.strand) {
         blur = 0.6f;
-        wi = cosine_sample(n,u.x,u.y);
-    } else {
-        wi = sample_specular(m,n,wo,r>=probs.x+probs.y,u.x,u.y);
+        beta *= strand_sample(m,wo,rng,wi);
+        // Lights were sampled for all of what a strand scatters, and are passed by after it.
+        pdf = 0.0f;
+    } else
+#endif
+    {
+        float2 u = rng.pair();
+        if (r < probs.x) {
+            blur = 0.6f;
+            wi = cosine_sample(n,u.x,u.y);
+        } else {
+            wi = sample_specular(m,n,wo,r>=probs.x+probs.y,u.x,u.y);
+        }
+        if (dot(wi,s.ng) <= 0.0f) return false;
+        pdf = pdf_opaque(m,n,wo,wi,probs);
+        if (pdf <= 1e-12f) return false;
+        beta *= eval_opaque(m,n,wo,wi) / pdf;
     }
-    if (dot(wi,s.ng) <= 0.0f) return false;
-    pdf = pdf_opaque(m,n,wo,wi,probs);
-    if (pdf <= 1e-12f) return false;
-    beta *= eval_opaque(m,n,wo,wi) / pdf;
     opaque = true;
     o = po;
     d = wi;
@@ -458,6 +509,9 @@ inline void add_sample(const thread Path &path, thread Output &sum, thread uint 
     if (!all(isfinite(albedo))) albedo = 0.0f;
     if (!all(isfinite(normal))) normal = 0.0f;
     sum.color.xyz += c;
+#ifdef BOB_FUR
+    if (path.coat) sum.color.w += 1.0f;
+#endif
     sum.squares.xyz += float3(dot(c,c), dot(albedo,albedo), dot(normal,normal));
     sum.albedo.xyz += albedo;
     sum.normal.xyz += normal;

@@ -236,6 +236,25 @@ pub(super) fn render(
     if ctx.mats.iter().flat_map(|m| m.ti).any(|id| id as usize > images.len()) {
         return Err("missing texture referenced by a material".to_owned());
     }
+    // The pieces of the strands of fur, for the build in ../gpu: Metal gets none. Each is its start and
+    // radius, its way and how much that grows, then in bits the way of the strand at both ends, how
+    // dark it is there, and its material.
+    let mut hair: Vec<[F4; 3]> = Vec::with_capacity(ctx.hair.tris.len());
+    let way = |v: V3| {
+        let [x, y, z, _] = xyz(v, 0.0);
+        let k = 1.0 / (x.abs() + y.abs() + z.abs());
+        let out = (-z * k).max(0.0);
+        let f = |x: f32| ((x * k + out.copysign(x)) * 2047.0 + 2047.5) as u32;
+        f(x) | f(y) << 12
+    };
+    for (t, a) in ctx.hair.tris.iter().zip(&ctx.hair.attrs) {
+        let dark = xyz(a.n2, 0.0).map(|x| (x * 1023.0 + 0.5) as u32);
+        let looks = [way(a.n0) | a.mat << 24, way(a.n1) | (a.mat >> 8) << 24, dark[0] | dark[1] << 10 | dark[2] << 20 | (a.mat >> 16) << 30, a.edge];
+        hair.push([xyz(t.p0, t.e2.x.to_f32()), xyz(t.e1, t.e2.y.to_f32()), looks.map(f32::from_bits)]);
+    }
+    if !hair.is_empty() && materials.len() > 1 << 18 {
+        return Err("Metal supports up to 262144 materials in a scene with fur; use --cpu".to_owned());
+    }
     let world = ctx.world;
     let (ground_z, ground_id) = ctx.ground.map_or((0.0, u32::MAX), |(z, id)| (z.to_f32(), id as u32));
     let cfg = Config {
@@ -271,12 +290,13 @@ pub(super) fn render(
         blob(&emitters),
         blob(&images),
         blob(&pixels),
+        blob(&hair),
     ];
     let settings = [exposure as f32, rs.tonemap as f32, bloom, lens];
     let mut rgba = vec![0u8; w * h * 4];
     let mut timing = Timings { build_ms: 0.0, trace_ms: 0.0, finish_ms: 0.0, name: [0; 128] };
     let mut err = [0; 16384];
-    // SAFETY: all nine buffers are live and contain only contiguous initialized
+    // SAFETY: all ten buffers are live and contain only contiguous initialized
     // scalar data. Bridge.m copies the inputs, waits for completion and returns
     // exactly width * height RGBA pixels before any of these values can be dropped.
     let status = unsafe {

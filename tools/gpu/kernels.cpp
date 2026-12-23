@@ -61,12 +61,12 @@ struct Job {
     Output *outputs;
     float4 *a, *b, *c, *d;  // images, in the order of the kernel's own arguments
     void *out;              // hit counts while tracing, then the picture
+    uint2 size;             // of this launch in pixels
     float4 settings;
     uint4 batch;            // first sample, samples, left, top
-    uint2 size;             // of this launch in pixels
     uint2 knobs;
 };
-static_assert(sizeof(Job) == 448 && sizeof(Config) == 272 && sizeof(RawMat) == 224 && sizeof(Light) == 112
+static_assert(sizeof(Job) == 480 && sizeof(Config) == 272 && sizeof(RawMat) == 224 && sizeof(Light) == 112
               && sizeof(Output) == 64 && sizeof(TreeNode) == 64);
 
 // Work goes out in groups of 8 by 8 pixels.
@@ -94,6 +94,9 @@ static thread_local uint2 GROUP;
         uint2 p = GROUP * 8u + uint2(lane & 7u, lane >> 3);                   \
         if (p.x < j.size.x && p.y < j.size.y) call;                           \
     }
+#ifdef BOB_FUR  // the set of kernels that knows strands (fur.h)
+#define bob_trace bob_trace_fur
+#endif
 ENTRY bob_trace(Job j) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
                                                j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, p))
 ENTRY bob_moment(Job j) EACH_PIXEL(add_moment((Output *)j.a, j.outputs, j.knobs.x, j.knobs.y, p.y * j.size.x + p.x))

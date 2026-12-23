@@ -34,7 +34,10 @@ FLAGS = ["-std=c++17", f"-I{HERE / 'include'}", "-O3", "-Wall", "-Wno-unknown-at
 # compile on the first run. So those two are called, and loops stay loops. The step of the plain path
 # loop is called too: inlined, its lanes lost the point where they meet, and water took twice as long.
 CARD = ["--cuda-device-only", "-nogpulib", "-nogpuinc", "-fno-unroll-loops", "-ffp-contract=fast",
-        "-DCALLED=__attribute__((__noinline__)) inline", "-mllvm", "-inline-threshold=20000"]
+        "-DCALLED=__attribute__((__noinline__)) inline", "-mllvm"]
+CALLED, INLINED = "-inline-threshold=20000", "-inline-threshold=200000"
+# The sets of kernels: `CODE` in bridge.rs.
+SETS = {"kernels": [CALLED], "fur": [CALLED, "-DBOB_FUR"]}
 # Division and square root to the last bit cost several times more on a card, and no picture needs them.
 NVIDIA = ["-fcuda-flush-denormals-to-zero", "-mllvm", "-nvptx-prec-divf32=0"]
 
@@ -44,15 +47,15 @@ def clang():
     return [name]
 
 
-def ptx(out, arch="sm_52", flags=CARD + NVIDIA):
+def ptx(out, *flags, arch="sm_52"):
     """PTX for sm_52 (2014) runs on every later card: the driver compiles it for the one it finds."""
-    subprocess.run([*clang(), "-x", "cuda", *FLAGS, *flags, f"--cuda-gpu-arch={arch}", "-S",
+    subprocess.run([*clang(), "-x", "cuda", *FLAGS, *CARD, *flags, *NVIDIA, f"--cuda-gpu-arch={arch}", "-S",
                     HERE / "kernels.cpp", "-o", out], check=True)
 
 
-def amd(arch, out):
+def amd(arch, out, *flags):
     # Code object version 4 is read by ROCm 4.5 and everything after it.
-    subprocess.run([*clang(), "-x", "hip", *FLAGS, *CARD, f"--offload-arch={arch}", "-mcode-object-version=4",
+    subprocess.run([*clang(), "-x", "hip", *FLAGS, *CARD, *flags, f"--offload-arch={arch}", "-mcode-object-version=4",
                     "-fno-hip-fp32-correctly-rounded-divide-sqrt", "--no-gpu-bundle-output",
                     HERE / "kernels.cpp", "-o", out], check=True)
 
@@ -74,16 +77,20 @@ def bundle(codes, out):
 def kernels(work, jobs):
     arches = os.environ.get("BOB_AMD_ARCH", "").split() or AMD
     with ThreadPoolExecutor(jobs) as pool:
-        waits = [pool.submit(ptx, work / "kernels.ptx")] + [pool.submit(amd, a, work / f"{a}.o") for a in arches]
+        waits = [pool.submit(ptx, work / "inline.ptx", INLINED)]
+        for name, flags in SETS.items():
+            waits += [pool.submit(ptx, work / f"{name}.ptx", *flags)]
+            waits += [pool.submit(amd, a, work / f"{name}.{a}.o", *flags) for a in arches]
         for w in waits:
             w.result()
-    text = (work / "kernels.ptx").read_text()
-    text = re.sub(r"^\s*//.*\n", "", text, flags=re.M)
-    # Names of functions that only the file itself uses.
-    for i, name in enumerate(dict.fromkeys(re.findall(r"\b_ZN\w+", text))):
-        text = re.sub(rf"\b{name}\b", f"f{i}", text)
-    (work / "kernels.ptx").write_text(text)
-    bundle([(a, (work / f"{a}.o").read_bytes()) for a in arches], work / "kernels.amd")
+    for name in SETS:
+        bundle([(a, (work / f"{name}.{a}.o").read_bytes()) for a in arches], work / f"{name}.amd")
+    for path in work.glob("*.ptx"):
+        text = re.sub(r"^\s*//.*\n", "", path.read_text(), flags=re.M)
+        # Names of functions that only the file itself uses.
+        for i, name in enumerate(dict.fromkeys(re.findall(r"\b_ZN\w+", text))):
+            text = re.sub(rf"\b{name}\b", f"f{i}", text)
+        path.write_text(text)
 
 
 def edit(path, *changes):
@@ -123,7 +130,11 @@ def prepare(work):
     edit(work / "render.rs",
          ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, wanted};"),
          ("    // The CPU adds up the moments of motion blur.\n    let metal = metal && last && moment == 0;",
-          "    let metal = metal && select::can(parts, moment, last);"))
+          "    let metal = metal && select::can(parts, moment, last);"),
+         # As the tree of the triangles, Bob's own of the strands is only for measuring the light.
+         ("    c.hair = Bvh::build(tris, attrs, true);",
+          "    c.hair = if c.bvh.quads.is_empty() {\n        Bvh { pairs: Vec::new(), quads: Vec::new(), root: (0, 0), tris, attrs, hair: true }\n"
+          "    } else {\n        Bvh::build(tris, attrs, true)\n    };"))
     edit(work / "cli.rs",
          ("Opts { metal: true,", "Opts { metal: render::wanted(),"),
          ('                    "metal" | "gpu" => true,\n                    "cpu" => false,\n                    _ => return Err(st("--device expects metal or cpu")),',
@@ -133,7 +144,8 @@ def prepare(work):
           "render and eval accept --gpu (the default when there is a card), --device N or --cpu"),
          ('            say(&format!("metal  {} (ray tracing)\\n", render::device()?));', "            say(&render::devices());"),
          ('    if o.metal && sc.has_coat_map() {\n        return Err(st("Metal does not support clearcoat_tex; use --cpu"));\n    }\n'
-          '    if o.metal && sc.uv_maps() {\n        return Err(st("Metal does not support pictures on by UVs; use --cpu"));\n    }\n', ""))
+          '    if o.metal && sc.uv_maps() {\n        return Err(st("Metal does not support pictures on by UVs; use --cpu"));\n    }\n'
+          '    if o.metal && sc.furry() {\n        return Err(st("Metal does not support fur; use --cpu"));\n    }\n', ""))
 
 
 def main():
@@ -149,8 +161,8 @@ def main():
         (work / "src").mkdir()
         prepare(work / "src")
         kernels(work, jobs)
-        for f in ("kernels.ptx", "kernels.amd"):
-            (work / f).replace(work / "src/render" / f)
+        for f in [*work.glob("*.ptx"), *work.glob("*.amd")]:
+            f.replace(work / "src/render" / f.name)
         if "--standin" in sys.argv:
             standin(OUT / "libstandin.so")
         subprocess.run(["rustc", "--edition=2021", "-O", "-C", "strip=symbols", "-C", f"codegen-units={min(jobs, 16)}",
@@ -160,8 +172,11 @@ def main():
 
 
 def standin(out):
-    subprocess.run([*clang(), *FLAGS, "-DCALLED=inline", *os.environ.get("BOB_STANDIN_FLAGS", "").split(),
-                    "-shared", "-fPIC", HERE / "standin.cpp", "-o", out], check=True)
+    flags = [*clang(), *FLAGS, "-DCALLED=inline", "-fPIC", *os.environ.get("BOB_STANDIN_FLAGS", "").split()]
+    with tempfile.TemporaryDirectory() as work:
+        fur = Path(work) / "fur.o"
+        subprocess.run([*flags, "-DBOB_FUR", "-c", HERE / "standin.cpp", "-o", fur], check=True)
+        subprocess.run([*flags, "-shared", HERE / "standin.cpp", fur, "-o", out], check=True)
 
 
 if __name__ == "__main__":

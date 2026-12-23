@@ -32,6 +32,9 @@ struct Mat {
     float asp;
     float2 bt;          // horizontal rough direction before projection, zero for default
     bool lam;
+#ifdef BOB_FUR  // the strands of fur, in ../../gpu/fur.h
+    bool strand;
+#endif
 };
 
 struct Light {
@@ -71,7 +74,8 @@ struct Config {
 struct ImageInfo { uint width, height, offset, length; }; // length with its smaller copies, which follow it
 struct Emitter { uint tri; float cdf; float lum; float pad; };
 // squares accumulates the squared lengths of the colour, albedo and normal. The guide w lanes hold
-// the RNG state between batches, then the inverse hit count and hit count respectively.
+// the RNG state between batches, then the inverse hit count and hit count respectively. That of the
+// colour counts the samples that met fur.
 struct Output { float4 color; float4 albedo; float4 normal; float4 squares; };
 struct Attr { float4 n0, n1, n2; }; // n0.w = bitcast material index, n1.w = bitcast edge index
 struct LightSample { float3 wi; float dist; float3 radiance; float pdf; }; // dist <= 0 if invalid, radiance pre-divided by pdf
@@ -84,4 +88,9 @@ inline void onb(float3 n, thread float3 &t, thread float3 &b) {
     float a = -1.0f / (s + n.z), h = n.x * n.y * a;
     t = float3(1.0f + s * n.x * n.x * a, s*h, -s*n.x);
     b = float3(h, s + n.y*n.y*a, -n.y);
+}
+// Directions that turn with the triangle whose sides are e1 and e2.
+inline float3x3 triangle_frame(float3 e1, float3 e2) {
+    float3 x = unit(e1), z = unit(cross(e1, e2));
+    return float3x3(x, cross(z, x), z);
 }
