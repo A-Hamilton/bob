@@ -31,8 +31,9 @@ inline float streaks(const device Air &a, float3 p) {
 }
 inline float sweep(const device Air &a, float3 o, float3 d, float t) {
     float high = AIR_LOW / a.unit;
+    t = min(t, 100.0f / a.unit);
     float at = d.z < -1e-6f ? clamp((high * 0.7f - o.z) / d.z, 0.0f, t) : t;
-    return murk(a.low, high, o, d, min(t, 100.0f / a.unit)) * streaks(a, o + d * at);
+    return murk(a.low, high, o, d, t) * streaks(a, o + d * at);
 }
 
 // How the light at `v` from the start of a ray along d lies to its first `end` metres: how far along it
@@ -129,7 +130,7 @@ inline void air_fog(const thread Scene &sc, float3 o, float3 d, float tmax, bool
     float depth = murk(w.bottom.w, w.fog.w, o, d, tmax);
     if (a.low > 0.0f) depth += sweep(a, o, d, tmax);
     if (a.lit != 0u && first) radiance += beta * halo(sc, o, d, tmax, rng);
-    float tr = exp(-min(80.0f, depth));
+    float tr = exp(-clamp(depth, 0.0f, 80.0f));
     float3 color = w.horizon.w > 0.0f || a.lit != 0u ? sky(w, unit(float3(d.xy, max(d.z, 0.03f)))) : w.fog.xyz * w.top.w;
     radiance += beta * color * (1.0f - tr);
     beta *= tr < 1e-4f ? 0.0f : tr;
