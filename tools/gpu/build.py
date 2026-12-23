@@ -131,7 +131,8 @@ def prepare(work):
     (work / "render/gpu.rs").write_text(s, encoding="utf-8")
 
     edit(work / "render.rs",
-         ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, halves, wanted};"),
+         ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, halves, render, wanted};"),
+         ("pub fn render(sc: &Scene,", "fn render_on(sc: &Scene,"),
          ("    // The CPU adds up the moments of motion blur.\n    let metal = metal && last && moment == 0;",
           "    let metal = metal && select::can(parts, moment, last);"),
          ("    if metal {\n        return gpu::render(",
@@ -160,7 +161,7 @@ def prepare(work):
           "    let nset = o.sets.len();\n    let mut r = Ok(());\n"),
          ("Opts { metal: true,", "Opts { metal: render::wanted(),"),
          ('                    "metal" | "gpu" => true,\n                    "cpu" => false,\n                    _ => return Err(st("--device expects metal or cpu")),',
-          '                    "gpu" => true,\n                    "cpu" => false,\n                    n => { render::choose(n)?; true }'),
+          '                    "gpu" => { render::choose("")?; true }\n                    "cpu" => false,\n                    n => { render::choose(n)?; true }'),
          ('            "--gpu" => o.metal = true,', '            "--gpu" => { o.metal = true; render::choose("")?; }'),
          ("render and eval accept --gpu (default) or --cpu",
           "render and eval accept --gpu (the default when there is a card), --device N or --cpu"),

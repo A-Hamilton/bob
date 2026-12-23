@@ -67,6 +67,23 @@ class Gpu(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertRegex(r.stdout + r.stderr, r"no room for the samples, 33\.2 MB: 2\d of its 21 MB are free \(error 2")
 
+    def test_what_happens_when_the_card_fails(self):
+        if "BOB_GPU_LIB" not in os.environ:
+            self.skipTest("only the stand-in fails when it is told to")
+        for wrong, word in (("BOB_STANDIN_FAIL", "702"), ("BOB_STANDIN_MB", "0")):
+            with self.subTest(wrong), TemporaryDirectory() as d:
+                run = lambda name, *how, **env: subprocess.run([BOB, "eval", "-", "-q", *how, "--size", "96x54", "--spp", "2", "--render", f"{d}/{name}.png"],
+                                                               text=True, capture_output=True, input='p = box(1) | mat("glass")\nrender(shutter=0.5, fps=10)\n',
+                                                               env={**os.environ, **env})
+                asked = run("a", "--gpu", **{wrong: word})
+                self.assertNotEqual(asked.returncode, 0)
+                self.assertIn("--cpu", asked.stdout + asked.stderr)
+                free = run("b", **{wrong: word})
+                self.assertEqual(free.returncode, 0, free.stdout + free.stderr)
+                self.assertEqual(free.stderr.count("note: rendering on the CPU, because the GPU did not"), 1)
+                run("c", "--cpu")
+                self.assertEqual(Path(d, "b.png").read_bytes(), Path(d, "c.png").read_bytes())
+
     def test_a_batch_is_shared_by_two_processes(self):
         with TemporaryDirectory() as d:
             names = [f"s{i}.pipe" for i in range(3)]
@@ -74,6 +91,7 @@ class Gpu(unittest.TestCase):
                 (Path(d) / name).write_text(f"p = box(1,1,{i + 1})\n")
             run = lambda *a: subprocess.run([BOB, "eval", *a, "--gpu", "--size", "48x27", "--spp", "4"], text=True, capture_output=True, cwd=d)
             r = run(*names, "none.pipe", "--out-dir", ".", "--ext", "png")
+            self.assertEqual([p.name for p in Path(d).glob("*.png")].__len__(), 3)
             self.assertNotEqual(r.returncode, 0)
             self.assertEqual(r.stdout.count('"ok":true'), 3, r.stdout + r.stderr)
             self.assertEqual((r.stdout + r.stderr).count('"ok":false'), 1)

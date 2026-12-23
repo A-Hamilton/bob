@@ -219,9 +219,9 @@ impl Driver {
         }
         // Most of these numbers are the same in both makers' headers.
         let hint = match code {
-            2 => "\nAnother program may have the card's memory. A smaller picture or --cpu needs less.",
-            702 => "\nThe system stops a card that works too long without a pause. Set BOB_GPU_SLICE=50 for shorter pauses, or use --cpu.",
-            700 | 709 | 710 | 719 => "\nThe card gave up on this picture. Try again, or use --cpu.",
+            2 => "\nAnother program may have the card's memory. A smaller picture needs less.",
+            702 => "\nThe system stops a card that works too long without a pause. BOB_GPU_SLICE=30 gives it one every 30 ms.",
+            700 | 709 | 710 | 719 => "\nThe card gave up on this picture. It may work the next time.",
             218 | 222 if self.cuda => "\nThe driver may be too old for these kernels: a newer one from NVIDIA should take them.",
             _ => "",
         };
@@ -251,9 +251,13 @@ impl Driver {
         }
         let set: unsafe extern "C" fn(u64) -> i32 = entry!(self.lib, "cuCtxSetCurrent");
         let retain: unsafe extern "C" fn(*mut u64, i32) -> i32 = entry!(self.lib, "cuDevicePrimaryCtxRetain");
-        let flags: unsafe extern "C" fn(i32, u32) -> i32 = entry!(self.lib, "cuDevicePrimaryCtxSetFlags_v2");
+        let flags = library::find(self.lib, "cuDevicePrimaryCtxSetFlags_v2"); // since CUDA 11
+        if !flags.is_null() {
+            // SAFETY: NVIDIA declares it so.
+            let flags: unsafe extern "C" fn(i32, u32) -> i32 = unsafe { std::mem::transmute(flags) };
+            unsafe { flags(id, 4) }; // sleep while waiting, not spin; refused if already in use
+        }
         let mut ctx = 0;
-        unsafe { flags(id, 4) }; // sleep while waiting, not spin; refused if already in use
         self.ok(unsafe { retain(&mut ctx, id) }, "cannot use the card")?;
         self.ok(unsafe { set(ctx) }, "cannot use the card")
     }
@@ -321,6 +325,8 @@ fn text(buf: &[u8]) -> String {
 // ---- Cards.
 #[derive(Clone)]
 struct Card {
+    /// Its line in the list of `devices`.
+    number: i32,
     driver: Driver,
     id: i32,
     name: String,
@@ -328,6 +334,9 @@ struct Card {
     score: f64,
     /// Whether the step inlined is faster with many triangles too: on an A10 it is, on a T4 it is not.
     recent: bool,
+    /// How long a launch may take, in seconds. A card that also draws the screen cannot do so meanwhile,
+    /// and the system resets one that is busy for some seconds.
+    busy: f64,
 }
 
 /// Every card of both makers, and why a maker has none.
@@ -364,17 +373,20 @@ fn cards() -> (Vec<Card>, Vec<String>) {
                 unsafe { (driver.attribute)(&mut v, a, id) };
                 v as f64
             };
-            // Integrated, units, kHz: the numbers of these in the two headers.
+            // Integrated, units, kHz, and below whether launches have a time limit: their numbers in the two headers.
             let (shared, units, clock) = if cuda { (ask(18), ask(16), ask(13)) } else { (ask(16), ask(63), ask(5)) };
+            let limited = cfg!(windows) || shared > 0.0 || ask(if cuda { 17 } else { 18 }) > 0.0;
             let kind = driver.kind(id);
             let api = if cuda { format!("CUDA {}.{}", version / 1000, version / 10 % 100) }
                 else { format!("HIP {}.{}", version / 10_000_000, version / 100_000 % 100) };
             found.push(Card {
+                number: found.len() as i32,
                 driver,
                 id,
                 name: format!("{maker} {}", text(&b).trim_start_matches("NVIDIA ").trim_start_matches("AMD ")),
                 detail: format!("{}{:.0} GB, {api}", if kind.is_empty() { kind } else { kind + ", " }, memory as f64 / 1_073_741_824.0),
                 score: units * clock * if cuda { 2.0 } else { 1.0 } * if shared > 0.0 { 0.01 } else { 1.0 } + memory as f64 * 1e-12,
+                busy: std::env::var("BOB_GPU_SLICE").ok().and_then(|s| s.parse().ok()).unwrap_or(if limited { 100.0 } else { 400.0 }) / 1e3,
                 recent: cuda && ask(75) >= 8.0, // the major number of its compute capability
             });
         }
@@ -388,8 +400,9 @@ pub fn choose(n: i32) {
     CHOICE.store(n, Ordering::Relaxed);
 }
 
-fn pick() -> Result<Card, String> {
-    let (found, why) = cards();
+/// The cards to try, the best first, or only the one asked for.
+fn pick() -> Result<Vec<Card>, String> {
+    let (mut found, why) = cards();
     let n = CHOICE.load(Ordering::Relaxed);
     if found.is_empty() {
         return Err(format!("no usable GPU\n  {}", why.join("\n  ")));
@@ -397,8 +410,26 @@ fn pick() -> Result<Card, String> {
     if n >= found.len() as i32 {
         return Err(format!("there is no device {n}: `devices` lists 0 to {}", found.len() - 1));
     }
-    let best = (0..found.len()).fold(0, |a, b| if found[b].score > found[a].score { b } else { a });
-    Ok(found[if n < 0 { best } else { n as usize }].clone())
+    if n >= 0 {
+        return Ok(vec![found.swap_remove(n as usize)]);
+    }
+    let ours = super::select::shared();
+    found.sort_by(|a, b| b.score.total_cmp(&a.score));
+    if let Some(i) = ours {
+        found.sort_by_key(|c| c.number != i);
+    }
+    Ok(found)
+}
+
+/// The numbers of the cards that share a batch: all that are at least half as fast as the best.
+pub fn team() -> Vec<i32> {
+    let n = CHOICE.load(Ordering::Relaxed);
+    if n >= 0 {
+        return vec![n];
+    }
+    let found = cards().0;
+    let best = found.iter().fold(0.0, |a: f64, c| a.max(c.score));
+    (0..found.len()).filter(|&i| found[i].score * 2.0 >= best).map(|i| i as i32).collect()
 }
 
 /// One line per card, with the one `--gpu` takes marked, then why a maker has none.
@@ -610,6 +641,22 @@ struct Loaded {
 }
 static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
 
+impl Loaded {
+    /// Makes the card current for this thread and has it take this set of kernels.
+    fn ready(&mut self, set: usize) -> Result<(), String> {
+        let (d, start) = (self.card.driver, Instant::now());
+        let name = |e| format!("{}: {e}", self.card.name);
+        d.select(self.card.id).map_err(name)?;
+        if self.kernels[set][0] == 0 {
+            self.kernels[set] = d.load(set).map_err(name)?;
+            if told() {
+                eprintln!("gpu: kernels {set} ready after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Buffers on the card, freed when the frame is done or fails.
 struct Memory {
     driver: Driver,
@@ -656,25 +703,36 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         return Err("invalid picture size or incomplete triangles".to_owned());
     }
     let start = Instant::now();
-    let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_none() {
-        let card = pick()?;
-        card.driver.select(card.id)?;
-        *slot = Some(Loaded { card, kernels: [[0; 12]; 4], corners: Vec::new(), held: Vec::new(), sums: Vec::new(), summed: 0 });
-    }
-    let Some(gpu) = slot.as_mut() else { return Err("no usable GPU".to_owned()) };
-    let d = gpu.card.driver;
-    d.select(gpu.card.id)?;
     // RawMat: its fourth vector has the metal and the glass.
     let number = |m: &[u8], i: usize| f32::from_ne_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
     let clear = blobs[4].chunks_exact(224).any(|m| number(m, 56) > 0.0 && number(m, 48) < 1.0);
-    let set = if !blobs[10].is_empty() { AIR } else if !blobs[9].is_empty() { FUR } else if !d.cuda || clear || triangles > 100_000 && !gpu.card.recent { PLAIN } else { INLINE };
-    if gpu.kernels[set][0] == 0 {
-        gpu.kernels[set] = d.load(set).map_err(|e| format!("{}: {e}", gpu.card.name))?;
-        if told() {
-            eprintln!("gpu: kernels {set} ready after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+    let set = |card: &Card| if !blobs[10].is_empty() { AIR } else if !blobs[9].is_empty() { FUR }
+        else if !card.driver.cuda || clear || triangles > 100_000 && !card.recent { PLAIN } else { INLINE };
+    let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        // The best card that takes the kernels.
+        let mut why = Vec::new();
+        for card in pick()? {
+            let mut gpu = Loaded { card, kernels: [[0; 12]; 4], corners: Vec::new(), held: Vec::new(), sums: Vec::new(), summed: 0 };
+            match gpu.ready(set(&gpu.card)) {
+                Ok(()) => {
+                    if !why.is_empty() {
+                        eprintln!("note: rendering on {}, because of\n  {}", gpu.card.name, why.join("\n  "));
+                    }
+                    *slot = Some(gpu);
+                    break;
+                }
+                Err(e) => why.push(e),
+            }
+        }
+        if slot.is_none() {
+            return Err(why.join("\n"));
         }
     }
+    let Some(gpu) = slot.as_mut() else { return Err("no usable GPU".to_owned()) };
+    let set = set(&gpu.card);
+    gpu.ready(set)?;
+    let d = gpu.card.driver;
     let kernels = gpu.kernels[set];
     for (t, c) in timings.name.iter_mut().zip(gpu.card.name.bytes()) {
         *t = c;
@@ -766,29 +824,38 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
 
     let told = told();
     let spent: [std::cell::Cell<(u32, f64, f64)>; 12] = Default::default();
+    // A launch is kept to a fraction of a second, or a card that also draws the screen would freeze
+    // it and be reset. Samples and pixels per launch do not change the picture.
+    let busy = gpu.card.busy;
     let run = |kernel: usize, job: &Job, wait: bool| {
-        let (t, wait) = (Instant::now(), wait || told);
-        let mut args = [job as *const Job as *mut c_void];
-        let (x, y) = ((job.size[0] + 7) / 8, (job.size[1] + 7) / 8);
-        d.ok(unsafe { (d.launch)(kernels[kernel], x, y, 1, 64, 1, 1, 0, 0, args.as_mut_ptr(), null_mut()) }, KERNELS[kernel])?;
-        if wait {
-            d.ok(unsafe { (d.wait)() }, KERNELS[kernel])?;
+        let mut job = *job;
+        let (x, high) = ((job.size[0] + 7) / 8, (job.size[1] + 7) / 8);
+        // The first pixel row of those that trace is in the job already, the others start at the top.
+        let most = if kernel == TRACE { high } else { ((1 << 15) / x).max(1) };
+        for first in (0..high).step_by(most as usize) {
+            let t = Instant::now();
+            if kernel != TRACE {
+                job.batch[3] = first * 8;
+            }
+            let mut args = [&job as *const Job as *mut c_void];
+            d.ok(unsafe { (d.launch)(kernels[kernel], x, most.min(high - first), 1, 64, 1, 1, 0, 0, args.as_mut_ptr(), null_mut()) }, KERNELS[kernel])?;
+            // Windows hands launches on in one lump if nothing waits for them.
+            if wait || told || busy < 0.4 {
+                d.ok(unsafe { (d.wait)() }, KERNELS[kernel])?;
+            }
+            let (n, all, most) = spent[kernel].get();
+            let t = t.elapsed().as_secs_f64() * 1e3;
+            spent[kernel].set((n + 1, all + t, most.max(t)));
         }
-        let (n, all, most) = spent[kernel].get();
-        let t = t.elapsed().as_secs_f64() * 1e3;
-        spent[kernel].set((n + 1, all + t, most.max(t)));
         Ok::<(), String>(())
     };
 
-    // A launch is kept to a fraction of a second, or a card that also draws the screen would freeze
-    // it and be reset. Samples and pixels per launch do not change the picture.
     let turn = super::select::turn();
     let start = Instant::now();
     let tell = |what: &str, n: usize| if told {
         eprintln!("gpu: {what} ({n}) done after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
     };
-    let most = std::env::var("BOB_GPU_SLICE").ok().and_then(|s| s.parse().ok()).unwrap_or(400.0) / 1e3;
-    let mut budget = (1usize << 20) * 6 / bounces.max(6) as usize;
+    let mut budget = (1usize << if busy < 0.4 { 18 } else { 20 }) * 6 / bounces.max(6) as usize;
     let mut s = 0;
     while s < samples {
         // All pixels at once, and only as many samples of each as that leaves room for: a card has work for
@@ -805,9 +872,9 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
             y += rows;
             let t = t.elapsed().as_secs_f64();
             // Within a pass the batch is fixed, so only the rows follow the new budget.
-            if t < most / 4.0 && budget < 1 << 28 {
+            if t < busy / 4.0 && budget < 1 << 28 {
                 budget *= 2;
-            } else if t > most {
+            } else if t > busy {
                 budget = (budget / 2).max(1 << 12);
             }
         }
@@ -933,7 +1000,7 @@ pub unsafe extern "C" fn bob_render(_: *const c_char, buffers: *const Blob, sett
 #[no_mangle]
 pub unsafe extern "C" fn bob_device(name: *mut u8, capacity: usize) -> i32 {
     let (s, code) = match pick() {
-        Ok(c) => (c.name, 0),
+        Ok(c) => (c[0].name.clone(), 0),
         Err(e) => (e, 1),
     };
     let n = s.len().min(capacity - 1);

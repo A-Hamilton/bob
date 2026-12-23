@@ -47,7 +47,11 @@ static bool inside(char *p, size_t n) {
     return i != blocks.begin() && (--i, p + n <= i->first + i->second);
 }
 static int start(unsigned) { return 0; }
-static int count(int *n) { return *n = 1, 0; }
+// BOB_STANDIN_CARDS is how many there are.
+static int count(int *n) {
+    const char *t = getenv("BOB_STANDIN_CARDS");
+    return *n = t ? atoi(t) : 1, 0;
+}
 static int name(char *s, int n, int) { return snprintf(s, n, "stand-in on the CPU, not a card"), 0; }
 // BOB_STANDIN_MB is how much it has: 8 GB without.
 static size_t room() {
@@ -113,7 +117,11 @@ static int launch(Kernel f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, 
     for (auto &p : pool) p.join();
     return 0;
 }
-static int nothing() { return 0; }
+// BOB_STANDIN_FAIL is what every wait gives, as a card that was reset.
+static int nothing() {
+    const char *t = getenv("BOB_STANDIN_FAIL");
+    return t ? atoi(t) : 0;
+}
 
 // The same calls under both makers' names.
 #define BOTH(cu, hip, f, args, ...) API cu args { return f(__VA_ARGS__); } API hip args { return f(__VA_ARGS__); }
