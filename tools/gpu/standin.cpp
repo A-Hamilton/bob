@@ -2,7 +2,7 @@
 // carried out by running the same kernels as ordinary C++ on the CPU. It shows that the kernels are
 // right and that the calls fit together. It cannot show that a real card's compiler and driver agree.
 //   F="-std=c++17 -O2 -fPIC -fno-strict-aliasing -Iinclude"; clang++ $F -DBOB_FUR -c standin.cpp -o fur.o
-//   clang++ $F -shared standin.cpp fur.o -o libstandin.so
+//   clang++ $F -DBOB_FUR -DBOB_AIR -c standin.cpp -o air.o; clang++ $F -shared standin.cpp fur.o air.o -o libstandin.so
 //   BOB_GPU_LIB=$PWD/libstandin.so bob-gpu render --gpu ...      (BOB_GPU_API=hip for the other half)
 #include <atomic>
 #include <cstdio>
@@ -21,11 +21,12 @@ typedef void (*Kernel)(const void *, unsigned, unsigned);
 template <void f(Job)> static void group(const void *job, unsigned x, unsigned y) {
     for (LANE = 0, GROUP = uint2(x, y); LANE < 64; ++LANE) f(*(const Job *)job);
 }
-#ifdef BOB_FUR  // the second object: the kernel for scenes with fur
-extern const Kernel trace_fur;
+extern const Kernel trace_fur, trace_air[4];
+#if defined(BOB_AIR)  // the third object: the kernels for scenes with weather
+const Kernel trace_air[4] = {group<bob_trace>, group<bob_flakes>, group<bob_strew>, group<bob_fall>};
+#elif defined(BOB_FUR)  // the second: the one for scenes with fur
 const Kernel trace_fur = group<bob_trace>;
 #else
-extern const Kernel trace_fur;
 #define K(name) {#name, group<name>}
 static const std::map<std::string, Kernel> kernels = {
     K(bob_trace), K(bob_prepare), K(bob_paint), K(bob_filter), K(bob_resolve), K(bob_bloom_start), K(bob_bloom_pass),
@@ -53,6 +54,9 @@ static int attribute(int *v, int, int) { return *v = 1, 0; }
 static int version(int *v) { return *v = 12040, 0; }
 static int function(Kernel *f, void *, const char *s) {
     if (!strcmp(s, "bob_trace_fur")) return *f = trace_fur, 0;
+    const char *air[4] = {"bob_trace_air", "bob_flakes", "bob_strew", "bob_fall"};
+    for (int i = 0; i < 4; ++i)
+        if (!strcmp(s, air[i])) return *f = trace_air[i], 0;
     auto i = kernels.find(s);
     return i == kernels.end() ? 500 : (*f = i->second, 0);
 }

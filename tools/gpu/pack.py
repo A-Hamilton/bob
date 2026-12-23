@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-FILES = ["tools/gpu/kernels.cpp", "tools/gpu/standin.cpp", "tools/gpu/bridge.rs", "tools/gpu/replay.rs", "tools/gpu/build.py",
+FILES = ["tools/gpu/kernels.cpp", "tools/gpu/fur.h", "tools/gpu/air.h", "tools/gpu/fall.h", "tools/gpu/standin.cpp", "tools/gpu/bridge.rs", "tools/gpu/replay.rs", "tools/gpu/build.py",
          "tools/gpu/include/metal_stdlib", "tools/gpu/include/metal_raytracing",
          *(f"tools/metal/shaders/{n}.metal" for n in "Shared Random BSDF Materials Lights Intersect Trace Denoise Finish".split())]
 

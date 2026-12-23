@@ -32,6 +32,9 @@ FN bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s, thr
 #include "../metal/shaders/Trace.metal"
 #include "../metal/shaders/Denoise.metal"
 #include "../metal/shaders/Finish.metal"
+#ifdef BOB_AIR
+#include "fall.h"
+#endif
 
 // Motion blur: adds a moment to those before, and after the last makes the samples of the whole frame.
 // The noise is that within the moments, as on the CPU: what moves is not noise. In between, `squares`
@@ -73,8 +76,10 @@ struct Job {
     float4 settings;
     uint4 batch;            // first sample, samples, left, top
     uint2 knobs;
+    const void *air;        // the weather, and the depths of the samples
+    float *depth;
 };
-static_assert(sizeof(Job) == 480 && sizeof(Config) == 272 && sizeof(RawMat) == 224 && sizeof(Light) == 112
+static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == 224 && sizeof(Light) == 112
               && sizeof(Output) == 64 && sizeof(TreeNode) == 64);
 
 // Work goes out in groups of 8 by 8 pixels.
@@ -102,11 +107,37 @@ static thread_local uint2 GROUP;
         uint2 p = GROUP * 8u + uint2(lane & 7u, lane >> 3);                   \
         if (p.x < j.size.x && p.y < j.size.y) call;                           \
     }
-#ifdef BOB_FUR  // the set of kernels that knows strands (fur.h)
+#if defined(BOB_AIR)  // the set of kernels that knows weather and strands (air.h)
+#define bob_trace bob_trace_air
+#define WEATHER (const Air *)j.air, j.depth,
+#elif defined(BOB_FUR)  // that which knows strands (fur.h)
 #define bob_trace bob_trace_fur
+#define WEATHER
+#else
+#define WEATHER
 #endif
 ENTRY bob_trace(Job j) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
-                                               j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, p))
+                                               j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, WEATHER p))
+#ifdef BOB_AIR
+// a: the flakes, b: of every 8 by 8 pixels the first of c, the numbers of those flakes that lie there.
+FN void light_flakes(const Job &j, uint i) {
+    Scene sc = {&j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters, j.info, j.pixels, j.geometry,
+                (const Air *)j.air};
+    if (i < j.batch.x) light_flake(sc, ((Flake *)j.a)[i], j.batch.y, j.knobs);
+}
+FN void add_fall(const Job &j, uint2 p) {
+    const uint *first = (const uint *)j.b + (p.y / 8u) * ((j.size.x + 7u) / 8u) + p.x / 8u;
+    uint i = p.y * j.size.x + p.x, n = ((const Air *)j.air)->depths;
+    float4 sum = strew((const Flake *)j.a, (const uint *)j.c + first[0], first[1] - first[0], float2(p), j.depth, i, n);
+    j.d[i] = j.knobs.x == 0u ? sum : j.d[i] + sum;
+}
+FN void put_fall(const Job &j, uint i) {
+    j.a[i] = fallen(j.a[i], j.d[i] / float(j.knobs.x), j.cfg.options.w != 0u, float(j.cfg.frame.z));
+}
+ENTRY bob_flakes(Job j) EACH_PIXEL(light_flakes(j, p.y * j.size.x + p.x))
+ENTRY bob_strew(Job j) EACH_PIXEL(add_fall(j, p))
+ENTRY bob_fall(Job j) EACH_PIXEL(put_fall(j, p.y * j.size.x + p.x))
+#endif
 ENTRY bob_moment(Job j) EACH_PIXEL(add_moment((Output *)j.a, j.outputs, j.knobs.x, j.knobs.y, p.y * j.size.x + p.x))
 ENTRY bob_prepare(Job j) EACH_PIXEL(denoise_prepare(j.cfg, j.outputs, j.a, j.b, j.c, p))
 ENTRY bob_paint(Job j) EACH_PIXEL(denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knobs.x, p))

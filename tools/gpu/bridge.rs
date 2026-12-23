@@ -9,18 +9,20 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 /// Made by build.py beside this file: PTX for every NVIDIA card (the driver compiles it), and one
-/// file with a code object for each kind of AMD card. A scene loads one of three sets: the plain one,
-/// that with the strands of fur, and one for NVIDIA cards and simple scenes with the step of a path
-/// inlined into its loop. That is quicker until lanes wait for each other, as they do with glass, water
+/// file with a code object for each kind of AMD card. A scene loads one of four sets: the plain one,
+/// that with the strands of fur, that with these and weather, and one for NVIDIA cards and simple scenes
+/// with the step of a path inlined into its loop. That is quicker until lanes wait for each other, as they do with glass, water
 /// and very many triangles.
-static CODE: [(&[u8], &[u8]); 3] = [(include_bytes!("kernels.ptx"), include_bytes!("kernels.amd")),
-    (include_bytes!("fur.ptx"), include_bytes!("fur.amd")), (include_bytes!("inline.ptx"), &[])];
+static CODE: [(&[u8], &[u8]); 4] = [(include_bytes!("kernels.ptx"), include_bytes!("kernels.amd")),
+    (include_bytes!("fur.ptx"), include_bytes!("fur.amd")), (include_bytes!("inline.ptx"), &[]),
+    (include_bytes!("air.ptx"), include_bytes!("air.amd"))];
 const PLAIN: usize = 0;
 const FUR: usize = 1;
 const INLINE: usize = 2;
+const AIR: usize = 3;
 
-const KERNELS: [&str; 9] = ["bob_trace", "bob_prepare", "bob_paint", "bob_filter", "bob_resolve", "bob_bloom_start", "bob_bloom_pass",
-    "bob_finish", "bob_moment"];
+const KERNELS: [&str; 12] = ["bob_trace", "bob_prepare", "bob_paint", "bob_filter", "bob_resolve", "bob_bloom_start", "bob_bloom_pass",
+    "bob_finish", "bob_moment", "bob_flakes", "bob_strew", "bob_fall"];
 const TRACE: usize = 0;
 const PREPARE: usize = 1;
 const PAINT: usize = 2;
@@ -30,6 +32,10 @@ const BLOOM_START: usize = 5;
 const BLOOM_PASS: usize = 6;
 const FINISH: usize = 7;
 const MOMENTS: usize = 8;
+/// The set with weather alone has these: the light of what falls, adding it up, and putting it over the picture.
+const FLAKES: usize = 9;
+const STREW: usize = 10;
+const FALL: usize = 11;
 
 #[repr(C)]
 pub struct Blob {
@@ -70,8 +76,10 @@ struct Job {
     settings: [f32; 4],
     batch: [u32; 4],
     knobs: [u32; 2],
+    air: Ptr,
+    depth: Ptr,
 }
-const _: () = assert!(std::mem::size_of::<Job>() == 480);
+const _: () = assert!(std::mem::size_of::<Job>() == 496);
 
 // ---- Shared libraries.
 #[cfg(unix)]
@@ -227,7 +235,7 @@ impl Driver {
         self.ok(unsafe { set(ctx) }, "cannot use the card")
     }
 
-    fn load(&self, set: usize) -> Result<[u64; 9], String> {
+    fn load(&self, set: usize) -> Result<[u64; 12], String> {
         let (ptx, amd) = CODE[set];
         let mut module = 0u64;
         if self.cuda {
@@ -251,9 +259,13 @@ impl Driver {
             std::mem::forget(room);
             self.ok(e, if e == 209 { "this kind of AMD card has no kernels in this build" } else { "the driver did not take the kernels" })?;
         }
-        let mut found = [0; 9];
-        for (f, name) in found.iter_mut().zip(KERNELS) {
-            let name = if set == FUR && name == "bob_trace" { "bob_trace_fur" } else { name };
+        let mut found = [0; 12];
+        for (i, f) in found.iter_mut().enumerate().take(if set == AIR { 12 } else { FLAKES }) {
+            let name = match (set, KERNELS[i]) {
+                (FUR, "bob_trace") => "bob_trace_fur",
+                (AIR, "bob_trace") => "bob_trace_air",
+                (_, name) => name,
+            };
             let c = CString::new(name).unwrap_or_default();
             self.ok(unsafe { (self.function)(f, module, c.as_ptr()) }, name)?;
         }
@@ -523,6 +535,35 @@ fn around(points: &[[f32; 4]], r: f32) -> [f32; 6] {
     b
 }
 
+/// For every 8 by 8 pixels, a row of them after the other, where its part of the second list begins: the
+/// numbers of the flakes (`Flake` in fall.h) that may be seen there.
+fn tiles(flakes: &[[f32; 4]], w: usize, h: usize) -> (Vec<u32>, Vec<u32>) {
+    let (wide, high) = (w.div_ceil(8), h.div_ceil(8));
+    let each = |f: &mut dyn FnMut(usize, u32)| {
+        for (i, k) in flakes.chunks_exact(4).enumerate() {
+            let ([x0, y0, x1, y1], far) = (k[0], k[1][0] + k[1][1] + 1.0);
+            let to = |v: f32, n: usize| (v.max(0.0) as usize / 8).min(n - 1);
+            for y in to(y0.min(y1) - far, high)..=to(y0.max(y1) + far, high) {
+                for x in to(x0.min(x1) - far, wide)..=to(x0.max(x1) + far, wide) {
+                    f(y * wide + x, i as u32);
+                }
+            }
+        }
+    };
+    let mut first = vec![0u32; wide * high + 1];
+    each(&mut |tile, _| first[tile + 1] += 1);
+    for i in 1..first.len() {
+        first[i] += first[i - 1];
+    }
+    let mut next = first.clone();
+    let mut list = vec![0; first[wide * high] as usize];
+    each(&mut |tile, i| {
+        list[next[tile] as usize] = i;
+        next[tile] += 1;
+    });
+    (first, list)
+}
+
 fn vectors(bytes: &[u8]) -> Vec<[f32; 4]> {
     bytes.chunks_exact(16).map(|c| [0, 4, 8, 12].map(|i| f32::from_ne_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]))).collect()
 }
@@ -531,7 +572,7 @@ fn vectors(bytes: &[u8]) -> Vec<[f32; 4]> {
 struct Loaded {
     card: Card,
     /// Of the sets of `CODE`; 0 for those not loaded yet.
-    kernels: [[u64; 9]; 3],
+    kernels: [[u64; 12]; 4],
     /// The last geometry, kept for the next frame: its corners as given, and its buffers.
     corners: Vec<u8>,
     held: Vec<Ptr>,
@@ -575,7 +616,7 @@ fn bytes_of<T>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
-fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8], timings: &mut Timings) -> Result<(), String> {
+fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8], timings: &mut Timings) -> Result<(), String> {
     // Config.frame and Config.counts follow five float4s in Shared.metal.
     let word = |i: usize| u32::from_ne_bytes([blobs[0][80 + i * 4], blobs[0][81 + i * 4], blobs[0][82 + i * 4], blobs[0][83 + i * 4]]);
     let (w, h, samples, bounces, triangles) = (word(0), word(1), word(2), word(3), word(7) as usize);
@@ -588,7 +629,7 @@ fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     if slot.is_none() {
         let card = pick()?;
         card.driver.select(card.id)?;
-        *slot = Some(Loaded { card, kernels: [[0; 9]; 3], corners: Vec::new(), held: Vec::new(), sums: Vec::new(), summed: 0 });
+        *slot = Some(Loaded { card, kernels: [[0; 12]; 4], corners: Vec::new(), held: Vec::new(), sums: Vec::new(), summed: 0 });
     }
     let Some(gpu) = slot.as_mut() else { return Err("no usable GPU".to_owned()) };
     let d = gpu.card.driver;
@@ -596,7 +637,7 @@ fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     // RawMat: its fourth vector has the metal and the glass.
     let number = |m: &[u8], i: usize| f32::from_ne_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
     let clear = blobs[4].chunks_exact(224).any(|m| number(m, 56) > 0.0 && number(m, 48) < 1.0);
-    let set = if !blobs[9].is_empty() { FUR } else if !d.cuda || clear || triangles > 100_000 && !gpu.card.recent { PLAIN } else { INLINE };
+    let set = if !blobs[10].is_empty() { AIR } else if !blobs[9].is_empty() { FUR } else if !d.cuda || clear || triangles > 100_000 && !gpu.card.recent { PLAIN } else { INLINE };
     if gpu.kernels[set][0] == 0 {
         gpu.kernels[set] = d.load(set).map_err(|e| format!("{}: {e}", gpu.card.name))?;
         if std::env::var_os("BOB_GPU_TIMES").is_some() {
@@ -609,7 +650,7 @@ fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     }
 
     let mut job = Job { config: [0; 68], inputs: [0; 8], nodes: 0, corners: 0, hair: [0; 3], outputs: 0, images: [0; 4], out: 0, settings,
-        batch: [0; 4], size: [0; 2], knobs: [0; 2] };
+        batch: [0; 4], size: [0; 2], knobs: [0; 2], air: 0, depth: 0 };
     for (to, from) in job.config.iter_mut().zip(blobs[0].chunks_exact(4)) {
         *to = u32::from_ne_bytes([from[0], from[1], from[2], from[3]]);
     }
@@ -664,12 +705,29 @@ fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     }
     if !last && moment == 0 {
         sums.room(count * 64, "the moments of the frame")?;
+        if set == AIR {
+            sums.room(count * 16, "the moments of what falls")?;
+        }
     }
     if moment > 0 && (gpu.summed != count || sums.held.is_empty()) {
         return Err("the first moments of this frame are lost".to_owned());
     }
     job.outputs = memory.room(count * 64, "the samples")?;
     job.out = memory.room(count * 4, "the picture")?;
+    // What falls: the flakes, for every 8 by 8 pixels which of them lie there, and their sum.
+    let mut falls = [0; 4];
+    let flakes = blobs[11].len() / 64;
+    if set == AIR {
+        let at = blobs[10].len() - 4;
+        let depths = u32::from_ne_bytes([blobs[10][at], blobs[10][at + 1], blobs[10][at + 2], blobs[10][at + 3]]) as usize;
+        job.air = memory.put(blobs[10], "the weather")?;
+        job.depth = memory.room(count * 4 * depths, "the depths of the samples")?;
+        if flakes > 0 {
+            let (first, list) = tiles(&vectors(blobs[11]), w as usize, h as usize);
+            falls = [memory.put(blobs[11], "what falls")?, memory.put(bytes_of(&first), "what falls")?, memory.put(bytes_of(&list), "what falls")?,
+                match sums.held.get(1) { Some(&p) => p, None => memory.room(count * 16, "what falls")? }];
+        }
+    }
     timings.build_ms = start.elapsed().as_secs_f64() * 1e3;
 
     let run = |kernel: usize, job: &Job, wait: bool| {
@@ -712,6 +770,23 @@ fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         (job.size, job.images, job.knobs) = ([w, h], [all, 0, 0, 0], [moment, u32::from(last)]);
         run(MOMENTS, &job, true)?;
     }
+    if flakes > 0 {
+        let mut job = job;
+        job.images = falls;
+        // Their light need not come far, and what comes to it by way of other things must not flash.
+        job.config[17] = (0.4 / settings[0]).to_bits();
+        job.config[23] = bounces.min(1);
+        // So that Random.metal starts as Rng::new(moment ^ number, number) on the CPU.
+        let seed = u64::from(moment).wrapping_mul(0xF1DE_83E1_9937_733D);
+        job.knobs = [seed as u32, (seed >> 32) as u32];
+        job.size = [1024, flakes.div_ceil(1024) as u32];
+        // One path each will do for a moment.
+        job.batch = [flakes as u32, if moment == 0 && last { 6 } else { 1 }, 0, 0];
+        run(FLAKES, &job, true)?;
+        job.size = [w, h];
+        job.knobs = [moment, 0];
+        run(STREW, &job, true)?;
+    }
     timings.trace_ms = start.elapsed().as_secs_f64() * 1e3;
     drop(turn);
     if !last {
@@ -731,7 +806,11 @@ fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     job.size = [w, h];
     let mut step = |kernel: usize, images: [Ptr; 4], knobs: [u32; 2]| {
         (job.images, job.knobs) = (images, knobs);
-        run(kernel, &job, false)
+        run(kernel, &job, false)?;
+        if kernel == FALL {
+            job.config[22] = 65536; // the samples that it counts from then on
+        }
+        Ok::<(), String>(())
     };
     if denoise {
         let (paint, guides) = (image("the denoiser")?, image("the denoiser")?);
@@ -750,6 +829,9 @@ fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     } else {
         step(RESOLVE, [a, 0, 0, 0], [0; 2])?;
     }
+    if flakes > 0 {
+        step(FALL, [a, 0, 0, falls[3]], [moment + 1, 0])?;
+    }
     if bloom {
         step(BLOOM_START, [a, b, 0, 0], [0; 2])?;
         for pass in 0..12u32 {
@@ -764,12 +846,12 @@ fn frame(blobs: &[&[u8]; 10], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
 }
 
 /// # Safety
-/// The pointers are those of ../metal/gpu.rs: ten buffers, four settings, a picture of the size in
+/// The pointers are those of ../metal/gpu.rs: twelve buffers, four settings, a picture of the size in
 /// the first buffer, and `error` with room for `error_cap` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bob_render(_: *const c_char, buffers: *const Blob, settings: *const f32, denoise: u32, rgba: *mut u8,
     timings: *mut Timings, error: *mut u8, error_cap: usize) -> i32 {
-    let mut blobs: [&[u8]; 10] = [&[]; 10];
+    let mut blobs: [&[u8]; 12] = [&[]; 12];
     for (i, b) in blobs.iter_mut().enumerate() {
         let from = &*buffers.add(i);
         if from.length > 0 {
@@ -809,7 +891,7 @@ pub unsafe extern "C" fn bob_device(name: *mut u8, capacity: usize) -> i32 {
 }
 
 /// Writes a packed scene, which ../gpu/replay.rs renders on a machine without Bob.
-fn save(path: &std::ffi::OsStr, blobs: &[&[u8]; 10], settings: [f32; 4], denoise: u32) {
+fn save(path: &std::ffi::OsStr, blobs: &[&[u8]; 12], settings: [f32; 4], denoise: u32) {
     let mut b = Vec::new();
     for x in blobs {
         b.extend((x.len() as u64).to_le_bytes());

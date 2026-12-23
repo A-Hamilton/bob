@@ -35,6 +35,9 @@ struct Mat {
 #ifdef BOB_FUR  // the strands of fur, in ../../gpu/fur.h
     bool strand;
 #endif
+#ifdef BOB_AIR  // what falls, in ../../gpu/air.h
+    bool flake;
+#endif
 };
 
 struct Light {

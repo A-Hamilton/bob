@@ -210,21 +210,22 @@ inline float3 sample_env(constant World &w, thread Rng &rng, const device float4
     return float3(sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta));
 }
 
+// How much fog, this thick and thinning out this high up, a ray meets on its first t metres.
+inline float murk(float thick, float high, float3 o, float3 d, float t) {
+    if (high <= 0.0f) return thick * t;
+    // Integrate from the lower endpoint. This keeps exp(-a) bounded
+    // even for downward rays that never encounter geometry.
+    float lowerZ = o.z + min(d.z, 0.0f) * t;
+    float a = abs(d.z) * t / high;
+    float integral = a < 1e-3f ? t * (1.0f - 0.5f * a + a*a / 6.0f)
+                              : (1.0f - exp(-a)) * high / abs(d.z);
+    return thick * integral * exp(clamp(-lowerZ / high, -80.0f, 80.0f));
+}
+
 inline void fog(constant World &w, float3 o, float3 d, float tmax,
                 thread float3 &radiance, thread float3 &beta) {
     if (w.bottom.w <= 0.0f) return;
-    float depth = w.bottom.w * tmax;
-    if (w.fog.w > 0.0f) {
-        // Integrate from the lower endpoint. This keeps exp(-a) bounded
-        // even for downward rays that never encounter geometry.
-        float h = w.fog.w;
-        float lowerZ = o.z + min(d.z, 0.0f) * tmax;
-        float a = abs(d.z) * tmax / h;
-        float integral = a < 1e-3f ? tmax * (1.0f - 0.5f * a + a*a / 6.0f)
-                                  : (1.0f - exp(-a)) * h / abs(d.z);
-        depth = w.bottom.w * integral * exp(clamp(-lowerZ / h, -80.0f, 80.0f));
-    }
-    float tr = exp(-min(80.0f, depth));
+    float tr = exp(-min(80.0f, murk(w.bottom.w, w.fog.w, o, d, tmax)));
     float3 color = w.horizon.w > 0.0f ? sky(w, unit(float3(d.xy, max(d.z, 0.03f))))
                                       : w.fog.xyz * w.top.w;
     radiance += beta * color * (1.0f - tr);

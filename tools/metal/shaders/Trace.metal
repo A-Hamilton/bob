@@ -167,6 +167,10 @@ inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat
     return false;
 }
 
+#ifdef BOB_AIR
+#include "../../gpu/air.h"
+#endif
+
 struct Branch {
     float3 origin, direction, weight, extinction;
     uint bounce;
@@ -185,6 +189,10 @@ struct Path {
     bool fur, coat;     // the last thing met was a strand, and the first
     uint more;          // strands met: light coats are light by what goes from strand to strand
 #endif
+#ifdef BOB_AIR
+    float far;          // how far off the first thing met is, below 0 where fog hides it
+    float flake;        // how far along the first ray a flake is, 0: there is none
+#endif
     Branch split;       // the last of those
 };
 
@@ -201,22 +209,36 @@ inline void path_start(thread Path &path, float3 o, float3 d) {
     path.fur = path.coat = false;
     path.more = 0u;
 #endif
+#ifdef BOB_AIR
+    path.far = -1.0f;
+    path.flake = 0.0f;
+#endif
 }
 
 // Follows the path to the next surface. False where there is none and this way ends.
-inline bool path_hit(const thread Scene &sc, thread Path &path, thread Hit &s) {
+inline bool path_hit(const thread Scene &sc, thread Path &path, thread Hit &s, thread Rng &rng) {
     constant Config &cfg = *sc.cfg;
     thread float3 &o = path.o, &d = path.d, &L = path.L, &beta = path.beta, &tint = path.tint;
     thread float3 &extinction = path.extinction, &albedo = path.albedo, &normal = path.normal;
     float pdf = path.pdf, blur = path.blur, seg = path.seg;
     uint bounce = path.bounce;
     bool guide = path.guide, opaque = path.opaque;
+#ifdef BOB_AIR
+    bool found = path.flake > 0.0f || surface(sc, o, d, 1e30f, s, seg + 1e-7f);
+    if (path.flake > 0.0f) air_hit(sc, o, d, path.flake, s);
+    path.flake = 0.0f;
+#else
     bool found = surface(sc, o, d, 1e30f, s, seg + 1e-7f);
+#endif
     float dist = found ? s.t - seg : 1e30f;
     float3 start = o + d * seg;
     if (any(extinction != 0.0f)) beta *= exp(-extinction * dist);
     if (cfg.world.bottom.w > 0.0f) {
+#ifdef BOB_AIR
+        air_fog(sc, start, d, dist, bounce == 0u, rng, L, beta);
+#else
         fog(cfg.world, start, d, dist, L, beta);
+#endif
         if (max3(beta) <= 0.0f) return false;
     }
     if (found && cfg.world.hdri.w > 0.0f && s.mat == cfg.counts.x) {
@@ -246,6 +268,9 @@ inline bool path_hit(const thread Scene &sc, thread Path &path, thread Hit &s) {
         }
     }
     if (!found) {
+#ifdef BOB_AIR
+        if (bounce == 0u) path.far = 1e30f;
+#endif
         // Cutouts keep bounce at zero. Reflected and refracted sky still lights the object.
         if (bounce == 0 && cfg.options.w != 0u) {
             path.missed = true;
@@ -290,6 +315,10 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
     } else {
         m = material_at(sc, raw, s.p, n, s.tri, d, fp, travel * cfg.params.z);
         m.strand = false;
+#ifdef BOB_AIR
+        m.flake = false;
+        if (sc.air->wet > 0.0f) n = wet(*sc.air, m, s.p, n);
+#endif
     }
 #else
     Mat m = material_at(sc, raw, s.p, n, s.tri, d, fp, travel * cfg.params.z);
@@ -310,6 +339,9 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
         seg = max(s.t + eps, as_type<float>(as_type<uint>(s.t) + 1u));
         return true;
     }
+#ifdef BOB_AIR
+    if (bounce == 0u) path.far = travel;
+#endif
 #ifdef BOB_FUR
     if (s.strand) {
         // What comes through this strand to the one before has been counted there, by visibility().
@@ -497,7 +529,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
 
 inline bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng) {
     Hit s;
-    return path_hit(sc, path, s) && path_shade(sc, path, s, rng);
+    return path_hit(sc, path, s, rng) && path_shade(sc, path, s, rng);
 }
 
 // Turns to a way that a split at glass left for later.
@@ -580,11 +612,17 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
                          device Output *outputs [[buffer(10)]],
                          constant uint4 &job [[buffer(11)]],
                          device uint *hitCounts [[buffer(12)]],
+#ifdef BOB_AIR
+                         device const Air *air, device float *depth,
+#endif
                          uint2 tid [[thread_position_in_grid]]) {
     uint2 xy = tid + job.zw;
     if (any(xy >= cfg.frame.xy)) return;
     uint id = xy.y * cfg.frame.x + xy.x;
     Scene sc = {&cfg,vertices,attrs,edges,materials,lights,emitters,info,pixels,geometry};
+#ifdef BOB_AIR
+    sc.air = air;
+#endif
     Output sum = {};
     if (job.x != 0u) sum = outputs[id];
     uint hits = job.x;
@@ -596,7 +634,14 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
     for (uint s = job.x; s < job.x + job.y; ++s) {
         rng.start(s);
         camera_ray(cfg, xy, aspect, rng, path);
+#ifdef BOB_AIR
+        float along = dot(path.d, cfg.forward.xyz);
         trace_path(sc, path, rng);
+        // Where fog hides all, what falls does not go behind it.
+        if (s < air->depths) depth[ulong(id) * air->depths + s] = path.far < 0.0f ? 1e30f : path.far * along;
+#else
+        trace_path(sc, path, rng);
+#endif
         add_sample(path, sum, hits);
     }
     if (job.x + job.y == cfg.frame.z) {

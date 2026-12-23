@@ -37,7 +37,7 @@ FLAGS = ["-std=c++17", f"-I{HERE / 'include'}", "-O3", "-Wall", "-Wno-unknown-at
 CARD = ["--cuda-device-only", "-nogpulib", "-nogpuinc", "-fno-unroll-loops", "-ffp-contract=fast",
         "-DCALLED=__attribute__((__noinline__)) inline", "-mllvm", "-inline-threshold=20000"]
 # The sets of kernels: `CODE` in bridge.rs.
-SETS = {"kernels": [], "fur": ["-DBOB_FUR"]}
+SETS = {"kernels": [], "fur": ["-DBOB_FUR"], "air": ["-DBOB_FUR", "-DBOB_AIR"]}
 # Division and square root to the last bit cost several times more on a card, and no picture needs them.
 NVIDIA = ["-fcuda-flush-denormals-to-zero", "-mllvm", "-nvptx-prec-divf32=0"]
 
@@ -131,6 +131,21 @@ def prepare(work):
          ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, share, wanted};"),
          ("    // The CPU adds up the moments of motion blur.\n    let metal = metal && last && moment == 0;",
           "    let metal = metal && select::can(parts, moment, last);"),
+         ("    if metal {\n        return gpu::render(",
+          "    if metal {\n        if sc.air.much > rl(0.0) {\n"
+          "            let open = if rs.shutter > rl(0.0) { rs.shutter } else { rl(if sc.air.rain { 0.5 } else { 0.25 }) } / sc.air.fps;\n"
+          "            let n = (sc.air.much * if sc.air.rain { 200.0 } else { 600.0 }).to_usize().min(100000);\n"
+          "            let (ctx_ref, cam_ref) = (&ctx, &cam);\n"
+          "            let fall = par_rows(n, 1, threads, &|k: usize| vec![drift(ctx_ref, cam_ref, k.times(1024), 0, 0, open, w, h)]);\n"
+          "            ctx.fall = fall;\n        }\n        return gpu::render("),
+         # Without samples, where they are: `Flake` in fall.h. The card finds their light.
+         ("        // Hidden, unless something of it may look out past what hides it.\n",
+          "        if spp < 1 {\n"
+          "            let gleam = 1.0 + 0.5 * round(pace * a.t * 1.3 + own.y * 40.0).1;\n"
+          "            let odd = if a.rain { rl(0.0) } else { size / (size + blur + 1.0) };\n"
+          "            for x in [x0, y0, x1, y1, rad, edge, thick, z / a.unit, at.x, at.y, at.z, odd + (own.x * 1000.0).floor(), gleam, rl(i.f64_in()), rl(0.0), rl(0.0)] {\n"
+          "                out.put(x.to_f32());\n            }\n            continue;\n        }\n"
+          "        // Hidden, unless something of it may look out past what hides it.\n"),
          # As the tree of the triangles, Bob's own of the strands is only for measuring the light.
          ("    c.hair = Bvh::build(tris, attrs, true);",
           "    c.hair = if c.bvh.quads.is_empty() {\n        Bvh { pairs: Vec::new(), quads: Vec::new(), root: (0, 0), tris, attrs, hair: true }\n"
@@ -148,7 +163,8 @@ def prepare(work):
          ('            say(&format!("metal  {} (ray tracing)\\n", render::device()?));', "            say(&render::devices());"),
          ('    if o.metal && sc.has_coat_map() {\n        return Err(st("Metal does not support clearcoat_tex; use --cpu"));\n    }\n'
           '    if o.metal && sc.uv_maps() {\n        return Err(st("Metal does not support pictures on by UVs; use --cpu"));\n    }\n'
-          '    if o.metal && sc.furry() {\n        return Err(st("Metal does not support fur; use --cpu"));\n    }\n', ""))
+          '    if o.metal && sc.furry() {\n        return Err(st("Metal does not support fur; use --cpu"));\n    }\n'
+          '    if o.metal && sc.air.fps > rl(0.0) {\n        return Err(st("Metal does not support snow, rain, lit fog and wind; use --cpu"));\n    }\n', ""))
 
 
 def main():
@@ -177,9 +193,10 @@ def main():
 def standin(out):
     flags = [*clang(), *FLAGS, "-DCALLED=inline", "-fPIC", *os.environ.get("BOB_STANDIN_FLAGS", "").split()]
     with tempfile.TemporaryDirectory() as work:
-        fur = Path(work) / "fur.o"
-        subprocess.run([*flags, "-DBOB_FUR", "-c", HERE / "standin.cpp", "-o", fur], check=True)
-        subprocess.run([*flags, "-shared", HERE / "standin.cpp", fur, "-o", out], check=True)
+        more = [Path(work) / f"{name}.o" for name in SETS if SETS[name]]
+        for path in more:
+            subprocess.run([*flags, *SETS[path.stem], "-c", HERE / "standin.cpp", "-o", path], check=True)
+        subprocess.run([*flags, "-shared", HERE / "standin.cpp", *more, "-o", out], check=True)
 
 
 if __name__ == "__main__":

@@ -37,6 +37,9 @@ FN float3 strand_bright(float3 e) { return 1.0f - e * e; }
 
 // The nearest strand along the ray before maxT. Its way takes the place of the normal ng.
 inline bool strand_hit(const thread Scene &sc, float3 o, float3 d, float minT, float maxT, thread Hit &s) {
+#ifdef BOB_AIR
+    if (!sc.geometry.strands) return false;
+#endif
     const device float4 *pieces = sc.geometry.pieces;
     ray r(o, d, minT, maxT);
     uint found = TREE_NONE;
@@ -48,6 +51,9 @@ inline bool strand_hit(const thread Scene &sc, float3 o, float3 d, float minT, f
     if (found == TREE_NONE) return false;
     uint4 look = sc.geometry.looks[found];
     s.strand = true;
+#ifdef BOB_AIR
+    s.flake = false;
+#endif
     s.front = false;
     s.tri = found;
     s.mat = (look.x >> 24) | (look.y >> 24) << 8 | (look.z >> 30) << 16;
@@ -62,6 +68,9 @@ inline bool strand_hit(const thread Scene &sc, float3 o, float3 d, float minT, f
 
 // Light goes on through strands and takes on their colour: what of tr is left past those up to maxT.
 inline float3 strand_shadow(const thread Scene &sc, float3 o, float3 d, float maxT, float3 tr) {
+#ifdef BOB_AIR
+    if (!sc.geometry.strands) return tr;
+#endif
     const device float4 *pieces = sc.geometry.pieces;
     ray r(o, d, 0.0f, maxT);
     tree_walk(r, sc.geometry.strands, maxT, 1.0f, [&](uint i) {
@@ -75,11 +84,20 @@ inline float3 strand_shadow(const thread Scene &sc, float3 o, float3 d, float ma
     return tr;
 }
 
+#ifdef BOB_AIR
+FN float ahead(float c, float k);  // in air.h
+#endif
+
 inline Mat strand_material(const thread Scene &sc, const thread Hit &s) {
     const device RawMat &raw = sc.materials[s.mat];
-    uint4 look = sc.geometry.looks[s.tri];
     Mat m;
-    m.base = strand_bright(mix(strand_dark(look.z), strand_dark(look.w), s.along));
+#ifdef BOB_AIR
+    if (!s.flake)
+#endif
+    {
+        uint4 look = sc.geometry.looks[s.tri];
+        m.base = strand_bright(mix(strand_dark(look.z), strand_dark(look.w), s.along));
+    }
     m.rough = raw.pbr.y;
     m.metallic = m.transmission = m.f0 = m.clearcoat = m.sheen = 0.0f;
     m.ior = 1.55f;
@@ -91,6 +109,10 @@ inline Mat strand_material(const thread Scene &sc, const thread Hit &s) {
     m.bt = 0.0f;
     m.lam = false;
     m.strand = true;
+#ifdef BOB_AIR
+    m.flake = s.flake;
+    if (s.flake) m.base = s.off, m.rough = s.along;
+#endif
     return m;
 }
 
@@ -125,6 +147,9 @@ FN float strand_bell(float x, float w) {
 
 // What it scatters from wi to wo, times cos.
 inline float3 strand_light(const thread Mat &m, float3 wo, float3 wi) {
+#ifdef BOB_AIR
+    if (m.flake) return m.base * ahead(-dot(wi, wo), m.rough);
+#endif
     Fibre f(m, wo);
     float si = dot(wi, f.own.c[0]), phi = atan2(dot(wi, f.own.c[2]), dot(wi, f.own.c[1]));
     float3 sum = f.tint[3] * (f.much[3] * sqrt(max(1.0f - si * si, 0.0f)) * abs(cos((phi + f.go) * 0.5f)) / (2.0f * PI));
@@ -139,6 +164,18 @@ inline float3 strand_light(const thread Mat &m, float3 wo, float3 wi) {
 
 // Picks a way for light to have come from, and gives the share of it that goes on.
 inline float3 strand_sample(const thread Mat &m, float3 wo, thread Rng &rng, thread float3 &wi) {
+#ifdef BOB_AIR
+    if (m.flake) {
+        // In the air some of the light goes all round, some on ahead.
+        const float g = 0.8f;
+        float r = rng.f(), v = rng.f(), turn = 2.0f * PI * rng.f(), s = (1.0f - g * g) / (1.0f - g + 2.0f * g * v);
+        float c = r < m.rough ? (1.0f + g * g - s * s) / (2.0f * g) : 2.0f * v - 1.0f, side = sqrt(max(1.0f - c * c, 0.0f));
+        float3 t, b;
+        onb(wo, t, b);
+        wi = t * (side * cos(turn)) + b * (side * sin(turn)) - wo * c;
+        return 1.0f;
+    }
+#endif
     Fibre f(m, wo);
     float u = rng.f();
     uint p = 0;

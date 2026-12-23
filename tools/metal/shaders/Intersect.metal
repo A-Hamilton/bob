@@ -1,5 +1,8 @@
 // One hardware triangle acceleration structure. The infinite ground stays
 // analytic so that huge planes do not diminish precision in small scenes.
+#ifdef BOB_AIR
+struct Air;
+#endif
 struct Scene {
     constant Config *cfg;
     device const float4 *vertices;
@@ -11,6 +14,9 @@ struct Scene {
     device const ImageInfo *info;
     device const float4 *pixels;
     primitive_acceleration_structure geometry;
+#ifdef BOB_AIR
+    device const Air *air;
+#endif
 };
 
 struct Hit {
@@ -21,6 +27,9 @@ struct Hit {
 #ifdef BOB_FUR
     bool strand;        // then tri is the piece, and ng the way it goes
     float along, off;
+#endif
+#ifdef BOB_AIR
+    bool flake;         // then along is how much light goes on ahead, and off how bright it is
 #endif
 };
 
@@ -47,6 +56,9 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
                     float minT = 1e-7f) {
 #ifdef BOB_FUR
     s.strand = false;
+#endif
+#ifdef BOB_AIR
+    s.flake = false;
 #endif
     float floorT = floor_distance(*sc.cfg, o, d, maxT);
     if (floorT < minT) floorT = maxT;
