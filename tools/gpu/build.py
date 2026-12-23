@@ -2,7 +2,7 @@
 """Build Bob for NVIDIA and AMD cards, one program for both makers. Nothing is installed.
 
     python3 tools/gpu/build.py             target/bob-gpu, for 64-bit Linux, WSL included
-    python3 tools/gpu/build.py windows     target/bob-gpu.exe
+    python3 tools/gpu/build.py windows     target/bob-gpu.exe; `linux windows` makes both
     python3 tools/gpu/build.py --standin   and libstandin.so or standin.dll, for the checks without a card
 
 Needs Linux with rustc, clang and lld (18 or later) and patch; no card, no CUDA, no ROCm. For Windows also
@@ -195,11 +195,11 @@ def prepare(work, windows):
 
 
 def main():
-    windows = "windows" in sys.argv
+    systems = [a for a in sys.argv[1:] if a != "--standin"] or ["linux"]
+    if not set(systems) <= {"linux", "windows"}:
+        sys.exit(__doc__)
     if not sys.platform.startswith("linux"):
         sys.exit("Run this build on Linux (on Windows, inside WSL).")
-    target = native.TARGETS["windows" if windows else "linux"][0]
-    program = OUT / ("bob-gpu.exe" if windows else "bob-gpu")
     for tool in ("rustc", "patch", *clang()):
         if not shutil.which(tool):
             sys.exit(f"Missing {tool}. See tools/gpu/README.md.")
@@ -207,15 +207,20 @@ def main():
     OUT.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="gpu-", dir=OUT) as tmp:
         work = Path(tmp)
-        (work / "src").mkdir()
-        prepare(work / "src", windows)
+        for system in systems:
+            (work / system).mkdir()
+            prepare(work / system, system == "windows")
         kernels(work, jobs)
-        for f in [*work.glob("*.ptx"), *work.glob("*.amd")]:
-            f.replace(work / "src/render" / f.name)
-        if "--standin" in sys.argv:
-            standin(work, target, OUT / ("standin.dll" if windows else "libstandin.so"))
-        native.compile(work / "src", target, program)
-    print(f"Built {program}, {program.stat().st_size} bytes")
+        for system in systems:
+            for f in [*work.glob("*.ptx"), *work.glob("*.amd")]:
+                shutil.copy(f, work / system / "render")
+            target, program, driver = native.TARGETS[system][0], OUT / "bob-gpu", OUT / "libstandin.so"
+            if system == "windows":
+                program, driver = OUT / "bob-gpu.exe", OUT / "standin.dll"
+            if "--standin" in sys.argv:
+                standin(work, target, driver)
+            native.compile(work / system, target, program)
+            print(f"Built {program}, {program.stat().st_size} bytes")
 
 
 def waves():

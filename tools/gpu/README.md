@@ -125,7 +125,7 @@ not offer OptiX, so it is not in the table and may well be faster. The materials
 
 ```sh
 python3 tools/gpu/build.py            # target/bob-gpu; no card, no CUDA, no ROCm needed
-python3 tools/gpu/build.py windows    # target/bob-gpu.exe, built on Linux too
+python3 tools/gpu/build.py windows    # target/bob-gpu.exe, built on Linux too; `linux windows` makes both
 python3 tools/gpu/build.py --standin  # and the stand-in
 BOB_GPU_LIB=target/libstandin.so python3 tools/gpu/test_gpu.py
 ```

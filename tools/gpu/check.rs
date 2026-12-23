@@ -181,6 +181,7 @@ fn machine() -> String {
     let after = |text: &str, key: &str| text.lines().find_map(|l| l.strip_prefix(key)).unwrap_or_default().trim_matches([' ', '\t', ':', '=', '"']).to_owned();
     let mut s = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     for part in [read("/proc/sys/kernel/osrelease").trim().to_owned(), after(&read("/etc/os-release"), "PRETTY_NAME"), after(&read("/proc/cpuinfo"), "model name"),
+        after(&read("/proc/driver/nvidia/version"), "NVRM version"),
         std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default()] {
         if !part.is_empty() {
             let _ = write!(s, ", {part}");
@@ -245,7 +246,7 @@ pub fn run(args: &[String], version: &str, url: &str) -> Result<(), String> {
     });
     match (made, crate::render::choose(args.first().map_or("", |s| s))) {
         (Err(e), _) => c.fail(&format!("cannot write to the folder for passing files: {e}")),
-        (_, Err(_)) => c.fail("no card that bob-gpu can use: the lines above say why"),
+        (_, Err(e)) => c.fail(&format!("no card to check: {}", e.lines().next().unwrap_or_default())),
         _ => c.all(),
     }
     let _ = std::env::set_current_dir(&here).and_then(|_| std::fs::remove_dir_all(&c.folder));
