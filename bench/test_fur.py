@@ -16,13 +16,19 @@ LOOK = "render(size=(%d,%d), spp=16, ground=false, denoise=false, tonemap=\"none
 BALL = 'ball = sphere(0.1, segs=24) | mat("coat", color=(0.8,0.5,0.2), wear=0)'
 
 
-def picture(source):
-    """The pixels of a render: a list of (r, g, b), 0 to 255."""
+def pictures(source, *flags):
+    """The pixels of each frame of a render: lists of (r, g, b), 0 to 255."""
     with TemporaryDirectory() as d:
-        path = Path(d) / "a.png"
-        r = subprocess.run([BOB, "eval", "-q", "--render", path, "-"], input=source, text=True, capture_output=True, timeout=120)
+        r = subprocess.run([BOB, "eval", "-q", *flags, "--render", Path(d) / "a.png", "-"], input=source, text=True, capture_output=True, timeout=120)
         assert r.returncode == 0, r.stdout + r.stderr
-        data = path.read_bytes()
+        return [unpack(p.read_bytes()) for p in sorted(Path(d).iterdir())]
+
+
+def picture(source):
+    return pictures(source)[0]
+
+
+def unpack(data):
     at, raw = 8, b""
     while at < len(data):
         n, kind = struct.unpack_from(">I4s", data, at)
