@@ -5,8 +5,8 @@
     python3 tools/gpu/build.py windows     target/bob-gpu.exe; `linux windows` makes both
     python3 tools/gpu/build.py --standin   and libstandin.so or standin.dll, for the checks without a card
 
-Needs Linux with rustc, clang and lld (18 or later) and patch; no card, no CUDA, no ROCm. For Windows also
-`rustup target add x86_64-pc-windows-gnu`. Set CLANG to name another clang, BOB_AMD_ARCH to build for fewer
+Needs Linux with rustc, cargo, clang and lld (18 or later) and patch; no card, no CUDA, no ROCm. Also `rustup component
+add rust-src`, and for Windows `rustup target add x86_64-pc-windows-gnu` and llvm-dlltool. Set CLANG to name another clang, BOB_AMD_ARCH to build for fewer
 kinds of AMD card: names that are first in a line of AMD below.
 """
 import importlib.util
@@ -235,7 +235,7 @@ def standin(work, target, out):
         subprocess.run([*clang(), f"--target={target.replace('pc-windows-gnu', 'w64-mingw32')}", *FLAGS, "-DCALLED=inline", "-fPIC", f"-DSTANDIN=standin_{name}", *flags,
                         *os.environ.get("BOB_STANDIN_FLAGS", "").split(), "-c", HERE / "standin.cpp", "-o", objects[-1]], check=True)
     shutil.copy(HERE / "standin.rs", work / "main.rs")
-    native.compile(work, target, out, "--crate-type=cdylib", *(f"-Clink-arg={o}" for o in objects), "-lm")
+    native.compile(work, target, out, "--crate-type=cdylib", *(f"-Clink-arg={o}" for o in objects), "-lm", std=False)
 
 
 if __name__ == "__main__":
