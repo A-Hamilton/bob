@@ -120,7 +120,7 @@ both! {
         let (set, kernel, next) = ([standin_kernels, standin_fur, standin_air][(f - 1 >> 8) as usize], (f - 1 & 255) as u32, AtomicU32::new(0));
         let threads = told("BOB_STANDIN_THREADS", std::thread::available_parallelism().map_or(1, |n| n.get()));
         std::thread::scope(|s| {
-            for _ in 0..threads {
+            let work: Vec<_> = (0..threads).map(|_| {
                 s.spawn(|| loop {
                     let y = next.fetch_add(1, Ordering::Relaxed);
                     if y >= high { break }
@@ -128,8 +128,10 @@ both! {
                         // SAFETY: the kernels write each pixel once, and the buffers live until the launch is over.
                         unsafe { set(kernel, (&job as *const Job).cast(), x, y) };
                     }
-                });
-            }
+                })
+            }).collect();
+            // Until the threads are gone, not only done: Wine loses the exit code of a program that ends before that.
+            work.into_iter().for_each(|w| w.join().unwrap());
         });
         0
     }
