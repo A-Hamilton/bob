@@ -26,7 +26,7 @@ const MARK: &str = "BOB_GPU_SHARE";
 
 /// Renders the scripts of a batch in two processes: one reads its next scene while the other has the
 /// card. None if this is one of the two, or there is nothing to share.
-pub fn share(scripts: &[String]) -> Option<Result<(), String>> {
+pub fn halves(scripts: &[String]) -> Option<Result<(), String>> {
     if scripts.len() < 2 || scripts.iter().any(|s| s == "-") || std::env::var_os(MARK).is_some() {
         return None;
     }
