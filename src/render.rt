@@ -1801,7 +1801,10 @@ struct Ctx<'a> {
 /// `Surf::on` counts the pieces of strands from here.
 const STRAND: usize = 1 << 40;
 /// What it is for a flake or a drop in the air.
-const FLAKE: usize = 1 << 50;
+const AIR: usize = 1 << 50;
+/// A flake is not looked for: the last place of the stack has this number and how far along the next ray
+/// it is.
+const FLAKE: u32 = u32::MAX;
 
 impl<'a> Ctx<'a> {
     /// The (u, v) where a ray `fp` metres wide met a surface, with how much of the picture that
@@ -1854,7 +1857,7 @@ impl<'a> Ctx<'a> {
     /// What the strand hit at `s` is made of.
     #[inline(never)]
     fn hair(&self, s: &Surf) -> Mat {
-        let flying = s.on.0 == FLAKE;
+        let flying = s.on.0 == AIR;
         let at = if flying { &TriAttr { n0: V3::zero(), n1: V3::zero(), n2: V3::zero(), mat: 0, edge: 0 } } else { self.hair.attrs.at(s.on.0.minus(STRAND)) };
         Mat {
             // Lamps and the sun glint on a flake's many faces.
@@ -1891,6 +1894,11 @@ pub fn turned(v: V3, from: &[V3; 3], to: &[V3; 3]) -> V3 {
 
 #[inline(never)]
 fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<(Real, Surf)> {
+    if st[63].0 == FLAKE {
+        let t = st[63].2;
+        st[63].0 = 0;
+        return Some((t, Surf { p: o.add(d.mul(t)), n: d.neg(), ng: d.neg(), front: false, mat: c.mats.len().minus(1), on: (AIR, rl(if c.air.rain { 0.85 } else { 0.45 }), rl(0.0)) }));
+    }
     let mut best_t = tmax;
     let mut surf: Option<Surf> = None;
     let mut dummy = V3::zero();
@@ -2081,10 +2089,10 @@ fn walk(c: &Ctx, raw: &Material, alb: V3, p: V3, ng: V3, n: V3, wo: V3, ior: Rea
     None
 }
 
-/// Returns (radiance, denoiser albedo, denoiser normal, camera ray missed, or met fur). The guide
+/// Returns (radiance, denoiser albedo, denoiser normal, whether the camera ray met fur, and how far off). The guide
 /// buffers follow mirror-like bounces so reflections and refractions stay sharp. Last, how far the first
-/// thing met is. With `first` the ray is told what it meets.
-fn trace(c: &Ctx, mut o: V3, mut d: V3, mut first: Option<(Real, Surf)>, rng: &mut Rng, st: &mut Stack) -> (V3, V3, V3, bool, bool, Real) {
+/// thing met is. `st` may tell of a flake there (see `FLAKE`).
+fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V3, V3, bool, Real) {
     let mut l = V3::zero();
     let mut beta = V3::splat(rl(1.0));
     let mut albedo = V3::zero();
@@ -2101,17 +2109,16 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, mut first: Option<(Real, Surf)>, rng: &m
     let mut pend: [Branch; 4] = [Branch { o: V3::zero(), d: V3::zero(), beta: V3::zero(), sig: (V3::zero(), rl(0.0)), bounce: 0 }; 4];
     let mut sig = (V3::zero(), rl(0.0)); // absorption of the medium the ray is in
     // The light on a flake need not have come far.
-    let mut most = if first.is_some() { c.bounces.min(1) } else { c.bounces };
+    let mut most = if st[63].0 == FLAKE { c.bounces.min(1) } else { c.bounces };
     let (mut fur, mut coat) = (false, false); // the last thing hit was a strand, and the first
     let mut np = 0usize;
     let mut splits = 0usize;
-    let mut miss = false;
-    let mut far = rl(1e30);
+    let mut far = rl(-1.0);
     loop {
     let mut passes = 0usize;
     let mut seg_t = rl(0.0);
     loop {
-        let hit = if first.is_some() { first.take() } else { intersect_scene(c, o, d, rl(1e30), st) };
+        let hit = intersect_scene(c, o, d, rl(1e30), st);
         let tmax = match &hit {
             Some((t, _)) => *t,
             None => rl(1e30),
@@ -2172,7 +2179,9 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, mut first: Option<(Real, Surf)>, rng: &m
         let (th, s) = match hit {
             None => {
                 // Only the first segment has bounce 0 (split branches start at 1).
-                miss = miss || bounce == 0;
+                if bounce == 0 {
+                    far = rl(1e30);
+                }
                 let sk = if c.env.img.is_empty() {
                     let sk = sky(c.world, d).mul(if c.world.sweep.z > rl(0.0) && blur > rl(0.0) { rl(0.5) } else { rl(1.0) });
                     l = acc(l, beta.hadamard(sk), bounce >= 2, c.clamp);
@@ -2509,7 +2518,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, mut first: Option<(Real, Surf)>, rng: &m
     blur = rl(0.0);
     guide = false;
     }
-    (l, albedo, normal, miss, coat, far)
+    (l, albedo, normal, coat, far)
 }
 
 /// How much fog a ray meets on its first `t` metres. It thins as exp(-z / high), 0: it does not; the
@@ -2578,8 +2587,9 @@ fn halo(c: &Ctx, o: V3, d: V3, tmax: Real, rng: &mut Rng, st: &mut Stack) -> V3 
         let u = rng.f();
         // The sun is as strong all along.
         let sun = lt.is_some_and(|l| l.kind == L_SUN);
-        let y = h * (a0 + (a1 - a0) * u).tan();
-        let (t, w) = if sun { (end * u, end) } else { (mid + y, (a1 - a0) * (h * h + y * y) / h) };
+        // More of them in front of the light, as it is mostly sent on ahead.
+        let y = h * (a0 + (a1 - a0) * u * u).tan();
+        let (t, w) = if sun { (end * u, end) } else { (mid + y, 2.0 * u * (a1 - a0) * (h * h + y * y) / h) };
         let p = o.add(d.mul(t));
         let (wi, dist, le) = match (glow, lt) {
             (Some((_, r, le, pdf)), _) => {
@@ -2754,8 +2764,8 @@ fn drift(c: &Ctx, cam: &Cam, from: usize, seed: u64, spp: usize, open: Real, w: 
         let mut n = 0;
         while n < spp {
             rng.start(n as u32);
-            let s = Surf { p: at, n: d.neg(), ng: d.neg(), front: false, mat: c.mats.len().minus(1), on: (FLAKE, rl(if a.rain { 0.85 } else { 0.45 }), rl(0.0)) };
-            l = l.add(trace(c, o, d, Some((far_off, s)), &mut rng, &mut st).0);
+            st[63] = (FLAKE, 0, far_off);
+            l = l.add(trace(c, o, d, &mut rng, &mut st).0);
             n = n.up();
         }
         // It turns its flat side to the light and away.
@@ -3721,7 +3731,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         let n = (sc.air.much * if sc.air.rain { 200.0 } else { 600.0 }).to_usize().min(100000);
         let ctx_ref = &ctx;
         let cam_ref = &cam;
-        let some = |k: usize| vec![drift(ctx_ref, cam_ref, k.times(1024), rs.seed.wrapping_add(moment as u64), if rs.shutter > rl(0.0) { 1 } else { 6 }, open, w, h)];
+        let some = |k: usize| vec![drift(ctx_ref, cam_ref, k.times(1024), moment as u64, if rs.shutter > rl(0.0) { 1 } else { 6 }, open, w, h)];
         let fall = par_rows(n, 1, threads, &some);
         ctx.fall = fall;
     }
@@ -4398,13 +4408,14 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
                 o = cam_ref.pos.add(cam_ref.right.mul(r * phi.cos())).add(cam_ref.up.mul(r * phi.sin()));
                 d = fp.sub(o).norm_in();
             }
-            let (c, a, n, miss, fur, z) = trace(ctx_ref, o, d, None, &mut rng, &mut st);
+            let (c, a, n, fur, z) = trace(ctx_ref, o, d, &mut rng, &mut st);
             if falls {
-                far.put((z * d.dot(cam_ref.fwd)).to_f32());
+                // Where fog hides all, nothing else does.
+                far.put(if z < rl(0.0) { f32::MAX } else { (z * d.dot(cam_ref.fwd)).to_f32() });
             }
             furry = furry.plus(fur as usize);
             // Transparent: the colour is the mean of the rays that hit (straight alpha).
-            if !(miss && ctx_ref.clear) {
+            if !(z > rl(1e29) && ctx_ref.clear) {
                 let ok = |c: V3| if c.x.is_finite() && c.y.is_finite() && c.z.is_finite() { c } else { V3::zero() };
                 let (cc, a, n) = (ok(c), ok(a), ok(n));
                 acc = acc.add(cc);
