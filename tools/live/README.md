@@ -25,6 +25,20 @@ The installers set up the command. From a checkout: `python3 tools/live/bob-live
 
 Relative paths in the script start from the current folder, as with `bob eval`; `--cwd` changes it.
 
+## Send it to someone
+
+```sh
+bob-live chair.pipe --page chair.html
+```
+
+This writes the view as one file, often under 1 MB, and stops. Open it in any current browser, on a computer
+or a phone, without Bob, a server or a connection: mail it, attach it to an issue or put it on any
+web host. It turns, plays animations, lists the parts, shows a picture Bob path traced from the
+script's camera, and saves the model as a GLB. `--no-picture` skips the picture and its render time.
+
+The file holds the model and its part names, not your script. Its content policy lets it load and
+send nothing.
+
 ## Who can see it
 
 By default only this computer. With `--lan`, anyone who has the link can watch until you stop
@@ -39,7 +53,8 @@ Start it once, in the background, and keep editing the file. `--json` prints one
 `{"url": ...}`; `--no-open` leaves the browser alone; `--stdin` stops it when its input closes.
 Starting it again for the same script prints the link of the one that is open. `GET /state` gives
 the last build as JSON: `status` (`building`, `ok` or `error`), `error`, `parts` and `warnings`.
-Through MCP, use the `live_preview` tool.
+Through MCP, use the `live_preview` tool. With `--page FILE.html --json` it prints
+`{"page": ..., "bytes": ...}` and stops; a script error goes to stderr with exit code 1.
 
 ## Limits
 

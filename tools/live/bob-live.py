@@ -2,7 +2,8 @@
 """Live preview for Bob in any browser: python3 bob-live.py scene.pipe
 
 Opens a page with the scene in 3D and rebuilds it on every save of the script or of a file it
-names. Works wherever bob does (Linux, macOS, Windows, WSL). Python 3.8+ standard library only;
+names. With --page view.html it writes the same view as one file to send to anyone instead.
+Works wherever bob does (Linux, macOS, Windows, WSL). Python 3.8+ standard library only;
 it needs bob-live.html beside it and bob-mcp.py beside it or in ../mcp, which finds and runs bob.
 
 By default only this computer can open the page. With --lan, a phone or tablet on the same
@@ -11,6 +12,7 @@ network can too, through a link that holds a random key.
 
 import argparse
 import base64
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -385,6 +387,68 @@ def finite(x):
     return float(x)
 
 
+def inline_hashes(page):
+    """The page's own script and style, for a policy that allows no others."""
+    return tuple(
+        "'sha256-%s'" % base64.b64encode(hashlib.sha256(re.search(b"<%s>(.*?)</%s>" % (t, t), page, re.S).group(1)).digest()).decode()
+        for t in (b"script", b"style")
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# --page: the view as one file, with the model in it. It holds the model, never the script.
+
+
+def camera_aspect(glb):
+    """Width over height of the first camera in a GLB, or 1.5."""
+    try:
+        n = int.from_bytes(glb[12:16], "little")
+        return finite(json.loads(glb[20 : 20 + n].decode("utf-8"))["cameras"][0]["perspective"]["aspectRatio"])
+    except (ValueError, KeyError, IndexError, TypeError):
+        return 1.5
+
+
+def standalone(page, name, state, model, picture):
+    """bob-live.html with a build in it. Its policy lets it load nothing, so it works offline and
+    reports to no one."""
+    kept = {k: state[k] for k in ("parts", "hints", "render") if k in state}
+    if "render" in kept:
+        kept["render"] = dict(kept["render"], what=kept["render"]["what"].split(", ")[-1])
+    data = {
+        "state": dict(kept, name=name, status="ok", error=None),
+        "model": base64.b64encode(gzip.compress(model, 9, mtime=0)).decode(),
+        "picture": "data:image/png;base64," + base64.b64encode(picture).decode() if picture else None,
+    }
+    csp = "default-src 'none'; script-src %s; style-src %s; img-src data:; base-uri 'none'; form-action 'none'" % inline_hashes(page)
+    head = '<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="%s">' % csp
+    # "<" is written as an escape, so no name in the data can end the element.
+    body = '<script type="application/json" id="saved">%s</script>\n<script>' % json.dumps(data).replace("<", "\\u003c")
+    for old, new in ((b'<meta charset="utf-8">', head), (b"<script>", body)):
+        page = page.replace(old, new.encode("utf-8"), 1)
+    return page
+
+
+def write_page(preview, page, out, picture=True):
+    with open(preview.script, "r", encoding="utf-8", errors="replace") as f:
+        src = f.read()
+    preview.job = Run()
+    preview.build(preview.job, src)
+    error = preview.state.get("error")
+    if error:
+        raise mcp.ToolError("\n".join(x for x in (error["message"], error["source"]) if x))
+    if picture:
+        preview.render({"aspect": camera_aspect(preview.model), "fine": True})
+        with preview.cond:
+            preview.cond.wait_for(lambda: preview.state["render"]["status"] != "busy")
+        if preview.state["render"]["status"] == "error":
+            raise mcp.ToolError("the picture failed: " + preview.state["render"]["error"])
+    name = os.path.splitext(os.path.basename(preview.script))[0]
+    data = standalone(page, name, preview.state, preview.model, preview.picture)
+    with open(out, "wb") as f:
+        f.write(data)
+    return len(data)
+
+
 # ---------------------------------------------------------------------------------------------
 # The web server. It knows five addresses and never turns a request into a file name.
 
@@ -398,13 +462,9 @@ class Server(ThreadingHTTPServer):
         self.preview, self.page, self.key = preview, page, key
         port = self.server_address[1]
         self.hosts = {"%s:%d" % (h, port) for h in hosts} | {h for h in hosts if port == 80}  # browsers leave out :80
-        inline = [
-            "'sha256-%s'" % base64.b64encode(hashlib.sha256(re.search(b"<%s>(.*?)</%s>" % (t, t), page, re.S).group(1)).digest()).decode()
-            for t in (b"script", b"style")
-        ]
         self.csp = (
             "default-src 'none'; script-src %s; style-src %s; connect-src 'self'; img-src 'self'; "
-            "base-uri 'none'; form-action 'none'; frame-ancestors 'self' vscode-webview:" % tuple(inline)
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'self' vscode-webview:" % inline_hashes(page)
         )
 
     def server_bind(self):  # HTTPServer looks up the host's name here, which can take seconds
@@ -691,10 +751,14 @@ def main():
     ap.add_argument("--no-open", action="store_true", help="do not open a window")
     ap.add_argument("--tab", action="store_true", help="open a browser tab instead of a window of its own")
     ap.add_argument("--json", action="store_true", help="print one JSON line with the link")
+    ap.add_argument("--page", metavar="FILE.html", help="write the view as one HTML file that opens anywhere, then stop")
+    ap.add_argument("--no-picture", action="store_true", help="with --page: leave out the path traced picture")
     ap.add_argument("--stdin", action="store_true", help="stop when standard input closes (for programs that start this one)")
     a = ap.parse_args()
     if not os.path.isfile(a.script):
         ap.error("%s: no such file" % a.script)
+    if a.page and not a.page.lower().endswith((".html", ".htm")):
+        ap.error("--page writes a web page: give it a name ending in .html")
     if not os.path.isdir(a.cwd):
         ap.error("%s: no such folder" % a.cwd)
     try:
@@ -709,6 +773,13 @@ def main():
             signal.signal(getattr(signal, name), lambda *_: stop.set())
     preview = Preview(a.script, a.cwd)
     try:
+        if a.page:
+            try:
+                size = write_page(preview, page, a.page, not a.no_picture)
+            except (mcp.ToolError, OSError) as e:
+                sys.exit("no page was written: %s" % e)
+            print(json.dumps({"page": os.path.abspath(a.page), "bytes": size}) if a.json else "%s, %.1f MB" % (a.page, size / 1e6))
+            return
         ip = lan_address() if a.lan else None
         # 12 letters and digits that are easy to type on a phone: 59 random bits.
         key = "".join(secrets.choice("abcdefghijkmnpqrstuvwxyz23456789") for _ in range(12)) if a.lan else ""
