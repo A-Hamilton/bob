@@ -78,7 +78,8 @@ class Program(unittest.TestCase):
 
     def test_threads(self):
         self.script("a.pipe")
-        out = self.bob("eval", "a.pipe", "--render", "a.png", "--size", "64x48", "--spp", "4")
+        cpu = ["--cpu"] if "--cpu" in self.bob("--help") else []
+        out = self.bob("eval", "a.pipe", "--render", "a.png", "--size", "64x48", "--spp", "4", *cpu)
         self.assertIn("threads=%d " % len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else "threads=", out)
 
     def test_ctrl_c(self):
