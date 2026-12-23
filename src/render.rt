@@ -69,6 +69,10 @@ struct Bvh {
     root: (u32, u32),
     tris: Vec<Tri>,
     attrs: Vec<TriAttr>,
+    /// Whether the triangles are pieces of strands: from p0 along e1, with the radius e2.x and how much
+    /// that grows, e2.y. Their attributes are the way of the strand at both ends, n0 and n1, its colour
+    /// at the first, n2, and at the second, `edge` (see `pack`).
+    hair: bool,
 }
 
 /// Where the pattern of a piece lies: its centre, its half height, the way its grain runs, and the
@@ -179,6 +183,36 @@ fn meet(qd: &Quad, o: V3, d: V3, tbest: Real) -> Option<(u64, [f64; 4], [f64; 4]
     Some((bits, u.to_array(), v.to_array(), tt.to_array()))
 }
 
+/// The same for pieces of strands, which are ribbons that face the ray: where along the piece the ray
+/// meets it, how far off its axis (-1 to 1, which side as `strand` has it) and t. A strand does not
+/// stop a ray that starts on it.
+#[inline(never)]
+fn touch(qd: &Quad, o: V3, d: V3, tbest: Real) -> Option<(u64, [f64; 4], [f64; 4], [f64; 4])> {
+    let p = &qd.p;
+    let (dx, dy, dz) = (f64x4::splat(d.x.get()), f64x4::splat(d.y.get()), f64x4::splat(d.z.get()));
+    let (zero, one) = (f64x4::splat(0.0), f64x4::splat(1.0));
+    let (wx, wy, wz) = (f64x4::splat(o.x.get()) - p[0], f64x4::splat(o.y.get()) - p[1], f64x4::splat(o.z.get()) - p[2]);
+    // Where the two lines are closest.
+    let b = dx * p[3] + dy * p[4] + dz * p[5];
+    let c = p[3] * p[3] + p[4] * p[4] + p[5] * p[5];
+    let f = dx * wx + dy * wy + dz * wz;
+    let e = p[3] * wx + p[4] * wy + p[5] * wz;
+    let s = low(high((e - b * f) / (c - b * b), zero), one);
+    let tt = s * b - f;
+    let (qx, qy, qz) = (wx + dx * tt - p[3] * s, wy + dy * tt - p[4] * s, wz + dz * tt - p[5] * s);
+    let r = p[6] + p[7] * s;
+    let q2 = qx * qx + qy * qy + qz * qz;
+    let ok = q2.simd_lt(r * r) & tt.simd_gt(r + r) & tt.simd_lt(f64x4::splat(tbest.get()));
+    let bits = ok.to_bitmask();
+    if bits == 0 {
+        return None;
+    }
+    let side = (dy * p[5] - dz * p[4]) * qx + (dz * p[3] - dx * p[5]) * qy + (dx * p[4] - dy * p[3]) * qz;
+    let h = q2.sqrt() / r;
+    let h = side.simd_gt(zero).select(zero - h, h);
+    Some((bits, s.to_array(), h.to_array(), tt.to_array()))
+}
+
 /// Component c of p0, e1, e2 (in that order) of four triangles, as lanes.
 #[inline(never)]
 fn lanes(t: &[Tri; 4], c: usize) -> f64x4 {
@@ -217,12 +251,18 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
 }
 
 impl Bvh {
-    fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>) -> Bvh {
-        let n = tris.len();
-        let mut boxes: Vec<Bin> = room(n);
+    fn build(tris: Vec<Tri>, attrs: Vec<TriAttr>) -> Bvh {
+        let mut boxes: Vec<Bin> = room(tris.len());
         for t in &tris {
             boxes.put(tri_bounds(t));
         }
+        Bvh::of(tris, attrs, boxes)
+    }
+
+    /// The tree over `tris`, which are in `boxes`.
+    #[inline(never)]
+    fn of(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>, mut boxes: Vec<Bin>) -> Bvh {
+        let n = tris.len();
         let mut idx = iota(n);
         // Boxes and counts of the bins of each axis, and boxes of each bin with those after it.
         // Vectors, as the compiler unrolls loops over an array of known length.
@@ -367,14 +407,14 @@ impl Bvh {
             });
             i = i.plus(2);
         }
-        Bvh { pairs, quads, root: kid(0), tris, attrs }
+        Bvh { pairs, quads, root: kid(0), tris, attrs, hair: false }
     }
 
     /// Closest hit; with `opaque`, an any-hit query that returns a hit on an
     /// opaque triangle as soon as one is found and otherwise multiplies the
     /// transmittance of every see-through triangle into `tr` (order-free).
     fn traverse(&self, o: V3, d: V3, tmax: Real, shadow: Option<(&Vec<bool>, &Vec<Material>)>, tr: &mut V3, stack: &mut Stack) -> Option<Hit> {
-        if self.tris.is_empty() {
+        if self.quads.is_empty() {
             return None;
         }
         let inv = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
@@ -393,7 +433,7 @@ impl Bvh {
                 let (mut g, mut left) = (cs as usize, cc as usize);
                 while left > 0 {
                     let qd = &(*self.quads.at(g));
-                    if let Some((mut bits, ua, va, ta)) = meet(qd, o, d, tbest) {
+                    if let Some((mut bits, ua, va, ta)) = if self.hair { touch(qd, o, d, tbest) } else { meet(qd, o, d, tbest) } {
                         while bits != 0 {
                             let j = bits.trailing_zeros() as usize;
                             bits &= bits.wrapping_sub(1);
@@ -404,6 +444,13 @@ impl Bvh {
                                     None => {
                                         tbest = tt;
                                         best = Some(Hit { t: tt, u, v, tri: k });
+                                    }
+                                    Some(_) if self.hair => {
+                                        // Light goes on through a strand, and takes on its colour.
+                                        *tr = tr.hadamard(through(self.attrs.at(k).edge));
+                                        if tr.max_comp() < rl(1e-3) {
+                                            return Some(Hit { t: tt, u, v, tri: k });
+                                        }
                                     }
                                     Some((opaque, mats)) => {
                                         let mi = (*self.attrs.at(k)).mat as usize;
@@ -489,6 +536,28 @@ fn pass_through(m: &Material, ng: V3, d: V3, t: Real) -> V3 {
     // With an absorption depth, the ray is taken to start inside the medium it leaves.
     let tint = if m.depth > rl(0.0) { if front { V3::splat(rl(1.0)) } else { absorb(medium(m), t) } } else if front { m.color } else { V3::splat(rl(1.0)) };
     V3::splat(1.0 - alpha).add(tint.mul(tm * (1.0 - fr)))
+}
+
+/// A colour as three numbers of ten bits, the roots of its parts.
+#[inline(never)]
+fn pack(c: V3) -> u32 {
+    let f = |x: Real| (clamp(x, rl(0.0), rl(1.0)).sqrt() * 1023.0 + 0.5).to_usize_in().min(1023) as u32;
+    f(c.x) | f(c.y) << 10 | f(c.z) << 20
+}
+
+fn unpack(e: u32) -> V3 {
+    let f = |k: u32| rl(f64::from(e >> k & 1023)) * (1.0 / 1023.0);
+    v3(f(0), f(10), f(20))
+}
+
+/// The share of light that goes on ahead through a strand of colour `e`, on the average over its width.
+fn through(e: u32) -> V3 {
+    let f = |x: Real| {
+        let k = (1.0 - x) * (1.0 - x);
+        0.87 * (1.0 - k * k)
+    };
+    let c = unpack(e);
+    v3(f(c.x), f(c.y), f(c.z))
 }
 
 /// Medium of a material with an absorption depth: (colour, 1 / depth), else depth 0.
@@ -719,7 +788,7 @@ struct Mat {
     edge: V3,   // metal edge tint, zero = Schlick
     asp: Real,  // anisotropy: alpha along the brush frame's t is a / asp, along b a * asp
     bt: V3,     // brush: the rough direction t before projection, zero = the default frame
-    lam: bool,  // plain Lambert (where a subsurface walk leaves the surface)
+    lam: u8, // 1: plain Lambert (where a subsurface walk leaves the surface), 2: a strand (see `strand`)
 }
 
 /// Floor boards `w` wide along x, 7 times as long, rows staggered: each board shifts the grain
@@ -904,7 +973,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
                 let r = v3(pw.x - tex.0.x, pw.y - tex.0.y, rl(0.0));
                 if m.brush == 1 { r } else if m.brush == 2 { vf(0.0, 0.0, 1.0).cross(r) } else { V3::zero() }
             },
-            lam: false,
+            lam: 0,
         },
         nn,
     )
@@ -1154,12 +1223,15 @@ fn aniso_dg(n: V3, h: V3, v: V3, a: Real, asp: Real, bt: V3) -> (Real, Real) {
 /// Opaque BSDF value * cos for directions wo (to viewer) and wi (to light), and what `pdf_opaque`
 /// needs of it: the half vector and the pdf of the specular lobe.
 fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> (V3, (V3, Real)) {
+    if m.lam > 1 {
+        return (strand(m, wo, wi, m.asp).0, (n, rl(0.0)));
+    }
     let nl = n.dot(wi);
     let nv = n.dot(wo);
     if nl <= rl(0.0) || nv <= rl(0.0) {
         return (V3::zero(), (n, rl(0.0)));
     }
-    if m.lam {
+    if m.lam > 0 {
         return (V3::splat(nl / PI), (n, rl(0.0)));
     }
     let h = wo.add(wi).norm_in();
@@ -1211,7 +1283,7 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> (V3, (V3, Real)) {
 /// Lobe selection probabilities (diffuse, specular, clearcoat) for sampling.
 #[inline(always)]
 fn lobe_probs(m: &Mat, nv: Real) -> (Real, Real, Real) {
-    if m.lam {
+    if m.lam > 0 {
         return (rl(1.0), rl(0.0), rl(0.0));
     }
     let f0 = V3::splat(m.f0).lerp(m.base, m.metallic).lum();
@@ -1253,7 +1325,7 @@ fn ggx_sample_vndf(n: V3, tb: (V3, V3), wo: V3, a: Real, ay: Real, u1: Real, u2:
 /// Pdf of wi when the lobes are sampled with probabilities `lp`; `of` is from `eval_opaque`.
 fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3, lp: (Real, Real, Real), of: (V3, Real)) -> Real {
     let nl = n.dot(wi);
-    if nl <= rl(0.0) {
+    if nl <= rl(0.0) || m.lam > 1 {
         return rl(0.0);
     }
     let (pd, ps, pc) = lp;
@@ -1262,6 +1334,127 @@ fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3, lp: (Real, Real, Real), of: (V3, R
         p += pc * ggx_pdf(n, wo, of.0, m.cc_a);
     }
     p
+}
+
+/// How the light that a strand scatters is spread, for light that leaves along wo, by the ways it can
+/// take: mirrored, through the strand, mirrored inside it, and the rest. For each, its share, the sine
+/// and cosine of its angle to the strand, how far it spreads along that, and the way it turns round it.
+#[derive(Drop)]
+struct Lobes {
+    a: [V3; 4],
+    sc: [(Real, Real); 4],
+    v: [Real; 4],
+    turn: [Real; 4],
+    /// The axes across the strand; the first is the way to the viewer.
+    e: V3,
+    f: V3,
+    sum: Real,
+}
+
+/// The spread round a strand.
+const ROUND: f64 = 0.12;
+
+/// Of a strand that runs along `m.bt` and absorbs `m.edge`, met `m.cc_a` of its radius off the axis: the
+/// model of Chiang, Bitterli, Tappan and Burley (2016), which loses no light.
+#[inline(never)]
+fn lobes(m: &Mat, wo: V3) -> Lobes {
+    let t = m.bt;
+    let e = wo.sub(t.mul(wo.dot(t))).norm();
+    let so = clamp(wo.dot(t), rl(-1.0), rl(1.0));
+    let co = (1.0 - so * so).sqrt();
+    let h = clamp(m.cc_a, rl(-0.999), rl(0.999));
+    let ch = (1.0 - h * h).sqrt();
+    let ct = (1.0 - so * so / (m.ior * m.ior)).sqrt();
+    // Bent toward the axis as in a strand of this ior.
+    let s = h * fmax(co, rl(1e-4)) / (m.ior * m.ior - so * so).sqrt();
+    let cg = (1.0 - s * s).sqrt();
+    let tr = vexp(m.edge.mul(-2.0 * cg / ct));
+    let f = fresnel_dielectric(co * ch, m.ior);
+    let one = V3::splat(rl(1.0));
+    let a1 = tr.mul((1.0 - f) * (1.0 - f));
+    let a2 = a1.hadamard(tr).mul(f);
+    let g = tr.mul(f);
+    let a3 = a2.hadamard(v3(g.x / (1.0 - g.x), g.y / (1.0 - g.y), g.z / (1.0 - g.z)));
+    let b = 0.6 * m.rough;
+    let v = 0.726 * b + 0.812 * b * b;
+    let v = fmax(v * v, rl(1e-3));
+    let mut o = Lobes { a: [one.mul(f), a1, a2, a3], sc: [(so, co); 4], v: [v, v * 0.25, v * 4.0, v * 4.0], turn: [rl(0.0); 4], e, f: t.cross(e), sum: rl(1e-9) };
+    let (go, gt) = (h.atan2(ch), s.atan2(cg));
+    let mut p = 0;
+    while p < 4 {
+        // The scales of the hair tilt the highlights along it: the first toward the root.
+        let k = rl([-0.07, 0.035, 0.14, 0.0][p % 4]);
+        let (s, c) = (k.sin(), k.cos());
+        o.sc[p % 4] = (so * c + co * s, (co * c - so * s).abs());
+        o.turn[p % 4] = (2.0 * gt + PI) * p.f64_in() - 2.0 * go;
+        o.sum += o.a[p % 4].lum();
+        p = p.plus(1);
+    }
+    o
+}
+
+/// ln of the modified Bessel function of order 0.
+#[inline(never)]
+fn bessel(x: Real) -> Real {
+    if x > rl(12.0) {
+        return x - 0.5 * (2.0 * PI * x).ln() + 0.125 / x;
+    }
+    let (mut s, mut a) = (rl(1.0), rl(1.0));
+    let mut i = 1;
+    while i < 20 {
+        a *= x * x * 0.25 / (i.times(i)).f64_in();
+        s += a;
+        i = i.plus(1);
+    }
+    s.ln()
+}
+
+/// The light that a strand scatters from wi to wo, times cos, with `on` of what goes through it, and
+/// the density of `strand_way`.
+#[inline(never)]
+fn strand(m: &Mat, wo: V3, wi: V3, on: Real) -> (V3, Real) {
+    let l = lobes(m, wo);
+    let si = clamp(wi.dot(m.bt), rl(-1.0), rl(1.0));
+    let ci = (1.0 - si * si).sqrt();
+    let phi = wi.dot(l.f).atan2(wi.dot(l.e));
+    let (mut out, mut pdf) = (V3::zero(), rl(0.0));
+    let mut p = 0;
+    while p < 4 {
+        let ((s, c), v) = (l.sc[p % 4], l.v[p % 4]);
+        let along = (bessel(ci * c / v) - si * s / v - 1.0 / v - (v * (1.0 - (-2.0 / v).exp())).ln()).exp();
+        let round = if p == 3 {
+            0.5 / PI
+        } else {
+            let x = (phi - l.turn[p % 4]) / (2.0 * PI);
+            let e = (-(x - (x + 0.5).floor()).abs() * (2.0 / ROUND) * PI).exp();
+            e / (ROUND * (1.0 + e) * (1.0 + e))
+        };
+        let k = along * round;
+        out = out.add(l.a[p % 4].mul(if p == 1 { k * on } else { k }));
+        pdf += k * l.a[p % 4].lum() / l.sum;
+        p = p.plus(1);
+    }
+    (out, pdf)
+}
+
+/// A way for light to reach a strand from, that leaves along wo.
+#[inline(never)]
+fn strand_way(m: &Mat, wo: V3, rng: &mut Rng) -> V3 {
+    let l = lobes(m, wo);
+    let mut u = rng.f() * l.sum;
+    let mut p = 0;
+    while p < 3 && u > l.a[p % 4].lum() {
+        u -= l.a[p % 4].lum();
+        p = p.plus(1);
+    }
+    let ((s, c), v) = (l.sc[p % 4], l.v[p % 4]);
+    let u = fmax(rng.f(), rl(1e-5));
+    let z = 1.0 + v * (u + (1.0 - u) * (-2.0 / v).exp()).ln();
+    let si = fmax(1.0 - z * z, rl(0.0)).sqrt() * (2.0 * PI * rng.f()).cos() * c - z * s;
+    let ci = fmax(1.0 - si * si, rl(0.0)).sqrt();
+    let u = clamp(rng.f(), rl(1e-5), rl(1.0 - 1e-5));
+    let phi = if p == 3 { 2.0 * PI * u } else { l.turn[p % 4] - ROUND * (1.0 / u - 1.0).ln() };
+    m.bt.mul(si).add(l.e.mul(ci * phi.cos())).add(l.f.mul(ci * phi.sin())).norm()
 }
 
 #[inline(never)]
@@ -1636,7 +1829,11 @@ struct Ctx<'a> {
     edges: &'a Vec<V3>,
     imgs: &'a Vec<Img>,
     clear: bool, // transparent: camera rays that miss count for alpha only
+    hair: Bvh, // the strands of all coats
 }
+
+/// `Surf::on` counts the pieces of strands from here.
+const STRAND: usize = 1 << 40;
 
 impl<'a> Ctx<'a> {
     /// The (u, v) where a ray `fp` metres wide met a surface, with how much of the picture that
@@ -1682,6 +1879,37 @@ impl<'a> Ctx<'a> {
         let (mut x, n) = eval_material(m, a.add(e1.mul(on.1)).add(e2.mul(on.2)), v[0], tex, v[1], fp, self.imgs, &uv);
         x.bt = turned(x.bt, &to, &from);
         (x, turned(n, &to, &from))
+    }
+}
+
+impl<'a> Ctx<'a> {
+    /// What the strand hit at `s` is made of.
+    #[inline(never)]
+    fn hair(&self, s: &Surf) -> Mat {
+        let at = self.hair.attrs.at(s.on.0.minus(STRAND));
+        let c = unpack(at.edge);
+        let c = at.n2.lerp(c.hadamard(c), s.on.1);
+        // The absorption that gives a coat of such strands the colour c.
+        let f = |x: Real| {
+            let l = clamp(x, rl(1e-3), rl(0.99)).ln() / 5.9;
+            l * l
+        };
+        Mat {
+            base: c,
+            metallic: rl(0.0),
+            rough: self.mats.at(s.mat).roughness,
+            transmission: rl(0.0),
+            ior: rl(1.55),
+            f0: rl(0.0),
+            clearcoat: rl(0.0),
+            sheen: rl(0.0),
+            emit: V3::zero(),
+            cc_a: s.on.2,
+            edge: v3(f(c.x), f(c.y), f(c.z)),
+            asp: rl(1.0),
+            bt: s.ng,
+            lam: 2,
+        }
     }
 }
 
@@ -1743,6 +1971,13 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
         best_t = h.t;
         surf = Some(Surf { p, n, ng: ngf, front, mat: at.mat as usize, on: (h.tri, h.u, h.v) });
     }
+    if let Some(h) = c.hair.traverse(o, d, best_t, None, &mut dummy, st) {
+        // The way of the strand is the normal ng, and n faces the ray.
+        let (t, at) = (c.hair.tris.at(h.tri), c.hair.attrs.at(h.tri));
+        let ng = at.n0.lerp(at.n1, h.u).norm();
+        best_t = h.t;
+        surf = Some(Surf { p: t.p0.add(t.e1.mul(h.u)), n: ng.mul(ng.dot(d)).sub(d).norm(), ng, front: false, mat: at.mat as usize, on: (h.tri.plus(STRAND), h.u, h.v) });
+    }
     if let Some((gz, gm)) = c.ground {
         if d.z.abs() > rl(1e-12) {
             let t = (gz - o.z) / d.z;
@@ -1775,7 +2010,7 @@ fn shadow(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> V3 {
         }
     }
     let mut tr = V3::splat(rl(1.0));
-    if c.bvh.traverse(o, d, tmax, Some((c.opaque, c.mats)), &mut tr, st).is_some() {
+    if c.bvh.traverse(o, d, tmax, Some((c.opaque, c.mats)), &mut tr, st).is_some() || c.hair.traverse(o, d, tmax, Some((c.opaque, c.mats)), &mut tr, st).is_some() {
         return V3::zero();
     }
     tr
@@ -1901,6 +2136,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
     // specular chain (see below), traced after the current one ends.
     let mut pend: [Branch; 4] = [Branch { o: V3::zero(), d: V3::zero(), beta: V3::zero(), sig: (V3::zero(), rl(0.0)), bounce: 0 }; 4];
     let mut sig = (V3::zero(), rl(0.0)); // absorption of the medium the ray is in
+    let mut fur = false; // the last thing hit was a strand
     let mut np = 0usize;
     let mut splits = 0usize;
     let mut miss = false;
@@ -2011,7 +2247,18 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             o = s.p.add(d.mul(eps));
             continue;
         }
-        let (mut m, n) = c.material(s.mat, s.p, s.n, s.on, d, travel * c.pix * (1.0 + 300.0 * blur), travel * c.pix);
+        let (mut m, n) = if s.on.0 < STRAND { c.material(s.mat, s.p, s.n, s.on, d, travel * c.pix * (1.0 + 300.0 * blur), travel * c.pix) } else { (c.hair(&s), s.n) };
+        // Light reaches a strand from all round.
+        let back = if m.lam > 1 { rl(-2.0) } else { rl(0.0) };
+        if m.lam > 1 {
+            // What comes through this strand to the one before has been counted there, by `through`.
+            if fur {
+                m.asp = rl(0.0);
+            }
+            fur = true;
+        } else {
+            fur = false;
+        }
         if blur > rl(0.0) && m.transmission <= rl(0.0) {
             // Path regularisation (like Cycles' Filter Glossy): glossy
             // lobes seen after a diffuse bounce are blurred, which removes
@@ -2149,7 +2396,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                     Some((p, g, ns, w)) => {
                         beta = beta.hadamard(w).mul(rl(2.0));
                         (sp, sng, n, wo) = (p, g, ns, ns);
-                        m.lam = true;
+                        m.lam = 1;
                     }
                     None => break,
                 }
@@ -2164,7 +2411,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         let po = sp.add(sng.mul(eps));
         for lt in c.lights.iter() {
             if let Some(ls) = sample_light(lt, sp, rng) {
-                if ls.wi.dot(sng) <= rl(0.0) {
+                if ls.wi.dot(sng) <= back {
                     continue;
                 }
                 let (f, of) = eval_opaque(&m, n, wo, ls.wi);
@@ -2181,7 +2428,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         // One sample of the environment image.
         if !c.env.img.is_empty() {
             let wi = c.env.sample(rng);
-            if wi.dot(sng) > rl(0.0) {
+            if wi.dot(sng) > back {
                 let (f, of) = eval_opaque(&m, n, wo, wi);
                 if f.max_comp() > rl(0.0) {
                     let at = c.env.pix(wi);
@@ -2197,7 +2444,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         // One sample of the emissive triangles, chosen by power.
         if c.emit_total > rl(0.0) {
             if let Some((wi, dist, le, lpdf)) = sample_emitter(c, sp, rng) {
-                if wi.dot(sng) > rl(0.0) {
+                if wi.dot(sng) > back {
                     let (f, of) = eval_opaque(&m, n, wo, wi);
                     if f.max_comp() > rl(0.0) {
                         let tr = shadow(c, po, wi, dist, st);
@@ -2212,7 +2459,10 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         // Sample the BSDF for the next direction.
         let (pd, ps, _) = lp;
         let r = rng.f();
-        let wi = if r < pd {
+        let wi = if m.lam > 1 {
+            blur = rl(0.6);
+            strand_way(&m, wo, rng)
+        } else if r < pd {
             blur = rl(0.6);
             cosine_sample(n, rng.f(), rng.f())
         } else {
@@ -2227,16 +2477,21 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             let h = ggx_sample_vndf(n, tb, wo, ax, ay, rng.f(), rng.f());
             h.mul(2.0 * wo.dot(h)).sub(wo).norm_in()
         };
-        if wi.dot(sng) <= rl(0.0) {
+        if wi.dot(sng) <= back {
             break;
         }
-        let (f, of) = eval_opaque(&m, n, wo, wi);
-        let pdf = pdf_opaque(&m, n, wo, wi, lp, of);
+        let (f, pdf) = if m.lam > 1 {
+            strand(&m, wo, wi, rl(1.0))
+        } else {
+            let (f, of) = eval_opaque(&m, n, wo, wi);
+            (f, pdf_opaque(&m, n, wo, wi, lp, of))
+        };
         if pdf <= rl(1e-12) {
             break;
         }
         beta = beta.hadamard(f.mul(1.0 / pdf));
-        prev_pdf = pdf;
+        // Lights were sampled for all of what a strand scatters, and are passed by after it.
+        prev_pdf = if m.lam > 1 { rl(0.0) } else { pdf };
         after_opaque = true;
         o = po;
         d = wi;
@@ -2720,6 +2975,165 @@ fn uv_records(mt: &mut Material, uv: &Vec<V3>, eb: u32, edges: &mut Vec<V3>) -> 
     if eb == u32::MAX { at } else { eb }
 }
 
+/// The coat `f` with what it leaves open, for a part whose triangles at rest are `ts`, in the box from
+/// `lo` to `hi`. `first` is the record of the first triangle.
+#[inline(never)]
+fn comb(f: Fur, ts: &[Tri], lo: V3, hi: V3, first: u32) -> Fur {
+    let mut f = f;
+    let mut all = rl(1e-30);
+    for t in ts {
+        all += t.e1.cross(t.e2).len() * 0.5;
+    }
+    f.length = if f.length > rl(0.0) { f.length } else { hi.sub(lo).len() * 0.05 };
+    f.thick = if f.thick > rl(0.0) { f.thick } else { f.length / 120.0 };
+    let mut n = if f.count > rl(0.0) { f.count } else { f.density * 5.0 * all / (f.length * f.thick) };
+    // More than there is room for are fewer, wider ones.
+    let k = fmax(n / 8e6, rl(1.0));
+    (f.thick, n) = (f.thick * k, n / k);
+    (f.density, f.mid, f.first) = (n / all, lo.add(hi).mul(rl(0.5)), first);
+    f
+}
+
+/// The next number from 0 to 1 of a strand.
+#[inline(never)]
+fn dice(s: &mut u32) -> Real {
+    *s = hash32(s.wrapping_add(0x9E37_79B9));
+    rl(f64::from(*s)) * 2.3283064365386963e-10
+}
+
+/// Of points strewn about, one to a cell of `size`, the closest to p, with a number of its own.
+#[inline(never)]
+fn lock(p: V3, size: Real) -> (V3, u32) {
+    let q = p.mul(1.0 / size);
+    let at = v3(q.x.floor(), q.y.floor(), q.z.floor());
+    let mut best = (V3::zero(), 0u32);
+    let mut near = rl(1e300);
+    let mut i = 0usize;
+    while i < 27 {
+        let c = at.add(v3(rl(i.modulo(3).f64_in()), rl((i.over(3).modulo(3)).f64_in()), rl((i.over(9)).f64_in()))).sub(V3::splat(rl(1.0)));
+        let (x, y, z) = (c.x.to_i64_in(), c.y.to_i64_in(), c.z.to_i64_in());
+        let g = c.add(v3(hash(x, y, z), hash(y, z, x.plus(7)), hash(z, x, y.plus(13))));
+        let d = g.sub(q).len2();
+        if d < near {
+            near = d;
+            best = (g.mul(size), (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ z.wrapping_mul(83492791)).cast_unsigned() as u32);
+        }
+        i = i.plus(1);
+    }
+    best
+}
+
+/// The strands of all coats as `cam` needs them: those far off are fewer and wider, so that none is
+/// much thinner than a pixel. Each comes from the number of its triangle and its own, and from its
+/// place on the part at rest, so it is the same in every frame.
+#[inline(never)]
+fn grow(c: &Ctx, cam: &Cam) -> Bvh {
+    let (mut tris, mut attrs, mut boxes): (Vec<Tri>, Vec<TriAttr>, Vec<Bin>) = (Vec::new(), Vec::new(), Vec::new());
+    let mut pts: Vec<V3> = Vec::new();
+    let mut i = 0;
+    while i < c.bvh.tris.len() {
+        let (t, at) = (c.bvh.tris.at(i), c.bvh.attrs.at(i));
+        let on = i;
+        i = i.plus(1);
+        let mt = c.mats.at(at.mat as usize);
+        let Some(f) = mt.fur() else { continue };
+        let mut rest = [t.p0, t.p0.add(t.e1), t.p0.add(t.e2)];
+        if mt.rest > 0 {
+            rest = three(c.edges, (at.edge as usize).times(3).plus(mt.rest as usize));
+        }
+        let (r1, r2) = (rest[1].sub(rest[0]), rest[2].sub(rest[0]));
+        let (from, to) = (frame(r1, r2), frame(t.e1, t.e2));
+        let mut s = hash32(at.edge.wrapping_sub(f.first));
+        let n = (r1.cross(r2).len() * 0.5 * f.density + dice(&mut s)).to_usize();
+        let start = v3(dice(&mut s), dice(&mut s), dice(&mut s));
+        let mut k = 0usize;
+        while k < n {
+            // Spread evenly over the triangle, and so are the first of them.
+            let q = start.add(vf(0.8191725134, 0.6710436067, 0.5497004779).mul(rl(k.f64_in())));
+            let (mut u, mut v, key) = (q.x - q.x.floor(), q.y - q.y.floor(), q.z - q.z.floor());
+            if u + v > rl(1.0) {
+                (u, v) = (1.0 - u, 1.0 - v);
+            }
+            let mut s = hash32(s ^ hash32(k as u32));
+            k = k.plus(1);
+            let root = t.p0.add(t.e1.mul(u)).add(t.e2.mul(v));
+            let far = if cam.ortho { cam.ortho_h / cam.tan_half } else { root.sub(cam.pos).len() };
+            let some = fmin(f.thick / (0.5 * c.pix * far), rl(1.0));
+            if key >= some {
+                continue;
+            }
+            let mut wide = f.thick;
+            if some < rl(1.0) {
+                // Those about to go get thinner first.
+                wide = wide / some * fmin((some - key) / (0.2 * some), rl(1.0)) * 1.1;
+            }
+            let p = rest[0].add(r1.mul(u)).add(r2.mul(v)).sub(f.mid);
+            let nr = at.n0.mul(1.0 - u - v).add(at.n1.mul(u)).add(at.n2.mul(v)).norm();
+            let flat = |x: V3| x.sub(nr.mul(x.dot(nr)));
+            // How it differs from others: on its own, and with its lock, a small one in a large one.
+            let mut way = value_noise(p.mul(0.4 / f.length)).1.mul(f.jitter);
+            let mut long = 1.0 - 0.7 * f.jitter * dice(&mut s);
+            let mut pull = V3::zero();
+            let mut tone = rl(1.0) + f.jitter * 0.5 * (dice(&mut s) - 0.5);
+            let mut phase = dice(&mut s) * 0.2;
+            for size in [0.18, 0.6] {
+                let (g, mut z) = lock(p, f.length * size);
+                pull = pull.add(g.sub(p).mul(f.clump * if size < 0.5 { 0.55 } else { 0.3 }));
+                way = way.add(v3(dice(&mut z), dice(&mut z), dice(&mut z)).sub(V3::splat(rl(0.5))).mul(f.clump * 0.6));
+                long *= 1.0 + 0.3 * f.clump * (dice(&mut z) - 0.5);
+                tone *= 1.0 + 0.2 * f.clump * (dice(&mut z) - 0.5);
+                phase += dice(&mut z);
+            }
+            way = way.add(v3(dice(&mut s), dice(&mut s), dice(&mut s)).sub(V3::splat(rl(0.5))).mul(f.jitter * 0.8));
+            pull = flat(turned(pull, &from, &to));
+            let comb = flat(turned(f.lie, &from, &to));
+            let mut d = nr.mul(0.05 + f.lift).add(comb.mul(1.0 - f.lift)).add(turned(way, &from, &to).mul(rl(0.4))).norm();
+            if d.dot(nr) < rl(0.05) {
+                d = flat(d).add(nr.mul(rl(0.05))).norm();
+            }
+            // It bends down by its weight, and back toward the skin.
+            let len = f.length * long;
+            let segs = 4usize.plus((f.curl * 10.0).to_usize());
+            let step = rl(1.0) / segs.f64_in();
+            let (b1, b2) = onb(d);
+            pts.clear();
+            let mut p = root;
+            let mut j = 0usize;
+            while j <= segs {
+                let x = step * j.f64_in();
+                let a = (phase + x * (1.0 + 2.0 * f.curl)) * 2.0 * PI;
+                let a0 = phase * 2.0 * PI;
+                let r = len * f.curl * 0.12;
+                pts.put(p.add(pull.mul(x * (1.9 - x))).add(b1.mul(r * (a.cos() - a0.cos()))).add(b2.mul(r * (a.sin() - a0.sin()))));
+                p = p.add(d.mul(len * step));
+                d = d.add(vf(0.0, 0.0, -0.5).add(comb.mul(0.4 * (1.0 - f.lift))).mul(step)).norm();
+                j = j.plus(1);
+            }
+            let (m, _) = c.material(at.mat as usize, root, nr, (on, u, v), nr.neg(), rl(0.0), rl(0.0));
+            let base = (if f.color.x < rl(0.0) { m.base } else { f.color }).mul(tone);
+            let tip = if f.tip.x < rl(0.0) { base } else { f.tip.mul(tone) };
+            let way = |j: usize| pts.at(j.plus(1).min(segs)).sub(*pts.at(j.max(1).minus(1))).norm();
+            let thick = |x: Real| 0.5 * wide * (1.0 - 0.8 * x * x);
+            j = 0;
+            while j < segs {
+                let (x, y) = (step * j.f64_in(), step * j.plus(1).f64_in());
+                let (p, q, r0, r1) = (*pts.at(j), *pts.at(j.plus(1)), thick(x), thick(y));
+                let t = Tri { p0: p, e1: q.sub(p), e2: v3(r0, r1 - r0, rl(0.0)) };
+                let b = tri_bounds(&Tri { p0: p, e1: t.e1, e2: t.e1 });
+                let r = f64x4::splat(r0.get());
+                boxes.put((b.0 - r, b.1 + r));
+                tris.put(t);
+                attrs.put(TriAttr { n0: way(j), n1: way(j.plus(1)), n2: base.lerp(tip, x), mat: at.mat, edge: pack(base.lerp(tip, y)) });
+                j = j.plus(1);
+            }
+        }
+    }
+    discard(pts);
+    let mut b = Bvh::of(tris, attrs, boxes);
+    b.hair = true;
+    b
+}
+
 /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
 /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock. `sum` holds the
 /// rows of the moments of a frame before this one; the image is empty until the `last`.
@@ -2756,7 +3170,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
             mt.fin = mt.finish_kind();
         }
         // A part that bind() bent or rot() turned is looked up as it was before.
-        let unbent = at_rest(*m, &sh, mt.turns());
+        let unbent = at_rest(*m, &sh, mt.turns() || mt.fur().is_some());
         let bent = !unbent.is_empty();
         let vs = if bent { &unbent } else { &m.verts };
         let (plo, phi) = extent(vs);
@@ -2770,7 +3184,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
             }
         }
         let mut eb = u32::MAX;
-        if mt.fx.x > rl(0.0) {
+        if mt.fx.x > rl(0.0) || mt.fur().is_some() {
             let nt = sh.idx.len() / 3;
             let fnr = |t: usize| (*sh.pos.at(t.times(3).plus(1))).sub((*sh.pos.at(t.times(3)))).cross((*sh.pos.at(t.times(3).plus(2))).sub((*sh.pos.at(t.times(3))))).norm_in();
             {
@@ -2806,6 +3220,9 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         }
         let from = tris.len();
         add_tris(&sh, mi, eb, &mut tris, &mut attrs, &mut lo, &mut hi);
+        if let Some(f) = m.mat.fur() {
+            mt.set_fur(comb(**f, if bent { flat.span(0, flat.len()) } else { tris.span(from, tris.len()) }, plo, phi, eb));
+        }
         let at = (plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5, AXES[0], AXES[2]);
         pieces(m, vs, &sh.idx, if bent { &flat } else { &tris }, if bent { 0 } else { from }, &mut attrs, from, &mt, at, unit, &mut mats, &mut tex, &mut alike);
     }
@@ -2888,7 +3305,10 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
     // Light crosses a glass of water through six surfaces or more before it reaches a lamp.
     let bounces = if rs.deep && mats.iter().any(|m| m.transmission > rl(0.5)) { 12 } else { rs.bounces };
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent, hair: Bvh { pairs: Vec::new(), quads: Vec::new(), root: (0, 0), tris: Vec::new(), attrs: Vec::new(), hair: true } };
+    if sc.furry() {
+        ctx.hair = grow(&ctx, &cam);
+    }
     let mut k = 0;
     while k < bvh.tris.len() {
         let m = &(*mats.at((*bvh.attrs.at(k)).mat as usize));
