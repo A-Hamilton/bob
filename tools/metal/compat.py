@@ -35,6 +35,8 @@ def convert(name: str, source: str) -> str:
         # Rattle's write-failure handler takes a message and a source location.
         edit("core::panicking::abort_at(", "write_failed(", 2)
         source += '\nfn write_failed(msg: &str, _: &[u8]) -> ! { panic!("{msg}") }\n'
+    elif name == "csg":
+        edit("(impl Fn(usize) -> bool + Unconditional)", "impl Fn(usize) -> bool")
     elif name == "lang":
         edit("asked.span(", "asked.as_str().span(")
     elif name == "render":
