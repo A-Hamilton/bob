@@ -222,16 +222,18 @@ pub(super) fn render(
     let mut hdri = [0; 4];
     for (i, img) in ctx.imgs.iter().enumerate() {
         let start = pixels.len();
-        if start.saturating_add(img.px.len()) > u32::MAX as usize {
+        let env = i + 1 == ctx.imgs.len() && !ctx.env.img.is_empty();
+        // Pictures on by UVs have smaller copies behind them, and so has the sky then, which needs none.
+        let px = if env { &img.px[..ctx.env.cdf.len()] } else { &img.px[..] };
+        if start.saturating_add(px.len()) > u32::MAX as usize {
             return Err("Metal texture index exceeds 32 bits".to_owned());
         }
-        let info = [img.w as u32, img.h as u32, start as u32, img.px.len() as u32];
+        let info = [img.w as u32, img.h as u32, start as u32, px.len() as u32];
         images.push(info);
-        let env = i + 1 == ctx.imgs.len() && !ctx.env.img.is_empty();
         if env {
             hdri = info;
         }
-        pixels.extend(img.px.iter().enumerate().map(|(j, &p)| xyz(p, if env { ctx.env.cdf[j].to_f32() } else { 0.0 })));
+        pixels.extend(px.iter().enumerate().map(|(j, &p)| xyz(p, if env { ctx.env.cdf[j].to_f32() } else { 0.0 })));
     }
     if ctx.mats.iter().flat_map(|m| m.ti).any(|id| id as usize > images.len()) {
         return Err("missing texture referenced by a material".to_owned());
