@@ -92,6 +92,9 @@ _arm = cyl(0.03, 0.2, z0=0, segs=16) | remesh(0.012) | mat("coat", color=(0.8,0.
         up = picture(arm + "arm = _arm\n" + cam + EVEN + LOOK)
         bent = picture(arm + "arm = _arm | bind(pose(rig, upper=(0,90,0)))\n" + cam + EVEN + LOOK)
         turned = min(apart(bent, picture(arm + "arm = _arm | rot(0,%d,0)\n" % k + cam + EVEN + LOOK)) for k in (90, -90))
+        # Set down elsewhere after the bend, as in a walk.
+        there = picture(arm + "arm = _arm | bind(pose(rig, upper=(0,90,0))) | move(0.3,0,0)\n" + cam.replace("(0,", "(0.3,") + EVEN + LOOK)
+        self.assertLess(apart(bent, there), 2)
         self.assertGreater(apart(bent, up), 10)
         self.assertLess(turned, 2)
 
