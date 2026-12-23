@@ -703,9 +703,13 @@ fn mortar(q: V3) -> bool {
 
 /// The point p in pattern space. Of bricks, a flat face with the normal n that lies exactly on a
 /// joint is moved half a brick along n: all of the face, say the ground at z = 0, would be mortar.
+/// A brick is 2 units long and lies flat: its height with the joint is 0.31 of its length.
 #[inline(never)]
 fn pattern_at(p: V3, scale: Real, n: V3, brick: bool) -> V3 {
-    let q = p.mul(scale).add(V3::splat(rl(1.234e-4)));
+    let mut q = p.mul(scale).add(V3::splat(rl(1.234e-4)));
+    if brick {
+        q.z = q.z * 1.6;
+    }
     let f = |x: Real, n: Real| if brick && n.abs() > rl(0.99999) && x - x.floor() < rl(2.5e-4) { x + 0.5 } else { x };
     v3(f(q.x, n.x), f(q.y, n.y), f(q.z, n.z))
 }
@@ -820,8 +824,11 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
     let mut metallic = m.metallic;
     let mut emit = m.emissive.mul(m.emission_strength);
     let mut nn = n;
+    // How much of the surface is a window pane.
+    let mut gloss = rl(0.0);
     if m.sk != 0 {
         let k = m.sk;
+        let (mut far, mut lean) = (rl(0.0), V3::zero());
         let mut p = pw.sub(tex.0);
         // Wood and marble run along the piece, however it lies.
         let ax = if k == SH_WOOD || k == SH_MARBLE { grain(tex.2, tex.3) } else { AXES };
@@ -873,45 +880,28 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
         if m.lit > rl(0.0) {
             emit = emit.mul(s);
         }
+        // Bricks, stone and wall frames are never clean or even. Lengths go by the pattern of the preset.
+        let sm = m.shader_scale / if k == SH_BRICK { 9.0 } else if k == SH_WINDOWS { 0.3 } else { 4.0 };
+        if k == SH_BRICK {
+            far = smooth_step(rl(0.3), rl(1.5), fp * m.shader_scale);
+            (base, lean) = brick(m, q, s, iv * 3.0, far);
+        }
+        if m.snow > rl(0.0) && (k == SH_BRICK || k == SH_WINDOWS || k == SH_NOISE) {
+            base = base.mul(grime(pw.mul(sm), (p.z + tex.1) * sm, (tex.1 - p.z) * sm, n, m.snow));
+        }
         if k == SH_WINDOWS && n.z.abs() < rl(0.5) {
-            // Bays of `scale` per metre on the walls: a floor slab, then a strip of curtain glass
-            // with a mullion between bays. Offices are runs of 2 to 8 bays on one floor that are
-            // lit or dark together, a few floors lit end to end. Seen from far away (`fp`, the
-            // ray footprint, spans a bay or a floor), the pattern turns into its average: first
-            // the run, so floor bands stay, then the whole facade, a smooth glow, not speckle.
-            let side = n.x.abs() > n.y.abs();
-            let sc = m.shader_scale;
-            let u = (if side { p.y } else { p.x }) * sc;
-            let v = p.z * sc;
-            let (fu, fv) = (u - u.floor(), v - v.floor());
-            let (iu, iv) = (u.floor().to_i64_in(), v.floor().to_i64_in());
-            let f = (tex.0.x * 7.3 + tex.0.y * 3.1 + (if side { n.x } else { n.y * 2.0 }).signum() * 5.0).to_i64_in();
-            let lit = if m.lit > rl(0.0) { m.lit } else { rl(0.5) };
-            let g = (u / (2.0 + 7.0 * hash(iv, f, 7)).floor()).floor().to_i64_in();
-            let on = hash(g, iv, f) < lit || hash(iv, f, 3) < lit * 0.3;
-            let hb = hash(g, iv, f.plus(1));
-            let bright = 0.15 + 0.85 * hb * hb * hb;
-            let glass = fu > rl(0.1) && fu < rl(0.9) && fv > rl(0.3);
-            let ga = rl(0.56);
-            let a1 = smooth_step(rl(0.3), rl(1.5), fp * sc);
-            let a2 = smooth_step(rl(1.5), rl(6.0), fp * sc);
-            let hw = hash(iu, iv, f);
-            let e_det = if on && glass && hw > rl(0.1) { bright * (0.75 + 0.35 * fv) * (0.6 + 0.4 * hw) } else { rl(0.0) };
-            let e_run = if on { bright * ga * 0.73 } else { rl(0.0) };
-            let e = e_det + (e_run - e_det) * a1;
-            let e = e + ((lit + (1.0 - lit) * lit * 0.3) * 0.36 * ga * 0.73 - e) * a2;
-            let tint = vf(1.0, 0.72, 0.45).lerp(vf(0.82, 0.92, 1.0), 0.7 * hash(f, 1, 2) + 0.3 * hash(g, iv, 5));
-            emit = m.emissive.hadamard(tint).mul(m.emission_strength * e);
-            let gl = (if glass { rl(1.0) } else { rl(0.0) }) * (1.0 - a1) + ga * a1;
-            base = m.color.lerp(m.color2, gl);
-            metallic = metallic + (0.6 - metallic) * gl;
-            rough = rough + (0.05 - rough) * gl;
+            (base, emit, lean, gloss) = windows(m, p, tex, n, d, fp * m.shader_scale, base);
+            metallic *= 1.0 - gloss;
+            rough += (0.03 - rough) * gloss;
+        }
+        if lean != V3::zero() {
+            nn = n.add(lean).norm();
         }
         if k == SH_MARBLE || k == SH_WOOD {
             rough = clamp(rough + (s - 0.5) * 0.1, rl(0.02), rl(1.0));
         }
         // The grain of wood is too fine to be felt from afar, or in light scattered from it.
-        if m.bump > rl(0.0) && (k != SH_WOOD || fp * m.shader_scale < rl(0.2)) {
+        if m.bump > rl(0.0) && k != SH_WINDOWS && (k != SH_WOOD || fp * m.shader_scale < rl(0.2)) {
             let e = 0.5 / fmax(m.shader_scale, rl(1e-3)) * 0.05;
             let g = if k == SH_NOISE || k == SH_ALPINE || k == SH_RIPPLE {
                 gn.mul(m.shader_scale)
@@ -932,7 +922,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
             };
             let g = ax[0].mul(g.x).add(ax[1].mul(g.y)).add(ax[2].mul(g.z));
             let gt = g.sub(n.mul(g.dot(n)));
-            nn = n.sub(gt.mul(m.bump * 0.02 / fmax(m.shader_scale, rl(1e-3)) * m.shader_scale)).norm_in();
+            nn = nn.sub(gt.mul((1.0 - far) * m.bump * 0.02 / fmax(m.shader_scale, rl(1e-3)) * m.shader_scale)).norm_in();
         }
     }
     if m.fin > FN_NONE && fp * m.fin_k < rl(0.3) {
@@ -956,7 +946,8 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
             rough: clamp(rough, rl(0.02), rl(1.0)),
             transmission: clamp(m.transmission, rl(0.0), rl(1.0)),
             ior: fmax(m.ior, rl(1.0001)),
-            f0: head_on(m.ior),
+            // Coated glass mirrors more than plain, by how light it is.
+            f0: head_on(m.ior) + gloss * 0.6 * m.color2.lum(),
             clearcoat: clamp(coat, rl(0.0), rl(1.0)),
             sheen: clamp(m.sheen, rl(0.0), rl(1.0)),
             emit,
@@ -972,6 +963,128 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
         },
         nn,
     )
+}
+
+/// Another number from 0 to 1 out of the one that `hash` gave.
+#[inline(never)]
+fn again(x: Real) -> Real {
+    fract(x * 61.0)
+}
+
+#[inline(never)]
+fn fract(x: Real) -> Real {
+    x - x.floor()
+}
+
+/// `hash` of whole numbers.
+#[inline(never)]
+fn chance(x: Real, y: Real, z: Real) -> Real {
+    hash(x.to_i64(), y.to_i64(), z.to_i64())
+}
+
+/// The colour of bricks at q in pattern space, where the pattern has the value s (1: mortar) and its
+/// noise the value v, and how the normal leans: each brick has its own tone, some burnt dark, and
+/// lies a little askew. From `far` away they are one tone.
+#[inline(never)]
+fn brick(m: &Material, q: V3, s: Real, v: Real, far: Real) -> (V3, V3) {
+    let row = q.z.floor();
+    let at = |x: Real| ((x + row) * 0.5).floor();
+    let a = chance(at(q.x), at(q.y), row);
+    let b = again(a);
+    let k = if s >= rl(1.0) { 0.5 + v } else if b > rl(0.95) { rl(0.7) } else { 0.86 + 0.24 * a };
+    let s = fmin(s + 0.12 * b, rl(1.0));
+    let near = 1.0 - far;
+    (m.color.lerp(m.color2, s * near + 0.2 * far).mul(k * near + far), v3(a - 0.5, b - 0.5, a - b).mul(near * 0.05))
+}
+
+/// How much is left of the light on a wall at p, in metres, `up` above the foot of the part and `down`
+/// below its top: patches, streaks that rain draws from the top, and dirt splashed up at the foot.
+#[inline(never)]
+fn grime(p: V3, up: Real, down: Real, n: V3, k: Real) -> Real {
+    let v = noise_v(p.mul(rl(0.4))) - 0.5;
+    let mut t = -v * 0.6;
+    if n.z.abs() < rl(0.5) {
+        let s = smooth_step(rl(0.45), rl(0.9), noise_v(v3(p.x * 3.0, p.y * 3.0, p.z * 0.15)));
+        t += 0.55 * s * (0.25 + 1.0 / (1.0 + down * down)) + 0.4 * smooth_step(rl(1.5), rl(0.0), up + 2.0 * v);
+    }
+    1.0 - k * t
+}
+
+/// A wall of windows seen along d, for the windows shader; `fp` is the ray's footprint in floors.
+/// Floors count from the foot of the part, a bay is `bump` floors wide. The glass lies a little
+/// back from its frame, and behind it are rooms of 1 to 5 bays. A room is lit or dark as a whole, a
+/// few floors from end to end. From afar each room turns into its mean, so that bands of lit floors
+/// stay. Gives colour, light, lean of the normal, and how much of it is glass.
+#[inline(never)]
+fn windows(m: &Material, p: V3, tex: &Place, n: V3, d: V3, fp: Real, wall: V3) -> (V3, V3, V3, Real) {
+    let side = n.x.abs() > n.y.abs();
+    let (x, ex, nx) = if side { (p.y, d.y, n.x) } else { (p.x, d.x, n.y * 2.0) };
+    let bay = if m.bump > rl(0.0) { m.bump } else { rl(1.0) };
+    // In bays along the wall, floors up, and floors in from it.
+    let deep = fmax(-d.dot(n), rl(0.05));
+    let mut o = v3(x / bay * m.shader_scale, (p.z + tex.1) * m.shader_scale, rl(0.0));
+    let e = v3(ex / bay / deep + 1e-9, d.z / deep + 1e-9, rl(1.0));
+    let fl = o.y.floor();
+    let half = (o.x * 2.0).floor();
+    let hole = open(&o, fl, half);
+    o = o.add(e.mul(rl(0.03)));
+    let mut gl = if hole && open(&o, fl, half) { rl(1.0) } else { rl(0.0) };
+    let f = (tex.0.x * 7.3 + tex.0.y * 3.1 + nx.signum() * 5.0).trunc();
+    let lit = if m.lit > rl(0.0) { m.lit } else { rl(0.5) };
+    let all = chance(fl, f, rl(7.0));
+    let wide = (1.0 + 5.0 * all).floor();
+    let g = (o.x / wide).floor();
+    let on = chance(g, fl, f);
+    let r = again(on);
+    let bright = if on < lit || again(all) < lit * 0.3 { 0.2 + 0.8 * r * r } else { rl(0.0) };
+    let h = chance(half, fl, f);
+    // How the pane hangs and bends: no two quite alike.
+    let x = (h - 0.5) * 0.016 + (o.x * 2.0 - half - 0.5) * 0.006;
+    o.x = o.x - g * wide;
+    o.y = o.y - fl;
+    // Blinds, much alike in one room, most of them up.
+    let (mut c, mut light) = if fl > rl(0.0) && 1.0 - o.y < 0.68 * r + 0.45 * h - 0.54 { (rl(0.45), rl(0.35)) } else { inside(&o, &e, wide, bay, r) };
+    let a = smooth_step(rl(0.05), rl(0.7), fp);
+    gl = gl * (1.0 - a);
+    light = bright * (light * gl + 0.37 * a);
+    c = c * gl + 0.05 * a;
+    gl = gl + 0.64 * a;
+    let t = 0.4 * again(f * 0.017) + 0.5 * again(r);
+    let tint = v3(1.0 - 0.18 * t, 0.72 + 0.2 * t, 0.45 + 0.55 * t).mul(light * m.emission_strength);
+    let wall = wall.mul((1.0 - gl) * if hole { 0.5 } else { 1.0 });
+    (wall.add(m.color2.mul(c * 5.0)), m.emissive.hadamard(tint), v3(x, x, (again(h) - 0.5) * 0.016).mul(gl), gl)
+}
+
+/// Whether o lies in the pane `half` of floor `fl`: two to a bay, down to the ground on the lowest.
+#[inline(never)]
+fn open(o: &V3, fl: Real, half: Real) -> bool {
+    let up = o.y - fl;
+    (o.x * 2.0 - half - 0.5).abs() < rl(0.47) && up < rl(1.0) && up > rl(if fl > rl(0.0) { 0.3 } else { 0.05 })
+}
+
+/// What a ray from o on the glass along e meets in a room `wide` bays wide, one floor high: a wall,
+/// the ceiling with its lamps, the floor, the back, or the things that stand about. Gives its
+/// colour by day and its light when the lamps are on.
+#[inline(never)]
+fn inside(o: &V3, e: &V3, wide: Real, bay: Real, r: Real) -> (Real, Real) {
+    let up = e.y > rl(0.0);
+    let tu = ((if e.x > rl(0.0) { wide } else { rl(0.0) }) - o.x) / e.x;
+    let tv = (rl(if up { 0.96 } else { 0.1 }) - o.y) / e.y;
+    let mut t = fmin(fmin(tu, tv), 1.0 + 1.5 * r);
+    let mut shade = 0.45 + 0.35 * r;
+    if t == tv {
+        shade = rl(if up { 0.75 } else { 0.2 });
+        if up && fmax((fract((o.x + e.x * t) * bay * 2.0) - 0.5).abs() * 3.0, (fract(t * 1.6) - 0.5).abs()) < rl(0.36) {
+            shade = rl(5.0);
+        }
+    }
+    let deep = 0.25 + 0.4 * again(r);
+    let k = again(((o.x + e.x * deep) * bay * 5.0).floor() * 0.0137 + r);
+    if t > deep && o.y + e.y * deep < 0.13 + 0.25 * k * k {
+        t = deep;
+        shade = 0.1 + 0.4 * again(k);
+    }
+    (fmin(shade, rl(1.0)) * 0.4 / (1.0 + 4.0 * t * t), shade * (0.4 + 0.8 * fmax(o.y + e.y * t, rl(0.0))))
 }
 
 /// Photo textures on material m at world point p with normal n: colour times `color`,
@@ -1990,7 +2103,7 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let mi = (*c.bvh.attrs.at(k)).mat as usize;
     let mt = &(*c.mats.at(mi));
     let plain = mt.ti[0] == 0 && (mt.sk == 0 || (mt.sk != SH_WINDOWS && mt.lit <= rl(0.0)));
-    let le = if plain { le } else { c.material(mi, q, ng, (k, r1 * (1.0 - r2), r1 * r2), ng, rl(0.0), rl(0.0)).0.emit };
+    let le = if plain { le } else { c.material(mi, q, ng, (k, r1 * (1.0 - r2), r1 * r2), wi, rl(1e3), rl(0.0)).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
@@ -2842,6 +2955,14 @@ fn differ(mats: &mut Vec<Material>, like: &Vec<u64>) {
     }
 }
 
+/// Lamps behind windows hardly show by day: the more light the sun throws on the ground, the weaker.
+#[inline(never)]
+fn by_day(m: &mut Material, sun: &Light) {
+    if m.sk == SH_WINDOWS {
+        m.emission_strength = m.emission_strength / fmax(1.0 - 8.0 * sun.dir.z * sun.power * sun.color.lum(), rl(1.0));
+    }
+}
+
 /// Adds the row `o` of the moments before to the row `r`, and scales the sum by `k`.
 #[inline(never)]
 fn blend(r: &mut Vec<f32>, o: &Vec<f32>, w: usize, k: Real) {
@@ -3273,6 +3394,9 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
             sc.world.sun_strength,
             sc.world.sun_size,
         );
+        for m in &mut mats {
+            by_day(m, &ws);
+        }
         rlights.put(prep_light(&ws, true, 0));
     }
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
