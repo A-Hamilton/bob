@@ -3,7 +3,7 @@
 //! crashes or hangs leaves the others.
 use crate::process;
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 macro_rules! scenes {
@@ -43,13 +43,13 @@ impl Check {
         self.say(&format!("FAIL {line}"));
     }
 
-    /// Runs bob-gpu in the folder of the scenes. What it said, if it ended well, else why not.
+    /// Runs bob-gpu in the folder of the scenes. What it said, if it ended well, else why not. The files are named
+    /// without the folder: it may have the name of a person in it, and what is said goes into the report.
     fn bob(&mut self, name: &str, args: &[&str], limit: u64) -> Result<String, String> {
         let log = self.folder.join("log");
         let args = args.iter().map(|a| a.to_string()).collect();
         let end = process::start(args, Some(&log)).map_err(|e| e.to_string())?.end(Some(Duration::from_secs(limit)));
-        // The folder of the pictures may have the name of a person in it.
-        let said = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).replace(&*self.folder.to_string_lossy(), "");
+        let said = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
         let short = said.lines().filter(|l| ["error", "note", "gpu:", "bob stopped"].iter().any(|w| l.starts_with(w))).collect::<Vec<_>>().join("\n");
         self.files.push((format!("{name}.txt"), said.clone().into_bytes()));
         match end {
@@ -61,9 +61,8 @@ impl Check {
 
     /// A picture of a scene. The line about the render, and the bytes of the picture.
     fn render(&mut self, name: &str, scene: &str, how: &[&str], limit: u64) -> Result<(String, Vec<u8>), String> {
-        let out = self.folder.join(format!("{name}.png"));
-        let (path, script) = (out.to_string_lossy().into_owned(), self.folder.join(format!("{scene}.pipe")).to_string_lossy().into_owned());
-        let said = self.bob(name, &[&["render", "--out", &path, &script][..], how].concat(), limit)?;
+        let out = format!("{name}.png");
+        let said = self.bob(name, &[&["render", "--out", &out, &format!("{scene}.pipe")][..], how].concat(), limit)?;
         let line = said.lines().find(|l| l.starts_with("render ")).unwrap_or_default().to_owned();
         Ok((line, std::fs::read(out).map_err(|e| e.to_string())?))
     }
@@ -126,12 +125,10 @@ impl Check {
         let two = self.on_card("short", "room", &SIZE, 180).map(|p| p.1);
         std::env::remove_var("BOB_GPU_SLICE");
         self.same("in launches of 10 ms", &one, two);
-        let path = |name: &str| self.folder.join(name).to_string_lossy().into_owned();
-        let (out, scripts) = (path("many"), ["still", "room", "lamp", "cut"].map(|n| path(&format!("{n}.pipe"))));
         let card = self.card.clone();
-        let args = [&["eval", "--ext", "png", "--out-dir", &out], &scripts.each_ref().map(|s| s.as_str())[..], &card.iter().map(|s| s.as_str()).collect::<Vec<_>>(), &SIZE].concat();
-        let two = std::fs::create_dir(&out).map_err(|e| e.to_string()).and_then(|_| self.bob("batch", &args, 180))
-            .and_then(|_| std::fs::read(Path::new(&out).join("room.png")).map_err(|e| e.to_string()));
+        let args = [&["eval", "--ext", "png", "--out-dir", "many", "still.pipe", "room.pipe", "lamp.pipe", "cut.pipe"][..], &card.iter().map(|s| s.as_str()).collect::<Vec<_>>(), &SIZE].concat();
+        let two = std::fs::create_dir("many").map_err(|e| e.to_string()).and_then(|_| self.bob("batch", &args, 180))
+            .and_then(|_| std::fs::read("many/room.png").map_err(|e| e.to_string()));
         self.same("among others in a batch", &one, two);
 
         self.say("-- how fast, 1920x1080, 64 samples, no denoiser");
