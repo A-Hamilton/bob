@@ -102,11 +102,7 @@ def kernels(work, jobs):
     for name in SETS:
         bundle([(k, (work / f"{name}.{next(iter(k))}.o").read_bytes()) for k in kinds], work / f"{name}.amd")
     for path in work.glob("*.ptx"):
-        text = re.sub(r"^\s*//.*\n", "", path.read_text(), flags=re.M)
-        # Names of functions that only the file itself uses.
-        for i, name in enumerate(dict.fromkeys(re.findall(r"\b_ZN\w+", text))):
-            text = re.sub(rf"\b{name}\b", f"f{i}", text)
-        path.write_bytes(packed(text.encode()))
+        path.write_bytes(packed(path.read_bytes()))
 
 
 def edit(path, *changes):
