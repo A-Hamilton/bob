@@ -1,12 +1,14 @@
-//! Stable Rust subset of the lane operations used by the CPU renderer and by the search in names.
+//! Stable Rust subset of the lane operations used by the CPU renderer, its random numbers and the search in names.
 //! Keep lane order, comparisons (including NaNs) and mask bits identical to std::simd.
 #![allow(non_camel_case_types)]
 use std::array::from_fn;
-use std::ops::{Add, BitAnd, Div, Mul, Neg, Not, Sub};
+use std::ops::{Add, AddAssign, BitAnd, BitOr, BitXor, BitXorAssign, Div, Mul, MulAssign, Neg, Not, Shl, Shr, Sub};
 
 pub(super) type f32x8 = Lanes<8, f32>;
 pub(super) type f64x2 = Lanes<2>;
 pub(super) type f64x4 = Lanes<4>;
+/// Its sums and products wrap, as the build has no overflow checks (`-O` without `-C overflow-checks`).
+pub(super) type u32x8 = Lanes<8, u32>;
 pub(super) type u8x32 = Lanes<32, u8>;
 
 #[derive(Clone, Copy)]
@@ -58,6 +60,22 @@ binary!(Lanes, Add, add, +);
 binary!(Lanes, Sub, sub, -);
 binary!(Lanes, Mul, mul, *);
 binary!(Lanes, Div, div, /);
+binary!(Lanes, BitAnd, bitand, &);
+binary!(Lanes, BitOr, bitor, |);
+binary!(Lanes, BitXor, bitxor, ^);
+binary!(Lanes, Shl, shl, <<);
+binary!(Lanes, Shr, shr, >>);
+
+macro_rules! assign {
+    ($trait:ident, $method:ident, $of:ident, $op:tt) => {
+        impl<const N: usize, T: Copy + $of<Output = T>> $trait for Lanes<N, T> {
+            fn $method(&mut self, b: Self) { *self = *self $op b; }
+        }
+    };
+}
+assign!(AddAssign, add_assign, Add, +);
+assign!(MulAssign, mul_assign, Mul, *);
+assign!(BitXorAssign, bitxor_assign, BitXor, ^);
 
 impl<const N: usize> BitAnd for Mask<N> {
     type Output = Self;

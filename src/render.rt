@@ -50,7 +50,7 @@ struct Node {
 /// leaf (its first quad and its number of triangles) and (pair, 0) for an inner node's children.
 #[derive(Clone, Copy)]
 struct Pair {
-    b: [f64x2; 6],
+    b: [[f64x2; 2]; 3],
     kid: [(u32, u32); 2],
 }
 
@@ -78,6 +78,28 @@ struct Bvh {
 /// Where the pattern of a piece lies: its centre, its half height, the way its grain runs, and the
 /// way across it that is thinnest.
 type Place = (V3, Real, V3, V3);
+
+/// A ray on its way through a tree: where it starts and 1 / its direction, as lanes, which plane of a box it
+/// meets first on each axis, how far it goes, and how many nodes are deferred.
+#[derive(Drop)]
+struct Ray {
+    o: [f64x2; 3],
+    i: [f64x2; 3],
+    n: [usize; 3],
+    best: Real,
+    sp: usize,
+}
+
+impl Ray {
+    /// The root of the tree is the first node deferred.
+    #[inline(always)]
+    fn new(o: V3, d: V3, best: Real) -> Ray {
+        let two = |x: Real| f64x2::splat(x.get());
+        let i = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+        let side = |x: Real| if x < rl(0.0) { 1usize } else { 0 };
+        Ray { o: [two(o.x), two(o.y), two(o.z)], i: [two(i.x), two(i.y), two(i.z)], n: [side(i.x), side(i.y), side(i.z)], best, sp: 1 }
+    }
+}
 
 /// Deferred BVH nodes as (start, count) and their entry distances.
 type Stack = [(u32, u32, Real); 64];
@@ -165,9 +187,9 @@ fn node(b: &Bin) -> Node {
 }
 
 /// The ray (o, d) against the triangles of a quad, as lanes: a bit for each that it meets before
-/// tbest (Moller-Trumbore), and u, v and t of each. None when it meets none.
+/// tbest (Moller-Trumbore), and u, v and t of each in `at` when it meets any.
 #[inline(never)]
-fn meet(qd: &Quad, o: V3, d: V3, tbest: Real) -> Option<(u64, [f64; 4], [f64; 4], [f64; 4])> {
+fn meet(qd: &Quad, o: V3, d: V3, tbest: Real, at: &mut [f64x4; 3]) -> u64 {
     let p = &qd.p;
     let (dx, dy, dz) = (f64x4::splat(d.x.get()), f64x4::splat(d.y.get()), f64x4::splat(d.z.get()));
     let (pvx, pvy, pvz) = (dy * p[8] - dz * p[7], dz * p[6] - dx * p[8], dx * p[7] - dy * p[6]);
@@ -181,17 +203,17 @@ fn meet(qd: &Quad, o: V3, d: V3, tbest: Real) -> Option<(u64, [f64; 4], [f64; 4]
     let (zero, one) = (f64x4::splat(0.0), f64x4::splat(1.0));
     let ok = det.abs().simd_gt(f64x4::splat(1e-14)) & u.simd_ge(zero) & u.simd_le(one) & v.simd_ge(zero) & (u + v).simd_le(one) & tt.simd_gt(f64x4::splat(1e-7)) & tt.simd_lt(f64x4::splat(tbest.get()));
     let bits = ok.to_bitmask();
-    if bits == 0 {
-        return None;
+    if bits != 0 {
+        *at = [u, v, tt];
     }
-    Some((bits, u.to_array(), v.to_array(), tt.to_array()))
+    bits
 }
 
 /// The same for pieces of strands, which are ribbons that face the ray: where along the piece the ray
 /// meets it, how far off its axis (-1 to 1, which side as `strand` has it) and t. A strand does not
 /// stop a ray that starts on it.
 #[inline(never)]
-fn touch(qd: &Quad, o: V3, d: V3, tbest: Real) -> Option<(u64, [f64; 4], [f64; 4], [f64; 4])> {
+fn touch(qd: &Quad, o: V3, d: V3, tbest: Real, at: &mut [f64x4; 3]) -> u64 {
     let p = &qd.p;
     let (dx, dy, dz) = (f64x4::splat(d.x.get()), f64x4::splat(d.y.get()), f64x4::splat(d.z.get()));
     let (zero, one) = (f64x4::splat(0.0), f64x4::splat(1.0));
@@ -209,12 +231,13 @@ fn touch(qd: &Quad, o: V3, d: V3, tbest: Real) -> Option<(u64, [f64; 4], [f64; 4
     let ok = q2.simd_lt(r * r) & tt.simd_gt(r + r) & tt.simd_lt(f64x4::splat(tbest.get()));
     let bits = ok.to_bitmask();
     if bits == 0 {
-        return None;
+        return 0;
     }
     let side = (dy * p[5] - dz * p[4]) * qx + (dz * p[3] - dx * p[5]) * qy + (dx * p[4] - dy * p[3]) * qz;
     let h = q2.sqrt() / r;
     let h = side.simd_gt(zero).select(zero - h, h);
-    Some((bits, s.to_array(), h.to_array(), tt.to_array()))
+    *at = [s, h, tt];
+    bits
 }
 
 /// Component c of p0, e1, e2 (in that order) of four triangles, as lanes.
@@ -403,7 +426,7 @@ impl Bvh {
             let (l, r) = (&(*nodes.at(i)), &(*nodes.at(i.plus(1))));
             let two = |a: Real, b: Real| f64x2::from_array([a.get(), b.get()]);
             pairs.put(Pair {
-                b: [two(l.lo.x, r.lo.x), two(l.hi.x, r.hi.x), two(l.lo.y, r.lo.y), two(l.hi.y, r.hi.y), two(l.lo.z, r.lo.z), two(l.hi.z, r.hi.z)],
+                b: [[two(l.lo.x, r.lo.x), two(l.hi.x, r.hi.x)], [two(l.lo.y, r.lo.y), two(l.hi.y, r.hi.y)], [two(l.lo.z, r.lo.z), two(l.hi.z, r.hi.z)]],
                 kid: [kid(i), kid(i.plus(1))],
             });
             i = i.plus(2);
@@ -415,23 +438,24 @@ impl Bvh {
     /// opaque triangle as soon as one is found and otherwise multiplies the
     /// transmittance of every see-through triangle into `tr` (order-free).
     fn traverse(&self, o: V3, d: V3, tmax: Real, shadow: Option<(&Vec<bool>, &Vec<Material>)>, tr: &mut V3, stack: &mut Stack) -> Option<Hit> {
-        let inv = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
-        let (ox, oy, oz) = (f64x2::splat(o.x.get()), f64x2::splat(o.y.get()), f64x2::splat(o.z.get()));
-        let (ix, iy, iz) = (f64x2::splat(inv.x.get()), f64x2::splat(inv.y.get()), f64x2::splat(inv.z.get()));
-        // Which plane of a box the ray meets first on each axis, and which last.
-        let side = |x: Real| if x < rl(0.0) { (1usize, 0usize) } else { (0, 1) };
-        let ((nx, fx), (ny, fy), (nz, fz)) = (side(inv.x), side(inv.y), side(inv.z));
+        let mut ray = Ray::new(o, d, tmax);
+        stack[0] = (self.root.0, self.root.1, rl(-1.0));
+        let mut at = [f64x4::splat(0.0); 3];
         let mut best: Option<Hit> = None;
         let mut tbest = tmax;
-        let mut sp = 0usize;
-        let (mut cs, mut cc) = self.root;
         loop {
-            if cc > 0 {
+            let (cs, cc) = self.leaf(&mut ray, stack);
+            if cc == 0 {
+                return best;
+            }
+            {
                 // Four triangles at a time, as lanes; then the hits in order.
                 let (mut g, mut left) = (cs as usize, cc as usize);
                 while left > 0 {
                     let qd = &(*self.quads.at(g));
-                    if let Some((mut bits, ua, va, ta)) = if self.hair { touch(qd, o, d, tbest) } else { meet(qd, o, d, tbest) } {
+                    let mut bits = if self.hair { touch(qd, o, d, tbest, &mut at) } else { meet(qd, o, d, tbest, &mut at) };
+                    if bits != 0 {
+                        let (ua, va, ta) = (at[0].to_array(), at[1].to_array(), at[2].to_array());
                         while bits != 0 {
                             let j = bits.trailing_zeros() as usize;
                             bits &= bits.wrapping_sub(1);
@@ -441,6 +465,7 @@ impl Bvh {
                                 match shadow {
                                     None => {
                                         tbest = tt;
+                                        ray.best = tt;
                                         best = Some(Hit { t: tt, u, v, tri: k });
                                     }
                                     Some(_) if self.hair => {
@@ -468,52 +493,56 @@ impl Bvh {
                     left = left.minus(left.min(4));
                     g = g.plus(1);
                 }
-            } else {
+            }
+        }
+    }
+
+    /// The next leaf that the ray meets, nearer ones first: its first quad and its number of triangles, 0
+    /// when there are no more. On its own, so that all it needs stays in registers.
+    #[inline(never)]
+    fn leaf(&self, r: &mut Ray, stack: &mut Stack) -> (u32, u32) {
+        let ([ox, oy, oz], [ix, iy, iz], [nx, ny, nz]) = (r.o, r.i, r.n);
+        let (zero, best) = (f64x2::splat(0.0), f64x2::splat(r.best.get()));
+        let mut sp = r.sp;
+        while sp > 0 {
+            // The next deferred node that can still beat the best hit.
+            sp = sp.minus(1);
+            let e = (*stack.at(sp));
+            let (mut cs, mut cc) = (e.0, e.1);
+            let mut on = e.2 < r.best;
+            while on {
+                if cc > 0 {
+                    r.sp = sp;
+                    return (cs, cc);
+                }
                 // Test both children (the slab test of each, as lanes), descend into the
                 // nearer, defer the other.
-                let pr = &(*self.pairs.at(cs as usize));
+                let Pair { b, kid } = &(*self.pairs.at(cs as usize));
                 let lt = |a: f64x2, b: f64x2| a.simd_lt(b).select(a, b);
                 let gt = |a: f64x2, b: f64x2| a.simd_gt(b).select(a, b);
                 // The distances inside each box, from 0 and to the best hit. NaNs from 0 * inf
                 // leave the other operand.
-                let tn = gt((pr.b[nx % 2] - ox) * ix, gt((pr.b[2 + ny % 2] - oy) * iy, gt((pr.b[4 + nz % 2] - oz) * iz, f64x2::splat(0.0))));
-                let tf = lt((pr.b[fx % 2] - ox) * ix, lt((pr.b[2 + fy % 2] - oy) * iy, lt((pr.b[4 + fz % 2] - oz) * iz, f64x2::splat(tbest.get()))));
+                let tn = gt((b[0][nx % 2] - ox) * ix, gt((b[1][ny % 2] - oy) * iy, gt((b[2][nz % 2] - oz) * iz, zero)));
+                let tf = lt((b[0][1 - nx % 2] - ox) * ix, lt((b[1][1 - ny % 2] - oy) * iy, lt((b[2][1 - nz % 2] - oz) * iz, best)));
                 // Rounding may not lose a box.
                 let m = tn.simd_le(tf * f64x2::splat(1.0000001) + f64x2::splat(1e-12)).to_bitmask();
-                let e = tn.to_array();
-                let (l, r) = (pr.kid[0], pr.kid[1]);
                 if m == 3 {
-                    let (near, far, tf) = if e[0] <= e[1] { (l, r, e[1]) } else { (r, l, e[0]) };
+                    let [l, r] = tn.to_array();
+                    let (near, far, t) = if l <= r { (kid[0], kid[1], r) } else { (kid[1], kid[0], l) };
                     if sp < 64 {
-                        stack[sp] = (far.0, far.1, rl(tf));
-                        sp += 1;
+                        stack[sp] = (far.0, far.1, rl(t));
+                        sp = sp.plus(1);
                     }
                     (cs, cc) = near;
-                    continue;
-                } else if m == 1 {
-                    (cs, cc) = l;
-                    continue;
-                } else if m == 2 {
-                    (cs, cc) = r;
-                    continue;
+                } else if m > 0 {
+                    (cs, cc) = kid[(m >> 1) as usize % 2];
+                } else {
+                    on = false;
                 }
-            }
-            // Pop the next deferred node that can still beat the best hit.
-            let mut found = false;
-            while sp > 0 {
-                sp -= 1;
-                let e = (*stack.at(sp));
-                if e.2 < tbest {
-                    (cs, cc) = (e.0, e.1);
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                break;
             }
         }
-        best
+        r.sp = 0;
+        (0, 0)
     }
 }
 
