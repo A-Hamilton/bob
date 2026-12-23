@@ -49,7 +49,7 @@ Install Bob from github.com/bndrwe/bob by running its installer: tools/install.s
 macOS, tools/install.ps1 in PowerShell on Windows. Then run `bob spec` to learn the language.
 ```
 
-It runs natively on Linux and in cloud agents, and on macOS and Windows through Docker or WSL. Using Claude Desktop, Cursor
+It runs on Linux and in cloud agents, on Windows and on macOS, as one small program each. Using Claude Desktop, Cursor
 or another MCP app? The installer also sets up Bob's [MCP server](tools/mcp/README.md) and prints
 the line to add.
 
@@ -107,16 +107,12 @@ On Windows, in PowerShell:
 irm https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.ps1 | iex
 ```
 
-Bob is a 64-bit Linux program (its compiler, Rattle, only targets x86-64 Linux), which is where
-most agents run anyway: cloud agents, CI and dev containers run it natively. On a Mac the installer
-runs it through Docker (Docker Desktop, OrbStack or Colima), on Windows through WSL, so `bob`
-works the same everywhere. On Apple Silicon the installer runs it under QEMU inside Docker,
-because Docker's default Rosetta emulation gives wrong results for Bob
-([#34](https://github.com/bndrwe/bob/issues/34)). To skip Docker on Apple Silicon, run the installer
-with `BOB_NATIVE=1` (`curl -fsSL .../tools/install.sh | BOB_NATIVE=1 sh`): it builds the
-experimental [Metal](tools/metal/README.md) version from source, which needs Rust and Xcode's
-Command Line Tools and is unproved. Without Docker it does this by default. The installers also save `skills/bob/SKILL.md` as a Claude Code skill;
-for other agents, put it wherever the agent reads its instructions.
+Each system gets one small program of its own that needs nothing beside it, checked against the release's
+SHA256SUMS: 64-bit Linux, Windows (`bob.exe`) and macOS, with [Metal](tools/metal/README.md) on Apple
+Silicon. The Linux file is the one that is proved. The others are [the same sources](tools/native/README.md)
+compiled with rustc, and `bob.exe` gives the same bytes. Where there is no program that runs, the installers
+go back to the Linux file, in WSL on Windows and in Docker on a Mac. They also save `skills/bob/SKILL.md` as a
+Claude Code skill; for other agents, put it wherever the agent reads its instructions.
 
 To render on a graphics card on Linux, add `bob-gpu` (experimental). It is a program of its own
 next to `bob` and needs only the card's driver for NVIDIA, or ROCm's HIP library for AMD:
@@ -313,11 +309,9 @@ Prerequisites are in [bench/README.md](bench/README.md).
 
 ## Compatibility
 
-- **Runs on:** 64-bit Linux, natively. macOS and Windows run it through Docker or WSL. On Apple
-  Silicon the installer uses QEMU; if you set up Docker yourself, turn off "Use Rosetta" in Docker
-  Desktop ([#34](https://github.com/bndrwe/bob/issues/34)). `BOB_NATIVE=1` installs a native,
-  unproved Metal build instead. You can also [build native CPU Bob](tools/macos/README.md)
-  from source on Apple Silicon. This build is experimental and unproved.
+- **Runs on:** 64-bit Linux, Windows and macOS 13 or later, on Intel and AMD processors from about 2013 on
+  (AVX2) and on Apple Silicon. `bob.exe` has been tested under Wine and not on a Windows machine yet; the
+  programs for macOS have not run on a Mac yet ([details](tools/native/README.md)).
 - **Renders on:** the CPU, on every core. Experimental GPU builds: [NVIDIA and AMD on Linux](tools/gpu/README.md)
   (a separate download, `bob-gpu`),
   [Metal on Apple Silicon](tools/metal/README.md) and [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).

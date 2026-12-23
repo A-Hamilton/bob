@@ -108,10 +108,8 @@ def edit(path, *changes):
 def prepare(work):
     """The Rust sources: Bob's modules, translated and patched as for Metal, then a few words for GPUs."""
     sys.path.insert(0, str(METAL))
-    from compat import convert
-    for path in [*(ROOT / "src").glob("*.rt"), ROOT / "kernel/src/lib.rt"]:
-        name = "kernel" if path.name == "lib.rt" else path.stem
-        (work / f"{name}.rs").write_text(convert(name, path.read_text(encoding="utf-8")), encoding="utf-8")
+    from compat import translate
+    translate(work)
     for patch in ("dispatch.patch", "frames.patch"):
         subprocess.run(["patch", "-p0", "-f", "-F0", "-s", "-i", METAL / patch], cwd=work, check=True)
     for d in ("render", "cli"):

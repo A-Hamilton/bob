@@ -1,8 +1,8 @@
 # Bob on Metal (experimental)
 
 Build a native Apple Silicon command that renders Bob scripts with Metal ray tracing.
-The Linux binary and Bazel targets stay as they are. On Apple Silicon, `tools/install.sh` runs
-this build and installs the result as `bob` when `BOB_NATIVE=1` is set or Docker is missing.
+The Linux binary and Bazel targets stay as they are. The program is the one that `tools/install.sh`
+puts on Apple Silicon Macs; how it is built and tested is in [tools/native](../native/README.md).
 
 ## Quick start
 
@@ -25,7 +25,8 @@ Metal compiles them at runtime and reuses the pipeline states across animation f
 The first run can take longer. On small previews, CPU rendering may be faster.
 
 This executable selects Metal by default. Use `--gpu` or `--cpu` with `render` or `eval`.
-The equivalent device flags are `--device metal` and `--device cpu`. A Metal failure returns an error.
+The equivalent device flags are `--device metal` and `--device cpu`. With `--gpu` a Metal failure returns an error. Without
+either flag, what Metal cannot render is rendered on the CPU, and a note on standard error says why.
 The render statistics include the backend and device timings. The total elapsed time also
 includes scene evaluation and file I/O.
 
