@@ -955,7 +955,7 @@ PRESETS = {
     "fabric": {"roughness": 0.95, "sheen": 1.0},
     "alpine": {"shader": "alpine", "roughness": 0.9, "color": (0.14, 0.19, 0.07), "color2": (0.34, 0.31, 0.28), "scale": 0.5, "bump": 0.4},
     "windows": {"shader": "windows", "roughness": 0.8, "color": (0.42, 0.41, 0.4), "color2": (0.1, 0.13, 0.17),
-                "emissive": (1.0, 0.85, 0.62), "emission": 3.0, "scale": 0.3},
+                "emissive": (1.0, 0.85, 0.62), "emission": 2.5, "scale": 0.3},
 }
 
 
@@ -1407,7 +1407,7 @@ def material_info(gm):
             info[kk[4:]] = vv
     info.update({kk: vv for kk, vv in preset_extras(info["name"]).items() if kk not in info})
     if info["shader"] == "windows" and max(info["emissive"]) == 0:
-        info["emissive"], info["emission"] = (1.0, 0.85, 0.62), 3.0
+        info["emissive"], info["emission"] = (1.0, 0.85, 0.62), 2.5
     return info
 
 
