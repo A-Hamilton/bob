@@ -123,7 +123,7 @@ def prepare(work):
     edit(work / "render.rs",
          ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, wanted};"),
          ("    // The CPU adds up the moments of motion blur.\n    let metal = metal && last && moment == 0;",
-          "    let metal = metal && select::can(sc, parts, last && moment == 0);"))
+          "    let metal = metal && select::can(parts, moment, last);"))
     edit(work / "cli.rs",
          ("Opts { metal: true,", "Opts { metal: render::wanted(),"),
          ('                    "metal" | "gpu" => true,\n                    "cpu" => false,\n                    _ => return Err(st("--device expects metal or cpu")),',

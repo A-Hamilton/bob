@@ -177,6 +177,37 @@ inline float3 mat_photo(ImageInfo im, const device float4 *pixels, float3 p,
     return c / max(weight.x + weight.y + weight.z, 1e-12f);
 }
 
+// Where a picture lies on a surface by its UVs, as Ctx::uv in render.rt: at.xy the place, at.z how much
+// of the picture a pixel covers (0 = this surface has none), and the ways u and v run.
+struct Sheet { float3 at, u, v; };
+
+inline float3 mat_pixel(ImageInfo im, const device float4 *pixels, uint3 copy, float x, float y) {
+    uint i = copy.x + (uint(y) % copy.z) * copy.y + uint(x) % copy.y;
+    // Past the smallest copy is the smallest.
+    return pixels[im.offset + min(i, max(im.length, 1u) - 1u)].xyz;
+}
+
+// Bilinear lookup of a repeating picture. A copy is where it starts, its width and height.
+inline float3 mat_around(ImageInfo im, const device float4 *pixels, uint3 copy, float2 uv) {
+    float x = fract(uv.x) * float(copy.y) + float(copy.y) - 0.5f;
+    float y = (1.0f - fract(uv.y)) * float(copy.z) + float(copy.z) - 0.5f;
+    return mix(mix(mat_pixel(im, pixels, copy, x, y), mat_pixel(im, pixels, copy, x + 1.0f, y), fract(x)),
+               mix(mat_pixel(im, pixels, copy, x, y + 1.0f), mat_pixel(im, pixels, copy, x + 1.0f, y + 1.0f), fract(x)), fract(y));
+}
+
+inline uint3 mat_smaller(uint3 copy) { return uint3(copy.x + copy.y*copy.z, max(copy.y/2u, 1u), max(copy.z/2u, 1u)); }
+
+// sheet() in uv.rt: between the two copies whose texels are about as big as what the ray covers.
+inline float3 mat_sheet(ImageInfo im, const device float4 *pixels, thread const Sheet &sheet, float3 offset) {
+    if (!im.width || !im.height) return float3(0.0f);
+    float2 uv = sheet.at.xy + float2(dot(offset, sheet.u) / float(im.width), dot(offset, sheet.v) / float(im.height));
+    float n = sheet.at.z * float(max(im.width, im.height));
+    uint3 copy = uint3(0u, im.width, im.height);
+    for (; n >= 2.0f && copy.x < im.length; n *= 0.5f) copy = mat_smaller(copy);
+    float3 c = mat_around(im, pixels, copy, uv);
+    return n > 1.0f ? mix(c, mat_around(im, pixels, mat_smaller(copy), uv), n - 1.0f) : c;
+}
+
 // Match turn() in render.rt. The transpose maps noise gradients back to the part.
 constant float3x3 mat_turn = float3x3(float3(0.0f, -0.8f, -0.6f),
                                      float3(0.8f, 0.36f, -0.48f),
@@ -219,7 +250,7 @@ inline void mat_finish(const device RawMat &m, float3 p, float fp, thread Mat &o
 // Pattern space uses the part's bounding-box centre. Texture maps use world space.
 inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
                          float3 d, float fp, const device ImageInfo *info,
-                         const device float4 *pixels) {
+                         const device float4 *pixels, thread const Sheet &sheet) {
     Mat out;
     out.base = m.color.xyz;
     out.emit = m.emission.xyz;
@@ -323,31 +354,39 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
         out.rough += m.edge.w*0.3f*smoothstep(0.3f, 0.85f, sm);
     }
 
-    float tile = max(m.pattern.w, 1e-3f);
+    // Pictures: by the UVs of the surface if it has them, else boxed.
+    float tile = m.pattern.w < 0.0f ? 1.0f : max(m.pattern.w, 1e-3f);
+    bool laid = sheet.at.z > 0.0f;
+#define LOOK(i, offset) (laid ? mat_sheet(info[(i)-1u], pixels, sheet, offset) : mat_photo(info[(i)-1u], pixels, pw, offset, n, tile))
+    uint more = as_type<uint>(m.sssColor.w), coat = more & 0xffffu, tilt = more >> 16;
     if (m.images.x > 0) {
-        float3 c = mat_photo(info[m.images.x-1], pixels, pw, 0.0f, n, tile);
+        float3 c = LOOK(m.images.x, float3(0.0f));
         out.base = c * m.color.xyz;
         out.emit *= c;
     }
     if (m.images.y > 0) {
-        out.rough = lum(mat_photo(info[m.images.y-1], pixels, pw, 0.0f, n, tile));
+        out.rough = lum(LOOK(m.images.y, float3(0.0f)));
     }
-    if (m.images.z > 0 && bump != 0.0f) {
-        ImageInfo im = info[m.images.z-1];
-        float3 t, b;
-        onb(n, t, b);
-        float h = lum(mat_photo(im, pixels, pw, 0.0f, n, tile));
-        float dx = lum(mat_photo(im, pixels, pw, t, n, tile)) - h;
-        float dy = lum(mat_photo(im, pixels, pw, b, n, tile)) - h;
-        n = unit(n - (t*dx + b*dy)*bump);
+    out.clearcoat = saturate(coat > 0u ? lum(LOOK(coat, float3(0.0f))) : m.finish.x);
+    if (tilt > 0u || (m.images.z > 0 && bump != 0.0f)) {
+        float3 t = sheet.u, b = sheet.v;
+        if (!laid) onb(n, t, b);
+        // Slopes along the tangents: of a normal map (OpenGL style, v up), or of the heights.
+        float3 c = LOOK(tilt > 0u ? tilt : m.images.z, float3(0.0f));
+        if (tilt > 0u) {
+            n = unit(n - (t*(0.5f - c.x) + b*(0.5f - c.y)) * ((bump > 0.0f ? bump : 1.0f) / max(c.z - 0.5f, 1e-3f)));
+        } else {
+            float h = lum(c), dx = lum(LOOK(m.images.z, t)) - h, dy = lum(LOOK(m.images.z, b)) - h;
+            n = unit(n - (t*dx + b*dy)*bump);
+        }
     }
+#undef LOOK
     out.metallic = saturate(out.metallic);
     out.rough = clamp(out.rough, 0.02f, 1.0f);
     out.transmission = saturate(m.pbr.z);
     out.ior = max(m.pbr.w, 1.0001f);
     float r = (max(m.pbr.w, 1.0f) - 1.0f) / (max(m.pbr.w, 1.0f) + 1.0f);
     out.f0 = max(min(1.186f * r * r, 0.04f), r * r);
-    out.clearcoat = saturate(m.finish.x);
     out.sheen = saturate(m.finish.y);
     out.alpha = saturate(m.color.w);
     out.cc_a = 0.0025f;

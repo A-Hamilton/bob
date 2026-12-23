@@ -1,6 +1,6 @@
 //! Which renderer a scene gets: the cards, the choice on the command line, and what still needs the CPU.
 use super::bridge;
-use super::{Mesh, Scene};
+use super::Mesh;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Without a flag, a GPU renders if there is one.
@@ -20,24 +20,20 @@ pub fn devices() -> String {
     bridge::devices()
 }
 
-/// Whether the GPU can render this scene. If not, says once what it is that the CPU has to do.
-pub(super) fn can(sc: &Scene, parts: &[&Mesh], one: bool) -> bool {
-    let missing = if !one {
-        "motion blur"
-    } else if sc.has_coat_map() {
-        "clearcoat_tex="
-    } else if sc.uv_maps() {
-        "a picture put on by UVs"
-    } else if parts.iter().any(|m| flat(m)) {
-        "a part this small this far from the origin"
-    } else {
-        return true;
-    };
+/// Whether the GPU renders this moment of a frame. If not, says once why.
+pub(super) fn can(parts: &[&Mesh], moment: usize, last: bool) -> bool {
+    static CPU: AtomicBool = AtomicBool::new(false);
     static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Ordering::Relaxed) {
-        eprintln!("note: rendering on the CPU, because the GPU renderer does not have {missing} yet");
+    bridge::MOMENT.set((moment as u32, last));
+    // The moments of a frame are added up in one place, so the first decides for all of them.
+    if moment == 0 {
+        CPU.store(parts.iter().any(|m| flat(m)), Ordering::Relaxed);
     }
-    false
+    let cpu = CPU.load(Ordering::Relaxed);
+    if cpu && !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!("note: rendering on the CPU, because a part is too small this far from the origin for the GPU");
+    }
+    !cpu
 }
 
 /// Whether single precision would flatten the part, as gpu.rs checks.

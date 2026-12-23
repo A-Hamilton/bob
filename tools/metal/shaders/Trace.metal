@@ -14,19 +14,38 @@ inline float3x3 triangle_frame(float3 e1, float3 e2) {
 // eval_material() at p on triangle tri. A part that bind() bent has it as it was before the bend, so
 // that patterns stay on it. The direction of brushed grooves does not turn back, unlike on the CPU.
 inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 p, thread float3 &n,
-                       uint tri, float3 d, float fp) {
+                       uint tri, float3 d, float fp, float pix) {
     uint rest = as_type<uint>(raw.sssRadius.w);
-    if (rest == 0u) return eval_material(raw, p, n, d, fp, sc.info, sc.pixels);
+    Sheet sheet;
+    sheet.at = sheet.u = sheet.v = 0.0f;
+    if (rest == 0u && raw.pattern.w >= 0.0f) return eval_material(raw, p, n, d, fp, sc.info, sc.pixels, sheet);
     const device float4 *v = sc.vertices + 3u * tri;
-    const device float4 *r = sc.edges + (3u * as_type<uint>(sc.attrs[tri].n1.w) + rest);
+    const device float4 *first = sc.edges + 3u * as_type<uint>(sc.attrs[tri].n1.w), *r = first + rest;
     float3 e1 = v[1].xyz - v[0].xyz, e2 = v[2].xyz - v[0].xyz, q = p - v[0].xyz;
-    float3 a = r[0].xyz, r1 = r[1].xyz - a, r2 = r[2].xyz - a;
     float3 z = cross(e1, e2);
     float area = max(dot(z, z), 1e-30f);
     float2 uv = float2(dot(cross(q, e2), z), dot(cross(e1, q), z)) / area;
+    if (raw.pattern.w < 0.0f) {
+        // Pictures on by UVs: Ctx::uv in render.rt.
+        const device float4 *t = first + uint(-raw.pattern.w);
+        float3 at = t[0].xyz, s1 = t[1].xyz - at, s2 = t[2].xyz - at;
+        if (at.z * t[1].z * t[2].z > 0.0f) {
+            float turn = s1.x*s2.y - s2.x*s1.y;
+            float3 u = e1*s2.y - e2*s1.y, v = e2*s1.x - e1*s2.x;
+            sheet.at = at + s1*uv.x + s2*uv.y;
+            sheet.at.z = max(pix * abs(turn) / max(min(length(u), length(v)), 1e-30f), 1e-9f);
+            // Where all of a triangle has one colour, turn is 0.
+            sheet.u = unit(turn < 0.0f ? -u : u);
+            sheet.v = unit(turn < 0.0f ? -v : v);
+        }
+    }
+    if (rest == 0u) return eval_material(raw, p, n, d, fp, sc.info, sc.pixels, sheet);
+    float3 a = r[0].xyz, r1 = r[1].xyz - a, r2 = r[2].xyz - a;
     float3x3 from = transpose(triangle_frame(e1, e2)), to = triangle_frame(r1, r2);
     n = to * (from * n);
-    Mat m = eval_material(raw, a + r1*uv.x + r2*uv.y, n, to * (from * d), fp, sc.info, sc.pixels);
+    sheet.u = to * (from * sheet.u);
+    sheet.v = to * (from * sheet.v);
+    Mat m = eval_material(raw, a + r1*uv.x + r2*uv.y, n, to * (from * d), fp, sc.info, sc.pixels, sheet);
     n = transpose(from) * (transpose(to) * n);
     return m;
 }
@@ -58,7 +77,7 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
     float3 le = raw.emission.xyz;
     if (raw.pattern.x != 0.0f || raw.images.x > 0) {
         float3 n = ng;
-        le = material_at(sc, raw, q, n, e.tri, ng, 0.0f).emit;
+        le = material_at(sc, raw, q, n, e.tri, ng, 0.0f, 0.0f).emit;
     }
     return {wi, dist * (1.0f - 1e-5f), le / pdf, pdf};
 }
@@ -257,7 +276,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
     const device RawMat &raw = sc.materials[s.mat];
     float3 n = s.n;
     float fp = travel * cfg.params.z * (1.0f + 300.0f * blur);
-    Mat m = material_at(sc, raw, s.p, n, s.tri, d, fp);
+    Mat m = material_at(sc, raw, s.p, n, s.tri, d, fp, travel * cfg.params.z);
     if (blur > 0.0f && m.transmission <= 0.0f) {
         m.rough = max(m.rough,blur);
         m.cc_a = max(m.cc_a,blur*blur);

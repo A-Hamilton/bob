@@ -138,7 +138,7 @@ fn material(m: &Material, tex: Place) -> RawMat {
             xyz(m.edge, m.rough_var.to_f32()),
             xyz(tex.0, tex.1.to_f32()),
             xyz(m.sss_radius, f32::from_bits(m.rest)),
-            xyz(m.sss_color, 0.0),
+            xyz(m.sss_color, f32::from_bits(m.ti[3] as u32 | (m.ti[4] as u32) << 16)),
             xyz(tex.2, m.fin as f32),
             xyz(tex.3, m.fin_k.to_f32()),
         ],
@@ -225,7 +225,7 @@ pub(super) fn render(
         if start.saturating_add(img.px.len()) > u32::MAX as usize {
             return Err("Metal texture index exceeds 32 bits".to_owned());
         }
-        let info = [img.w as u32, img.h as u32, start as u32, 0];
+        let info = [img.w as u32, img.h as u32, start as u32, img.px.len() as u32];
         images.push(info);
         let env = i + 1 == ctx.imgs.len() && !ctx.env.img.is_empty();
         if env {

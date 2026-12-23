@@ -13,8 +13,8 @@ use std::time::Instant;
 static PTX: &[u8] = include_bytes!("kernels.ptx");
 static AMD: &[u8] = include_bytes!("kernels.amd");
 
-const KERNELS: [&str; 12] = ["bob_trace", "bob_prepare", "bob_paint", "bob_filter", "bob_resolve", "bob_bloom_start", "bob_bloom_pass",
-    "bob_finish", "bob_extend", "bob_shade", "bob_shade_clear", "bob_shadow"];
+const KERNELS: [&str; 13] = ["bob_trace", "bob_prepare", "bob_paint", "bob_filter", "bob_resolve", "bob_bloom_start", "bob_bloom_pass",
+    "bob_finish", "bob_extend", "bob_shade", "bob_shade_clear", "bob_shadow", "bob_moment"];
 // As in queue.h.
 const PARTS: usize = 12;
 const LISTS: usize = 8;
@@ -30,6 +30,7 @@ const EXTEND: usize = 8;
 const SHADE: usize = 9;
 const SHADE_CLEAR: usize = 10;
 const SHADOW: usize = 11;
+const MOMENTS: usize = 12;
 
 #[repr(C)]
 pub struct Blob {
@@ -46,6 +47,11 @@ pub struct Timings {
 }
 
 type Ptr = u64;
+
+thread_local! {
+    /// Which moment of a frame with motion blur bob_render gets, and whether it is the last.
+    pub static MOMENT: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, true)) };
+}
 
 /// `Job` in kernels.cpp.
 #[repr(C, align(16))]
@@ -220,7 +226,7 @@ impl Driver {
         self.ok(unsafe { set(ctx) }, "cannot use the card")
     }
 
-    fn load(&self) -> Result<[u64; 12], String> {
+    fn load(&self) -> Result<[u64; 13], String> {
         let mut module = 0u64;
         if self.cuda {
             let f: unsafe extern "C" fn(*mut u64, *const c_void, u32, *const i32, *const usize) -> i32 =
@@ -243,7 +249,7 @@ impl Driver {
             std::mem::forget(room);
             self.ok(e, if e == 209 { "this kind of AMD card has no kernels in this build" } else { "the driver did not take the kernels" })?;
         }
-        let mut found = [0; 12];
+        let mut found = [0; 13];
         for (f, name) in found.iter_mut().zip(KERNELS) {
             let c = CString::new(name).unwrap_or_default();
             self.ok(unsafe { (self.function)(f, module, c.as_ptr()) }, name)?;
@@ -517,10 +523,13 @@ fn tree(corners: &[[f32; 4]]) -> (Vec<Node>, Vec<[f32; 4]>) {
 // ---- Rendering.
 struct Loaded {
     card: Card,
-    kernels: [u64; 12],
+    kernels: [u64; 13],
     /// The last geometry, kept for the next frame: its corners as given, and its buffers.
     corners: Vec<u8>,
     held: Vec<Ptr>,
+    /// The sums of the moments so far of a frame with motion blur, and their pixels.
+    sums: Vec<Ptr>,
+    summed: usize,
 }
 static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
 
@@ -572,7 +581,7 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
         let card = pick()?;
         card.driver.select(card.id)?;
         let kernels = card.driver.load().map_err(|e| format!("{}: {e}", card.name))?;
-        *slot = Some(Loaded { card, kernels, corners: Vec::new(), held: Vec::new() });
+        *slot = Some(Loaded { card, kernels, corners: Vec::new(), held: Vec::new(), sums: Vec::new(), summed: 0 });
         if std::env::var_os("BOB_GPU_TIMES").is_some() {
             eprintln!("gpu: kernels ready after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
         }
@@ -606,6 +615,22 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
     const WHAT: [&str; 8] = ["", "the normals", "the rounded edges", "the materials", "the lights", "the emitters", "the textures", "the pixels of the textures"];
     for i in 0..8 {
         job.inputs[i] = if i == 0 { gpu.held[0] } else { memory.put(blobs[i + 1], WHAT[i])? };
+    }
+    // Motion blur: every moment is a scene of its own, with other random numbers. The sums stay on the card.
+    let (moment, last) = MOMENT.get();
+    let seed = u64::from(job.config[29]) << 32 | u64::from(job.config[28]);
+    let seed = seed.wrapping_add(u64::from(moment).wrapping_mul(0x5851_F42D_4C95_7F2D));
+    (job.config[28], job.config[29]) = (seed as u32, (seed >> 32) as u32);
+    let mut sums = Memory { driver: d, held: std::mem::take(&mut gpu.sums) };
+    if moment == 0 {
+        sums.held.drain(..).for_each(|p| unsafe { (d.free)(p); });
+        gpu.summed = count;
+    }
+    if !last && moment == 0 {
+        sums.room(count * 64, "the moments of the frame")?;
+    }
+    if moment > 0 && (gpu.summed != count || sums.held.is_empty()) {
+        return Err("the first moments of this frame are lost".to_owned());
     }
     job.outputs = memory.room(count * 64, "the samples")?;
     job.out = memory.room(count * 4, "the picture")?;
@@ -688,7 +713,18 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
         }
         s += batch;
     }
+    if let Some(&all) = sums.held.first() {
+        (job.size, job.images, job.knobs) = ([w, h], [all, 0, 0, 0], [moment, u32::from(last)]);
+        run(MOMENTS, &job, true)?;
+    }
     timings.trace_ms = start.elapsed().as_secs_f64() * 1e3;
+    if !last {
+        gpu.sums = std::mem::take(&mut sums.held);
+        return Ok(());
+    }
+    let total = samples * (moment + 1);
+    job.config[22] = total;
+    let denoise = denoise && total < 4096;
 
     let start = Instant::now();
     let mut image = |what| memory.room(count * 16, what);

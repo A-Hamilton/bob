@@ -12,9 +12,10 @@
 namespace {  // so that nothing is kept but the entries below
 
 #include "../metal/shaders/Shared.metal"
+struct Sheet;
 CALLED float4 mat_fbm(float3 q, uint octaves);
 CALLED Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n, float3 d, float fp,
-                         const device ImageInfo *info, const device float4 *pixels);
+                         const device ImageInfo *info, const device float4 *pixels, thread const Sheet &sheet);
 #include "../metal/shaders/Random.metal"
 #include "../metal/shaders/BSDF.metal"
 #include "../metal/shaders/Materials.metal"
@@ -24,6 +25,24 @@ CALLED Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n, fl
 #include "../metal/shaders/Denoise.metal"
 #include "../metal/shaders/Finish.metal"
 #include "queue.h"
+
+// Motion blur: adds a moment to those before, and after the last makes the samples of the whole frame.
+// The noise is that within the moments, as on the CPU: what moves is not noise. In between, `squares`
+// is the sum of the variances of the moments.
+FN void add_moment(Output *all, Output *pixels, uint moment, bool last, uint i) {
+    Output p = pixels[i], a = {};
+    if (moment) a = all[i];
+    a.squares.xyz += pixel_variances(p);
+    a.color.xyz += p.color.xyz, a.albedo.xyz += p.albedo.xyz, a.normal.xyz += p.normal.xyz, a.normal.w += p.normal.w;
+    if (!last) {
+        all[i] = a;
+        return;
+    }
+    float hits = max(a.normal.w, 1.0f), inv = a.albedo.w = 1.0f / hits, each = 1.0f / float(moment + 1u);
+    float3 c = a.color.xyz * inv, b = a.albedo.xyz * inv, n = a.normal.xyz * inv;
+    a.squares.xyz = (a.squares.xyz * (each * each) * hits + float3(dot(c, c), dot(b, b), dot(n, n))) * hits;
+    pixels[i] = a;
+}
 }
 #undef noinline
 
@@ -92,6 +111,7 @@ ENTRY bob_shade(Job j) EACH_ITEM(shade(j, q, sc, i, lane, false))
 ENTRY bob_shade_clear(Job j) EACH_ITEM(shade(j, q, sc, i, lane, true))
 ENTRY bob_shadow(Job j) EACH_ITEM(shadow(q, sc, i))
 
+ENTRY bob_moment(Job j) EACH_PIXEL(add_moment((Output *)j.a, j.outputs, j.knobs.x, j.knobs.y, p.y * j.size.x + p.x))
 ENTRY bob_prepare(Job j) EACH_PIXEL(denoise_prepare(j.cfg, j.outputs, j.a, j.b, j.c, p))
 ENTRY bob_paint(Job j) EACH_PIXEL(denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knobs.x, p))
 ENTRY bob_filter(Job j) EACH_PIXEL(denoise_atrous(j.cfg, j.outputs, j.a, j.b, j.c, j.knobs.x, j.knobs.y, p))
