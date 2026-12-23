@@ -142,13 +142,14 @@ def prepare(work):
           "            let fall = par_rows(n, 1, threads, &|k: usize| vec![drift(ctx_ref, cam_ref, k.times(1024), 0, 0, open, w, h)]);\n"
           "            ctx.fall = fall;\n        }\n        return gpu::render("),
          # Without samples, where they are: `Flake` in fall.h. The card finds their light.
-         ("        // Hidden, unless something of it may look out past what hides it.\n",
-          "        if spp < 1 {\n"
-          "            let gleam = 1.0 + 0.5 * round(pace * a.t * 1.3 + own.y * 40.0).1;\n"
-          "            let odd = if a.rain { rl(0.0) } else { size / (size + blur + 1.0) };\n"
-          "            for x in [x0, y0, x1, y1, rad, edge, thick, z / a.unit, at.x, at.y, at.z, odd + (own.x * 1000.0).floor(), gleam, rl(i.f64_in()), rl(0.0), rl(0.0)] {\n"
-          "                out.put(x.to_f32());\n            }\n            continue;\n        }\n"
-          "        // Hidden, unless something of it may look out past what hides it.\n"),
+         ("const KEPT: usize = 12;", "const KEPT: usize = 16;"),
+         ("    // Hidden, unless something of it may look out past what hides it.\n",
+          "    if spp < 1 {\n"
+          "        let at = thin(at);\n"
+          "        (f[8], f[9], f[10]) = (at.x, at.y, at.z);\n"
+          "        (f[12], f[13]) = (gleam, rl(i.f64_in()));\n"
+          "        return Some(f);\n    }\n"
+          "    // Hidden, unless something of it may look out past what hides it.\n"),
          # As the tree of the triangles, Bob's own of the strands is only for measuring the light.
          ("    c.hair = Bvh::build(tris, attrs, true);",
           "    c.hair = if c.bvh.quads.is_empty() {\n        Bvh { pairs: Vec::new(), quads: Vec::new(), root: (0, 0), tris, attrs, hair: true }\n"
