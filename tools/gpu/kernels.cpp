@@ -106,6 +106,10 @@ ENTRY bob_trace(Job j) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edg
         Scene sc = {&j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters, j.info, j.pixels, j.geometry}; \
         call;                                                                                                      \
     }
+#ifdef BOB_NO_QUEUE  // to measure what the queue gives, with BOB_GPU_LOOP=1
+#undef EACH_ITEM
+#define EACH_ITEM(call) {}
+#endif
 ENTRY bob_extend(Job j) EACH_ITEM(extend(j, q, sc, i, lane))
 ENTRY bob_shade(Job j) EACH_ITEM(shade(j, q, sc, i, lane, false))
 ENTRY bob_shade_clear(Job j) EACH_ITEM(shade(j, q, sc, i, lane, true))
