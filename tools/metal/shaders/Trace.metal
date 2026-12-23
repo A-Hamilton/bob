@@ -251,19 +251,8 @@ inline bool path_hit(const thread Scene &sc, thread Path &path, thread Hit &s) {
     return true;
 }
 
-// Asks for the light of one source at once.
-struct ShadowNow {
-    void operator()(const thread Scene &sc, thread Path &path, float3 o, float3 d, float dist, float3 light, float cap) {
-        float3 tr = visibility(sc, o, d, dist);
-        if (max3(tr) > 0.0f) path.L += limit_energy(light * tr, cap);
-    }
-};
-
-// Goes on from the surface it met, and hands each light that may reach it to `shadow`. False where
-// this way ends.
-template <typename Shadow>
-inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s, thread Rng &rng,
-                       thread Shadow &shadow, bool clear) {
+// Goes on from the surface it met. False where this way ends.
+inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s, thread Rng &rng) {
     constant Config &cfg = *sc.cfg;
     thread float3 &o = path.o, &d = path.d, &L = path.L, &beta = path.beta, &tint = path.tint;
     thread float3 &extinction = path.extinction, &albedo = path.albedo, &normal = path.normal;
@@ -318,7 +307,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
     passes = 0;
     seg = 0.0f;
     float3 wo = -d;
-    if (clear && m.transmission > 0.0f && rng.f() < m.transmission * (1.0f - m.metallic)) {
+    if (m.transmission > 0.0f && rng.f() < m.transmission * (1.0f - m.metallic)) {
         // Follow the bumped normal for both smooth and rough dielectrics.
         bool smooth = m.rough <= 0.03f;
         float a = m.rough*m.rough;
@@ -378,7 +367,9 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
         float3 way;
         float dist;
         float3 light = beta * direct_sample(sc,m,s.p,n,s.ng,wo,probs,rng,j,way,dist);
-        if (max3(light) > 0.0f) shadow(sc, path, po, way, dist, light, bounce >= 1 ? cfg.params.y : 0.0f);
+        if (max3(light) <= 0.0f) continue;
+        light *= visibility(sc, po, way, dist);
+        if (max3(light) > 0.0f) L += limit_energy(light, bounce >= 1 ? cfg.params.y : 0.0f);
     }
 
     float r = rng.f();
@@ -408,8 +399,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
 
 inline bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng) {
     Hit s;
-    ShadowNow shadow;
-    return path_hit(sc, path, s) && path_shade(sc, path, s, rng, shadow, true);
+    return path_hit(sc, path, s) && path_shade(sc, path, s, rng);
 }
 
 // Turns to a way that a split at glass left for later.

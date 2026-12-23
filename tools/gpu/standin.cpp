@@ -19,9 +19,7 @@ typedef void (*Kernel)(Job);
 static const std::map<std::string, Kernel> kernels = {
     {"bob_trace", bob_trace},     {"bob_prepare", bob_prepare},         {"bob_paint", bob_paint},
     {"bob_filter", bob_filter},   {"bob_resolve", bob_resolve},         {"bob_bloom_start", bob_bloom_start},
-    {"bob_bloom_pass", bob_bloom_pass}, {"bob_finish", bob_finish},     {"bob_extend", bob_extend},
-    {"bob_shade", bob_shade},     {"bob_shade_clear", bob_shade_clear}, {"bob_shadow", bob_shadow},
-    {"bob_moment", bob_moment},
+    {"bob_bloom_pass", bob_bloom_pass}, {"bob_finish", bob_finish},     {"bob_moment", bob_moment},
 };
 static std::map<char *, size_t> blocks;
 static std::mutex lock;

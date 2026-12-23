@@ -24,7 +24,6 @@ CALLED Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n, fl
 #include "../metal/shaders/Trace.metal"
 #include "../metal/shaders/Denoise.metal"
 #include "../metal/shaders/Finish.metal"
-#include "queue.h"
 
 // Motion blur: adds a moment to those before, and after the last makes the samples of the whole frame.
 // The noise is that within the moments, as on the CPU: what moves is not noise. In between, `squares`
@@ -97,24 +96,6 @@ static thread_local uint2 GROUP;
     }
 ENTRY bob_trace(Job j) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
                                                j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, p))
-
-// The kernels of the queue. A launch is a grid of groups 1024 wide.
-#define EACH_ITEM(call)                                                                                            \
-    {                                                                                                              \
-        uint lane = LANE, i = (GROUP.y * 1024u + GROUP.x) * 64u + lane;                                            \
-        Queue q = {(uint *)j.out, j.batch.y, j.a, j.b, (Branch *)j.c, j.knobs.x};                                  \
-        Scene sc = {&j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters, j.info, j.pixels, j.geometry}; \
-        call;                                                                                                      \
-    }
-#ifdef BOB_NO_QUEUE  // to measure what the queue gives, with BOB_GPU_LOOP=1
-#undef EACH_ITEM
-#define EACH_ITEM(call) {}
-#endif
-ENTRY bob_extend(Job j) EACH_ITEM(extend(j, q, sc, i, lane))
-ENTRY bob_shade(Job j) EACH_ITEM(shade(j, q, sc, i, lane, false))
-ENTRY bob_shade_clear(Job j) EACH_ITEM(shade(j, q, sc, i, lane, true))
-ENTRY bob_shadow(Job j) EACH_ITEM(shadow(q, sc, i))
-
 ENTRY bob_moment(Job j) EACH_PIXEL(add_moment((Output *)j.a, j.outputs, j.knobs.x, j.knobs.y, p.y * j.size.x + p.x))
 ENTRY bob_prepare(Job j) EACH_PIXEL(denoise_prepare(j.cfg, j.outputs, j.a, j.b, j.c, p))
 ENTRY bob_paint(Job j) EACH_PIXEL(denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knobs.x, p))
