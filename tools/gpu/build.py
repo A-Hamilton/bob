@@ -31,10 +31,10 @@ gfx1200 gfx1201""".split()
 FLAGS = ["-std=c++17", f"-I{HERE / 'include'}", "-O3", "-Wall", "-Wno-unknown-attributes", "-Wno-unused-function",
          "-fno-strict-aliasing", "-fno-math-errno"]
 # Unrolled and copied into every caller, the patterns alone make megabytes, which the driver has to
-# compile on the first run. So those two are called, and loops stay loops. All else is one function:
-# what a path knows then stays in registers.
+# compile on the first run. So those two are called, and loops stay loops. The step of the plain path
+# loop is called too: inlined, its lanes lost the point where they meet, and water took twice as long.
 CARD = ["--cuda-device-only", "-nogpulib", "-nogpuinc", "-fno-unroll-loops", "-ffp-contract=fast",
-        "-DCALLED=__attribute__((__noinline__)) inline", "-mllvm", "-inline-threshold=200000"]
+        "-DCALLED=__attribute__((__noinline__)) inline", "-mllvm", "-inline-threshold=20000"]
 # Division and square root to the last bit cost several times more on a card, and no picture needs them.
 NVIDIA = ["-fcuda-flush-denormals-to-zero", "-mllvm", "-nvptx-prec-divf32=0"]
 

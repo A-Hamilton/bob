@@ -48,6 +48,9 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
         intersector<triangle_data> isect;
         isect.assume_geometry_type(geometry_type::triangle);
         isect.force_opacity(forced_opacity::opaque);
+#ifdef BOB_ENTER_FIRST
+        isect.enter_first();
+#endif
         auto h = isect.intersect(ray(o, d, minT, reach), sc.geometry);
         if (h.type != intersection_type::none) {
             uint tri = h.primitive_id;
@@ -118,16 +121,6 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT)
     }
     if (sc.cfg->counts.w == 0u) return 1.0f;
     bool opaque = sc.cfg->options.z != 0;
-#ifdef BOB_ONE_WALK
-    // One walk meets them all.
-    float3 tr = 1.0f;
-    intersector<triangle_data>::each(ray(o, d, 1e-7f, maxT), sc.geometry, [&](uint tri, float distance) {
-        tr = opaque ? float3(0.0f) : tr * passes(sc, tri, d, distance);
-        if (max3(tr) < 1e-3f) tr = 0.0f;
-        return max3(tr) > 0.0f;
-    });
-    return tr;
-#else
     intersector<triangle_data> isect;
     isect.assume_geometry_type(geometry_type::triangle);
     isect.force_opacity(forced_opacity::opaque);
@@ -145,5 +138,4 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT)
         lo = as_type<float>(as_type<uint>(h.distance) + 1u); // next positive float
     }
     return tr;
-#endif
 }

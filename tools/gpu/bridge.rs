@@ -13,8 +13,11 @@ use std::time::Instant;
 static PTX: &[u8] = include_bytes!("kernels.ptx");
 static AMD: &[u8] = include_bytes!("kernels.amd");
 
-const KERNELS: [&str; 8] =
-    ["bob_trace", "bob_prepare", "bob_paint", "bob_filter", "bob_resolve", "bob_bloom_start", "bob_bloom_pass", "bob_finish"];
+const KERNELS: [&str; 12] = ["bob_trace", "bob_prepare", "bob_paint", "bob_filter", "bob_resolve", "bob_bloom_start", "bob_bloom_pass",
+    "bob_finish", "bob_extend", "bob_shade", "bob_shade_clear", "bob_shadow"];
+// As in queue.h.
+const PARTS: usize = 12;
+const LISTS: usize = 8;
 const TRACE: usize = 0;
 const PREPARE: usize = 1;
 const PAINT: usize = 2;
@@ -23,6 +26,10 @@ const RESOLVE: usize = 4;
 const BLOOM_START: usize = 5;
 const BLOOM_PASS: usize = 6;
 const FINISH: usize = 7;
+const EXTEND: usize = 8;
+const SHADE: usize = 9;
+const SHADE_CLEAR: usize = 10;
+const SHADOW: usize = 11;
 
 #[repr(C)]
 pub struct Blob {
@@ -213,7 +220,7 @@ impl Driver {
         self.ok(unsafe { set(ctx) }, "cannot use the card")
     }
 
-    fn load(&self) -> Result<[u64; 8], String> {
+    fn load(&self) -> Result<[u64; 12], String> {
         let mut module = 0u64;
         if self.cuda {
             let f: unsafe extern "C" fn(*mut u64, *const c_void, u32, *const i32, *const usize) -> i32 =
@@ -236,7 +243,7 @@ impl Driver {
             std::mem::forget(room);
             self.ok(e, if e == 209 { "this kind of AMD card has no kernels in this build" } else { "the driver did not take the kernels" })?;
         }
-        let mut found = [0; 8];
+        let mut found = [0; 12];
         for (f, name) in found.iter_mut().zip(KERNELS) {
             let c = CString::new(name).unwrap_or_default();
             self.ok(unsafe { (self.function)(f, module, c.as_ptr()) }, name)?;
@@ -510,7 +517,7 @@ fn tree(corners: &[[f32; 4]]) -> (Vec<Node>, Vec<[f32; 4]>) {
 // ---- Rendering.
 struct Loaded {
     card: Card,
-    kernels: [u64; 8],
+    kernels: [u64; 12],
     /// The last geometry, kept for the next frame: its corners as given, and its buffers.
     corners: Vec<u8>,
     held: Vec<Ptr>,
@@ -604,12 +611,12 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
     job.out = memory.room(count * 4, "the picture")?;
     timings.build_ms = start.elapsed().as_secs_f64() * 1e3;
 
-    let run = |kernel: usize, job: &Job, wait: bool| {
+    let start_groups = |kernel: usize, job: &Job, x: u32, y: u32| {
         let mut args = [job as *const Job as *mut c_void];
-        let e = unsafe {
-            (d.launch)(gpu.kernels[kernel], (job.size[0] + 7) / 8, (job.size[1] + 7) / 8, 1, 64, 1, 1, 0, 0, args.as_mut_ptr(), null_mut())
-        };
-        d.ok(e, KERNELS[kernel])?;
+        d.ok(unsafe { (d.launch)(gpu.kernels[kernel], x, y, 1, 64, 1, 1, 0, 0, args.as_mut_ptr(), null_mut()) }, KERNELS[kernel])
+    };
+    let run = |kernel: usize, job: &Job, wait: bool| {
+        start_groups(kernel, job, (job.size[0] + 7) / 8, (job.size[1] + 7) / 8)?;
         if wait { d.ok(unsafe { (d.wait)() }, KERNELS[kernel]) } else { Ok(()) }
     };
 
@@ -618,6 +625,46 @@ fn frame(blobs: &[&[u8]; 9], settings: [f32; 4], denoise: bool, rgba: &mut [u8],
     let start = Instant::now();
     let mut budget = (1usize << 20) * 6 / bounces.max(6) as usize;
     let mut s = 0;
+    // The queue (queue.h). Its rounds are short, so nothing has to be cut up in time, only in memory.
+    // Config.world.image.x and the two counts are what path_shade goes by.
+    let lights = word(5) as usize + (word(6) > 0) as usize + (word(44) > 0) as usize;
+    if lights < 64 && bounces < 256 && std::env::var_os("BOB_GPU_LOOP").is_none() {
+        let slots = count.min((1 << 28) / (PARTS * 16 + 3 * 52 + lights * 52)).min(1 << 20);
+        let mut kept = Memory { driver: d, held: Vec::new() };
+        let mut job = job;
+        job.out = kept.room(4 * (LISTS + slots * (4 + lights)), "the lists of the queue")?;
+        job.images = [kept.room(slots * PARTS * 16, "the paths")?, kept.room((slots * lights * 48).max(16), "the shadow rays")?,
+            kept.room(slots * 3 * 52, "the split paths")?, 0];
+        job.knobs = [lights as u32, 0];
+        let mut first = 0;
+        while first < count {
+            let band = slots.min(count - first);
+            let (mut live, mut from, mut starts) = (band, 0, 1);
+            let mut zero = [0u32; LISTS];
+            while live > 0 {
+                d.ok(unsafe { (d.upload)(job.out, zero.as_ptr().cast(), LISTS * 4) }, "the queue")?;
+                job.batch = [first as u32, band as u32, from as u32, starts];
+                let groups = |kernel: usize, items: usize| {
+                    let n = items.div_ceil(64) as u32;
+                    start_groups(kernel, &job, n.min(1024), n.div_ceil(1024))
+                };
+                groups(EXTEND, live)?;
+                groups(SHADE, live)?;
+                groups(SHADE_CLEAR, live)?;
+                if lights > 0 {
+                    groups(SHADOW, live * lights)?;
+                }
+                let mut lengths = [0u32; LISTS];
+                d.ok(unsafe { (d.download)(lengths.as_mut_ptr().cast(), job.out, LISTS * 4) }, "the queue")?;
+                (from, starts) = (1 - from, 0);
+                live = lengths[from] as usize;
+                zero[1 - from] = 0;
+                zero[from] = live as u32;
+            }
+            first += band;
+        }
+        s = samples;
+    }
     while s < samples {
         // Many samples of few rows rather than few of many: a lane that is done with one sample
         // starts its next, so they wait less for each other.

@@ -37,31 +37,26 @@ template <class> struct intersector {
         uint primitive_id;
         float2 triangle_barycentric_coord;
         float distance;
+        bool in;  // not in Metal: the ray enters there
     };
-    bool any = false;
+    bool any = false, enter = false;
     FN void assume_geometry_type(geometry_type) {}
     FN void force_opacity(forced_opacity) {}
     FN void accept_any_intersection(bool v) { any = v; }
 
+    // Not in Metal. Where two surfaces meet, as a glass and the table under it, a ray enters the one
+    // rather than leave the other into a gap that is not there. Rounding would choose at random.
+    FN void enter_first() { enter = true; }
+
     FN result intersect(ray r, primitive_acceleration_structure g) const {
-        result best = {intersection_type::none, 0u, float2(0.0f), r.hi};
-        bool once = any;
-        walk(r, g, best, [once](uint, float) { return !once; });
+        result best = {intersection_type::none, 0u, float2(0.0f), r.hi, false};
+        walk(r, g, best);
         return best;
     }
 
-    // Calls `more` for each triangle on the way, in no order, until it says false.
-    template <class F> FN static void each(ray r, primitive_acceleration_structure g, F more) {
-        result best = {intersection_type::none, 0u, float2(0.0f), r.hi};
-        float all = r.hi;
-        walk(r, g, best, [&](uint tri, float distance) {
-            best.distance = all;
-            return more(tri, distance);
-        });
-    }
-
 private:
-    template <class F> FN static void walk(ray r, primitive_acceleration_structure g, thread result &best, F more) {
+    FN void walk(ray r, primitive_acceleration_structure g, thread result &best) const {
+        const float again = enter ? 1.000004f : 1.0f;
         float3 inv = float3(tree_inverse(r.d.x), tree_inverse(r.d.y), tree_inverse(r.d.z));
         uint2 stack[TREE_STACK];
         uint n = 0, at = 0;
@@ -69,8 +64,9 @@ private:
             while (!(at & TREE_LEAF)) {
                 const device TreeNode &t = g.nodes[at];
                 float4 lo0 = t.lo0, hi0 = t.hi0, lo1 = t.lo1, hi1 = t.hi1;
-                float a = tree_box(lo0.xyz, hi0.xyz, r.o, inv, r.lo, best.distance);
-                float b = tree_box(lo1.xyz, hi1.xyz, r.o, inv, r.lo, best.distance);
+                float to = best.distance * again;
+                float a = tree_box(lo0.xyz, hi0.xyz, r.o, inv, r.lo, to);
+                float b = tree_box(lo1.xyz, hi1.xyz, r.o, inv, r.lo, to);
                 uint c = as_type<uint>(lo0.w), d = as_type<uint>(hi0.w);
                 bool first = a <= b;
                 float near = first ? a : b, far = first ? b : a;
@@ -81,21 +77,21 @@ private:
             if (at != TREE_NONE) {
                 uint i = at & 0x1fffffffu, end = i + ((at >> 29) & 3u) + 1u;
                 for (; i < end; ++i) {
-                    if (corner(r, g.corners + 3u * i, best) && !more(best.primitive_id, best.distance)) return;
+                    if (corner(r, g.corners + 3u * i, best) && any) return;
                 }
             }
             for (;;) {
                 if (n == 0) return;
                 uint2 top = stack[--n];
                 at = top.x;
-                if (as_type<float>(top.y) <= best.distance) break;
+                if (as_type<float>(top.y) <= best.distance * again) break;
             }
         }
     }
 
     // The side of each edge the ray passes on. Neighbours compute the same value for the edge they
     // share, but for its sign, so no ray slips between them.
-    FN static bool corner(const thread ray &r, const device float4 *v, thread result &best) {
+    FN bool corner(const thread ray &r, const device float4 *v, thread result &best) const {
         float3 a = v[0].xyz - r.o, b = v[1].xyz - r.o, c = v[2].xyz - r.o;
         float3 ca = c - a, ab = a - b, bc = b - c;
         float u = dot(cross(ca, c + a), r.d), w = dot(cross(ab, a + b), r.d), s = dot(cross(bc, b + c), r.d);
@@ -103,8 +99,12 @@ private:
         float3 ng = cross(ab, ca);
         float det = dot(ng, r.d), sum = u + w + s;
         float t = dot(a, ng) / det;
-        if (!(t > r.lo && t < best.distance) || sum == 0.0f) return false;
-        best = {intersection_type::triangle, as_type<uint>(v[0].w), float2(u, w) / sum, t};
+        // ng here is the outward normal turned round, so det > 0 is a way in.
+        bool in = det > 0.0f;
+        float to = best.distance;
+        if (enter && best.type != intersection_type::none && in != best.in) to = in ? min(to * 1.000002f, r.hi) : to * 0.999998f;
+        if (!(t > r.lo && t < to) || sum == 0.0f) return false;
+        best = {intersection_type::triangle, as_type<uint>(v[0].w), float2(u, w) / sum, t, in};
         return true;
     }
 };

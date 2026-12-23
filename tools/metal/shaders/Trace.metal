@@ -63,14 +63,15 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
     return {wi, dist * (1.0f - 1e-5f), le / pdf, pdf};
 }
 
-inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, float3 p, float3 po,
+// The light of one source on the surface, if nothing is in the way along wi up to dist.
+inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, float3 p,
                             float3 n, float3 ng, float3 wo, float3 probs,
-                            thread Rng &rng, uint index) {
+                            thread Rng &rng, uint index, thread float3 &wi, thread float &dist) {
     LightSample ls;
     if (index < sc.cfg->counts.y) {
         ls = sample_light(sc.lights[index], p, rng);
     } else if (index == sc.cfg->counts.y && sc.cfg->world.image.x != 0u) {
-        float3 wi = sample_env(sc.cfg->world, rng, sc.pixels);
+        wi = sample_env(sc.cfg->world, rng, sc.pixels);
         float pdf = env_pdf(sc.cfg->world, wi, sc.pixels);
         if (pdf <= 0.0f) return 0.0f;
         ls = {wi, 1e30f, environment(sc.cfg->world, wi, sc.pixels) / pdf, pdf};
@@ -80,10 +81,10 @@ inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, float3 
     if (ls.dist <= 0.0f || dot(ls.wi,ng) <= 0.0f) return 0.0f;
     float3 f = eval_opaque(m, n, wo, ls.wi);
     if (max3(f) <= 0.0f) return 0.0f;
-    float3 tr = visibility(sc, po, ls.wi, ls.dist);
-    if (max3(tr) <= 0.0f) return 0.0f;
     float weight = ls.pdf > 0.0f ? power_heuristic(ls.pdf, pdf_opaque(m,n,wo,ls.wi,probs)) : 1.0f;
-    return f * ls.radiance * tr * weight;
+    wi = ls.wi;
+    dist = ls.dist;
+    return f * ls.radiance * weight;
 }
 
 inline float3 sample_diffuse(float3 n, thread Rng &rng) {
@@ -143,7 +144,7 @@ struct Branch {
     uint bounce;
 };
 
-// One path of a sample: the segment it is on, what it has gathered, and the side ways still to go.
+// One path of a sample: the segment it is on, what it has gathered, and how many side ways it left for later.
 struct Path {
     float3 o, d, L, beta, tint, extinction, albedo, normal;
     float pdf, blur, travel;
@@ -152,7 +153,7 @@ struct Path {
     uint bounce, queued, splits;
     bool guide, opaque;
     bool missed;        // nothing but a transparent background in this sample
-    Branch pending[3];
+    Branch split;       // the last of those
 };
 
 inline void path_start(thread Path &path, float3 o, float3 d) {
@@ -166,17 +167,14 @@ inline void path_start(thread Path &path, float3 o, float3 d) {
     path.opaque = path.missed = false;
 }
 
-// Follows the path to the next surface and on from there. False where this way ends.
-inline bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng) {
+// Follows the path to the next surface. False where there is none and this way ends.
+inline bool path_hit(const thread Scene &sc, thread Path &path, thread Hit &s) {
     constant Config &cfg = *sc.cfg;
     thread float3 &o = path.o, &d = path.d, &L = path.L, &beta = path.beta, &tint = path.tint;
     thread float3 &extinction = path.extinction, &albedo = path.albedo, &normal = path.normal;
-    thread float &pdf = path.pdf, &blur = path.blur, &travel = path.travel, &seg = path.seg;
-    thread uint &passes = path.passes, &bounce = path.bounce, &queued = path.queued, &splits = path.splits;
-    thread bool &guide = path.guide, &opaque = path.opaque;
-    thread Branch *pending = path.pending;
-    uint nSamples = cfg.counts.y + uint(cfg.world.image.x > 0) + uint(cfg.counts.z > 0);
-    Hit s;
+    float pdf = path.pdf, blur = path.blur, seg = path.seg;
+    uint bounce = path.bounce;
+    bool guide = path.guide, opaque = path.opaque;
     bool found = surface(sc, o, d, 1e30f, s, seg + 1e-7f);
     float dist = found ? s.t - seg : 1e30f;
     float3 start = o + d * seg;
@@ -230,8 +228,32 @@ inline bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng
         }
         return false;
     }
+    path.travel += dist;
+    return true;
+}
 
-    travel += dist;
+// Asks for the light of one source at once.
+struct ShadowNow {
+    void operator()(const thread Scene &sc, thread Path &path, float3 o, float3 d, float dist, float3 light, float cap) {
+        float3 tr = visibility(sc, o, d, dist);
+        if (max3(tr) > 0.0f) path.L += limit_energy(light * tr, cap);
+    }
+};
+
+// Goes on from the surface it met, and hands each light that may reach it to `shadow`. False where
+// this way ends.
+template <typename Shadow>
+inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s, thread Rng &rng,
+                       thread Shadow &shadow, bool clear) {
+    constant Config &cfg = *sc.cfg;
+    thread float3 &o = path.o, &d = path.d, &L = path.L, &beta = path.beta, &tint = path.tint;
+    thread float3 &extinction = path.extinction, &albedo = path.albedo, &normal = path.normal;
+    thread float &pdf = path.pdf, &blur = path.blur, &travel = path.travel, &seg = path.seg;
+    thread uint &passes = path.passes, &bounce = path.bounce, &queued = path.queued, &splits = path.splits;
+    thread bool &guide = path.guide, &opaque = path.opaque;
+    uint nSamples = cfg.counts.y + uint(cfg.world.image.x > 0) + uint(cfg.counts.z > 0);
+    float cap = bounce >= 2 ? cfg.params.y : 0.0f;
+    bool counted = opaque && pdf == 0.0f;
     const device RawMat &raw = sc.materials[s.mat];
     float3 n = s.n;
     float fp = travel * cfg.params.z * (1.0f + 300.0f * blur);
@@ -277,7 +299,7 @@ inline bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng
     passes = 0;
     seg = 0.0f;
     float3 wo = -d;
-    if (m.transmission > 0.0f && rng.f() < m.transmission * (1.0f - m.metallic)) {
+    if (clear && m.transmission > 0.0f && rng.f() < m.transmission * (1.0f - m.metallic)) {
         // Follow the bumped normal for both smooth and rough dielectrics.
         bool smooth = m.rough <= 0.03f;
         float a = m.rough*m.rough;
@@ -295,7 +317,8 @@ inline bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng
             // Trace both directions for the first three sharp interactions.
             if (!opaque && smooth && splits < 3u && fr > 0.0f && fr < 1.0f &&
                 c2 >= 0.0f && dot(reflected,s.ng) > 0.0f && dot(transmitted,s.ng) < 0.0f) {
-                pending[queued++] = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1};
+                ++queued;
+                path.split = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1};
                 ++splits;
                 beta *= (1.0f-fr);
                 break;
@@ -333,8 +356,10 @@ inline bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng
     float3 probs = lobe_probs(m,dot(n,wo));
     float3 po = s.p + s.ng * epsilon_at(s.p);
     for (uint j = 0; j < nSamples; ++j) {
-        float3 dl = direct_sample(sc,m,s.p,po,n,s.ng,wo,probs,rng,j);
-        L += limit_energy(beta*dl,bounce >= 1 ? cfg.params.y : 0.0f);
+        float3 way;
+        float dist;
+        float3 light = beta * direct_sample(sc,m,s.p,n,s.ng,wo,probs,rng,j,way,dist);
+        if (max3(light) > 0.0f) shadow(sc, path, po, way, dist, light, bounce >= 1 ? cfg.params.y : 0.0f);
     }
 
     float r = rng.f();
@@ -362,10 +387,15 @@ inline bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng
     return true;
 }
 
-// Turns to a way that a split at glass left for later, if there is one.
-inline bool path_next(thread Path &path) {
-    if (!path.queued) return false;
-    Branch branch = path.pending[--path.queued];
+inline bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng) {
+    Hit s;
+    ShadowNow shadow;
+    return path_hit(sc, path, s) && path_shade(sc, path, s, rng, shadow, true);
+}
+
+// Turns to a way that a split at glass left for later.
+inline void path_turn(thread Path &path, const thread Branch &branch) {
+    --path.queued;
     path.o = branch.origin;
     path.d = branch.direction;
     path.beta = branch.weight;
@@ -374,16 +404,21 @@ inline bool path_next(thread Path &path) {
     path.pdf = path.blur = path.seg = 0.0f;
     path.passes = 0u;
     path.opaque = path.guide = false;
-    return true;
 }
 
 // Keep the path loop out of the sample loop. With both inlined on an M5 Max,
 // accumulated guide normals varied between repeated runs of the same scene.
 // The repeatability test covers the final filtered image.
 __attribute__((noinline)) void trace_path(const thread Scene &sc, thread Path &path, thread Rng &rng) {
-    do {
-        while (path_step(sc, path, rng)) {}
-    } while (path_next(path));
+    Branch pending[3];
+    for (;;) {
+        uint queued = path.queued;
+        bool more = path_step(sc, path, rng);
+        if (path.queued > queued) pending[queued] = path.split;
+        if (more) continue;
+        if (path.queued == 0u) return;
+        path_turn(path, pending[path.queued - 1u]);
+    }
 }
 
 inline void camera_ray(constant Config &cfg, uint2 xy, float aspect, thread Rng &rng, thread Path &path) {
@@ -445,30 +480,12 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
     rng.init(cfg.options.xy,id,job.x,as_type<uint2>(float2(sum.albedo.w,sum.normal.w)));
     float aspect = float(cfg.frame.x)/float(cfg.frame.y);
     Path path;
-#ifdef BOB_FLAT
-    // One loop over the segments of all samples, so that a thread that is done with a path goes on
-    // with its next sample while its neighbours in the group are still on theirs.
-    uint s = job.x;
-    bool under = false;
-    while (under || s < job.x + job.y) {
-        if (!under) {
-            rng.start(s);
-            camera_ray(cfg, xy, aspect, rng, path);
-            under = true;
-        }
-        if (path_step(sc, path, rng) || path_next(path)) continue;
-        add_sample(path, sum, hits);
-        under = false;
-        ++s;
-    }
-#else
     for (uint s = job.x; s < job.x + job.y; ++s) {
         rng.start(s);
         camera_ray(cfg, xy, aspect, rng, path);
         trace_path(sc, path, rng);
         add_sample(path, sum, hits);
     }
-#endif
     if (job.x + job.y == cfg.frame.z) {
         // Average over hits only for straight (unassociated) alpha.
         sum.albedo.w = 1.0f / float(max(hits, 1u));

@@ -7,12 +7,7 @@
 #define noinline always_inline
 #endif
 
-#ifndef BOB_NEST       // to measure what it gives
-#define BOB_FLAT       // Trace.metal: go on with the next sample as soon as a path ends
-#endif
-#ifndef BOB_MANY_WALKS
-#define BOB_ONE_WALK   // Intersect.metal: one walk through all the glass before a light
-#endif
+#define BOB_ENTER_FIRST  // include/metal_raytracing has it, Metal has not
 
 namespace {  // so that nothing is kept but the entries below
 
@@ -28,6 +23,7 @@ CALLED Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n, fl
 #include "../metal/shaders/Trace.metal"
 #include "../metal/shaders/Denoise.metal"
 #include "../metal/shaders/Finish.metal"
+#include "queue.h"
 }
 #undef noinline
 
@@ -82,6 +78,20 @@ static thread_local uint2 GROUP;
     }
 ENTRY bob_trace(Job j) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
                                                j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, p))
+
+// The kernels of the queue. A launch is a grid of groups 1024 wide.
+#define EACH_ITEM(call)                                                                                            \
+    {                                                                                                              \
+        uint lane = LANE, i = (GROUP.y * 1024u + GROUP.x) * 64u + lane;                                            \
+        Queue q = {(uint *)j.out, j.batch.y, j.a, j.b, (Branch *)j.c, j.knobs.x};                                  \
+        Scene sc = {&j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters, j.info, j.pixels, j.geometry}; \
+        call;                                                                                                      \
+    }
+ENTRY bob_extend(Job j) EACH_ITEM(extend(j, q, sc, i, lane))
+ENTRY bob_shade(Job j) EACH_ITEM(shade(j, q, sc, i, lane, false))
+ENTRY bob_shade_clear(Job j) EACH_ITEM(shade(j, q, sc, i, lane, true))
+ENTRY bob_shadow(Job j) EACH_ITEM(shadow(q, sc, i))
+
 ENTRY bob_prepare(Job j) EACH_PIXEL(denoise_prepare(j.cfg, j.outputs, j.a, j.b, j.c, p))
 ENTRY bob_paint(Job j) EACH_PIXEL(denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knobs.x, p))
 ENTRY bob_filter(Job j) EACH_PIXEL(denoise_atrous(j.cfg, j.outputs, j.a, j.b, j.c, j.knobs.x, j.knobs.y, p))
