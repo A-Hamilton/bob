@@ -94,6 +94,11 @@ class Weather(unittest.TestCase):
         dry, wet = (mean(picture(floor + s + look(8))) for s in ("", "rain(0.001, fog=0)\n"))
         self.assertLess(wet, 0.85 * dry)
 
+    def test_units_do_not_matter(self):
+        text = "%sp = box(400) | move(0,0,1500)\ncamera((0,-4000,1500), (0,0,1500), fov=40, aperture=0)\nsun((0,1,-1), strength=3)\nsnow(3)\n" + look()
+        metres = text.replace("400)", "0.4)", 1).replace("4000", "4").replace("1500", "1.5")
+        self.assertLess(apart(picture(text % 'units("mm")\n'), picture(metres % "")), 0.1)
+
     def test_wrong_values_are_told(self):
         for call, told in (("snow(amont=2)", "did you mean 'amount'"), ("wind('west')", "'speed' must be"), ("rain(size='a')", "'size' must be a number")):
             r = evaluate("p = box(1)\n" + call + "\n")
