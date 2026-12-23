@@ -285,6 +285,9 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
 #endif
     if (blur > 0.0f && m.transmission <= 0.0f) {
         m.rough = max(m.rough,blur);
+#ifdef BOB_FUR
+        if (!m.strand)  // of a strand it is where the ray met it
+#endif
         m.cc_a = max(m.cc_a,blur*blur);
     }
     if (dot(n,s.ng) < 0.0f) n = s.n;
@@ -456,6 +459,9 @@ inline bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng
 // Turns to a way that a split at glass left for later.
 inline void path_turn(thread Path &path, const thread Branch &branch) {
     --path.queued;
+#ifdef BOB_FUR
+    path.fur = false;
+#endif
     path.o = branch.origin;
     path.d = branch.direction;
     path.beta = branch.weight;

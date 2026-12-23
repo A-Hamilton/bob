@@ -137,6 +137,18 @@ _arm = cyl(0.03, 0.2, z0=0, segs=16) | remesh(0.012) | mat("coat", color=(0.8,0.
         self.assertGreater(count[1], count[0] * 1.08)
         self.assertLess(count[1], count[0] * 1.5)
 
+    def test_light_from_left_and_right_is_the_same(self):
+        # Where a ray met a strand, left or right of its middle, has to last over the bounces: once it was
+        # pushed to the right behind the first strand, and the right side of a coat came out brighter.
+        look, ratio = LOOK.replace("spp=16", "spp=32"), 1.0
+        for length in (0.02, 0.025, 0.03, 0.035):
+            rod = f'rod = cyl(0.1, 0.5, segs=48) | mat("coat", color=(0.98,0.98,0.98), wear=0) | fur(length={length}, lift=0.2, clump=0, jitter=0.2)\n'
+            for x in (1, -1):
+                p = picture(rod + f'camera((0,-0.9,0), (0,0,0), fov=22)\nworld(color=(0,0,0))\nlight("sun", dir=({x},0.3,0), power=6)\n' + look)
+                side = [sum(((p[y * SIZE + x][1] / 255 + 0.055) / 1.055) ** 2.4 for y in range(SIZE) for x in half) for half in (range(SIZE // 2), range(SIZE // 2, SIZE))]
+                ratio *= side[0] / side[1]
+        self.assertAlmostEqual(ratio ** 0.25, 1, delta=0.07)
+
 
 if __name__ == "__main__":
     unittest.main()
