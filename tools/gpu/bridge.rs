@@ -871,9 +871,6 @@ pub unsafe extern "C" fn bob_render(_: *const c_char, buffers: *const Blob, sett
     let settings = [*settings, *settings.add(1), *settings.add(2), *settings.add(3)];
     let size = |i: usize| u32::from_ne_bytes([blobs[0][i], blobs[0][i + 1], blobs[0][i + 2], blobs[0][i + 3]]) as usize;
     let picture = std::slice::from_raw_parts_mut(rgba, size(80) * size(84) * 4);
-    if let Some(path) = std::env::var_os("BOB_GPU_SAVE") {
-        save(&path, &blobs, settings, denoise);
-    }
     match frame(&blobs, settings, denoise != 0, picture, &mut *timings) {
         Ok(()) => 0,
         Err(e) => {
@@ -898,18 +895,4 @@ pub unsafe extern "C" fn bob_device(name: *mut u8, capacity: usize) -> i32 {
     std::ptr::copy_nonoverlapping(s.as_ptr(), name, n);
     *name.add(n) = 0;
     code
-}
-
-/// Writes a packed scene, which ../gpu/replay.rs renders on a machine without Bob.
-fn save(path: &std::ffi::OsStr, blobs: &[&[u8]; 12], settings: [f32; 4], denoise: u32) {
-    let mut b = Vec::new();
-    for x in blobs {
-        b.extend((x.len() as u64).to_le_bytes());
-        b.extend(*x);
-    }
-    settings.iter().for_each(|x| b.extend(x.to_le_bytes()));
-    b.extend(denoise.to_le_bytes());
-    if let Err(e) = std::fs::write(path, b) {
-        eprintln!("BOB_GPU_SAVE: {e}");
-    }
 }

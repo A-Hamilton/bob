@@ -11,6 +11,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "bench"))
 from test_fur import unpack  # noqa: E402
+from check import waves  # noqa: E402
 
 BOB = Path(os.environ.get("BOB", HERE.parents[1] / "target/bob-gpu")).resolve()
 if "BOB_GPU_LIB" in os.environ:  # the pictures are made in another folder
@@ -22,6 +23,8 @@ class Gpu(unittest.TestCase):
         """Both pictures of a script, which may use the files in scenes/, are alike to `least` dB."""
         got = []
         with TemporaryDirectory() as d:
+            (Path(d) / "waves.hdr").write_bytes(waves())
+            script = script.replace("waves.hdr", f"{d}/waves.hdr")
             for how in ("--gpu", "--cpu"):
                 path = Path(d) / "a.png"
                 r = subprocess.run([BOB, "eval", "-", "-q", how, "--size", "96x54", "--spp", "16", "--render", path],
