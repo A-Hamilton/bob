@@ -60,7 +60,21 @@ and the lights of a big scene are picked rather than all tried. The noise differ
 
 ## Against Cycles
 
-BENCH
+Measured on 2026-12-23 with `check.py --bench`: one NVIDIA A10 (driver 620.70.10), Blender 4.2.23,
+Cycles on CUDA, 1280x720, 128 samples of each pixel, 8 bounces, no denoiser, no adaptive sampling, the
+same triangles, lights, sky and camera ([the scenes](../../docs/render_compare/equal_time)). Seconds
+are the median of three runs after a first one. Noise is the difference from the program's own picture
+with 8 times the samples, in steps of 255.
+
+| Scene | Bob: render, whole program | noise | Cycles: render, whole program | noise |
+|---|---|---|---|---|
+| still (metal, glass, three lamps) | 2.03 s, 2.33 s | 2.58 | 2.81 s, 3.31 s | 2.99 |
+| cup (HDRI sky, porcelain, lens blur) | 2.74 s, 3.06 s | 6.87 | 5.36 s, 5.87 s | 6.86 |
+| interior (a room lit by the sky) | 3.22 s, 3.57 s | 11.16 | 7.25 s, 7.77 s | 9.07 |
+
+In the interior Bob is noisier for the same samples: for Cycles' noise it would need about 1.5 times as
+many. Cycles can also use the card's ray hardware, through OptiX, which Bob cannot; that machine did
+not offer OptiX, so it is not in the table and may well be faster. The materials are matched, not equal.
 
 ## Build and check
 
