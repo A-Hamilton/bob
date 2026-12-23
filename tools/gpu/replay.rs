@@ -42,15 +42,24 @@ fn copies(s: &mut Scene, n: u32) {
     let moved: Vec<_> = s.parts[1].chunks_exact(16).map(|c| [0, 4, 8].map(|k| f32::from_bits(word(c, k)))).collect();
     let span = |k: usize| moved.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p[k]), a.1.max(p[k])));
     let (dx, dy) = ((span(0).1 - span(0).0) * 1.1, (span(1).1 - span(1).0) * 1.1);
-    let (corners, attrs) = (std::mem::take(&mut s.parts[1]), s.parts[2].clone());
+    let (corners, attrs, hair) = (std::mem::take(&mut s.parts[1]), s.parts[2].clone(), std::mem::take(&mut s.parts[9]));
+    let shift = |c: &mut Vec<u8>, x: f32, y: f32| {
+        for (i, by) in [(0, x * dx), (4, y * dy)] {
+            let v = f32::from_bits(word(c, i)) + by;
+            set(c, i, v.to_bits());
+        }
+    };
     for i in 0..n * n {
         let (x, y) = ((i % n) as f32 - (n / 2) as f32, (i / n) as f32);
         for c in corners.chunks_exact(16) {
             let mut c = c.to_vec();
-            let (px, py) = (f32::from_bits(word(&c, 0)) + x * dx, f32::from_bits(word(&c, 4)) + y * dy);
-            set(&mut c, 0, px.to_bits());
-            set(&mut c, 4, py.to_bits());
+            shift(&mut c, x, y);
             s.parts[1].extend(c);
+        }
+        for c in hair.chunks_exact(48) {
+            let mut c = c.to_vec();
+            shift(&mut c, x, y);
+            s.parts[9].extend(c);
         }
         if i > 0 {
             s.parts[2].extend(&attrs);
@@ -136,8 +145,8 @@ fn main() {
             }
             let mean = |k: usize| picture.iter().skip(k).step_by(4).map(|&v| f64::from(v)).sum::<f64>() * 4.0 / picture.len() as f64;
             let c = &s.parts[0];
-            Ok(format!("{}x{} {} spp {} triangles, load {:.1} trace {:.1} finish {:.1} ms, mean {:.1} {:.1} {:.1}{notes}", word(c, 80), word(c, 84),
-                word(c, 88), word(c, 108), t.ms[0], t.ms[1], t.ms[2], mean(0), mean(1), mean(2)))
+            Ok(format!("{}x{} {} spp {} triangles {} pieces of fur, load {:.1} trace {:.1} finish {:.1} ms, mean {:.1} {:.1} {:.1}{notes}", word(c, 80), word(c, 84),
+                word(c, 88), word(c, 108), s.parts[9].len() / 48, t.ms[0], t.ms[1], t.ms[2], mean(0), mean(1), mean(2)))
         });
         match line {
             Ok(l) => println!("{name}: {l}"),
