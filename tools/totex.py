@@ -83,12 +83,13 @@ def rgb8(im):
         scale = 255 / hi if hi > 1 else 255
         im = Image.frombytes("L", im.size, bytes(min(255, max(0, round(v * scale))) for v in vals))
     elif im.mode.startswith("I"):
-        vals = array.array("I", im.convert("I").tobytes())
+        # Pillow mode I stores signed integers, so negatives must not set the peak.
+        vals = array.array("i", im.convert("I").tobytes())
         hi = max(vals, default=0)
         if hi > 65535:
-            im = Image.frombytes("L", im.size, bytes(v * 255 // hi for v in vals))
+            im = Image.frombytes("L", im.size, bytes(v * 255 // hi if v > 0 else 0 for v in vals))
         else:
-            im = Image.frombytes("L", im.size, bytes(v >> 8 for v in vals))
+            im = Image.frombytes("L", im.size, bytes(v >> 8 if v > 0 else 0 for v in vals))
     return im.convert("RGB")
 
 
