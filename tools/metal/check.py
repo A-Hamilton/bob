@@ -154,6 +154,7 @@ FIELD_EXEMPT = {
     "World.hdri_rot": "Env.rot",
     "Ctx.emit_tri": "the shaders find emitters from emit_cdf",
     "Ctx.emit_le": "the shaders read emission from the material",
+    "Ctx.exp": "the cards trace all samples of every pixel",
     "Ctx.emit_near": "only a faster way into emit_cdf",
     "Ctx.emit_ng": "the shaders take normals from the triangle",
     "Ctx.part": "how the CPU adds up the moments of motion blur",
