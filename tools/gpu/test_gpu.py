@@ -1,0 +1,61 @@
+"""Pictures of target/bob-gpu against those of its own --cpu. Without a card, after `build.py --standin`:
+BOB_GPU_LIB=target/libstandin.so python3 tools/gpu/test_gpu.py"""
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "bench"))
+from test_fur import unpack  # noqa: E402
+
+BOB = Path(os.environ.get("BOB", HERE.parents[1] / "target/bob-gpu")).resolve()
+if "BOB_GPU_LIB" in os.environ:  # the pictures are made in another folder
+    os.environ["BOB_GPU_LIB"] = str(Path(os.environ["BOB_GPU_LIB"]).resolve())
+
+
+class Gpu(unittest.TestCase):
+    def match(self, script, least):
+        """Both pictures of a script, which may use the files in scenes/, are alike to `least` dB."""
+        got = []
+        with TemporaryDirectory() as d:
+            for how in ("--gpu", "--cpu"):
+                path = Path(d) / "a.png"
+                r = subprocess.run([BOB, "eval", "-", "-q", how, "--size", "96x54", "--spp", "16", "--render", path],
+                                   input=script, text=True, capture_output=True, cwd=HERE / "scenes")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                got.append(unpack(path.read_bytes()))
+        off = [(x - y) ** 2 for a, b in zip(*got) for x, y in zip(a, b)]
+        self.assertGreater(10 * math.log10(65025 * len(off) / max(sum(off), 1)), least)
+
+    def test_pictures_by_uvs_under_an_hdri_sky(self):
+        # With pictures on by UVs, every picture has its smaller copies behind it, that of the sky too.
+        text = (HERE / "scenes/flag.pipe").read_text()
+        self.assertIn("world(physical=1, sun=(-0.5,-0.6,0.6))", text)
+        self.match(text.replace("world(physical=1, sun=(-0.5,-0.6,0.6))", 'world(hdri="sky24.hdr")'), 40)
+
+    def test_many_lights_and_glowing_triangles(self):
+        lamps = "".join(f'light("point", at=({math.cos(i):.3f},{math.sin(i):.3f},1.5), power=2, size=0.05)\n' for i in range(100))
+        self.match('ball = sphere(0.3, at=(0,0,0.3)) | mat("clay")\nlamp = sphere(0.1, segs=64, rings=64, at=(0,-0.5,0.9)) | mat(emissive="#ffd9a0", emission=8)\n'
+                   + lamps + "camera((0,-3,1.5), (0,0,0.4), fov=36)\n", 40)
+
+    def test_a_batch_is_shared_by_two_processes(self):
+        with TemporaryDirectory() as d:
+            names = [f"s{i}.pipe" for i in range(3)]
+            for i, name in enumerate(names):
+                (Path(d) / name).write_text(f"p = box(1,1,{i + 1})\n")
+            run = lambda *a: subprocess.run([BOB, "eval", *a, "--gpu", "--size", "48x27", "--spp", "4"], text=True, capture_output=True, cwd=d)
+            r = run(*names, "none.pipe", "--out-dir", ".", "--ext", "png")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(r.stdout.count('"ok":true'), 3, r.stdout + r.stderr)
+            self.assertEqual((r.stdout + r.stderr).count('"ok":false'), 1)
+            for i, name in enumerate(names):
+                self.assertEqual(run(name, "--render", "one.png").returncode, 0)
+                self.assertEqual((Path(d) / f"s{i}.png").read_bytes(), (Path(d) / "one.png").read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()
