@@ -25,8 +25,9 @@ read while the card works on another.
 | other NVIDIA cards from Maxwell (2014) on | should run: the same code, compiled by the driver. Not tried |
 | AMD, all | **only compiled. This code has not run on an AMD card yet** |
 | WSL | not tried |
+| Windows without WSL | no build yet |
 
-The AMD half is built for 28 kinds of card, from Vega to RDNA 4. What is known of it: the code
+The AMD half is built for 28 kinds of card, from Vega (gfx900) to RDNA 4 (gfx1201). What is known of it: the code
 compiles for each of them, asks for nothing that is missing, and the calls to the driver work with
 the stand-in below. Benjamin Hornung's ROCm renderer, from which the trees and much of the way to
 walk them come ([#104](https://github.com/Bndrwe/bob/pull/104)), did run on a Radeon RX 7900 XTX.

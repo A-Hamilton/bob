@@ -121,12 +121,12 @@ def check(card, name, tmp):
                     if f.suffix in (".png", ".hdr", ".obj") and not (tmp / f.name).exists():
                         (tmp / f.name).symlink_to(f)
                 bob(plain, cpu, ["--cpu"])
-            line, took, _ = bob(plain, gpu, how)
+            line, _, _ = bob(plain, gpu, how)
             a, b = pixels(cpu), pixels(gpu)
             off, wide, ratio = rmse(a[2], b[2]), rmse(blocks(a), blocks(b)), sum(b[2]) / max(sum(a[2]), 1)
             wrong = "backend=gpu" not in line or off > 13 or wide > 1.5 or abs(ratio - 1) > 0.02
             say(f"{'FAIL' if wrong else 'ok  '} {script.stem:6} {20 * math.log10(255 / max(off, 1e-3)):5.1f} dB, brightness x{ratio:.4f}, "
-                f"areas differ by {wide:.2f} of 255, {took * 1000:.0f} ms" + ("" if "backend=gpu" in line else "  NOT RENDERED ON THE CARD"))
+                f"areas differ by {wide:.2f} of 255" + ("" if "backend=gpu" in line else "  NOT RENDERED ON THE CARD"))
             if wrong:
                 failures.append(f"{name}: {script.stem}: the picture is not the CPU's")
         except (RuntimeError, StopIteration, OSError) as e:
