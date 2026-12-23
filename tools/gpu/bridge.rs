@@ -690,6 +690,9 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         }).collect();
         let (nodes, ids) = tree(&boxes);
         let (pieces, looks): (Vec<_>, Vec<_>) = ids.iter().map(|&i| i as usize * 3).map(|i| ([hair[i], hair[i + 1]], hair[i + 2])).unzip();
+        if std::env::var_os("BOB_GPU_TIMES").is_some() {
+            eprintln!("gpu: {} pieces of fur", pieces.len());
+        }
         job.hair = [memory.put(bytes_of(&nodes), "the tree of the fur")?, memory.put(bytes_of(&pieces), "the fur")?,
             memory.put(bytes_of(&looks), "the colours of the fur")?];
     }
@@ -741,12 +744,16 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     // it and be reset. Samples and pixels per launch do not change the picture.
     let turn = super::select::turn();
     let start = Instant::now();
+    let told = std::env::var_os("BOB_GPU_TIMES").is_some();
+    let tell = |what: &str, n: usize| if told {
+        eprintln!("gpu: {what} ({n}) done after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+    };
     let mut budget = (1usize << 20) * 6 / bounces.max(6) as usize;
     let mut s = 0;
     while s < samples {
-        // Many samples of few rows rather than few of many: a lane that is done with one sample
-        // starts its next, so they wait less for each other.
-        let batch = 64.min(samples - s);
+        // All pixels at once, and only as many samples of each as that leaves room for: a card has work for
+        // 100,000 lanes and more, and a launch lasts as long as its slowest pixel.
+        let batch = ((budget / count).clamp(1, 64) as u32).min(samples - s);
         let mut y = 0;
         while y < h {
             let rows = ((budget / (batch as usize * w as usize)) as u32).max(8).min(h - y);
@@ -782,10 +789,13 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         job.size = [1024, flakes.div_ceil(1024) as u32];
         // One path each will do for a moment.
         job.batch = [flakes as u32, if moment == 0 && last { 6 } else { 1 }, 0, 0];
+        tell("samples", samples as usize);
         run(FLAKES, &job, true)?;
+        tell("light of flakes", flakes);
         job.size = [w, h];
         job.knobs = [moment, 0];
         run(STREW, &job, true)?;
+        tell("flakes in the picture", flakes);
     }
     timings.trace_ms = start.elapsed().as_secs_f64() * 1e3;
     drop(turn);
