@@ -31,13 +31,13 @@ gfx1200 gfx1201""".split()
 FLAGS = ["-std=c++17", f"-I{HERE / 'include'}", "-O3", "-Wall", "-Wno-unknown-attributes", "-Wno-unused-function",
          "-fno-strict-aliasing", "-fno-math-errno"]
 # Unrolled and copied into every caller, the patterns alone make megabytes, which the driver has to
-# compile on the first run. So those two are called, and loops stay loops. The step of the plain path
-# loop is called too: inlined, its lanes lost the point where they meet, and water took twice as long.
+# compile on the first run. So those two are called, and loops stay loops. The step of a path is
+# called too: inlined, its lanes lost the point where they meet, and water took twice as long. Simple
+# scenes gain 10 to 20 % by it, so NVIDIA cards have a set with it for those.
 CARD = ["--cuda-device-only", "-nogpulib", "-nogpuinc", "-fno-unroll-loops", "-ffp-contract=fast",
-        "-DCALLED=__attribute__((__noinline__)) inline", "-mllvm"]
-CALLED, INLINED = "-inline-threshold=20000", "-inline-threshold=200000"
+        "-DCALLED=__attribute__((__noinline__)) inline", "-mllvm", "-inline-threshold=20000"]
 # The sets of kernels: `CODE` in bridge.rs.
-SETS = {"kernels": [CALLED], "fur": [CALLED, "-DBOB_FUR"]}
+SETS = {"kernels": [], "fur": ["-DBOB_FUR"]}
 # Division and square root to the last bit cost several times more on a card, and no picture needs them.
 NVIDIA = ["-fcuda-flush-denormals-to-zero", "-mllvm", "-nvptx-prec-divf32=0"]
 
@@ -77,7 +77,7 @@ def bundle(codes, out):
 def kernels(work, jobs):
     arches = os.environ.get("BOB_AMD_ARCH", "").split() or AMD
     with ThreadPoolExecutor(jobs) as pool:
-        waits = [pool.submit(ptx, work / "inline.ptx", INLINED)]
+        waits = [pool.submit(ptx, work / "inline.ptx", "-DBOB_INLINE")]
         for name, flags in SETS.items():
             waits += [pool.submit(ptx, work / f"{name}.ptx", *flags)]
             waits += [pool.submit(amd, a, work / f"{name}.{a}.o", *flags) for a in arches]

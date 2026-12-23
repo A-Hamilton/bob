@@ -16,6 +16,14 @@ struct Sheet;
 CALLED float4 mat_fbm(float3 q, uint octaves);
 CALLED Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n, float3 d, float fp,
                          const device ImageInfo *info, const device float4 *pixels, thread const Sheet &sheet);
+#ifdef BOB_INLINE
+struct Scene;
+struct Path;
+struct Hit;
+struct Rng;
+FN bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng);
+FN bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s, thread Rng &rng);
+#endif
 #include "../metal/shaders/Random.metal"
 #include "../metal/shaders/BSDF.metal"
 #include "../metal/shaders/Materials.metal"
