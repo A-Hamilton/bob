@@ -118,7 +118,7 @@ walls, a dark flat roof, glazed front and side windows with an aluminium frame g
 interior (area light, pendants, floor lamp, table, sofa), a front door with sconce, a cedar deck
 with two cushioned loungers and a pergola with table and benches, a raised reflecting pool with
 ripple water, stepping stones, procedural grass and noise-barked trees with leaf canopies under a
-physical golden-hour sky. [house.png](house.png) is the ROCm render at 1280x720, 128 spp.
+physical golden-hour sky.
 
 ## Limits
 
