@@ -1,4 +1,9 @@
-# Bob
+<h1>
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+<img src="docs/logo.svg" alt="Bob" width="230">
+</picture>
+</h1>
 
 **A 3D modeling, lighting and rendering engine for AI agents.** One 1.16 MB file, no dependencies.
 
