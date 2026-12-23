@@ -3,16 +3,19 @@
 
     python3 tools/gpu/build.py             target/bob-gpu, one program for both makers
     python3 tools/gpu/build.py --standin   and target/libstandin.so, for the checks without a card
+    python3 tools/gpu/build.py --pack      and target/bob-gpu-test.tar.xz: all that check.py needs on another machine
 
 Needs rustc, clang and lld (18 or later) and patch; no card, no CUDA, no ROCm. Set CLANG to name
 another clang, BOB_AMD_ARCH to build for fewer kinds of AMD card.
 """
+import lzma
 import os
 import re
 import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -188,6 +191,21 @@ def main():
                         "main.rs", "-o", "bob-gpu"], cwd=work / "src", check=True)
         (work / "src/bob-gpu").replace(OUT / "bob-gpu")
     print(f"Built {OUT / 'bob-gpu'}, {(OUT / 'bob-gpu').stat().st_size} bytes")
+    if "--pack" in sys.argv:
+        pack(OUT / "bob-gpu-test.tar.xz")
+
+
+def pack(out):
+    equal = ROOT / "docs/render_compare/equal_time"
+    files = {"bob-gpu": OUT / "bob-gpu", "LICENSE": ROOT / "LICENSE", "README.md": HERE / "README.md", "check.py": HERE / "check.py",
+             **{f"scenes/{p.name}": p for p in (HERE / "scenes").iterdir()},
+             **{f"bench/{p.name}": p for p in equal.iterdir() if p.suffix in (".pipe", ".json") or p.name == "cycles_scene.py"},
+             # From bench/photoreal/fetch_hdr.sh; without them two of the scenes of --bench are left out.
+             **{f"bench/{p.name}": p for p in (ROOT / "bench/photoreal/hdr").glob("*.hdr") if p.name in ("venice_sunset_1k.hdr", "san_giuseppe_bridge_2k.hdr")}}
+    with tarfile.open(out, "w:xz", preset=9 | lzma.PRESET_EXTREME, dereference=True) as tar:
+        for name in sorted(files):
+            tar.add(files[name], "bob-gpu-test/" + name)
+    print(f"Packed {out}, {out.stat().st_size} bytes")
 
 
 def standin(out):
