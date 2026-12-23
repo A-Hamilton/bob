@@ -1,5 +1,5 @@
 // Every kernel of the GPU build, compiled for NVIDIA cards, for AMD cards and for the CPU
-// (standin.cpp). The kernels are the shaders of the Metal build, taken as they are: include/ has the
+// (standin.cpp and standin.rs). The kernels are the shaders of the Metal build, taken as they are: include/ has the
 // two headers they ask for.
 #if defined(__CUDA__) || defined(__HIP__)
 #pragma clang force_cuda_host_device begin
@@ -74,7 +74,7 @@ struct Job {
     void *out;              // hit counts while tracing, then the picture
     uint2 size;             // of this launch in pixels
     float4 settings;
-    uint4 batch;            // first sample, samples, left, top
+    uint4 batch;            // first sample, samples, left, top: of the flakes how many, samples, 0, top
     uint2 knobs;
     const void *air;        // the weather, and the depths of the samples
     float *depth;
@@ -86,25 +86,28 @@ static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == 2
 #if defined(__NVPTX__)
 #define LANE __nvvm_read_ptx_sreg_tid_x()
 #define GROUP uint2(__nvvm_read_ptx_sreg_ctaid_x(), __nvvm_read_ptx_sreg_ctaid_y())
-#define ENTRY extern "C" __attribute__((global)) void
+#define ENTRY(name) extern "C" __attribute__((global)) void name(Job j)
 #elif defined(__AMDGCN__)
 #define LANE __builtin_amdgcn_workitem_id_x()
 #define GROUP uint2(__builtin_amdgcn_workgroup_id_x(), __builtin_amdgcn_workgroup_id_y())
-#define ENTRY extern "C" __attribute__((global)) __attribute__((amdgpu_flat_work_group_size(64, 64))) void
+#define ENTRY(name) extern "C" __attribute__((global)) __attribute__((amdgpu_flat_work_group_size(64, 64))) void name(Job j)
 #elif defined(__CUDA__) || defined(__HIP__)
 #define LANE 0u
 #define GROUP uint2(0u)
-#define ENTRY extern "C" __attribute__((global)) void
+#define ENTRY(name) extern "C" __attribute__((global)) void name(Job j)
 #else
-static thread_local uint LANE;
-static thread_local uint2 GROUP;
-#define ENTRY static void
+#define LANE lane_
+#define GROUP group_
+#define ENTRY(name) static void name(const Job &j, uint lane_, uint2 group_)
 #endif
 
-#define EACH_PIXEL(call)                                                      \
+// `top` is the first row of pixels of a launch: the kernel that traces adds it by itself.
+#define EACH_PIXEL(call) EACH(0u, call)
+#define EACH_ROW(call) EACH(j.batch.w, call)
+#define EACH(top, call)                                                       \
     {                                                                         \
         uint lane = LANE;                                                     \
-        uint2 p = GROUP * 8u + uint2(lane & 7u, lane >> 3);                   \
+        uint2 p = GROUP * 8u + uint2(lane & 7u, (lane >> 3) + top);           \
         if (p.x < j.size.x && p.y < j.size.y) call;                           \
     }
 #if defined(BOB_AIR)  // the set of kernels that knows weather and strands (air.h)
@@ -116,7 +119,7 @@ static thread_local uint2 GROUP;
 #else
 #define WEATHER
 #endif
-ENTRY bob_trace(Job j) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
+ENTRY(bob_trace) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
                                                j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, WEATHER p))
 #ifdef BOB_AIR
 // a: the flakes, b: of every 8 by 8 pixels the first of c, the numbers of those flakes that lie there.
@@ -134,18 +137,18 @@ FN void add_fall(const Job &j, uint2 p) {
 FN void put_fall(const Job &j, uint i) {
     j.a[i] = fallen(j.a[i], j.d[i] / float(j.knobs.x), j.cfg.options.w != 0u, float(j.cfg.frame.z));
 }
-ENTRY bob_flakes(Job j) EACH_PIXEL(light_flakes(j, p.y * j.size.x + p.x))
-ENTRY bob_strew(Job j) EACH_PIXEL(add_fall(j, p))
-ENTRY bob_fall(Job j) EACH_PIXEL(put_fall(j, p.y * j.size.x + p.x))
+ENTRY(bob_flakes) EACH_ROW(light_flakes(j, p.y * j.size.x + p.x))
+ENTRY(bob_strew) EACH_ROW(add_fall(j, p))
+ENTRY(bob_fall) EACH_ROW(put_fall(j, p.y * j.size.x + p.x))
 #endif
-ENTRY bob_moment(Job j) EACH_PIXEL(add_moment((Output *)j.a, j.outputs, j.knobs.x, j.knobs.y, p.y * j.size.x + p.x))
-ENTRY bob_prepare(Job j) EACH_PIXEL(denoise_prepare(j.cfg, j.outputs, j.a, j.b, j.c, p))
-ENTRY bob_paint(Job j) EACH_PIXEL(denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knobs.x, p))
-ENTRY bob_filter(Job j) EACH_PIXEL(denoise_atrous(j.cfg, j.outputs, j.a, j.b, j.c, j.knobs.x, j.knobs.y, p))
-ENTRY bob_resolve(Job j) EACH_PIXEL(resolve_color(j.cfg, j.settings, j.outputs, j.a, p))
-ENTRY bob_bloom_start(Job j) EACH_PIXEL(bloom_start(j.cfg, j.settings, j.a, j.b, p))
-ENTRY bob_bloom_pass(Job j) EACH_PIXEL(bloom_pass(j.cfg, j.settings, j.a, j.b, j.c, j.knobs.x, p))
-ENTRY bob_finish(Job j) EACH_PIXEL(finish_image(j.cfg, j.settings, j.a, (uchar4 *)j.out, p))
+ENTRY(bob_moment) EACH_ROW(add_moment((Output *)j.a, j.outputs, j.knobs.x, j.knobs.y, p.y * j.size.x + p.x))
+ENTRY(bob_prepare) EACH_ROW(denoise_prepare(j.cfg, j.outputs, j.a, j.b, j.c, p))
+ENTRY(bob_paint) EACH_ROW(denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knobs.x, p))
+ENTRY(bob_filter) EACH_ROW(denoise_atrous(j.cfg, j.outputs, j.a, j.b, j.c, j.knobs.x, j.knobs.y, p))
+ENTRY(bob_resolve) EACH_ROW(resolve_color(j.cfg, j.settings, j.outputs, j.a, p))
+ENTRY(bob_bloom_start) EACH_ROW(bloom_start(j.cfg, j.settings, j.a, j.b, p))
+ENTRY(bob_bloom_pass) EACH_ROW(bloom_pass(j.cfg, j.settings, j.a, j.b, j.c, j.knobs.x, p))
+ENTRY(bob_finish) EACH_ROW(finish_image(j.cfg, j.settings, j.a, (uchar4 *)j.out, p))
 
 #if defined(__CUDA__) || defined(__HIP__)
 #pragma clang force_cuda_host_device end

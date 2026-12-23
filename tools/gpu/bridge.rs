@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// Made by build.py beside this file: PTX for every NVIDIA card (the driver compiles it), and one
-/// file with a code object for each kind of AMD card. A scene loads one of four sets: the plain one,
+/// Made by build.py beside this file and packed: PTX for every NVIDIA card (the driver compiles it), and one
+/// file with the code for each kind of AMD card, see `object`. A scene loads one of four sets: the plain one,
 /// that with the strands of fur, that with these and weather, and one for NVIDIA cards and simple scenes
 /// with the step of a path inlined into its loop. That is quicker until lanes wait for each other, as they do with glass, water
 /// and very many triangles.
@@ -91,8 +91,8 @@ mod library {
     }
     // The driver's own folders under WSL and the usual ones of ROCm may not be on the search path.
     pub const CUDA: &[&str] = &["libcuda.so.1", "/usr/lib/wsl/lib/libcuda.so.1", "libcuda.so"];
-    pub const HIP: &[&str] = &["libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so.5", "libamdhip64.so",
-        "/opt/rocm/lib/libamdhip64.so"];
+    pub const HIP: &[&str] = &["libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so.5", "/opt/rocm/lib/libamdhip64.so",
+        "libamdhip64.so"];
     pub fn open(name: &str) -> *mut c_void {
         let name = CString::new(name).unwrap_or_default();
         unsafe { dlopen(name.as_ptr(), 2) } // RTLD_NOW
@@ -107,14 +107,16 @@ mod library {
     use super::*;
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+        fn LoadLibraryExA(name: *const c_char, file: *mut c_void, flags: u32) -> *mut c_void;
         fn GetProcAddress(lib: *mut c_void, name: *const c_char) -> *mut c_void;
     }
     pub const CUDA: &[&str] = &["nvcuda.dll"];
     pub const HIP: &[&str] = &["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"];
     pub fn open(name: &str) -> *mut c_void {
+        // The drivers are in Windows' own folder, and are taken from nowhere else.
+        let flags = if name.contains(['/', '\\']) { 0 } else { 0x800 };
         let name = CString::new(name).unwrap_or_default();
-        unsafe { LoadLibraryA(name.as_ptr()) }
+        unsafe { LoadLibraryExA(name.as_ptr(), null_mut(), flags) }
     }
     pub fn find(lib: *mut c_void, name: &str) -> *mut c_void {
         let name = CString::new(name).unwrap_or_default();
@@ -167,8 +169,8 @@ impl Driver {
             None => names.iter().map(|n| library::open(n)).find(|p| !p.is_null()).unwrap_or(null_mut()),
         };
         if lib.is_null() {
-            return Err(format!("{maker}: no {} on this machine", if cuda { "libcuda (it comes with the NVIDIA driver)" }
-                else { "libamdhip64 (it comes with ROCm, or the Adrenalin driver on Windows)" }));
+            let from = if cuda { "NVIDIA's driver" } else if cfg!(windows) { "AMD's Adrenalin driver" } else { "ROCm" };
+            return Err(format!("{maker}: no {} on this machine (it comes with {from})", names.last().unwrap_or(&"library")));
         }
         let start: unsafe extern "C" fn(u32) -> i32 = entry!(lib, if cuda { "cuInit" } else { "hipInit" });
         let n = |c, h| if cuda { c } else { h };
@@ -217,7 +219,30 @@ impl Driver {
                 }
             }
         }
-        Err(format!("{what} (error {code}{}{word})", if word.is_empty() { "" } else { " " }))
+        // Most of these numbers are the same in both makers' headers.
+        let hint = match code {
+            2 => "\nAnother program may have the card's memory. A smaller picture needs less.",
+            702 => "\nThe system stops a card that works too long without a pause. BOB_GPU_SLICE=30 gives it one every 30 ms.",
+            700 | 709 | 710 | 719 => "\nThe card gave up on this picture. It may work the next time.",
+            218 | 222 if self.cuda => "\nThe driver may be too old for these kernels: a newer one from NVIDIA should take them.",
+            _ => "",
+        };
+        Err(format!("{what} (error {code}{}{word}){hint}", if word.is_empty() { "" } else { " " }))
+    }
+
+    /// The free memory of the card in use, for a message.
+    fn free_memory(&self) -> String {
+        let p = library::find(self.lib, if self.cuda { "cuMemGetInfo_v2" } else { "hipMemGetInfo" });
+        if p.is_null() {
+            return String::new();
+        }
+        // SAFETY: both makers declare it so.
+        let f: unsafe extern "C" fn(*mut usize, *mut usize) -> i32 = unsafe { std::mem::transmute(p) };
+        let (mut free, mut all) = (0, 0);
+        if unsafe { f(&mut free, &mut all) } != 0 {
+            return String::new();
+        }
+        format!(": {:.0} of its {:.0} MB are free", free as f64 / 1e6, all as f64 / 1e6)
     }
 
     /// Makes device `id` the one the calls of this thread go to.
@@ -228,22 +253,24 @@ impl Driver {
         }
         let set: unsafe extern "C" fn(u64) -> i32 = entry!(self.lib, "cuCtxSetCurrent");
         let retain: unsafe extern "C" fn(*mut u64, i32) -> i32 = entry!(self.lib, "cuDevicePrimaryCtxRetain");
-        let flags: unsafe extern "C" fn(i32, u32) -> i32 = entry!(self.lib, "cuDevicePrimaryCtxSetFlags_v2");
+        let flags = library::find(self.lib, "cuDevicePrimaryCtxSetFlags_v2"); // since CUDA 11
+        if !flags.is_null() {
+            // SAFETY: NVIDIA declares it so.
+            let flags: unsafe extern "C" fn(i32, u32) -> i32 = unsafe { std::mem::transmute(flags) };
+            unsafe { flags(id, 4) }; // sleep while waiting, not spin; refused if already in use
+        }
         let mut ctx = 0;
-        unsafe { flags(id, 4) }; // sleep while waiting, not spin; refused if already in use
         self.ok(unsafe { retain(&mut ctx, id) }, "cannot use the card")?;
         self.ok(unsafe { set(ctx) }, "cannot use the card")
     }
 
-    fn load(&self, set: usize) -> Result<[u64; 12], String> {
+    fn load(&self, id: i32, set: usize) -> Result<[u64; 12], String> {
         let (ptx, amd) = CODE[set];
         let mut module = 0u64;
         if self.cuda {
             let f: unsafe extern "C" fn(*mut u64, *const c_void, u32, *const i32, *const usize) -> i32 =
                 entry!(self.lib, "cuModuleLoadDataEx");
-            // For tuning: other kernels than those in the program.
-            let other = std::env::var_os("BOB_GPU_PTX").and_then(|p| std::fs::read(p).ok());
-            let code = [other.as_deref().unwrap_or(ptx), b"\0"].concat();
+            let code = [&unpacked(ptx)[..], b"\0"].concat();
             let mut log = vec![0u8; 8192];
             // CU_JIT_ERROR_LOG_BUFFER and its size.
             let (keys, values) = ([5, 6], [log.as_mut_ptr() as usize, log.len()]);
@@ -251,13 +278,14 @@ impl Driver {
             self.ok(e, "the driver did not take the kernels").map_err(|m| format!("{m}\n{}", text(&log).trim_end()))?;
         } else {
             let f: unsafe extern "C" fn(*mut u64, *const c_void) -> i32 = entry!(self.lib, "hipModuleLoadData");
+            let code = object(amd, &self.kind(id))?;
             // The runtime reads the file in place, and wants it on a page of its own.
-            let mut room = vec![0u8; amd.len() + 4096];
+            let mut room = vec![0u8; code.len() + 4096];
             let at = room.as_ptr().align_offset(4096);
-            room[at..at + amd.len()].copy_from_slice(amd);
+            room[at..at + code.len()].copy_from_slice(&code);
             let e = unsafe { f(&mut module, room[at..].as_ptr().cast()) };
             std::mem::forget(room);
-            self.ok(e, if e == 209 { "this kind of AMD card has no kernels in this build" } else { "the driver did not take the kernels" })?;
+            self.ok(e, "the driver did not take the kernels")?;
         }
         let mut found = [0; 12];
         for (i, f) in found.iter_mut().enumerate().take(if set == AIR { 12 } else { FLAKES }) {
@@ -286,6 +314,39 @@ impl Driver {
     }
 }
 
+/// Whether to say what the card does and how long it takes: with BOB_GPU_TIMES set.
+fn told() -> bool {
+    std::env::var_os("BOB_GPU_TIMES").is_some()
+}
+
+/// What build.py has packed: the size, then zlib data.
+fn unpacked(file: &[u8]) -> Vec<u8> {
+    crate::uv::inflate(&file[4..], u32::from_le_bytes([file[0], file[1], file[2], file[3]]) as usize)
+}
+
+/// The code for one kind of AMD card, as gfx1036 or gfx90a:sramecc+:xnack-. Many kinds share their code but for
+/// the kind's name and number in it. The file begins with a list: name, number, place and end of the packed code.
+fn object(file: &[u8], kind: &str) -> Result<Vec<u8>, String> {
+    let kind = kind.split(':').next().unwrap_or_default();
+    let number = |at: usize| u32::from_le_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]]);
+    let of = |i: usize| text(&file[4 + i * 20..12 + i * 20]);
+    let all = number(0) as usize;
+    let Some(i) = (0..all).find(|&i| of(i) == kind) else {
+        return Err(if kind.is_empty() { "the driver does not say what kind of card it is".to_owned() }
+            else { format!("this kind of AMD card ({kind}) has no kernels in this build") });
+    };
+    let at = 12 + i * 20;
+    let mut code = unpacked(&file[number(at + 4) as usize..number(at + 8) as usize]);
+    // In the head of the file, and in its note about the target.
+    code[48] = number(at) as u8;
+    let name = b"amdgcn-amd-amdhsa--gfx";
+    if let Some(n) = code.windows(name.len()).position(|w| w == name) {
+        let n = n + name.len() - 3;
+        code[n..n + kind.len()].copy_from_slice(kind.as_bytes());
+    }
+    Ok(code)
+}
+
 fn text(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(buf.len())]).into_owned()
 }
@@ -293,6 +354,8 @@ fn text(buf: &[u8]) -> String {
 // ---- Cards.
 #[derive(Clone)]
 struct Card {
+    /// Its line in the list of `devices`.
+    number: i32,
     driver: Driver,
     id: i32,
     name: String,
@@ -300,6 +363,9 @@ struct Card {
     score: f64,
     /// Whether the step inlined is faster with many triangles too: on an A10 it is, on a T4 it is not.
     recent: bool,
+    /// How long a launch may take, in seconds. A card that also draws the screen cannot do so meanwhile,
+    /// and the system resets one that is busy for some seconds.
+    busy: f64,
 }
 
 /// Every card of both makers, and why a maker has none.
@@ -336,17 +402,20 @@ fn cards() -> (Vec<Card>, Vec<String>) {
                 unsafe { (driver.attribute)(&mut v, a, id) };
                 v as f64
             };
-            // Integrated, units, kHz: the numbers of these in the two headers.
+            // Integrated, units, kHz, and below whether launches have a time limit: their numbers in the two headers.
             let (shared, units, clock) = if cuda { (ask(18), ask(16), ask(13)) } else { (ask(16), ask(63), ask(5)) };
+            let limited = cfg!(windows) || shared > 0.0 || ask(if cuda { 17 } else { 18 }) > 0.0;
             let kind = driver.kind(id);
             let api = if cuda { format!("CUDA {}.{}", version / 1000, version / 10 % 100) }
                 else { format!("HIP {}.{}", version / 10_000_000, version / 100_000 % 100) };
             found.push(Card {
+                number: found.len() as i32,
                 driver,
                 id,
                 name: format!("{maker} {}", text(&b).trim_start_matches("NVIDIA ").trim_start_matches("AMD ")),
                 detail: format!("{}{:.0} GB, {api}", if kind.is_empty() { kind } else { kind + ", " }, memory as f64 / 1_073_741_824.0),
                 score: units * clock * if cuda { 2.0 } else { 1.0 } * if shared > 0.0 { 0.01 } else { 1.0 } + memory as f64 * 1e-12,
+                busy: std::env::var("BOB_GPU_SLICE").ok().and_then(|s| s.parse().ok()).unwrap_or(if limited { 100.0 } else { 400.0 }) / 1e3,
                 recent: cuda && ask(75) >= 8.0, // the major number of its compute capability
             });
         }
@@ -360,8 +429,9 @@ pub fn choose(n: i32) {
     CHOICE.store(n, Ordering::Relaxed);
 }
 
-fn pick() -> Result<Card, String> {
-    let (found, why) = cards();
+/// The cards to try, the best first, or only the one asked for.
+fn pick() -> Result<Vec<Card>, String> {
+    let (mut found, why) = cards();
     let n = CHOICE.load(Ordering::Relaxed);
     if found.is_empty() {
         return Err(format!("no usable GPU\n  {}", why.join("\n  ")));
@@ -369,8 +439,26 @@ fn pick() -> Result<Card, String> {
     if n >= found.len() as i32 {
         return Err(format!("there is no device {n}: `devices` lists 0 to {}", found.len() - 1));
     }
-    let best = (0..found.len()).fold(0, |a, b| if found[b].score > found[a].score { b } else { a });
-    Ok(found[if n < 0 { best } else { n as usize }].clone())
+    if n >= 0 {
+        return Ok(vec![found.swap_remove(n as usize)]);
+    }
+    let ours = super::select::shared();
+    found.sort_by(|a, b| b.score.total_cmp(&a.score));
+    if let Some(i) = ours {
+        found.sort_by_key(|c| c.number != i);
+    }
+    Ok(found)
+}
+
+/// The numbers of the cards that share a batch: all that are at least half as fast as the best.
+pub fn team() -> Vec<i32> {
+    let n = CHOICE.load(Ordering::Relaxed);
+    if n >= 0 {
+        return vec![n];
+    }
+    let found = cards().0;
+    let best = found.iter().fold(0.0, |a: f64, c| a.max(c.score));
+    (0..found.len()).filter(|&i| found[i].score * 2.0 >= best).map(|i| i as i32).collect()
 }
 
 /// One line per card, with the one `--gpu` takes marked, then why a maker has none.
@@ -400,56 +488,55 @@ struct Node {
     /// references as the fourth numbers of the first box.
     boxes: [[f32; 4]; 4],
 }
-impl Node {
-    fn new(boxes: [[f32; 6]; 2], child: [u32; 2]) -> Node {
-        let side = |i: usize, k: usize, w: u32| [boxes[i][k], boxes[i][k + 1], boxes[i][k + 2], f32::from_bits(w)];
-        Node { boxes: [side(0, 0, child[0]), side(0, 3, child[1]), side(1, 0, 0), side(1, 3, 0)] }
-    }
-}
-const EMPTY: [f32; 6] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+/// A box: its low corner and its high one. In front of a tree, the number of what lies in it is the
+/// fourth of the first; the fourth of the second is not used.
+type Space = [[f32; 4]; 2];
+const EMPTY: Space = [[f32::INFINITY; 4], [f32::NEG_INFINITY; 4]];
 const LEAF: usize = 4;
 const BINS: usize = 16;
 
-fn join(a: &mut [f32; 6], b: &[f32; 6]) {
-    for k in 0..3 {
-        a[k] = a[k].min(b[k]);
-        a[k + 3] = a[k + 3].max(b[k + 3]);
+#[inline(always)]
+fn join(a: &mut Space, b: &Space) {
+    for k in 0..4 {
+        a[0][k] = if b[0][k] < a[0][k] { b[0][k] } else { a[0][k] };
+        a[1][k] = if b[1][k] > a[1][k] { b[1][k] } else { a[1][k] };
     }
 }
-fn area(b: &[f32; 6]) -> f32 {
-    let d = [b[3] - b[0], b[4] - b[1], b[5] - b[2]];
+fn area(b: &Space) -> f32 {
+    let d = [b[1][0] - b[0][0], b[1][1] - b[0][1], b[1][2] - b[0][2]];
     if d[0] < 0.0 { 0.0 } else { d[0] * d[1] + d[1] * d[2] + d[2] * d[0] }
 }
-fn middle(b: &[f32; 6], k: usize) -> f32 {
-    0.5 * (b[k] + b[k + 3])
+/// Twice the middle.
+#[inline(always)]
+fn middle(b: &Space) -> [f32; 4] {
+    std::array::from_fn(|k| b[0][k] + b[1][k])
 }
 
-/// Orders `ids` into the leaves of a tree at most `depth` nodes deep, which is what the walk's stack
-/// holds. Gives the root's reference and box; `first` is where `ids` begins in the whole order.
-fn grow(ids: &mut [u32], first: usize, depth: u32, items: &[[f32; 6]], tasks: usize, nodes: &mut Vec<Node>) -> (u32, [f32; 6]) {
-    let n = ids.len();
+/// Orders `items` into the leaves of a tree at most `depth` nodes deep, which is what the walk's stack
+/// holds. Gives the root's reference and box; `first` is where `items` begins in the whole order.
+fn grow(items: &mut [Space], first: usize, depth: u32, tasks: usize, nodes: &mut Vec<Node>) -> (u32, Space) {
+    let n = items.len();
     let mut all = EMPTY;
     let mut mids = EMPTY;
-    for &i in ids.iter() {
-        let b = &items[i as usize];
+    for b in items.iter() {
         join(&mut all, b);
-        let c = [middle(b, 0), middle(b, 1), middle(b, 2)];
-        join(&mut mids, &[c[0], c[1], c[2], c[0], c[1], c[2]]);
+        let c = middle(b);
+        join(&mut mids, &[c, c]);
     }
     if n <= LEAF {
         return (0x8000_0000 | ((n as u32 - 1) << 29) | first as u32, all);
     }
-    let size = |k: usize| mids[k + 3] - mids[k];
+    let size = |k: usize| mids[1][k] - mids[0][k];
     let axis = (1..3).fold(0, |a, k| if size(k) > size(a) { k } else { a });
     let scale = BINS as f32 / size(axis);
-    let bin = |i: u32| (((middle(&items[i as usize], axis) - mids[axis]) * scale) as usize).min(BINS - 1);
+    let bin = |b: &Space| (((b[0][axis] + b[1][axis] - mids[0][axis]) * scale) as usize).min(BINS - 1);
     let mut cut = 0;
     if size(axis) > 0.0 && scale.is_finite() {
         let mut bins = [(0usize, EMPTY); BINS];
-        for &i in ids.iter() {
-            let b = &mut bins[bin(i)];
-            b.0 += 1;
-            join(&mut b.1, &items[i as usize]);
+        for b in items.iter() {
+            let to = &mut bins[bin(b)];
+            to.0 += 1;
+            join(&mut to.1, b);
         }
         let mut right = [(0usize, EMPTY); BINS + 1];
         for k in (0..BINS).rev() {
@@ -471,27 +558,25 @@ fn grow(ids: &mut [u32], first: usize, depth: u32, items: &[[f32; 6]], tasks: us
     let mid = if cut > 0 {
         let mut m = 0;
         for i in 0..n {
-            if bin(ids[i]) < cut {
-                ids.swap(i, m);
+            if bin(&items[i]) < cut {
+                items.swap(i, m);
                 m += 1;
             }
         }
         m
     } else {
-        ids.select_nth_unstable_by(n / 2, |&a, &b| {
-            middle(&items[a as usize], axis).total_cmp(&middle(&items[b as usize], axis)).then(a.cmp(&b))
-        });
+        items.select_nth_unstable_by(n / 2, |a, b| middle(a)[axis].total_cmp(&middle(b)[axis]).then(a[0][3].total_cmp(&b[0][3])));
         n / 2
     };
     let at = nodes.len();
-    nodes.push(Node::new([EMPTY; 2], [0; 2]));
-    let (l, r) = ids.split_at_mut(mid);
+    nodes.push(Node { boxes: [[0.0; 4]; 4] });
+    let (l, r) = items.split_at_mut(mid);
     let (a, b) = if tasks > 1 && n > 1 << 14 {
         let mut more = Vec::new();
         let (a, mut b) = std::thread::scope(|s| {
             let more = &mut more;
-            let t = s.spawn(move || grow(r, first + mid, depth - 1, items, tasks / 2, more));
-            let a = grow(l, first, depth - 1, items, tasks - tasks / 2, nodes);
+            let t = s.spawn(move || grow(r, first + mid, depth - 1, tasks / 2, more));
+            let a = grow(l, first, depth - 1, tasks - tasks / 2, nodes);
             (a, t.join().expect("tree builder panicked"))
         });
         let shift = |c: u32| if c >> 31 == 0 { c + nodes.len() as u32 } else { c };
@@ -505,32 +590,39 @@ fn grow(ids: &mut [u32], first: usize, depth: u32, items: &[[f32; 6]], tasks: us
         nodes.append(&mut more);
         (a, b)
     } else {
-        (grow(l, first, depth - 1, items, 1, nodes), grow(r, first + mid, depth - 1, items, 1, nodes))
+        (grow(l, first, depth - 1, 1, nodes), grow(r, first + mid, depth - 1, 1, nodes))
     };
-    nodes[at] = Node::new([a.1, b.1], [a.0, b.0]);
+    nodes[at] = pair(a, b);
     (at as u32, all)
 }
 
+fn pair(a: (u32, Space), b: (u32, Space)) -> Node {
+    let with = |p: [f32; 4], w: u32| [p[0], p[1], p[2], f32::from_bits(w)];
+    Node { boxes: [with(a.1[0], a.0), with(a.1[1], b.0), with(b.1[0], 0), with(b.1[1], 0)] }
+}
+
 /// The tree over things in these boxes, and their numbers in the order of its leaves.
-fn tree(items: &[[f32; 6]]) -> (Vec<Node>, Vec<u32>) {
-    let mut ids: Vec<u32> = (0..items.len() as u32).collect();
+fn tree(mut items: Vec<Space>) -> (Vec<Node>, Vec<u32>) {
+    for (i, b) in items.iter_mut().enumerate() {
+        b[0][3] = f32::from_bits(i as u32);
+    }
     let mut nodes = Vec::with_capacity(items.len() / 2 + 1);
     let tasks = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if !ids.is_empty() {
-        let (root, all) = grow(&mut ids, 0, 32, items, tasks, &mut nodes);
+    if !items.is_empty() {
+        let root = grow(&mut items, 0, 32, tasks, &mut nodes);
         if nodes.is_empty() {
             // So few that the root is a leaf: the walk starts at a node.
-            nodes.push(Node::new([all, EMPTY], [root, root]));
+            nodes.push(pair(root, (root.0, EMPTY)));
         }
     }
-    (nodes, ids)
+    (nodes, items.iter().map(|b| b[0][3].to_bits()).collect())
 }
 
 /// The box round points that are `r` wide.
-fn around(points: &[[f32; 4]], r: f32) -> [f32; 6] {
+fn around(points: &[[f32; 4]], r: f32) -> Space {
     let mut b = EMPTY;
     for p in points {
-        join(&mut b, &[p[0] - r, p[1] - r, p[2] - r, p[0] + r, p[1] + r, p[2] + r]);
+        join(&mut b, &[[p[0] - r, p[1] - r, p[2] - r, 0.0], [p[0] + r, p[1] + r, p[2] + r, 0.0]]);
     }
     b
 }
@@ -582,6 +674,22 @@ struct Loaded {
 }
 static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
 
+impl Loaded {
+    /// Makes the card current for this thread and has it take this set of kernels.
+    fn ready(&mut self, set: usize) -> Result<(), String> {
+        let (d, start) = (self.card.driver, Instant::now());
+        let name = |e| format!("{}: {e}", self.card.name);
+        d.select(self.card.id).map_err(name)?;
+        if self.kernels[set][0] == 0 {
+            self.kernels[set] = d.load(self.card.id, set).map_err(name)?;
+            if told() {
+                eprintln!("gpu: kernels {set} ready after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Buffers on the card, freed when the frame is done or fails.
 struct Memory {
     driver: Driver,
@@ -590,8 +698,11 @@ struct Memory {
 impl Memory {
     fn room(&mut self, bytes: usize, what: &str) -> Result<Ptr, String> {
         let mut p = 0;
-        self.driver.ok(unsafe { (self.driver.alloc)(&mut p, bytes.max(256)) },
-            &format!("the card has no room for {what}, {:.1} MB", bytes as f64 / 1e6))?;
+        let code = unsafe { (self.driver.alloc)(&mut p, bytes.max(256)) };
+        if code != 0 {
+            let what = format!("the card has no room for {what}, {:.1} MB{}", bytes as f64 / 1e6, self.driver.free_memory());
+            self.driver.ok(code, &what)?;
+        }
         self.held.push(p);
         Ok(p)
     }
@@ -624,26 +735,37 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     if count == 0 || count > 1 << 25 || rgba.len() != count * 4 || blobs[0].len() != 272 || blobs[1].len() < triangles * 48 || triangles >= 1 << 29 {
         return Err("invalid picture size or incomplete triangles".to_owned());
     }
-    let start = Instant::now();
-    let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_none() {
-        let card = pick()?;
-        card.driver.select(card.id)?;
-        *slot = Some(Loaded { card, kernels: [[0; 12]; 4], corners: Vec::new(), held: Vec::new(), sums: Vec::new(), summed: 0 });
-    }
-    let Some(gpu) = slot.as_mut() else { return Err("no usable GPU".to_owned()) };
-    let d = gpu.card.driver;
-    d.select(gpu.card.id)?;
+    let (start, told) = (Instant::now(), told());
     // RawMat: its fourth vector has the metal and the glass.
     let number = |m: &[u8], i: usize| f32::from_ne_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
     let clear = blobs[4].chunks_exact(224).any(|m| number(m, 56) > 0.0 && number(m, 48) < 1.0);
-    let set = if !blobs[10].is_empty() { AIR } else if !blobs[9].is_empty() { FUR } else if !d.cuda || clear || triangles > 100_000 && !gpu.card.recent { PLAIN } else { INLINE };
-    if gpu.kernels[set][0] == 0 {
-        gpu.kernels[set] = d.load(set).map_err(|e| format!("{}: {e}", gpu.card.name))?;
-        if std::env::var_os("BOB_GPU_TIMES").is_some() {
-            eprintln!("gpu: kernels {set} ready after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+    let set = |card: &Card| if !blobs[10].is_empty() { AIR } else if !blobs[9].is_empty() { FUR }
+        else if !card.driver.cuda || clear || triangles > 100_000 && !card.recent { PLAIN } else { INLINE };
+    let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        // The best card that takes the kernels.
+        let mut why = Vec::new();
+        for card in pick()? {
+            let mut gpu = Loaded { card, kernels: [[0; 12]; 4], corners: Vec::new(), held: Vec::new(), sums: Vec::new(), summed: 0 };
+            match gpu.ready(set(&gpu.card)) {
+                Ok(()) => {
+                    if !why.is_empty() {
+                        eprintln!("note: rendering on {}, because of\n  {}", gpu.card.name, why.join("\n  "));
+                    }
+                    *slot = Some(gpu);
+                    break;
+                }
+                Err(e) => why.push(e),
+            }
+        }
+        if slot.is_none() {
+            return Err(why.join("\n"));
         }
     }
+    let Some(gpu) = slot.as_mut() else { return Err("no usable GPU".to_owned()) };
+    let set = set(&gpu.card);
+    gpu.ready(set)?;
+    let d = gpu.card.driver;
     let kernels = gpu.kernels[set];
     for (t, c) in timings.name.iter_mut().zip(gpu.card.name.bytes()) {
         *t = c;
@@ -658,7 +780,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         drop(Memory { driver: d, held: std::mem::take(&mut gpu.held) });
         let mut kept = Memory { driver: d, held: Vec::new() };
         let corners = vectors(&blobs[1][..triangles * 48]);
-        let (nodes, ids) = tree(&corners.chunks_exact(3).map(|t| around(t, 0.0)).collect::<Vec<_>>());
+        let (nodes, ids) = tree(corners.chunks_exact(3).map(|t| around(t, 0.0)).collect());
         // In the order of the leaves, each triangle's number beside its first corner.
         let mut order = Vec::with_capacity(corners.len());
         for i in ids {
@@ -688,10 +810,10 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
             let far = a[0].abs().max(a[1].abs()).max(a[2].abs());
             around(&[a, [a[0] + e[0], a[1] + e[1], a[2] + e[2], 0.0]], a[3].max(a[3] + e[3]) + far * 5e-7)
         }).collect();
-        let (nodes, ids) = tree(&boxes);
+        let (nodes, ids) = tree(boxes);
         let (pieces, looks): (Vec<_>, Vec<_>) = ids.iter().map(|&i| i as usize * 3).map(|i| ([hair[i], hair[i + 1]], hair[i + 2])).unzip();
-        if std::env::var_os("BOB_GPU_TIMES").is_some() {
-            eprintln!("gpu: {} pieces of fur", pieces.len());
+        if told {
+            eprintln!("gpu: {} pieces of fur after {:.0} ms", pieces.len(), start.elapsed().as_secs_f64() * 1e3);
         }
         job.hair = [memory.put(bytes_of(&nodes), "the tree of the fur")?, memory.put(bytes_of(&pieces), "the fur")?,
             memory.put(bytes_of(&looks), "the colours of the fur")?];
@@ -733,22 +855,39 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     }
     timings.build_ms = start.elapsed().as_secs_f64() * 1e3;
 
-    let run = |kernel: usize, job: &Job, wait: bool| {
-        let mut args = [job as *const Job as *mut c_void];
-        let (x, y) = ((job.size[0] + 7) / 8, (job.size[1] + 7) / 8);
-        d.ok(unsafe { (d.launch)(kernels[kernel], x, y, 1, 64, 1, 1, 0, 0, args.as_mut_ptr(), null_mut()) }, KERNELS[kernel])?;
-        if wait { d.ok(unsafe { (d.wait)() }, KERNELS[kernel]) } else { Ok(()) }
-    };
-
+    let spent: [std::cell::Cell<(u32, f64, f64)>; 12] = Default::default();
     // A launch is kept to a fraction of a second, or a card that also draws the screen would freeze
     // it and be reset. Samples and pixels per launch do not change the picture.
+    let busy = gpu.card.busy;
+    let run = |kernel: usize, job: &Job, wait: bool| {
+        let mut job = *job;
+        let (x, high) = ((job.size[0] + 7) / 8, (job.size[1] + 7) / 8);
+        // The first pixel row of those that trace is in the job already, the others start at the top.
+        let most = if kernel == TRACE { high } else { ((1 << 15) / x).max(1) };
+        for first in (0..high).step_by(most as usize) {
+            let t = Instant::now();
+            if kernel != TRACE {
+                job.batch[3] = first * 8;
+            }
+            let mut args = [&job as *const Job as *mut c_void];
+            d.ok(unsafe { (d.launch)(kernels[kernel], x, most.min(high - first), 1, 64, 1, 1, 0, 0, args.as_mut_ptr(), null_mut()) }, KERNELS[kernel])?;
+            // Windows hands launches on in one lump if nothing waits for them.
+            if wait || told || busy < 0.4 {
+                d.ok(unsafe { (d.wait)() }, KERNELS[kernel])?;
+            }
+            let (n, all, most) = spent[kernel].get();
+            let t = t.elapsed().as_secs_f64() * 1e3;
+            spent[kernel].set((n + 1, all + t, most.max(t)));
+        }
+        Ok::<(), String>(())
+    };
+
     let turn = super::select::turn();
     let start = Instant::now();
-    let told = std::env::var_os("BOB_GPU_TIMES").is_some();
     let tell = |what: &str, n: usize| if told {
         eprintln!("gpu: {what} ({n}) done after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
     };
-    let mut budget = (1usize << 20) * 6 / bounces.max(6) as usize;
+    let mut budget = (1usize << if busy < 0.4 { 18 } else { 20 }) * 6 / bounces.max(6) as usize;
     let mut s = 0;
     while s < samples {
         // All pixels at once, and only as many samples of each as that leaves room for: a card has work for
@@ -765,9 +904,9 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
             y += rows;
             let t = t.elapsed().as_secs_f64();
             // Within a pass the batch is fixed, so only the rows follow the new budget.
-            if t < 0.1 && budget < 1 << 28 {
+            if t < busy / 4.0 && budget < 1 << 28 {
                 budget *= 2;
-            } else if t > 0.4 {
+            } else if t > busy {
                 budget = (budget / 2).max(1 << 12);
             }
         }
@@ -852,6 +991,11 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     step(FINISH, [a, 0, 0, 0], [0; 2])?;
     d.ok(unsafe { (d.download)(rgba.as_mut_ptr().cast(), job.out, rgba.len()) }, "the picture did not come back")?;
     timings.finish_ms = start.elapsed().as_secs_f64() * 1e3;
+    if told {
+        for (name, (n, all, most)) in KERNELS.iter().zip(spent.map(|x| x.get())).filter(|x| x.1.0 > 0) {
+            eprintln!("gpu: {name} ran {n} times, {all:.1} ms, the longest {most:.1} ms");
+        }
+    }
     Ok(())
 }
 
@@ -888,7 +1032,7 @@ pub unsafe extern "C" fn bob_render(_: *const c_char, buffers: *const Blob, sett
 #[no_mangle]
 pub unsafe extern "C" fn bob_device(name: *mut u8, capacity: usize) -> i32 {
     let (s, code) = match pick() {
-        Ok(c) => (c.name, 0),
+        Ok(c) => (c[0].name.clone(), 0),
         Err(e) => (e, 1),
     };
     let n = s.len().min(capacity - 1);

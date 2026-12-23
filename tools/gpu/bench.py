@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-"""Does the graphics card of this machine draw Bob's pictures as the CPU does, and how fast?
+"""How fast is Bob on the graphics card of this machine, next to Bob on the CPU and Blender's Cycles on the same card?
 
-    python3 check.py [SCENE..]          the fastest card, under 5 minutes; SCENE is the name of a file in scenes/
-    python3 check.py --cards            every card that `bob-gpu devices` lists
-    python3 check.py --bench [SCENE..]  speed and noise of Bob on the card, Bob on the CPU and Blender's Cycles
-                                        on the same card; BLENDER names its program, CYCLES_DEVICE=OPTIX another way
-                                        to use the card, SCENE is cup, interior or still
+    python3 tools/gpu/bench.py [SCENE..]    SCENE is cup, interior or still
 
-Needs Linux with the driver of the card, and Python 3.8. Prints a report and writes it to report.txt,
-failures first. BOB names another bob-gpu than the one beside this file or in target/.
+BLENDER names Blender's program, CYCLES_DEVICE=OPTIX another way to use the card, BOB another bob-gpu than the one in
+target/. Two of the scenes need pictures that bench/photoreal/fetch_hdr.sh gets. Needs Linux and Python 3.8.
+Whether the pictures are right is what `bob-gpu check` tests.
 """
 import json
 import math
@@ -24,16 +21,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1] if len(HERE.parents) > 1 else HERE
-BOB = Path(os.environ.get("BOB") or next((p for p in (HERE / "bob-gpu", ROOT / "target/bob-gpu") if p.is_file()), "bob-gpu")).resolve()
-EQUAL = next(p for p in (HERE / "bench", ROOT / "docs/render_compare/equal_time") if p.is_dir())
-SIZE, SPP = (480, 270), 64
-failures, lines = [], []
+ROOT = HERE.parents[1]
+BOB = Path(os.environ.get("BOB", ROOT / "target/bob-gpu")).resolve()
+EQUAL = ROOT / "docs/render_compare/equal_time"
+failures = []
 
 
 def say(text):
     print(text, flush=True)
-    lines.append(text)
 
 
 def run(command, limit=240, **more):
@@ -75,23 +70,8 @@ def pixels(path):
     return w, h, bytes(out)
 
 
-def waves():
-    """The normal map of scenes/flag.pipe, as a Radiance .hdr."""
-    line = [math.cos(math.pi * i / 4) * 0.35 for i in range(16)]
-    long = [[math.sqrt(1 + x * x + y * y) for x in line] for y in line]
-    return b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 16 +X 16\n" + bytes(
-        v for j, y in enumerate(line) for i, x in enumerate(line) for v in (*(int((c / long[j][i] + 1) * 128) for c in (-x, -y, 0.99)), 128))
-
-
 def rmse(a, b):
     return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)) / len(a))
-
-
-def blocks(picture, side=15):
-    """The mean colours of squares, in which the noise is gone and a wrong light is not."""
-    w, h, p = picture
-    return [sum(sum(p[(y + j) * w * 3 + x * 3 + c:(y + j) * w * 3 + (x + side) * 3 + c:3]) for j in range(side)) / side ** 2
-            for y in range(0, h - side + 1, side) for x in range(0, w - side + 1, side) for c in range(3)]
 
 
 def bob(script, out, how, *options):
@@ -105,47 +85,6 @@ def cards():
     out = run([BOB, "devices"], 60)[0]
     say(out.strip())
     return re.findall(r"^(\d+) +(.*?)(  used by --gpu)?$", out, re.M)
-
-
-def check(card, name, names, tmp):
-    how = ["--device", card]
-    (tmp / "waves.hdr").write_bytes(waves())
-    say(f"-- {name} against this machine's CPU, {SIZE[0]}x{SIZE[1]}, {SPP} samples, no denoiser")
-    plain = None
-    for script in sorted((HERE / "scenes").glob("*.pipe")):
-        if names and script.stem not in names:
-            continue
-        try:
-            cpu, gpu = tmp / f"{script.stem}-cpu.png", tmp / f"{script.stem}-card.png"
-            plain = tmp / f"{script.stem}.pipe"
-            if not plain.exists():
-                plain.write_text(re.sub(r"^(render|photo)\(size=\(\d+, *\d+\), spp=\d+", rf"\1(size=({SIZE[0]},{SIZE[1]}), spp={SPP}, denoise=false", script.read_text(), flags=re.M))
-                for f in script.parent.iterdir():
-                    if f.suffix in (".png", ".hdr", ".obj") and not (tmp / f.name).exists():
-                        (tmp / f.name).symlink_to(f)
-                bob(plain, cpu, ["--cpu"])
-            line, _, _ = bob(plain, gpu, how)
-            a, b = pixels(cpu), pixels(gpu)
-            off, wide, ratio = rmse(a[2], b[2]), rmse(blocks(a), blocks(b)), sum(b[2]) / max(sum(a[2]), 1)
-            wrong = "backend=gpu" not in line or off > 13 or wide > 1.5 or abs(ratio - 1) > 0.02
-            say(f"{'FAIL' if wrong else 'ok  '} {script.stem:6} {20 * math.log10(255 / max(off, 1e-3)):5.1f} dB, brightness x{ratio:.4f}, "
-                f"areas differ by {wide:.2f} of 255" + ("" if "backend=gpu" in line else "  NOT RENDERED ON THE CARD"))
-            if wrong:
-                failures.append(f"{name}: {script.stem}: the picture is not the CPU's")
-        except (RuntimeError, StopIteration, OSError) as e:
-            failures.append(f"{name}: {script.stem}: {e!r}")
-            say(f"FAIL {script.stem}: {e!r}")
-    big = [HERE / f"scenes/{s}.pipe" for s in ("still", "room", "fur", "rain") if not names or s in names]
-    try:
-        same = [tmp / f"same{i}.png" for i in range(2)]
-        for p in same:
-            bob(plain, p, how)
-        say("the same scene twice: " + ("the same picture" if same[0].read_bytes() == same[1].read_bytes() else "NOT the same picture"))
-        for s in big:
-            line, took, whole = bob(s, same[0], how, "--size", "1920x1080", "--spp", "64")
-            say(f"{s.stem:6} 1920x1080, 64 samples: {took:.2f} s, {1920 * 1080 * 64 / took / 1e6:.0f} million paths a second, whole program {whole:.1f} s")
-    except (RuntimeError, StopIteration, OSError) as e:
-        failures.append(f"{name}: speed: {e!r}")
 
 
 def bench(card, name, names, tmp):
@@ -166,8 +105,8 @@ def bench(card, name, names, tmp):
         config = json.loads((EQUAL / f"{scene}.json").read_text())
         hdr = config["world"].get("hdri")
         if hdr:
-            found = next((p for p in (EQUAL / hdr, EQUAL / Path(hdr).name) if p.is_file()), None)
-            if not found:
+            found = EQUAL / hdr
+            if not found.is_file():
                 say(f"{scene}: left out, {Path(hdr).name} is not here (bench/photoreal/fetch_hdr.sh)")
                 continue
             text, config["world"]["hdri"] = text.replace(hdr, str(found.resolve())), str(found.resolve())
@@ -204,30 +143,21 @@ def bench(card, name, names, tmp):
 
 
 def main():
-    start = time.time()
-    words = [a for a in sys.argv[1:] if not a.startswith("-")]
-    unknown = {a for a in sys.argv[1:] if a.startswith("-")} - {"--cards", "--bench"}
-    if unknown or not set(words) <= ({"cup", "interior", "still"} if "--bench" in sys.argv else {p.stem for p in (HERE / "scenes").glob("*.pipe")}):
+    words = sys.argv[1:]
+    if not set(words) <= {"cup", "interior", "still"}:
         sys.exit(__doc__)
+    say(f"{platform.platform()}, {len(os.sched_getaffinity(0))} cores")
     try:
-        say(f"{platform.platform()}, {len(os.sched_getaffinity(0))} cores")
-        found = cards()
+        found = [(card, name) for card, name, best in cards() if best]
         if not found:
             failures.append("no usable card, see the lines above")
         with TemporaryDirectory() as tmp:
-            for card, name, best in found:
-                if not (best or "--cards" in sys.argv):
-                    continue
-                if "--bench" in sys.argv:
-                    bench(card, name, words or ["still", "cup", "interior"], Path(tmp))
-                else:
-                    check(card, name, words, Path(tmp))
+            for card, name in found:
+                bench(card, name, words or ["still", "cup", "interior"], Path(tmp))
     except (RuntimeError, OSError) as e:
         failures.append(repr(e))
-    head = f"{'PASSED' if not failures else str(len(failures)) + ' FAILED'} in {time.time() - start:.0f} s"
-    report = "\n".join([head, *(f"FAILURE {f}" for f in failures), *lines]) + "\n"
-    Path("report.txt").write_text(report)
-    print("\n".join([head, *(f"FAILURE {f}" for f in failures)]))
+    for f in failures:
+        say(f"FAILURE {f}")
     sys.exit(bool(failures))
 
 
