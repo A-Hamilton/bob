@@ -183,13 +183,13 @@ inline float mat_windows(const device RawMat &m, float3 p, float3 n, float3 d, f
     bool hole = mat_open(o, fl, half_);
     o += e*0.03f;
     float gl = hole && mat_open(o, fl, half_) ? 1.0f : 0.0f;
-    float f = trunc(m.tex.x*7.3f + m.tex.y*3.1f + copysign(5.0f, side ? n.x : n.y));
+    long f = long(m.tex.x*7.3f + m.tex.y*3.1f + copysign(5.0f, side ? n.x : n.y));
     float lit = m.emission.w > 0.0f ? m.emission.w : 0.5f;
-    float all = mat_hash(long(fl), long(f), 7);
+    float all = mat_hash(long(fl), f, 7);
     float wide = floor(1.0f + 5.0f*all), g = floor(o.x/wide);
-    float r = mat_hash(long(g), long(fl), long(f));
+    float r = mat_hash(long(g), long(fl), f);
     float bright = r < lit || mat_again(all) < lit*0.3f ? 0.2f + 0.8f*r : 0.0f;
-    float h = mat_hash(long(half_), long(fl), long(f));
+    float h = mat_hash(long(half_), long(fl), f);
     float x = (h - 0.5f)*0.016f + (o.x*2.0f - half_ - 0.5f)*0.006f;
     r = mat_again(r);
     o -= float2(g*wide, fl);
@@ -198,7 +198,7 @@ inline float mat_windows(const device RawMat &m, float3 p, float3 n, float3 d, f
     gl *= 1.0f - a;
     float light = bright*(seen.y*gl + 0.37f*a), c = seen.x*gl + 0.05f*a;
     gl += 0.64f*a;
-    float t = 0.6f*mat_again(f*0.017f) + 0.4f*mat_again(r);
+    float t = 0.6f*mat_again(float(f)*0.017f) + 0.4f*mat_again(r);
     out.base = out.base*((1.0f - gl)*(hole ? 0.5f : 1.0f)) + m.secondary.xyz*(c*5.0f);
     out.emit = m.emission.xyz*float3(1.0f - 0.18f*t, 0.72f + 0.2f*t, 0.45f + 0.55f*t)*light;
     lean = float3(x, x, (mat_again(h) - 0.5f)*0.016f)*gl;
