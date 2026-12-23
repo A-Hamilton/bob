@@ -22,7 +22,11 @@ def picture(source):
         path = Path(d) / "a.png"
         r = subprocess.run([BOB, "eval", "-q", "--render", path, "-"], input=source, text=True, capture_output=True, timeout=120)
         assert r.returncode == 0, r.stdout + r.stderr
-        data = path.read_bytes()
+        return picture_of(path.read_bytes())
+
+
+def picture_of(data):
+    """The pixels of a PNG that Bob wrote."""
     at, raw = 8, b""
     while at < len(data):
         n, kind = struct.unpack_from(">I4s", data, at)
