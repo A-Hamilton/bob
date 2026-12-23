@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// Made by build.py beside this file: PTX for every NVIDIA card (the driver compiles it), and one
-/// file with a code object for each kind of AMD card. A scene loads one of four sets: the plain one,
+/// Made by build.py beside this file and packed: PTX for every NVIDIA card (the driver compiles it), and one
+/// file with the code for each kind of AMD card, see `object`. A scene loads one of four sets: the plain one,
 /// that with the strands of fur, that with these and weather, and one for NVIDIA cards and simple scenes
 /// with the step of a path inlined into its loop. That is quicker until lanes wait for each other, as they do with glass, water
 /// and very many triangles.
@@ -270,9 +270,7 @@ impl Driver {
         if self.cuda {
             let f: unsafe extern "C" fn(*mut u64, *const c_void, u32, *const i32, *const usize) -> i32 =
                 entry!(self.lib, "cuModuleLoadDataEx");
-            // For tuning: other kernels than those in the program.
-            let other = std::env::var_os("BOB_GPU_PTX").and_then(|p| std::fs::read(p).ok());
-            let code = [other.as_deref().unwrap_or(ptx), b"\0"].concat();
+            let code = [&unpacked(ptx)[..], b"\0"].concat();
             let mut log = vec![0u8; 8192];
             // CU_JIT_ERROR_LOG_BUFFER and its size.
             let (keys, values) = ([5, 6], [log.as_mut_ptr() as usize, log.len()]);
@@ -280,20 +278,14 @@ impl Driver {
             self.ok(e, "the driver did not take the kernels").map_err(|m| format!("{m}\n{}", text(&log).trim_end()))?;
         } else {
             let f: unsafe extern "C" fn(*mut u64, *const c_void) -> i32 = entry!(self.lib, "hipModuleLoadData");
-            // The code for this kind of card by itself, as every version of the runtime takes it. If the kind is
-            // not known, all of them: then the runtime picks.
-            let kind = self.kind(id);
-            let kind = kind.split(':').next().unwrap_or_default();
-            let amd = if kind.is_empty() { amd } else {
-                object(amd, kind).ok_or_else(|| format!("this kind of AMD card ({kind}) has no kernels in this build"))?
-            };
+            let code = object(amd, &self.kind(id))?;
             // The runtime reads the file in place, and wants it on a page of its own.
-            let mut room = vec![0u8; amd.len() + 4096];
+            let mut room = vec![0u8; code.len() + 4096];
             let at = room.as_ptr().align_offset(4096);
-            room[at..at + amd.len()].copy_from_slice(amd);
+            room[at..at + code.len()].copy_from_slice(&code);
             let e = unsafe { f(&mut module, room[at..].as_ptr().cast()) };
             std::mem::forget(room);
-            self.ok(e, if e == 209 { "this kind of AMD card has no kernels in this build" } else { "the driver did not take the kernels" })?;
+            self.ok(e, "the driver did not take the kernels")?;
         }
         let mut found = [0; 12];
         for (i, f) in found.iter_mut().enumerate().take(if set == AIR { 12 } else { FLAKES }) {
@@ -327,18 +319,32 @@ fn told() -> bool {
     std::env::var_os("BOB_GPU_TIMES").is_some()
 }
 
-/// From clang's offload bundle the file for one kind of card.
-fn object<'a>(bundle: &'a [u8], kind: &str) -> Option<&'a [u8]> {
-    let number = |at: usize| Some(u64::from_le_bytes(bundle.get(at..at + 8)?.try_into().ok()?) as usize);
-    let mut at = 32;
-    for _ in 0..number(24)? {
-        let (from, size, name) = (number(at)?, number(at + 8)?, number(at + 16)?);
-        at += 24 + name;
-        if bundle.get(at - name..at)?.ends_with(format!("--{kind}").as_bytes()) {
-            return bundle.get(from..from + size);
-        }
+/// What build.py has packed: the size, then zlib data.
+fn unpacked(file: &[u8]) -> Vec<u8> {
+    crate::uv::inflate(&file[4..], u32::from_le_bytes([file[0], file[1], file[2], file[3]]) as usize)
+}
+
+/// The code for one kind of AMD card, as gfx1036 or gfx90a:sramecc+:xnack-. Many kinds share their code but for
+/// the kind's name and number in it. The file begins with a list: name, number, place and end of the packed code.
+fn object(file: &[u8], kind: &str) -> Result<Vec<u8>, String> {
+    let kind = kind.split(':').next().unwrap_or_default();
+    let number = |at: usize| u32::from_le_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]]);
+    let of = |i: usize| text(&file[4 + i * 20..12 + i * 20]);
+    let all = number(0) as usize;
+    let Some(i) = (0..all).find(|&i| of(i) == kind) else {
+        return Err(if kind.is_empty() { "the driver does not say what kind of card it is".to_owned() }
+            else { format!("this kind of AMD card ({kind}) has no kernels in this build") });
+    };
+    let at = 12 + i * 20;
+    let mut code = unpacked(&file[number(at + 4) as usize..number(at + 8) as usize]);
+    // In the head of the file, and in its note about the target.
+    code[48] = number(at) as u8;
+    let name = b"amdgcn-amd-amdhsa--gfx";
+    if let Some(n) = code.windows(name.len()).position(|w| w == name) {
+        let n = n + name.len() - 3;
+        code[n..n + kind.len()].copy_from_slice(kind.as_bytes());
     }
-    None
+    Ok(code)
 }
 
 fn text(buf: &[u8]) -> String {

@@ -3,6 +3,7 @@ BOB_GPU_LIB=target/libstandin.so python3 tools/gpu/test_gpu.py"""
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -83,6 +84,23 @@ class Gpu(unittest.TestCase):
                 self.assertEqual(free.stderr.count("note: rendering on the CPU, because the GPU did not"), 1)
                 run("c", "--cpu")
                 self.assertEqual(Path(d, "b.png").read_bytes(), Path(d, "c.png").read_bytes())
+
+    def test_kinds_of_amd_cards_that_share_their_code(self):
+        import build
+        if not shutil.which(build.clang()[0]):
+            self.skipTest("no clang")
+        with TemporaryDirectory() as d:
+            for kinds in build.AMD:
+                (first, _), (last, number) = list(kinds.items())[0], [k for k in kinds.items() if k[0] not in ("gfx1152", "gfx1153")][-1]
+                if first == last:
+                    continue
+                made = []
+                for i, kind in enumerate((first, last)):
+                    build.amd(kind, Path(d) / f"{i}.o")
+                    made.append(bytearray((Path(d) / f"{i}.o").read_bytes()))
+                self.assertEqual(made[0].count(first.encode()), 1)
+                made[0][48] = number
+                self.assertEqual(made[0].replace(first.encode(), last.encode()), made[1], last)
 
     def test_a_batch_is_shared_by_two_processes(self):
         with TemporaryDirectory() as d:

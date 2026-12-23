@@ -8,7 +8,7 @@
 
 Needs Linux with rustc, clang and lld (18 or later) and patch; no card, no CUDA, no ROCm. For Windows also
 `rustup target add x86_64-pc-windows-gnu`. Set CLANG to name another clang, BOB_AMD_ARCH to build for fewer
-kinds of AMD card.
+kinds of AMD card: names that are first in a line of AMD below.
 """
 import importlib.util
 import lzma
@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -32,11 +33,16 @@ spec = importlib.util.spec_from_file_location("native", HERE.parent / "native/bu
 native = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(native)
 
-# Every kind of AMD card clang 18 has a name for, from Vega on. RDNA 2 is gfx103x, RDNA 3 gfx110x,
-# RDNA 4 gfx120x.
-AMD = """gfx900 gfx902 gfx904 gfx906 gfx908 gfx909 gfx90a gfx90c gfx942 gfx1010 gfx1011 gfx1012 gfx1013
-gfx1030 gfx1031 gfx1032 gfx1033 gfx1034 gfx1035 gfx1036 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151
-gfx1200 gfx1201""".split()
+# Every kind of AMD card clang 18 has a name for, from Vega on: RDNA 2 is gfx103x, RDNA 3 gfx110x, RDNA 4
+# gfx120x. The first of a line is compiled. The others have the same instructions, registers and faults (LLVM's
+# AMDGPU.td), so their file differs in name and number alone, which bridge.rs puts in; test_gpu.py compares.
+# gfx1152 and gfx1153 are of the same kind as gfx1150 there, but clang 18 does not know them. The number is
+# EF_AMDGPU_MACH in LLVM's ELF.h.
+AMD = [dict(gfx900=0x2c, gfx902=0x2d, gfx904=0x2e, gfx909=0x31, gfx90c=0x32), dict(gfx906=0x2f), dict(gfx908=0x30), dict(gfx90a=0x3f),
+       dict(gfx942=0x4c), dict(gfx1010=0x33, gfx1011=0x34, gfx1012=0x35, gfx1013=0x42),
+       dict(gfx1030=0x36, gfx1031=0x37, gfx1032=0x38, gfx1033=0x39, gfx1034=0x3e, gfx1035=0x3d, gfx1036=0x45),
+       dict(gfx1100=0x41), dict(gfx1101=0x46), dict(gfx1102=0x47), dict(gfx1103=0x44), dict(gfx1150=0x43, gfx1152=0x55, gfx1153=0x58),
+       dict(gfx1151=0x4a), dict(gfx1200=0x48, gfx1201=0x4e)]
 
 FLAGS = ["-std=c++17", f"-I{HERE / 'include'}", "-O3", "-Wall", "-Wno-unknown-attributes", "-Wno-unused-function",
          "-fno-strict-aliasing", "-fno-math-errno"]
@@ -70,37 +76,39 @@ def amd(arch, out, *flags):
                     HERE / "kernels.cpp", "-o", out], check=True)
 
 
+def packed(data):
+    """The size, then zlib data: `unpacked` in bridge.rs."""
+    return struct.pack("<I", len(data)) + zlib.compress(data, 9)
+
+
 def bundle(codes, out):
-    """clang's offload bundle, from which the HIP runtime takes the code for its card."""
-    entries = [("host-x86_64-unknown-linux--", b"")] + [(f"hipv4-amdgcn-amd-amdhsa--{a}", c) for a, c in codes]
-    head = b"__CLANG_OFFLOAD_BUNDLE__" + struct.pack("<Q", len(entries))
-    size = len(head) + sum(24 + len(name) for name, _ in entries)
-    body, at = b"", (size + 4095) & ~4095
-    start = at
-    for name, code in entries:
-        head += struct.pack("<QQQ", at, len(code), len(name)) + name.encode()
-        body += code + b"\0" * (-len(code) % 4096)
-        at = start + len(body)
-    out.write_bytes(head + b"\0" * (start - size) + body)
+    """The code for every kind of card, for `object` in bridge.rs: first a list of name, number, place and end."""
+    head, body = [], b""
+    start = 4 + 20 * sum(len(kinds) for kinds, _ in codes)
+    for kinds, code in codes:
+        at, body = start + len(body), body + packed(code)
+        head += [struct.pack("<8sIII", name.encode(), number, at, start + len(body)) for name, number in kinds.items()]
+    out.write_bytes(struct.pack("<I", len(head)) + b"".join(head) + body)
 
 
 def kernels(work, jobs):
-    arches = os.environ.get("BOB_AMD_ARCH", "").split() or AMD
+    some = os.environ.get("BOB_AMD_ARCH", "").split()
+    kinds = [k for k in AMD if not some or next(iter(k)) in some]
     with ThreadPoolExecutor(jobs) as pool:
         waits = [pool.submit(ptx, work / "inline.ptx", "-DBOB_INLINE")]
         for name, flags in SETS.items():
             waits += [pool.submit(ptx, work / f"{name}.ptx", *flags)]
-            waits += [pool.submit(amd, a, work / f"{name}.{a}.o", *flags) for a in arches]
+            waits += [pool.submit(amd, a, work / f"{name}.{a}.o", *flags) for a in map(next, map(iter, kinds))]
         for w in waits:
             w.result()
     for name in SETS:
-        bundle([(a, (work / f"{name}.{a}.o").read_bytes()) for a in arches], work / f"{name}.amd")
+        bundle([(k, (work / f"{name}.{next(iter(k))}.o").read_bytes()) for k in kinds], work / f"{name}.amd")
     for path in work.glob("*.ptx"):
         text = re.sub(r"^\s*//.*\n", "", path.read_text(), flags=re.M)
         # Names of functions that only the file itself uses.
         for i, name in enumerate(dict.fromkeys(re.findall(r"\b_ZN\w+", text))):
             text = re.sub(rf"\b{name}\b", f"f{i}", text)
-        path.write_text(text)
+        path.write_bytes(packed(text.encode()))
 
 
 def edit(path, *changes):
