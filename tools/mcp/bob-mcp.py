@@ -238,7 +238,7 @@ def bob_path(p, cwd, mode, nt=None):
     """
     nt = WINDOWS if nt is None else nt
     pm = __import__("ntpath") if nt else __import__("posixpath")
-    full = pm.normpath(pm.join(cwd, p))
+    full = pm.normpath(pm.join(cwd, pm.expanduser(p)))
     try:
         rel = pm.relpath(full, cwd)
     except ValueError:  # another drive on Windows
@@ -674,6 +674,7 @@ def tool_batch(args, job):
             raise ToolError("ext is glb, stl, obj, 3mf or png")
     if out_dir:
         arg, full = bob_path(out_dir, cwd, mode)
+        out_dir = full
         try:
             os.makedirs(full, exist_ok=True)
         except OSError as e:
@@ -742,14 +743,14 @@ def tool_eval(args, job):
     lines = [l for l in out.splitlines() if not l.startswith(("OK [", "wrote "))]
     msg, failed = "\n".join([l for l in [err.strip()] + lines if l]) or "(no output, exit code %d)" % code, code != 0
     if outs and not failed:
-        msg += "\nwrote: " + ", ".join(os.path.normpath(os.path.join(cwd, o)) for o in outs)
+        msg += "\nwrote: " + ", ".join(os.path.normpath(os.path.join(cwd, os.path.expanduser(o))) for o in outs)
     return [text(msg)], failed
 
 
 def render_paths(cwd, out, written, path=os.path):
     """Bob writes every frame next to out. Keep the host directory, since Bob may
     report a WSL path like /mnt/d/renders/a_0000.png, and take just the filenames."""
-    target = path.normpath(path.join(cwd, out))
+    target = path.normpath(path.join(cwd, path.expanduser(out)))
     parent = path.dirname(target)
     return [path.join(parent, path.basename(w)) for w in written] or [target]
 
