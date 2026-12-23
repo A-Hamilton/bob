@@ -114,7 +114,7 @@ parent nodes (`hero` > `spine` > `shoulder_l` > `elbow_l`).
 
 Yes, as polygon meshes. Useful tools:
 
-- `spline`, `bezier` and `resample` for smooth paths
+- `spline`, `bezier`, `nurbs` and `resample` for smooth paths
 - `loft` through cross-sections, `sweep` of a 2D profile along a 3D path, `tube` with a radius list
 - `revolve` of an `(r, z)` outline, `sheet` for cloth or leaves
 - `deform(bend|twist|taper|curve|lattice)` and `subsurf` to smooth a coarse cage
