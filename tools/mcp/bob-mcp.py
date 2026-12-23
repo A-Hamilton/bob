@@ -694,7 +694,7 @@ def tool_batch(args, job):
         code, out, err = run_bob(argv, cwd, None, timeout_for(max(120, 30 * n)), job)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    lines, good = [], 0
+    lines, good, frames = [], 0, False
     only = list(scripts)[0] if len(scripts) == 1 else None
     for line in out.splitlines():
         try:
@@ -705,6 +705,7 @@ def tool_batch(args, job):
         name = os.path.splitext(os.path.basename(named))[0] if named else (only or "")
         if sets:  # bob runs each script's variants in order: name_0, name_1, ...
             name = "%s_%d" % (name, len(lines) % len(sets))
+        frames = frames or len(rep.get("written") or []) > len(exts)  # one PNG per frame
         for key in ("elapsed_ms", "written", "set"):
             rep.pop(key, None)
         if isinstance(rep.get("parts"), dict):
@@ -715,6 +716,8 @@ def tool_batch(args, job):
     if exts:
         where = os.path.normpath(os.path.join(cwd, out_dir)) if out_dir else cwd
         head += "; files: %s/<name>.%s" % (where, "|".join(exts))
+        if frames:
+            head += " (frames: <name>_0000.png, ...)"
     body = [head] + ([err.strip()] if err.strip() else []) + [json.dumps(x, separators=(",", ":")) for x in lines]
     return [text("\n".join(body))], good < n
 
