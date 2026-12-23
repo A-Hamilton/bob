@@ -464,6 +464,22 @@ impl Mesh {
         }
     }
 
+    /// `append` that takes the faces away from `o`.
+    #[inline(never)]
+    pub fn take(&mut self, o: &mut Mesh) {
+        let base = self.verts.len().u32();
+        for p in &o.verts {
+            self.verts.put(*p);
+        }
+        for f in o.faces.iter_mut() {
+            for i in f.iter_mut() {
+                calm();
+                *i = (*i).plus(base);
+            }
+            self.faces.put(std::mem::take(f));
+        }
+    }
+
     #[inline(never)]
     pub fn transform(&mut self, m: &Mat) {
         self.hold();
@@ -658,16 +674,27 @@ pub fn warped_quad(m: &Mesh, f: &Vec<u32>) -> usize {
     if w < 3 { w } else { 0 }
 }
 
+/// Whether sides a and b of an outline around n, whose lengths make l, turn right or not at all.
+#[inline(never)]
+fn bends(a: V3, b: V3, n: V3, l: Real) -> bool {
+    a.cross(b).dot(n) <= rl(1e-9) * l
+}
+
 /// warped_quad of quad f, or FLAT for one that is convex and planar with no corner on a side.
 #[inline(never)]
 fn quad_split(m: &Mesh, f: &Vec<u32>) -> usize {
-    if convexity(m, f) != (true, false) {
-        return 0;
-    }
     let p0 = (*m.verts.at((*f.at(0)) as usize));
     let p1 = (*m.verts.at((*f.at(1)) as usize));
     let p2 = (*m.verts.at((*f.at(2)) as usize));
     let p3 = (*m.verts.at((*f.at(3)) as usize));
+    // As convexity finds it, with the points at hand.
+    let term = |a: V3, b: V3| v3((a.y - b.y) * (a.z + b.z), (a.z - b.z) * (a.x + b.x), (a.x - b.x) * (a.y + b.y));
+    let n = V3::zero().add(term(p0, p1)).add(term(p1, p2)).add(term(p2, p3)).add(term(p3, p0)).norm_in();
+    let (e0, e1, e2, e3) = (p1.sub(p0), p2.sub(p1), p3.sub(p2), p0.sub(p3));
+    let (l0, l1, l2, l3) = (e0.len(), e1.len(), e2.len(), e3.len());
+    if bends(e0, e1, n, l0 * l1) || bends(e1, e2, n, l1 * l2) || bends(e2, e3, n, l2 * l3) || bends(e3, e0, n, l3 * l0) {
+        return 0;
+    }
     let (d02, d13) = (p2.sub(p0), p3.sub(p1));
     let e = d02.len() + d13.len();
     if p1.sub(p0).dot(d02.cross(p3.sub(p0))).abs() <= rl(1e-6) * e * e * e {
@@ -965,8 +992,9 @@ pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, tol: Real, out: &mut Vec<[u32
     // Rounding, and how far the outline is from flat: a corner counts wherever it is along n.
     let pad = 1e-6 * (size.x + size.y + size.z) + (hi - lo) / n.len();
     // Many corners are looked up in a grid, few one after the other.
-    let mut g = if e.left > MANY { Some(Grid::new(ps.iter().map(|p| (*p, *p)).collect())) } else { None };
-    let mut near: Vec<u32> = Vec::new();
+    // It is made again with those left when most are clipped.
+    let mut g = Grid::new(Vec::new());
+    let (mut ids, mut least_left) = (Vec::new(), usize::MAX);
     while e.left > 3 {
         let ib = match e.pick() { Some(x) => x, None => break };
         let (ia, ic) = ((*e.prev.at(ib)), (*e.next.at(ib)));
@@ -978,28 +1006,31 @@ pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, tol: Real, out: &mut Vec<[u32
             // outside the triangle's box inside the triangle: only points in the box matter.
             let wide = area > 1e-6 * n.len() * fmax(a.sub(b).len2(), fmax(b.sub(c).len2(), c.sub(a).len2()));
             let (lo, hi) = (a.min(b).min(c), a.max(b).max(c));
-            let holds = |p: V3| p != a && p != b && p != c && (point_in_tri(p, a, b, c, n) || tol > rl(0.0) && near_tri(p, a, b, c, n, tol));
-            // The first one after ic, or in csg's rings the first.
-            let round = !wide || least > rl(0.0);
-            q = usize::MAX;
-            match &mut g {
-                Some(g) if wide && e.left > MANY => {
-                    g.candidates(lo, hi, pad, &mut near);
-                    for i in &near {
-                        let i = *i as usize;
-                        // Pick the same first blocker without sorting the whole box.
-                        let first = if round && (i > ic) != (q > ic) { i > ic } else { i < q };
-                        if (q == usize::MAX || first) && (*e.next.at(i)) != usize::MAX && holds((*ps.at(i))) {
-                            q = i;
-                        }
+            let (lo, hi) = (lo.sub(V3::splat(pad)), hi.add(V3::splat(pad)));
+            let holds = |i: usize| {
+                let p = *ps.at(i);
+                (!wide || p.x >= lo.x && p.y >= lo.y && p.z >= lo.z && p.x <= hi.x && p.y <= hi.y && p.z <= hi.z) && *e.next.at(i) != usize::MAX
+                    && p != a && p != b && p != c && (point_in_tri(p, a, b, c, n) || tol > rl(0.0) && near_tri(p, a, b, c, n, tol))
+            };
+            // Any one will do: the corner is looked at again when that one is clipped. So the one
+            // from the last time first.
+            q = *e.blocked.at(ib);
+            if q == usize::MAX || !holds(q) {
+                q = usize::MAX;
+                if wide && e.left > MANY {
+                    if ids.is_empty() || e.left < least_left {
+                        discard(std::mem::replace(&mut ids, e.rest()));
+                        discard(std::mem::replace(&mut g, Grid::new(ids.iter().map(|i| (*ps.at(*i), *ps.at(*i))).collect())));
+                        least_left = e.left / 2;
                     }
-                }
-                _ => {
-                    let low = lo.sub(V3::splat(pad));
+                    let k = g.first(lo, hi, &|k: usize| holds(*ids.at(k)));
+                    if k != usize::MAX {
+                        q = *ids.at(k);
+                    }
+                } else {
                     let mut i = (*e.next.at(ic));
-                    while i != ia && (q == usize::MAX || !round) {
-                        let p = ps.at(i);
-                        if (!wide || p.x >= low.x && p.y >= low.y && p.z >= low.z && p.x - pad <= hi.x && p.y - pad <= hi.y && p.z - pad <= hi.z) && i < q && holds(*p) {
+                    while i != ia && q == usize::MAX {
+                        if holds(i) {
                             q = i;
                         }
                         i = (*e.next.at(i));
@@ -1012,7 +1043,7 @@ pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, tol: Real, out: &mut Vec<[u32
         }
         e.found(ib, q);
     }
-    discard(near);
+    discard(ids);
     discard(g);
     e.rest()
 }
@@ -1022,10 +1053,9 @@ const MANY: usize = 256;
 
 #[inline(never)]
 pub fn point_in_tri(p: V3, a: V3, b: V3, c: V3, n: V3) -> bool {
-    let e0 = b.sub(a).cross(p.sub(a)).dot(n);
-    let e1 = c.sub(b).cross(p.sub(b)).dot(n);
-    let e2 = a.sub(c).cross(p.sub(c)).dot(n);
-    e0 >= rl(0.0) && e1 >= rl(0.0) && e2 >= rl(0.0)
+    let left = |u: V3, v: V3| v.sub(u).cross(p.sub(u)).dot(n) >= rl(0.0);
+    // The side across an ear first: most points near one are past it.
+    left(c, a) && left(a, b) && left(b, c)
 }
 
 /// Whether p, in the plane of a, b and c with the unit normal n, is in their triangle, or outside

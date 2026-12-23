@@ -450,11 +450,10 @@ fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usize) 
     it.time = [f, rl(n.f64()), rl(fps.f64())];
     // Parts are kept if the script is going to run again: a clip has its frames or names in it.
     it.keep = (n > 1 || has(src, "frames") || has(src, "clips")) && !(o.outs.is_empty() && o.renders.is_empty()) && !o.sets.iter().any(|s| has(s, "\n"));
-    let mut prog = parse(src)?;
-    for s in &o.sets {
-        set_var(&mut prog, s)?;
-    }
-    it.run(prog)?;
+    let prog = it.parsed(src, &o.sets)?;
+    it.run(&prog)?;
+    discard(prog);
+    it.forget();
     let r = &mut it.scene.render;
     if o.frames > 0 {
         r.frames = rl(o.frames.f64());
@@ -479,21 +478,20 @@ fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usize) 
 /// Applies `--set name=value` (or several, `a=1;b=2`): each value replaces the expression of the
 /// script's first top-level assignment to that name.
 #[inline(never)]
-fn set_var(prog: &mut Vec<Stmt>, s: &str) -> Result<(), String> {
-    let mut v = parse(s).map_err(|e| cat!(w!("--set "), s, w!(": "), e))?;
-    v.reverse();
-    loop {
-        let Some(st) = v.pop() else { return Ok(()) };
+pub fn set_var(prog: &mut Vec<Stmt>, s: &str) -> Result<(), String> {
+    let v = parse(s).map_err(|e| cat!(w!("--set "), s, w!(": "), e))?;
+    for st in &v {
         let Stmt::Assign(name, e, _) = st else { return Err(cat!(w!("--set "), s, t!(": give name=value"))) };
         let mut i = 0;
-        while i < prog.len() && !matches!(prog.at(i), Stmt::Assign(n, _, _) if is(n, &name)) {
+        while i < prog.len() && !matches!(prog.at(i), Stmt::Assign(n, _, _) if is(n, name)) {
             i += 1;
         }
         match prog.get_mut(i) {
-            Some(Stmt::Assign(_, old, _)) => *old = e,
+            Some(Stmt::Assign(_, old, _)) => discard(std::mem::replace(old, e.clone())),
             _ => return Err(cat!(w!("--set "), name, t!(": the script has no top-level `"), name, w!(" = ...`"))),
         }
     }
+    Ok(())
 }
 
 /// `out.png` as `out_0007.png` for frame 7.
@@ -757,12 +755,13 @@ fn write_frame(img: render::Image, o: &Opts, k: usize, n: usize, fps: usize, wri
 /// Gives how each part moves, for the GLB, and last how the camera does.
 #[unconfined]
 #[inline(never)]
-fn film(it: &mut Interp, parts: &Vec<(String, BoxMesh)>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<(Vec<export::Take>, Vec<Clip>), String> {
+fn film(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<(Vec<export::Take>, Vec<Clip>), String> {
     let mut takes: Vec<export::Take> = Vec::new();
-    for i in 0..parts.len().up() {
-        takes.put(export::Take { name: parts.get(i).map_or(String::new(), |p| st(&p.0)), rest: Mesh::new(), poses: Vec::new(), key: 0, path: Vec::new() });
+    for i in 0..chosen.len().up() {
+        takes.put(export::Take { name: chosen.get(i).map_or(String::new(), |j| st(&it.scene.parts.at(*j).0)), rest: Mesh::new(), poses: Vec::new(), key: 0, path: Vec::new() });
     }
-    for ((name, m), t) in parts.iter().zip(takes.iter_mut()) {
+    for (j, t) in chosen.iter().zip(takes.iter_mut()) {
+        let (name, m) = it.scene.parts.at(*j);
         if let Some(b) = m.mat.bind() {
             if b.mark == crate::rig::mark(&m.verts, 0) {
                 t.rest = m.dup();
@@ -815,8 +814,8 @@ fn film(it: &mut Interp, parts: &Vec<(String, BoxMesh)>, src: &str, o: &Opts, n:
                     t.poses.put(p);
                     t.key = crate::rig::key(t.poses.at(k), t.key, true);
                 } else if t.path.len() == k {
-                    let m = match parts.get(i) {
-                        Some((_, m)) => part.and_then(|now| crate::anim::motion(&m.verts, &now.verts)),
+                    let m = match chosen.get(i) {
+                        Some(j) => part.and_then(|now| crate::anim::motion(&scene.parts.at(*j).1.verts, &now.verts)),
                         None => Some(export::seen(&now.camera)),
                     };
                     match m {
@@ -853,9 +852,9 @@ fn film(it: &mut Interp, parts: &Vec<(String, BoxMesh)>, src: &str, o: &Opts, n:
 /// The GLB of `parts` with the clip of the `n` frames, or with those that the script names.
 #[unconfined]
 #[inline(never)]
-fn animated(it: &mut Interp, refs: &Vec<(&str, &Mesh)>, parts: &Vec<(String, BoxMesh)>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<Vec<u8>, String> {
-    let (takes, mut spans) = film(it, parts, src, o, n, fps)?;
-    let data = export::glb(refs, Some(&it.scene), &takes, &mut spans, fps);
+fn animated(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<Vec<u8>, String> {
+    let (takes, mut spans) = film(it, chosen, src, o, n, fps)?;
+    let data = export::glb(&picked(&it.scene, chosen), Some(&it.scene), &takes, &mut spans, fps);
     for c in &spans {
         calm();
         if !c.name.is_empty() {
@@ -873,12 +872,23 @@ fn animated(it: &mut Interp, refs: &Vec<(&str, &Mesh)>, parts: &Vec<(String, Box
     Ok(data)
 }
 
+/// The parts that are written, by their numbers.
+#[inline(never)]
+fn picked<'a>(sc: &'a Scene, chosen: &Vec<usize>) -> Vec<(&'a str, &'a Mesh)> {
+    let mut out: Vec<(&str, &Mesh)> = room(chosen.len());
+    for i in chosen {
+        let (n, m) = sc.parts.at(*i);
+        out.put((n.as_str(), &**m));
+    }
+    out
+}
+
 /// Warns of the shown parts that are not among the `chosen` ones, which --out writes.
 #[inline(never)]
-fn left_out(sc: &mut Scene, chosen: &Vec<(String, BoxMesh)>) {
+fn left_out(sc: &mut Scene, chosen: &Vec<usize>) {
     let (mut left, mut n) = (st("--out left out"), 0usize);
-    for (p, _) in &sc.parts {
-        if sc.shown(p) && !chosen.iter().any(|c| is(&c.0, p)) {
+    for (i, (p, _)) in sc.parts.iter().enumerate() {
+        if sc.shown(p) && !chosen.contains(&i) {
             n = n.up();
             if n < 4 {
                 put!(left, ' ', p);
@@ -909,7 +919,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
 }
 
 #[unconfined]
-fn eval_with(mut it: &mut Interp, chosen: &mut Vec<(String, BoxMesh)>, mut written: &mut Vec<String>, o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), String> {
+fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec<String>, o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let src = src.as_ref().map_err(|e| st(e))?;
     let fps0 = if o.fps > 0 { o.fps } else { 30 };
@@ -936,19 +946,18 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<(String, BoxMesh)>, mut writt
     // Which parts to export.
     // The parts bound to a skeleton go out together, body, eyes and clothes, in place of the last part.
     let bound = sc.parts.iter().any(|p| p.1.mat.bind().is_some() && sc.shown(&p.0));
-    if o.scene || bound {
-        for (n, m) in &sc.parts {
+    if o.outs.is_empty() {
+        // Nothing to write.
+    } else if o.scene || bound {
+        for (i, (n, m)) in sc.parts.iter().enumerate() {
             if o.scene || (m.mat.bind().is_some() && sc.shown(n)) {
-                chosen.put((st(n), m.dup()));
+                chosen.put(i);
             }
         }
-    } else if !sc.last.is_empty() {
-        if let Some(m) = sc.part(&sc.last) {
-            chosen.put((st(&sc.last), m.dup()));
-        }
+    } else if let Some(i) = sc.parts.iter().position(|p| is(&p.0, &sc.last)) {
+        chosen.put(i);
     }
     for path in &o.outs {
-        let refs: Vec<(&str, &Mesh)> = chosen.iter().map(|(n, m)| (n.as_str(), &**m)).collect();
         let fmt = if !o.format.is_empty() {
             o.format.as_str()
         } else if is_stl(path) {
@@ -963,20 +972,19 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<(String, BoxMesh)>, mut writt
             return Err(cat!(t!("unsupported output format: "), path));
         };
         let data = if w!("stl").is(fmt) {
-            export::stl(&refs.iter().map(|p| p.1).collect())
+            export::stl(&picked(&it.scene, &chosen).iter().map(|p| p.1).collect())
         } else if w!("obj").is(fmt) {
-            export::obj(&refs)
+            export::obj(&picked(&it.scene, &chosen))
         } else if w!("3mf").is(fmt) {
-            export::mf3(&refs, &it.scene.units)?
+            export::mf3(&picked(&it.scene, &chosen), &it.scene.units)?
         } else {
             if it.scene.uv_maps() {
                 load_images(&mut it.scene)?;
             }
-            animated(&mut it, &refs, &chosen, src, o, n, fps)?
+            animated(&mut it, &chosen, src, o, n, fps)?
         };
         write_file(path, &data)?;
         written.put(st(path));
-        discard(refs);
     }
     if !o.scene && !o.outs.is_empty() {
         left_out(&mut it.scene, &chosen);
@@ -990,7 +998,7 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<(String, BoxMesh)>, mut writt
     if sc.has_coat_map() && o.outs.iter().any(|p| ends_with_ci(p, ".glb")) {
         warns.put(t!("GLB export omits clearcoat_tex (CPU render only)").text());
     }
-    if !o.outs.is_empty() && chosen.iter().any(|p| p.1.mat.fur().is_some()) {
+    if !o.outs.is_empty() && picked(sc, &chosen).iter().any(|p| p.1.mat.fur().is_some()) {
         warns.put(t!("fur() shows in renders only: the file has the part without its strands").text());
     }
     let mut pj = String::new();
