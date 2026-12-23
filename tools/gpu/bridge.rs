@@ -459,56 +459,55 @@ struct Node {
     /// references as the fourth numbers of the first box.
     boxes: [[f32; 4]; 4],
 }
-impl Node {
-    fn new(boxes: [[f32; 6]; 2], child: [u32; 2]) -> Node {
-        let side = |i: usize, k: usize, w: u32| [boxes[i][k], boxes[i][k + 1], boxes[i][k + 2], f32::from_bits(w)];
-        Node { boxes: [side(0, 0, child[0]), side(0, 3, child[1]), side(1, 0, 0), side(1, 3, 0)] }
-    }
-}
-const EMPTY: [f32; 6] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+/// A box: its low corner and its high one. In front of a tree, the number of what lies in it is the
+/// fourth of the first; the fourth of the second is not used.
+type Space = [[f32; 4]; 2];
+const EMPTY: Space = [[f32::INFINITY; 4], [f32::NEG_INFINITY; 4]];
 const LEAF: usize = 4;
 const BINS: usize = 16;
 
-fn join(a: &mut [f32; 6], b: &[f32; 6]) {
-    for k in 0..3 {
-        a[k] = a[k].min(b[k]);
-        a[k + 3] = a[k + 3].max(b[k + 3]);
+#[inline(always)]
+fn join(a: &mut Space, b: &Space) {
+    for k in 0..4 {
+        a[0][k] = if b[0][k] < a[0][k] { b[0][k] } else { a[0][k] };
+        a[1][k] = if b[1][k] > a[1][k] { b[1][k] } else { a[1][k] };
     }
 }
-fn area(b: &[f32; 6]) -> f32 {
-    let d = [b[3] - b[0], b[4] - b[1], b[5] - b[2]];
+fn area(b: &Space) -> f32 {
+    let d = [b[1][0] - b[0][0], b[1][1] - b[0][1], b[1][2] - b[0][2]];
     if d[0] < 0.0 { 0.0 } else { d[0] * d[1] + d[1] * d[2] + d[2] * d[0] }
 }
-fn middle(b: &[f32; 6], k: usize) -> f32 {
-    0.5 * (b[k] + b[k + 3])
+/// Twice the middle.
+#[inline(always)]
+fn middle(b: &Space) -> [f32; 4] {
+    std::array::from_fn(|k| b[0][k] + b[1][k])
 }
 
-/// Orders `ids` into the leaves of a tree at most `depth` nodes deep, which is what the walk's stack
-/// holds. Gives the root's reference and box; `first` is where `ids` begins in the whole order.
-fn grow(ids: &mut [u32], first: usize, depth: u32, items: &[[f32; 6]], tasks: usize, nodes: &mut Vec<Node>) -> (u32, [f32; 6]) {
-    let n = ids.len();
+/// Orders `items` into the leaves of a tree at most `depth` nodes deep, which is what the walk's stack
+/// holds. Gives the root's reference and box; `first` is where `items` begins in the whole order.
+fn grow(items: &mut [Space], first: usize, depth: u32, tasks: usize, nodes: &mut Vec<Node>) -> (u32, Space) {
+    let n = items.len();
     let mut all = EMPTY;
     let mut mids = EMPTY;
-    for &i in ids.iter() {
-        let b = &items[i as usize];
+    for b in items.iter() {
         join(&mut all, b);
-        let c = [middle(b, 0), middle(b, 1), middle(b, 2)];
-        join(&mut mids, &[c[0], c[1], c[2], c[0], c[1], c[2]]);
+        let c = middle(b);
+        join(&mut mids, &[c, c]);
     }
     if n <= LEAF {
         return (0x8000_0000 | ((n as u32 - 1) << 29) | first as u32, all);
     }
-    let size = |k: usize| mids[k + 3] - mids[k];
+    let size = |k: usize| mids[1][k] - mids[0][k];
     let axis = (1..3).fold(0, |a, k| if size(k) > size(a) { k } else { a });
     let scale = BINS as f32 / size(axis);
-    let bin = |i: u32| (((middle(&items[i as usize], axis) - mids[axis]) * scale) as usize).min(BINS - 1);
+    let bin = |b: &Space| (((b[0][axis] + b[1][axis] - mids[0][axis]) * scale) as usize).min(BINS - 1);
     let mut cut = 0;
     if size(axis) > 0.0 && scale.is_finite() {
         let mut bins = [(0usize, EMPTY); BINS];
-        for &i in ids.iter() {
-            let b = &mut bins[bin(i)];
-            b.0 += 1;
-            join(&mut b.1, &items[i as usize]);
+        for b in items.iter() {
+            let to = &mut bins[bin(b)];
+            to.0 += 1;
+            join(&mut to.1, b);
         }
         let mut right = [(0usize, EMPTY); BINS + 1];
         for k in (0..BINS).rev() {
@@ -530,27 +529,25 @@ fn grow(ids: &mut [u32], first: usize, depth: u32, items: &[[f32; 6]], tasks: us
     let mid = if cut > 0 {
         let mut m = 0;
         for i in 0..n {
-            if bin(ids[i]) < cut {
-                ids.swap(i, m);
+            if bin(&items[i]) < cut {
+                items.swap(i, m);
                 m += 1;
             }
         }
         m
     } else {
-        ids.select_nth_unstable_by(n / 2, |&a, &b| {
-            middle(&items[a as usize], axis).total_cmp(&middle(&items[b as usize], axis)).then(a.cmp(&b))
-        });
+        items.select_nth_unstable_by(n / 2, |a, b| middle(a)[axis].total_cmp(&middle(b)[axis]).then(a[0][3].total_cmp(&b[0][3])));
         n / 2
     };
     let at = nodes.len();
-    nodes.push(Node::new([EMPTY; 2], [0; 2]));
-    let (l, r) = ids.split_at_mut(mid);
+    nodes.push(Node { boxes: [[0.0; 4]; 4] });
+    let (l, r) = items.split_at_mut(mid);
     let (a, b) = if tasks > 1 && n > 1 << 14 {
         let mut more = Vec::new();
         let (a, mut b) = std::thread::scope(|s| {
             let more = &mut more;
-            let t = s.spawn(move || grow(r, first + mid, depth - 1, items, tasks / 2, more));
-            let a = grow(l, first, depth - 1, items, tasks - tasks / 2, nodes);
+            let t = s.spawn(move || grow(r, first + mid, depth - 1, tasks / 2, more));
+            let a = grow(l, first, depth - 1, tasks - tasks / 2, nodes);
             (a, t.join().expect("tree builder panicked"))
         });
         let shift = |c: u32| if c >> 31 == 0 { c + nodes.len() as u32 } else { c };
@@ -564,32 +561,39 @@ fn grow(ids: &mut [u32], first: usize, depth: u32, items: &[[f32; 6]], tasks: us
         nodes.append(&mut more);
         (a, b)
     } else {
-        (grow(l, first, depth - 1, items, 1, nodes), grow(r, first + mid, depth - 1, items, 1, nodes))
+        (grow(l, first, depth - 1, 1, nodes), grow(r, first + mid, depth - 1, 1, nodes))
     };
-    nodes[at] = Node::new([a.1, b.1], [a.0, b.0]);
+    nodes[at] = pair(a, b);
     (at as u32, all)
 }
 
+fn pair(a: (u32, Space), b: (u32, Space)) -> Node {
+    let with = |p: [f32; 4], w: u32| [p[0], p[1], p[2], f32::from_bits(w)];
+    Node { boxes: [with(a.1[0], a.0), with(a.1[1], b.0), with(b.1[0], 0), with(b.1[1], 0)] }
+}
+
 /// The tree over things in these boxes, and their numbers in the order of its leaves.
-fn tree(items: &[[f32; 6]]) -> (Vec<Node>, Vec<u32>) {
-    let mut ids: Vec<u32> = (0..items.len() as u32).collect();
+fn tree(mut items: Vec<Space>) -> (Vec<Node>, Vec<u32>) {
+    for (i, b) in items.iter_mut().enumerate() {
+        b[0][3] = f32::from_bits(i as u32);
+    }
     let mut nodes = Vec::with_capacity(items.len() / 2 + 1);
     let tasks = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if !ids.is_empty() {
-        let (root, all) = grow(&mut ids, 0, 32, items, tasks, &mut nodes);
+    if !items.is_empty() {
+        let root = grow(&mut items, 0, 32, tasks, &mut nodes);
         if nodes.is_empty() {
             // So few that the root is a leaf: the walk starts at a node.
-            nodes.push(Node::new([all, EMPTY], [root, root]));
+            nodes.push(pair(root, (root.0, EMPTY)));
         }
     }
-    (nodes, ids)
+    (nodes, items.iter().map(|b| b[0][3].to_bits()).collect())
 }
 
 /// The box round points that are `r` wide.
-fn around(points: &[[f32; 4]], r: f32) -> [f32; 6] {
+fn around(points: &[[f32; 4]], r: f32) -> Space {
     let mut b = EMPTY;
     for p in points {
-        join(&mut b, &[p[0] - r, p[1] - r, p[2] - r, p[0] + r, p[1] + r, p[2] + r]);
+        join(&mut b, &[[p[0] - r, p[1] - r, p[2] - r, 0.0], [p[0] + r, p[1] + r, p[2] + r, 0.0]]);
     }
     b
 }
@@ -702,7 +706,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     if count == 0 || count > 1 << 25 || rgba.len() != count * 4 || blobs[0].len() != 272 || blobs[1].len() < triangles * 48 || triangles >= 1 << 29 {
         return Err("invalid picture size or incomplete triangles".to_owned());
     }
-    let start = Instant::now();
+    let (start, told) = (Instant::now(), told());
     // RawMat: its fourth vector has the metal and the glass.
     let number = |m: &[u8], i: usize| f32::from_ne_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
     let clear = blobs[4].chunks_exact(224).any(|m| number(m, 56) > 0.0 && number(m, 48) < 1.0);
@@ -747,7 +751,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         drop(Memory { driver: d, held: std::mem::take(&mut gpu.held) });
         let mut kept = Memory { driver: d, held: Vec::new() };
         let corners = vectors(&blobs[1][..triangles * 48]);
-        let (nodes, ids) = tree(&corners.chunks_exact(3).map(|t| around(t, 0.0)).collect::<Vec<_>>());
+        let (nodes, ids) = tree(corners.chunks_exact(3).map(|t| around(t, 0.0)).collect());
         // In the order of the leaves, each triangle's number beside its first corner.
         let mut order = Vec::with_capacity(corners.len());
         for i in ids {
@@ -777,10 +781,10 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
             let far = a[0].abs().max(a[1].abs()).max(a[2].abs());
             around(&[a, [a[0] + e[0], a[1] + e[1], a[2] + e[2], 0.0]], a[3].max(a[3] + e[3]) + far * 5e-7)
         }).collect();
-        let (nodes, ids) = tree(&boxes);
+        let (nodes, ids) = tree(boxes);
         let (pieces, looks): (Vec<_>, Vec<_>) = ids.iter().map(|&i| i as usize * 3).map(|i| ([hair[i], hair[i + 1]], hair[i + 2])).unzip();
-        if told() {
-            eprintln!("gpu: {} pieces of fur", pieces.len());
+        if told {
+            eprintln!("gpu: {} pieces of fur after {:.0} ms", pieces.len(), start.elapsed().as_secs_f64() * 1e3);
         }
         job.hair = [memory.put(bytes_of(&nodes), "the tree of the fur")?, memory.put(bytes_of(&pieces), "the fur")?,
             memory.put(bytes_of(&looks), "the colours of the fur")?];
@@ -822,7 +826,6 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     }
     timings.build_ms = start.elapsed().as_secs_f64() * 1e3;
 
-    let told = told();
     let spent: [std::cell::Cell<(u32, f64, f64)>; 12] = Default::default();
     // A launch is kept to a fraction of a second, or a card that also draws the screen would freeze
     // it and be reset. Samples and pixels per launch do not change the picture.
