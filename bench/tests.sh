@@ -101,6 +101,9 @@ rm -rf "$tdir"
 echo "== native Metal sources still translate (tools/metal/test_compat.py)"
 if ! python3 tools/metal/test_compat.py; then status=1; fi
 
+echo "== the FBX build still fits the sources (tools/fbx/test_build.py)"
+if ! python3 tools/fbx/test_build.py; then status=1; fi
+
 echo "== fuzz seeds $SEEDS"
 if ! python3 bench/fuzz.py run --seeds "$SEEDS" --jobs "$JOBS"; then status=1; fi
 

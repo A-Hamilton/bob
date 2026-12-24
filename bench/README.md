@@ -1,5 +1,7 @@
 # Benchmarks and tests
 
+- `python3 bench/test_fbx.py` checks the optional FBX build's records, animation and CLI. See the [FBX guide](../docs/FBX.md#verification)
+  for an independent reimport with Blender. Set `BOB` to the build under test.
 - `python3 bench/compare.py` checks every part in `bench/tasks` against Sculta (volume,
   watertightness, components, genus) and times both.
 - `python3 bench/blender_bench.py` adds Blender and writes `results/BLENDER.md` and `results/blender.json`.

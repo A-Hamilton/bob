@@ -1,0 +1,552 @@
+// Scene export to FBX 7.4. All inputs are in memory. Only cli.rt reads files.
+use crate::anim::Moved;
+use crate::at::{At, AtMut};
+use crate::conv::{Strict, ToF64, ToU32};
+use crate::export::{self, Shaded, Take};
+use crate::fbx_anim::{animate, attribute, layers, model, position, skeleton, skin};
+use crate::fbx_bin::File;
+use crate::fbx_shape::{Track, MAX_OFFSETS};
+use crate::lang::*;
+use crate::math::*;
+use crate::mesh::*;
+use crate::rig::Quat;
+use crate::text::{is, st, Piece};
+
+fn layer(f: &mut File, kind: &str, name: &str, mapping: &str, reference: &str) -> usize {
+    let a = f.begin(kind);
+    f.int(0);
+    f.props(a, 1);
+    f.integer("Version", 101);
+    f.text("Name", name);
+    f.text("MappingInformationType", mapping);
+    f.text("ReferenceInformationType", reference);
+    a
+}
+
+// Preserve explicit OBJ UVs. For unwrapped corners, use the dominant plane
+// of the triangle, keeping all three corners on the same side of a box.
+fn coordinates(f: &mut File, sh: &Shaded, scale: Real, aspect: Real) {
+    let a = layer(f, "LayerElementUV", "UVMap", "ByPolygonVertex", "IndexToDirect");
+    let uv = f.array("UV", b'd', sh.idx.len().times(2));
+    let scale = if scale > rl(0.0) { scale } else { rl(1.0) };
+    let mut plane = 0;
+    for (i, p) in sh.pos.iter().enumerate() {
+        if i % 3 == 0 {
+            let n = sh.pos.at(i.up()).sub(*p).cross(sh.pos.at(i.plus(2)).sub(*p));
+            let (x, y, z) = (n.x.abs(), n.y.abs(), n.z.abs());
+            plane = if x >= y && x >= z { 0 } else if y >= z { 1 } else { 2 };
+        }
+        let t = sh.uv.get(i).copied().unwrap_or(V3::zero());
+        if t.z != rl(0.0) {
+            f.real(t.x);
+            f.real(t.y);
+        } else {
+            f.real((if plane == 0 { p.y } else { p.x }) / scale);
+            f.real((if plane == 2 { p.y } else { p.z }) * aspect / scale);
+        }
+    }
+    f.leaf(uv, 1);
+    let idx = f.array("UVIndex", b'i', sh.idx.len());
+    for i in 0..sh.idx.len() {
+        f.raw32(i.u32());
+    }
+    f.leaf(idx, 1);
+    f.end(a);
+}
+
+fn next_corner(i: usize) -> usize {
+    if i % 3 == 2 { i.minus(2) } else { i.up() }
+}
+
+/// FBX stores one corner index per undirected edge. Preserve the creases
+/// already chosen by shade(), including on triangulated polygon interiors.
+fn smoothing(f: &mut File, sh: &Shaded) {
+    let mut keys = room(sh.idx.len());
+    for (i, a) in sh.idx.iter().enumerate() {
+        let b = *sh.idx.at(next_corner(i));
+        keys.put(pkey((*a).min(b), (*a).max(b)));
+    }
+    let order = sort_order(&keys);
+    let mut edges = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let a = *order.at(i);
+        let mut end = i.up();
+        while end < order.len() && keys.at(*order.at(end)) == keys.at(a) {
+            end = end.up();
+        }
+        let mut smooth = false;
+        if end == i.plus(2) {
+            let b = *order.at(i.up());
+            let (c, d) = if sh.idx.at(a) == sh.idx.at(b) { (b, next_corner(b)) } else { (next_corner(b), b) };
+            smooth = sh.nrm.at(a).sub(*sh.nrm.at(c)).len2() < rl(1e-12)
+                && sh.nrm.at(next_corner(a)).sub(*sh.nrm.at(d)).len2() < rl(1e-12);
+        }
+        edges.put((a.u32(), smooth));
+        i = end;
+    }
+    let idx = f.array("Edges", b'i', edges.len());
+    for (corner, _) in &edges {
+        f.raw32(*corner);
+    }
+    f.leaf(idx, 1);
+    let a = layer(f, "LayerElementSmoothing", "", "ByEdge", "Direct");
+    let values = f.array("Smoothing", b'i', edges.len());
+    for (_, smooth) in &edges {
+        f.raw32(*smooth as u32);
+    }
+    f.leaf(values, 1);
+    f.end(a);
+}
+
+
+/// Bob's triangulator sometimes adds a centroid for a face with collinear
+/// edges. Record its original ring for both skin weights and shape offsets.
+fn geometry(f: &mut File, id: u64, name: &str, mesh: &Mesh, pivot: V3, cm: Real, aspect: Real) -> Vec<(u32, Vec<usize>)> {
+    let sh = export::shade(mesh);
+    let a = f.object("Geometry", id, name, "Mesh");
+    f.integer("GeometryVersion", 124);
+    let mut fans: Vec<(u32, Vec<usize>)> = Vec::new();
+    let mut extra = Vec::new();
+    for (i, idx) in sh.idx.iter().enumerate() {
+        if *idx as usize >= mesh.verts.len() {
+            if *idx as usize == mesh.verts.len().plus(fans.len()) {
+                fans.put((*idx, Vec::new()));
+                extra.put(*sh.pos.at(i));
+            }
+            fans.at_mut((*idx as usize).minus(mesh.verts.len())).1.put(*sh.idx.at(i.up()) as usize);
+        }
+    }
+    let coords = f.array("Vertices", b'd', mesh.verts.len().plus(extra.len()).times(3));
+    for vs in [&mesh.verts, &extra] {
+        for p in vs {
+            f.point(p.sub(pivot).mul(cm));
+        }
+    }
+    f.leaf(coords, 1);
+    let index = f.array("PolygonVertexIndex", b'i', sh.idx.len());
+    for (i, v) in sh.idx.iter().enumerate() {
+        f.raw32(if i % 3 == 2 { !*v } else { *v });
+    }
+    f.leaf(index, 1);
+    let normals = layer(f, "LayerElementNormal", "", "ByPolygonVertex", "Direct");
+    let ns = f.array("Normals", b'd', sh.nrm.len().times(3));
+    for n in &sh.nrm {
+        f.point(*n);
+    }
+    f.leaf(ns, 1);
+    f.end(normals);
+    smoothing(f, &sh);
+    coordinates(f, &sh, mesh.mat.tscale, aspect);
+    let mat = layer(f, "LayerElementMaterial", "", "AllSame", "IndexToDirect");
+    let values = f.array("Materials", b'i', 1);
+    f.raw32(0);
+    f.leaf(values, 1);
+    f.end(mat);
+    let l = f.begin("Layer");
+    f.int(0);
+    f.props(l, 1);
+    f.integer("Version", 100);
+    for kind in ["LayerElementNormal", "LayerElementMaterial", "LayerElementUV", "LayerElementSmoothing"] {
+        let e = f.begin("LayerElement");
+        f.text("Type", kind);
+        f.integer("TypedIndex", 0);
+        f.end(e);
+    }
+    f.end(l);
+    f.end(a);
+    fans
+}
+
+// Embed only maps used by selected meshes, as PNGs. Don't leak the
+// machine's absolute input paths. Reuse an image and texture for every
+// occurrence of that map and colour space.
+fn texture(f: &mut File, im: &Img, color: bool) -> u64 {
+    let mut pixels = room(im.w.times(im.h).times(3));
+    for i in 0..im.w.times(im.h) {
+        let p = im.px.at(i);
+        for x in [p.x, p.y, p.z] {
+            pixels.put(export::level(x, color));
+        }
+    }
+    let png = export::png(im.w, im.h, 3, &pixels);
+    let mut hash = 0u64;
+    for b in &png {
+        hash = (hash ^ *b as u64).wrapping_mul(1099511628211);
+    }
+    let name = cat!("bob_", hash, ".png");
+    let video = f.reserve();
+    let a = f.object("Video", video, &name, "Clip");
+    f.text("Type", "Clip");
+    let p = f.begin("Properties70");
+    f.p_text("Path", &name);
+    f.end(p);
+    f.integer("UseMipMap", 0);
+    f.text("Filename", &name);
+    f.text("RelativeFilename", &name);
+    f.blob("Content", &png);
+    f.end(a);
+    let id = f.reserve();
+    let a = f.object("Texture", id, &name, "TextureVideoClip");
+    f.text("Type", "TextureVideoClip");
+    f.integer("Version", 202);
+    f.text("TextureName", &cat!(&name, "\0\x01Texture"));
+    let p = f.begin("Properties70");
+    f.p_text("UVSet", "UVMap");
+    f.end(p);
+    f.text("Media", &cat!(&name, "\0\x01Video"));
+    f.text("FileName", &name);
+    f.text("RelativeFilename", &name);
+    f.end(a);
+    f.link(video, id, "");
+    id
+}
+
+fn material(f: &mut File, node: u64, name: &str, m: &Material, images: &Vec<(u8, bool, Img)>, textures: &mut Vec<(u8, bool, u64)>) -> u64 {
+    let id = f.reserve();
+    let a = f.object("Material", id, if m.name.is_empty() { name } else { &m.name }, "");
+    f.integer("Version", 102);
+    f.text("ShadingModel", "phong");
+    f.integer("MultiLayer", 0);
+    let p = f.begin("Properties70");
+    let gloss = 1.0 - m.roughness;
+    f.p_vec("DiffuseColor", "Color", export::mean_color(m));
+    f.p_real("DiffuseFactor", rl(1.0));
+    f.p_vec("EmissiveColor", "Color", m.emissive);
+    f.p_real("EmissiveFactor", m.emission_strength);
+    f.p_real("SpecularFactor", rl(0.25));
+    f.p_real("Shininess", gloss * gloss * 100.0);
+    f.p_real("ShininessExponent", gloss * gloss * 100.0);
+    f.p_real("ReflectionFactor", m.metallic);
+    f.p_real("Metalness", m.metallic);
+    f.p_real("Roughness", m.roughness);
+    f.p_real("Opacity", m.alpha);
+    f.p_real("TransparencyFactor", 1.0 - m.alpha);
+    f.p_vec("TransparentColor", "Color", V3::splat(1.0 - m.alpha));
+    f.p_real("BumpFactor", if m.bump > rl(0.0) { m.bump } else { rl(1.0) });
+    f.p_real("ClearCoat", m.clearcoat);
+    f.p_real("Transmission", m.transmission);
+    f.p_real("IndexOfRefraction", m.ior);
+    if !m.shader.is_empty() {
+        f.p_text("BobShader", &m.shader);
+    }
+    f.end(p);
+    f.end(a);
+    f.link(id, node, "");
+    for (i, prop) in ["DiffuseColor", "ShininessExponent", "Bump", "ClearCoat", "NormalMap"].iter().enumerate() {
+        let ti = *m.ti.at(i);
+        if ti == 0 {
+            continue;
+        }
+        let color = i == 0;
+        let tex = match textures.iter().find(|t| t.0 == ti && t.1 == color) {
+            Some(t) => t.2,
+            None => {
+                let im = images.iter().find(|t| t.0 == ti && t.1 == color).expect("the selected map is loaded");
+                let key = texture(f, &im.2, color);
+                textures.put((ti, color, key));
+                key
+            }
+        };
+        f.link(tex, id, *prop);
+        if color && m.emissive.max_comp() > rl(0.0) {
+            f.link(tex, id, "EmissiveColor");
+        }
+    }
+    id
+}
+
+fn group(f: &mut File, sc: &Scene, groups: &mut Vec<(String, u64)>, g: &str, cm: Real) -> u64 {
+    let mut names = Vec::new();
+    let mut path = g;
+    let mut parent = 0;
+    while !path.is_empty() {
+        if let Some((_, id)) = groups.iter().find(|p| is(&p.0, path)) {
+            parent = *id;
+            break;
+        }
+        names.put(path);
+        path = export::parent(path);
+    }
+    while let Some(path) = names.pop() {
+        let above = export::parent(path);
+        let by = export::origin(&sc.tags, path).sub(export::origin(&sc.tags, above));
+        let id = f.reserve();
+        let short = if above.is_empty() { path } else { path.get(above.len().up()..).unwrap_or(path) };
+        model(f, id, short, "Null", parent, position(by), cm);
+        groups.put((st(path), id));
+        parent = id;
+    }
+    parent
+}
+
+fn basis(x: V3, y: V3, z: V3) -> Quat {
+    let [a, b, c, w] = export::quat_of(x, y, z);
+    Quat { w, v: v3(a, b, c) }
+}
+
+#[derive(Drop)]
+struct Lamp {
+    path: Vec<Moved>,
+    color: Vec<V3>,
+    intensity: Vec<V3>,
+}
+
+/// Extra samples needed by the FBX writer. Static scene channels stay empty.
+#[derive(Drop)]
+pub struct Recording {
+    pub enabled: bool,
+    pub shapes: Vec<Track>,
+    pub limit: usize,
+    pub changed_lights: bool,
+    lamps: Vec<Lamp>,
+    lens: Vec<V3>,
+    focus: Vec<V3>,
+    fov: Vec<V3>,
+}
+
+fn record<T: Copy + PartialEq>(samples: &mut Vec<T>, k: usize, first: T, now: T) {
+    if samples.is_empty() {
+        if first == now {
+            return;
+        }
+        *samples = filled(k, first);
+    }
+    samples.put(now);
+}
+
+fn aspect(sc: &Scene) -> Real {
+    rl(sc.render.width.f64()) / sc.render.height.max(1).f64()
+}
+
+fn focal(c: &Camera, ratio: Real) -> Real {
+    18.0 / ratio / deg(c.fov * 0.5).tan()
+}
+
+fn focus(c: &Camera) -> Real {
+    if c.focus > rl(0.0) { c.focus } else { c.pos.to(c.target) }
+}
+
+fn lamp_pose(l: &Light) -> Moved {
+    let mut m = position(l.pos);
+    if l.ty() != L_POINT && l.dir.len2() > rl(0.0) {
+        let y = l.dir.norm().neg();
+        let x = perp(y);
+        m.q = basis(x, y, x.cross(y));
+    }
+    m
+}
+
+fn sun(w: &World) -> Light {
+    Light::sun(w.sun_dir.neg(), w.sun_color, w.sun_strength, w.sun_size)
+}
+
+impl Recording {
+    pub fn new(enabled: bool, parts: usize) -> Recording {
+        let mut shapes = Vec::new();
+        if enabled {
+            for _ in 0..parts {
+                shapes.put(Track::new());
+            }
+        }
+        Recording { enabled, shapes, limit: MAX_OFFSETS, changed_lights: false, lamps: Vec::new(), lens: Vec::new(), focus: Vec::new(), fov: Vec::new() }
+    }
+
+    fn lamp(&mut self, i: usize, k: usize, first: &Light, now: &Light) {
+        if k == 0 {
+            self.lamps.put(Lamp { path: Vec::new(), color: Vec::new(), intensity: Vec::new() });
+            return;
+        }
+        let l = self.lamps.at_mut(i);
+        record(&mut l.path, k, lamp_pose(first), lamp_pose(now));
+        record(&mut l.color, k, first.color, now.color);
+        record(&mut l.intensity, k, V3::splat(first.power * 100.0), V3::splat(now.power * 100.0));
+    }
+
+    pub fn sample(&mut self, base: &Scene, frame: &Scene, k: usize) {
+        if !self.enabled {
+            return;
+        }
+        let (a, b) = (&base.camera, &frame.camera);
+        if a.set {
+            let cm = export::unit_mm(&base.units) / 10.0;
+            let ratio = aspect(base);
+            record(&mut self.lens, k, V3::splat(focal(a, ratio)), V3::splat(focal(b, ratio)));
+            record(&mut self.fov, k, V3::splat(a.fov), V3::splat(b.fov));
+            // Blender's FBX writer and reader use thousandths of a scene
+            // unit for the focus curve, but scene units for the static value.
+            record(&mut self.focus, k, V3::splat(focus(a) * cm * 1000.0), V3::splat(focus(b) * cm * 1000.0));
+        }
+        self.changed_lights |= base.lights.len() != frame.lights.len();
+        for (i, l) in base.lights.iter().enumerate() {
+            let other = frame.lights.get(i).filter(|v| v.ty() == l.ty());
+            self.changed_lights |= other.is_none();
+            self.lamp(i, k, l, other.unwrap_or(l));
+        }
+        if base.world.sun_strength > rl(0.0) {
+            self.lamp(base.lights.len(), k, &sun(&base.world), &sun(&frame.world));
+        } else {
+            self.changed_lights |= frame.world.sun_strength > rl(0.0);
+        }
+    }
+}
+
+fn camera(f: &mut File, sc: &Scene, cm: Real, track: &Take, rec: &Recording, spans: &mut Vec<Clip>, layers: &Vec<u64>, fps: usize) {
+    let c = &sc.camera;
+    let id = f.reserve();
+    let mut home = export::seen(c);
+    // FBX cameras look down +X with +Y up, Bob's reference pose is +Y/+Z.
+    let turn = basis(vf(0.0, 1.0, 0.0), vf(0.0, 0.0, 1.0), vf(1.0, 0.0, 0.0));
+    home.q = home.q.mul(turn);
+    model(f, id, "Camera", "Camera", 0, home, cm);
+    let attr = f.reserve();
+    let a = f.object("NodeAttribute", attr, "Camera", "Camera");
+    f.text("TypeFlags", "Camera");
+    f.integer("GeometryVersion", 124);
+    let p = f.begin("Properties70");
+    let aspect = aspect(sc);
+    let h = 36.0 / aspect;
+    let tan = deg(c.fov * 0.5).tan();
+    f.p_real("FilmWidth", rl(36.0 / 25.4));
+    f.p_real("FilmHeight", h / 25.4);
+    f.p_real("FocalLength", focal(c, aspect));
+    f.p_int("ApertureMode", "enum", 2);
+    f.p_real("FieldOfView", c.fov);
+    f.p_real("FieldOfViewX", (tan * aspect).atan() * 360.0 / PI);
+    f.p_real("FieldOfViewY", c.fov);
+    f.p_real("NearPlane", rl(0.1));
+    f.p_real("FarPlane", rl(1000000.0));
+    f.p_real("AspectWidth", rl(sc.render.width.f64()));
+    f.p_real("AspectHeight", rl(sc.render.height.f64()));
+    f.p_real("FocusDistance", focus(c) * cm);
+    f.p_int("UseDepthOfField", "bool", (c.aperture > rl(0.0)) as u32);
+    f.p_int("CameraProjectionType", "enum", c.ortho as u32);
+    // Blender interprets OrthoZoom as a width in metres, independent of UnitScaleFactor.
+    f.p_real("OrthoZoom", c.target.sub(c.pos).len() * tan * 2.0 * aspect * cm / 100.0);
+    f.end(p);
+    f.end(a);
+    f.link(attr, id, "");
+    attribute(f, attr, "FocalLength", "d|FocalLength", &rec.lens, spans, layers, fps);
+    attribute(f, attr, "FieldOfView", "d|FieldOfView", &rec.fov, spans, layers, fps);
+    attribute(f, attr, "FocusDistance", "d|FocusDistance", &rec.focus, spans, layers, fps);
+    let mut path = track.path.clone();
+    for m in path.iter_mut() {
+        m.q = m.q.mul(turn);
+    }
+    animate(f, id, home, &path, cm, spans, layers, fps, false);
+}
+
+fn light(f: &mut File, l: &Light, i: usize, cm: Real, lamp: &Lamp, spans: &mut Vec<Clip>, layers: &Vec<u64>, fps: usize) {
+    let name = cat!(&l.kind, '_', i);
+    let home = lamp_pose(l);
+    let id = f.reserve();
+    model(f, id, &name, "Light", 0, home, cm);
+    let attr = f.reserve();
+    let a = f.object("NodeAttribute", attr, &name, "Light");
+    f.text("TypeFlags", "Light");
+    let p = f.begin("Properties70");
+    f.p_int("LightType", "enum", match l.ty() { L_SUN => 1, L_SPOT => 2, L_AREA => 3, _ => 0 });
+    f.p_vec("Color", "Color", l.color);
+    f.p_real("Intensity", l.power * 100.0);
+    f.p_real("OuterAngle", l.angle);
+    f.p_real("InnerAngle", l.angle * (1.0 - l.blend));
+    f.p_real("Width", l.size * cm);
+    f.p_real("Height", if l.size2 > rl(0.0) { l.size2 * cm } else { l.size * cm });
+    f.end(p);
+    f.end(a);
+    f.link(attr, id, "");
+    animate(f, id, home, &lamp.path, cm, spans, layers, fps, false);
+    attribute(f, attr, "Intensity", "d|Intensity", &lamp.intensity, spans, layers, fps);
+    attribute(f, attr, "Color", "", &lamp.color, spans, layers, fps);
+}
+
+pub fn write(parts: &Vec<(&str, &Mesh)>, sc: &Scene, takes: &Vec<Take>, spans: &mut Vec<Clip>, rec: &Recording, fps: usize, images: &Vec<(u8, bool, Img)>) -> Result<Vec<u8>, String> {
+    let tracks = &rec.shapes;
+    let cm = export::unit_mm(&sc.units) / 10.0;
+    let mut f = File::new(fps, spans.iter().map(|s| s.n).max().unwrap_or(1).minus(1));
+    let layers = layers(&mut f, spans, fps);
+    let instances = sc.glb_instances.as_ref();
+    let mut shared: Vec<Option<(u64, u64)>> = filled(instances.map_or(0, |v| v.groups), None);
+    let mut groups = Vec::new();
+    let mut textures = Vec::new();
+    let mut rigs = Vec::new();
+    let mut joints = Vec::new();
+    for (i, (name, part)) in parts.iter().enumerate() {
+        calm();
+        let t = takes.at(i);
+        let bound = !t.poses.is_empty();
+        // Use the same safe-to-share placements as GLB. Keep world-space
+        // geometry for animated parts, shape targets and box-projected maps.
+        let copy = if bound || !t.path.is_empty() || tracks.at(i).has_shapes() ||
+            (part.mat.ti != [0; 5] && part.mat.uv().is_empty()) {
+            None
+        } else {
+            instances.and_then(|v| v.placements.at(i).as_ref())
+        };
+        let mesh = if bound { &*t.rest } else { copy.map_or(*part, |c| &**c.source) };
+        let g = if bound { "" } else { export::group_of(&sc.tags, name) };
+        let parent = group(&mut f, sc, &mut groups, g, cm);
+        let above = export::origin(&sc.tags, g);
+        let pivot = if bound { V3::zero() } else if copy.is_some() || g.is_empty() || mesh.pivot.is_some() {
+            export::part_pivot(mesh, sc.pivot_default)
+        } else { above };
+        let id = f.reserve();
+        let mut home = position(pivot.sub(above));
+        if let Some(c) = copy {
+            let m = &c.transform;
+            let x = m.vector(vf(1.0, 0.0, 0.0));
+            let y = m.vector(vf(0.0, 1.0, 0.0));
+            let z = m.vector(vf(0.0, 0.0, 1.0));
+            home.s = v3(x.len(), y.len(), z.len());
+            home.q = basis(x.norm(), y.norm(), z.norm());
+            home.by = m.point(pivot).sub(above);
+        }
+        if mesh.faces.is_empty() {
+            model(&mut f, id, name, "Null", parent, home, cm);
+            continue;
+        }
+        model(&mut f, id, name, "Mesh", parent, home, cm);
+        if let Some((geo, mat)) = copy.and_then(|c| *shared.at(c.group)) {
+            f.link(geo, id, "");
+            f.link(mat, id, "");
+            continue;
+        }
+        let geo = f.reserve();
+        // Bob's box projection uses the image width as one tile on either axis.
+        // Prefer the colour map for the aspect if the maps disagree.
+        let ti = mesh.mat.ti.iter().find(|ti| **ti != 0).copied().unwrap_or(0);
+        let aspect = images.iter().find(|entry| entry.0 == ti).map_or(rl(1.0), |entry| rl(entry.2.w.f64()) / entry.2.h.max(1).f64());
+        let fans = geometry(&mut f, geo, name, mesh, pivot, cm, aspect);
+        f.link(geo, id, "");
+        let mat = material(&mut f, id, name, &mesh.mat, images, &mut textures);
+        if let Some(c) = copy {
+            *shared.at_mut(c.group) = Some((geo, mat));
+        }
+        if bound {
+            let k = export::number(&mut rigs, t);
+            if k == joints.len() {
+                joints.put(skeleton(&mut f, t, cm, spans, &layers, fps));
+            }
+            skin(&mut f, id, geo, t, joints.at(k), cm, &fans);
+        } else if !t.path.is_empty() {
+            let mut path = t.path.clone();
+            for m in path.iter_mut() {
+                m.by = m.of(pivot).sub(above);
+            }
+            animate(&mut f, id, home, &path, cm, spans, &layers, fps, false);
+        }
+        tracks.at(i).write(&mut f, geo, cm, spans, &layers, fps, &fans);
+    }
+    if sc.camera.set {
+        camera(&mut f, sc, cm, takes.at(parts.len()), rec, spans, &layers, fps);
+    }
+    for (i, l) in sc.lights.iter().enumerate() {
+        light(&mut f, l, i, cm, rec.lamps.at(i), spans, &layers, fps);
+    }
+    let w = &sc.world;
+    if w.sun_strength > rl(0.0) {
+        let i = sc.lights.len();
+        light(&mut f, &sun(w), i, cm, rec.lamps.at(i), spans, &layers, fps);
+    }
+    f.finish()
+}

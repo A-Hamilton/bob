@@ -38,6 +38,9 @@ MODERN = ["2026-07-28"]
 LEGACY = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 SUPPORTED = MODERN + LEGACY
 WINDOWS = os.name == "nt"
+FBX = os.environ.get("BOB_FBX") == "1"
+MESH_EXTS = (".glb", ".stl", ".obj", ".3mf") + ((".fbx",) if FBX else ())
+BATCH_EXTS = tuple(ext[1:] for ext in MESH_EXTS) + ("png",)
 IMAGE_BYTES = 700_000  # largest PNG sent back as-is (base64 grows it by a third)
 SHOW_WIDTH = 512  # default width of the picture sent back: images cost many tokens
 INSTRUCTIONS = (
@@ -51,14 +54,14 @@ SCRIPT = {"type": "string"}
 TOOLS = [
     {
         "name": "spec",
-        "description": "Bob's language reference. topic: none for the core, or materials, scene, anim, rig, sculta, cli, all.",
+        "description": "Bob's language reference. topic: none for the core, or materials, scene, anim, rig, sculta, " + ("fbx, " if FBX else "") + "cli, all.",
         "inputSchema": {"type": "object", "properties": {"topic": {"type": "string"}}},
         "annotations": {"readOnlyHint": True},
     },
     {
         "name": "eval",
         "description": "Run a script: warnings, then a line per part (F faces, WT=ok watertight or NO, pieces if not 1, g genus if not 0, "
-        "vol, bbox; like copies as one, name_0..9). out: files to write (.glb .stl .obj .3mf), the last part or all with scene=true. "
+        f"vol, bbox; like copies as one, name_0..9). out: files to write ({' '.join(MESH_EXTS)}), the last part or all with scene=true. "
         "Many models in one call: scripts {name: script} and/or sets [{var: value}, ...] (variants, replacing the script's "
         "top-level var = ...); writes out_dir/<name>[_k].<ext>, a JSON line each.",
         "inputSchema": {
@@ -117,6 +120,13 @@ TOOLS = [
         "annotations": {"readOnlyHint": True},
     },
 ]
+
+
+if FBX:
+    evaluation = next(tool for tool in TOOLS if tool["name"] == "eval")
+    evaluation["inputSchema"]["properties"]["shapes"] = {
+        "type": "object", "description": 'FBX blend shapes from individual parameter overrides, e.g. {"blink": 1}'
+    }
 
 
 class ToolError(Exception):
@@ -642,6 +652,20 @@ def variant(d):
     return ";".join("%s=%s" % (k, bob_value(v)) for k, v in d.items())
 
 
+def shape_args(args):
+    if "shapes" not in args:
+        return []
+    if not FBX:
+        raise ToolError("shapes requires the FBX build and BOB_FBX=1")
+    shapes = args["shapes"]
+    if not isinstance(shapes, dict):
+        raise ToolError("shapes must be an object with one parameter per FBX blend shape")
+    argv = []
+    for key, value in shapes.items():
+        argv += ["--shape", variant({key: value})]
+    return argv
+
+
 def tool_batch(args, job):
     """Many models in one bob run: scripts {name: script}, each with every variant in sets."""
     scripts = args.get("scripts")
@@ -663,7 +687,7 @@ def tool_batch(args, job):
     _, mode = find_bob()
     # --json: Bob prints JSON for a batch, but a lone script with no variants or
     # out_dir is not a batch, and would otherwise print its human report.
-    argv = ["eval", "--json"]
+    argv = ["eval", "--json"] + shape_args(args)
     for v in sets:
         argv += ["--variant", variant(v)]
     out_dir = get_str(args, "out_dir")
@@ -674,8 +698,8 @@ def tool_batch(args, job):
         raise ToolError("ext must be a list of file types")
     exts = [e.lower().lstrip(".") if isinstance(e, str) else e for e in exts]
     for e in exts:
-        if e not in ("glb", "stl", "obj", "3mf", "png"):
-            raise ToolError("ext is glb, stl, obj, 3mf or png")
+        if e not in BATCH_EXTS:
+            raise ToolError("ext is " + ", ".join(BATCH_EXTS[:-1]) + " or png")
     if out_dir:
         arg, full = bob_path(out_dir, cwd, mode)
         out_dir = full
@@ -733,14 +757,14 @@ def tool_eval(args, job):
     script = get_str(args, "script", True)
     cwd = work_dir(args)
     _, mode = find_bob()
-    argv = ["eval"]
+    argv = ["eval"] + shape_args(args)
     outs = args.get("out") or []
     if isinstance(outs, str):
         outs = [outs]
     if not isinstance(outs, list) or not all(isinstance(o, str) for o in outs):
         raise ToolError("out must be a list of file paths")
     for o in outs:
-        argv += ["--out", prepare_out(o, cwd, mode, (".glb", ".stl", ".obj", ".3mf"))]
+        argv += ["--out", prepare_out(o, cwd, mode, MESH_EXTS)]
     if args.get("scene"):
         argv.append("--scene")
     argv.append("-")

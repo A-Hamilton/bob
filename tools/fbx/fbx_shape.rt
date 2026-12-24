@@ -1,0 +1,248 @@
+// Blend shapes. Use Bob's control point order, never weld across a UV seam
+// or a pair of vertices that happen to coincide in the neutral shape.
+use crate::anim::Moved;
+use crate::at::At;
+use crate::conv::{Strict, ToF64, ToU32};
+use crate::fbx_anim::{curve, curve_node};
+use crate::fbx_bin::File;
+use crate::lang::Clip;
+use crate::math::*;
+use crate::mesh::Mesh;
+use crate::text::{is, Piece};
+
+#[derive(Drop)]
+struct Shape {
+    name: String,
+    offsets: Vec<(u32, V3)>,
+    hash: u64,
+}
+
+#[derive(Drop)]
+pub struct Track {
+    shapes: Vec<Shape>,
+    // Zero = neutral, otherwise one plus the index in shapes.
+    frames: Vec<usize>,
+    pub changed_skin: bool,
+    /// The last frame had other faces, and has the shape of the one before.
+    pub held: bool,
+    /// A frame with a shape of its own is mirrored: a shape cannot turn the faces over.
+    pub turned: bool,
+}
+
+/// A guard against unbounded frame-by-vertex storage on lengthy deformations.
+pub const MAX_OFFSETS: usize = 16000000;
+
+pub fn matches_mesh(base: &Mesh, target: &Mesh) -> bool {
+    base.verts.len() == target.verts.len() && base.faces == target.faces
+}
+
+/// Bob turns the faces of a mirrored part over.
+fn mirrored(base: &Mesh, target: &Mesh) -> bool {
+    base.verts.len() == target.verts.len() && base.faces.len() == target.faces.len()
+        && base.faces.iter().zip(target.faces.iter()).all(|(a, b)| a.len() == b.len() && a.iter().zip(b.iter().rev()).all(|(i, j)| *i == *j))
+}
+
+impl Track {
+    pub fn new() -> Track {
+        Track { shapes: Vec::new(), frames: Vec::new(), changed_skin: false, held: false, turned: false }
+    }
+
+    pub fn has_shapes(&self) -> bool {
+        !self.shapes.is_empty()
+    }
+
+    pub fn active(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
+    fn repeat(&mut self) {
+        self.frames.put(*self.frames.last().unwrap_or(&0));
+    }
+
+    fn add(&mut self, name: String, delta: Vec<(u32, V3)>, animated: bool, limit: &mut usize) -> Result<(), String> {
+        if delta.is_empty() {
+            if animated {
+                self.frames.put(0);
+            }
+            return Ok(());
+        }
+        let mut h = 0u64;
+        if animated {
+            for (i, v) in &delta {
+                h = crate::rig::mix(h ^ *i as u64, *v);
+            }
+            if let Some(i) = self.shapes.iter().position(|s| s.hash == h && s.offsets == delta) {
+                self.frames.put(i.up());
+                return Ok(());
+            }
+            self.frames.put(self.shapes.len().up());
+        }
+        if !animated && self.shapes.iter().any(|s| is(&s.name, &name)) {
+            return Err(cat!("--shape ", name, ": name already used by the FBX animation"));
+        }
+        if delta.len() > *limit {
+            return Err(t!("FBX: too many blend shape offsets; reduce frames or mesh resolution").text());
+        }
+        *limit = limit.minus(delta.len());
+        self.shapes.put(Shape { name, offsets: delta, hash: h });
+        Ok(())
+    }
+
+    /// Use a transform while it explains every vertex. On the first non-rigid
+    /// frame, convert earlier rigid frames into the same shape coordinate system.
+    pub fn sample(&mut self, base: &Mesh, part: Option<&Mesh>, path: &Vec<Moved>, end: bool, limit: &mut usize) -> Result<Option<Moved>, String> {
+        let Some(now) = part.filter(|m| matches_mesh(base, m) || mirrored(base, m)) else {
+            if end {
+                self.held |= part.is_some();
+                if self.active() {
+                    self.repeat();
+                }
+                return Ok(path.last().copied());
+            }
+            *self = Track::new();
+            return Ok(None);
+        };
+        if !self.active() {
+            if let Some(m) = crate::anim::motion(&base.verts, &now.verts) {
+                return Ok(Some(m));
+            }
+            for m in path {
+                let mut delta = Vec::new();
+                for (i, p) in base.verts.iter().enumerate() {
+                    let d = m.of(*p).sub(*p);
+                    if d.len2() > rl(1e-24) {
+                        delta.put((i.u32(), d));
+                    }
+                }
+                self.add(cat!("frame_", self.frames.len()), delta, true, limit)?;
+            }
+        }
+        self.turned |= !matches_mesh(base, now);
+        self.capture(base, now, cat!("frame_", self.frames.len()), true, limit)?;
+        // The caller uses the length of the path to detect missing frames.
+        Ok(Some(crate::fbx_anim::position(V3::zero())))
+    }
+
+    /// A shape on a skin is applied in bind space, before the joints move.
+    /// A normal pose reuses the same rest key and needs no vertex scan.
+    pub fn skin_sample(&mut self, base: &Mesh, part: Option<&Mesh>, end: bool, limit: &mut usize) -> Result<(), String> {
+        if let (Some(a), Some(now)) = (base.mat.bind(), part) {
+            if let Some(b) = now.mat.bind() {
+                if a.key == b.key && a.rest.len() == b.rest.len() {
+                    self.frames.put(0);
+                    return Ok(());
+                }
+                let turned = mirrored(base, now);
+                if (turned || matches_mesh(base, now)) && b.rest.len() == base.verts.len() && crate::rig::alike(&a.rig, &b.rig) {
+                    // FBX skin weights are fixed across all animation stacks.
+                    self.changed_skin |= a.rest.iter().zip(b.rest.iter()).any(|(x, y)| x.s.b != y.s.b || x.s.w != y.s.w);
+                    self.turned |= turned;
+                    return self.capture(base, now, cat!("frame_", self.frames.len()), true, limit);
+                }
+            }
+        }
+        self.changed_skin |= !end;
+        self.held |= end && part.is_some();
+        self.repeat();
+        Ok(())
+    }
+
+    pub fn capture(&mut self, base: &Mesh, now: &Mesh, name: String, animated: bool, limit: &mut usize) -> Result<(), String> {
+        let mut delta = Vec::new();
+        for (i, (p, q)) in base.verts.iter().zip(now.verts.iter()).enumerate() {
+            let at = if base.mat.bind().is_some() { now.mat.bind().map_or(*q, |b| b.rest.at(i).p) } else { *q };
+            let d = at.sub(*p);
+            if d.len2() > rl(1e-24) {
+                delta.put((i.u32(), d));
+            }
+        }
+        self.add(name, delta, animated, limit)
+    }
+
+    pub fn write(&self, f: &mut File, geo: u64, cm: Real, spans: &Vec<Clip>, layers: &Vec<u64>, fps: usize, fans: &Vec<(u32, Vec<usize>)>) {
+        if self.shapes.is_empty() {
+            return;
+        }
+        let deformer = f.reserve();
+        let a = f.object("Deformer", deformer, "Shapes", "BlendShape");
+        f.integer("Version", 100);
+        f.end(a);
+        f.link(deformer, geo, "");
+        for (i, shape) in self.shapes.iter().enumerate() {
+            let ch = f.reserve();
+            let a = f.object("Deformer", ch, &shape.name, "BlendShapeChannel");
+            f.integer("Version", 100);
+            let p = f.begin("Properties70");
+            let prop = f.property("DeformPercent", "Number", "", "A");
+            f.double(rl(0.0));
+            f.leaf(prop, 5);
+            f.end(p);
+            f.number("DeformPercent", rl(0.0));
+            let full = f.array("FullWeights", b'd', 1);
+            f.real(rl(100.0));
+            f.leaf(full, 1);
+            f.end(a);
+            f.link(ch, deformer, "");
+            let id = f.reserve();
+            let a = f.object("Geometry", id, &shape.name, "Shape");
+            f.integer("Version", 100);
+            // Centroids introduced by triangulation follow their original polygon.
+            let mut extra = Vec::new();
+            for (k, ring) in fans {
+                let mut sum = V3::zero();
+                for j in ring {
+                    if let Ok(index) = shape.offsets.binary_search_by_key(&j.u32(), |pair| pair.0) {
+                        sum = sum.add(shape.offsets.at(index).1);
+                    }
+                }
+                if sum.len2() > rl(0.0) {
+                    extra.put((*k, sum.mul(rl(1.0) / ring.len().f64())));
+                }
+            }
+            let n = shape.offsets.len().plus(extra.len());
+            let indices = f.array("Indexes", b'i', n);
+            for list in [&shape.offsets, &extra] {
+                for (k, _) in list {
+                    f.raw32(*k);
+                }
+            }
+            f.leaf(indices, 1);
+            let points = f.array("Vertices", b'd', n.times(3));
+            for list in [&shape.offsets, &extra] {
+                for (_, d) in list {
+                    f.point(d.mul(cm));
+                }
+            }
+            f.leaf(points, 1);
+            f.end(a);
+            f.link(id, ch, "");
+            // Explicit --shape sliders stay unkeyed. Animated channels must
+            // also reset to zero in clips that never use this target.
+            if self.frames.contains(&i.up()) {
+                for (span, layer) in spans.iter().zip(layers.iter()) {
+                    if *layer == 0 {
+                        continue;
+                    }
+                    let mut keys = Vec::new();
+                    let mut on = false;
+                    for k in 0..span.n {
+                        let value = *self.frames.at(span.at.plus(k)) == i.up();
+                        if k == 0 || value != on {
+                            if k > 0 && keys.last().map_or(true, |v: &(usize, Real)| v.0 < k.minus(1)) {
+                                keys.put((k.minus(1), if on { rl(100.0) } else { rl(0.0) }));
+                            }
+                            keys.put((k, if value { rl(100.0) } else { rl(0.0) }));
+                            on = value;
+                        }
+                    }
+                    let end = span.n.minus(1);
+                    if keys.last().is_some_and(|v| v.0 < end) {
+                        keys.put((end, if on { rl(100.0) } else { rl(0.0) }));
+                    }
+                    let node = curve_node(f, *layer, ch, "DeformPercent", "DeformPercent", V3::zero(), "d|DeformPercent");
+                    curve(f, node, 0, "d|DeformPercent", rl(0.0), &keys, fps);
+                }
+            }
+        }
+    }
+}

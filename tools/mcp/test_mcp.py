@@ -31,6 +31,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SERVER = os.path.join(HERE, "bob-mcp.py")
 VERBOSE = "-v" in sys.argv
 FAILS = []
+FBX = os.environ.get("BOB_FBX") == "1"
 
 NEAR_MISS = """units("mm")
 cup = cyl(40, 90, segs=48) | shell(3)
@@ -145,6 +146,9 @@ def test_protocol(c):
     names = [t["name"] for t in r["result"]["tools"]]
     check(names == ["spec", "eval", "render", "live_preview", "inspect"], "tools/list: %s" % names)
     check(len(json.dumps(r["result"]["tools"])) < 2800, "tool schemas stay small (%d chars)" % len(json.dumps(r["result"]["tools"])))
+    evaluation = r["result"]["tools"][1]
+    check(("shapes" in evaluation["inputSchema"]["properties"]) == FBX, "eval schema matches the FBX setting")
+    check((".fbx" in evaluation["description"]) == FBX, "eval formats match the FBX setting")
     modern = {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
                         "io.modelcontextprotocol/clientCapabilities": {}}}
     r = c.request("server/discover", modern)
@@ -176,6 +180,9 @@ def test_tools(c, d):
     check("Bob-Pipe" in body(r) and not r["result"]["isError"], "spec returns the language reference")
     r = c.call("spec", {"topic": "materials"})
     check("subsurface" in body(r) and "Bob-Pipe" not in body(r), "spec: one topic")
+    if FBX:
+        r = c.call("spec", {"topic": "fbx"})
+        check("--shape" in body(r) and "FBX 7.4" in body(r), "spec: FBX help")
     r = c.call("spec", {"topic": "nope"})
     check(r["result"]["isError"], "spec: unknown topic is a tool error")
 
@@ -187,6 +194,18 @@ def test_tools(c, d):
     r = c.call("eval", {"script": JOINED, "cwd": d})
     check("almost touch" not in body(r) and re.search(r"^- cup: F=\d+ WT=ok g=1 vol=", body(r), re.M), "eval: joined handle, no warning, genus 1")
 
+    if FBX:
+        eye = "blink=0\neye=box(1,1,1-0.8*blink)"
+        r = c.call("eval", {"script": eye, "cwd": d, "out": ["eye.fbx"], "shapes": {"blink": 1}})
+        check(not r["result"]["isError"] and b"BlendShapeChannel" in open(os.path.join(d, "eye.fbx"), "rb").read(),
+              "eval: native FBX with a named shape")
+        r = c.call("eval", {"script": eye, "cwd": d, "out": ["eye.fbx"], "shapes": ["blink=1"]})
+        check(r["result"]["isError"] and "shapes must be an object" in body(r), "eval: bad shapes are refused")
+    else:
+        r = c.call("eval", {"script": JOINED, "cwd": d, "out": ["x.glb"], "shapes": {"test": 1}})
+        check(r["result"]["isError"] and "BOB_FBX" in body(r), "eval: stock server rejects shapes")
+        r = c.call("eval", {"script": JOINED, "cwd": d, "out": ["x.fbx"]})
+        check(r["result"]["isError"], "eval: stock server rejects FBX output")
     r = c.call("eval", {"script": NEAR_MISS, "cwd": d, "out": ["out/mug.glb", "out/mug.stl"], "scene": True})
     check(os.path.isfile(os.path.join(d, "out", "mug.glb")) and os.path.isfile(os.path.join(d, "out", "mug.stl")),
           "eval: exports into a new folder")
@@ -271,9 +290,10 @@ def test_batch(c, d):
     one = c.call("eval", {"script": sized.replace("w = 2\nh = 1", "w = 3\nh = 2"), "out": ["one.glb"], "cwd": d})
     same = open(os.path.join(d, "var", "model_1.glb"), "rb").read() == open(os.path.join(d, "one.glb"), "rb").read()
     check(not one["result"]["isError"] and same, "batch: a variant's GLB is byte-identical to the single run")
-    r = c.call("eval", {"scripts": {"cup": JOINED, "plate": SCENE}, "out_dir": "many", "ext": ["glb", "stl"], "cwd": d})
+    formats = ["glb", "stl", "fbx"] if FBX else ["glb", "stl"]
+    r = c.call("eval", {"scripts": {"cup": JOINED, "plate": SCENE}, "out_dir": "many", "ext": formats, "cwd": d})
     check(not r["result"]["isError"] and body(r).startswith("2/2 ok")
-          and all(os.path.isfile(os.path.join(d, "many", f)) for f in ("cup.glb", "cup.stl", "plate.glb", "plate.stl")),
+          and all(os.path.isfile(os.path.join(d, "many", name + "." + ext)) for name in ("cup", "plate") for ext in formats),
           "batch: several scripts, several formats")
     check(not [f for f in os.listdir(d) if f.startswith(".bob-batch-")], "batch: leaves no temporary scripts")
     r = c.call("eval", {"script": sized, "sets": [{"depth": 1}], "cwd": d})

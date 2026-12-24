@@ -227,6 +227,9 @@ An OBJ with UVs keeps them, through cuts, joins and poses and into the GLB. On a
 lays photo textures on from six sides, so its own renders need no UVs; `tools/glb_uv.py` adds
 matching UVs to a GLB, and the Blender add-on rebuilds the shaders.
 
+An [optional build](FBX.md) also writes binary FBX with `--out file.fbx`: UVs, embedded maps, hierarchy, rigs
+and animation. `--shape blink=1` adds a named blend shape for a top-level `blink` parameter.
+
 ## How do I check manifold or watertight meshes and geometry quality?
 
 Every `bob eval` already checks each part. The text line looks like:
