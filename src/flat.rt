@@ -1,0 +1,310 @@
+// 2D sketches: loops of points, their booleans and offsets, and what is extruded from them.
+
+use crate::at::{At, AtMut};
+use crate::conv::{Strict, ToF64, ToU32, ToUsize};
+use crate::csg::*;
+use crate::math::*;
+use crate::mesh::*;
+use crate::ops::{add_face, corner};
+
+type P = (Real, Real);
+pub type Loops = Vec<Vec<P>>;
+
+pub const JOIN: u8 = 0;
+pub const CUT: u8 = 1;
+pub const COMMON: u8 = 2;
+/// What `a` goes round counter-clockwise, once or more, and `b` not.
+const AROUND: u8 = 3;
+/// What an odd number of loops of `a` goes round (a loop in another is a hole, and one in that an
+/// island) and none of `b`.
+pub const NESTED: u8 = 4;
+
+#[inline(never)]
+fn flat(p: &P) -> V3 {
+    v3(p.0, p.1, rl(0.0))
+}
+
+/// Whether a point is inside the result, by how often the loops of `a` and of `b` go round it.
+#[inline(never)]
+fn within(rule: u8, a: i32, b: i32) -> bool {
+    match rule {
+        JOIN => a != 0 || b != 0,
+        CUT => a != 0 && b == 0,
+        COMMON => a != 0 && b != 0,
+        AROUND => a > 0 && b <= 0,
+        _ => a & 1 != 0 && b == 0,
+    }
+}
+
+/// The sides of both sketches, those of `b` first, how many those are, and how large it all is.
+#[inline(never)]
+fn sides(a: &Loops, b: &Loops) -> (Vec<(V3, V3)>, usize, Real) {
+    let mut out: Vec<(V3, V3)> = Vec::new();
+    let (mut own, mut size) = (0, rl(0.0));
+    for ls in [b, a] {
+        own = out.len();
+        for l in ls {
+            let mut p = flat(l.last().unwrap_or(&(rl(0.0), rl(0.0))));
+            for q in l {
+                calm();
+                let q = flat(q);
+                size = fmax(size, q.max(q.neg()).max_comp());
+                out.put((p, q));
+                p = q;
+            }
+        }
+    }
+    (out, own, size)
+}
+
+/// Twice the area of the triangle a, b, p in the plane, above 0 where p is on the left.
+#[inline(never)]
+fn side(a: V3, b: V3, p: V3) -> Real {
+    b.sub(a).cross(p.sub(a)).z
+}
+
+/// Whether p is inside the result. `ends` are the sides, the first `own` those of `b`.
+#[inline(never)]
+fn inside(ends: &Vec<(V3, V3)>, own: usize, rule: u8, p: V3) -> bool {
+    let (mut wa, mut wb) = (0i32, 0i32);
+    for (j, (a, b)) in ends.iter().enumerate() {
+        calm();
+        let up = b.y > p.y;
+        if (a.y > p.y) != up && (side(*a, *b, p) > rl(0.0)) == up {
+            let w = if j < own { &mut wb } else { &mut wa };
+            *w = w.plus(if up { 1 } else { -1 });
+        }
+    }
+    within(rule, wa, wb)
+}
+
+/// How far along the way from a to b (0 to 1) x is, or -1 if it is farther than `eps` from it.
+#[inline(never)]
+fn along(a: V3, b: V3, x: V3, eps: Real) -> Real {
+    let d = b.sub(a);
+    let t = x.sub(a).dot(d) / fmax(d.len2(), rl(1e-300));
+    if t >= rl(0.0) && t <= rl(1.0) && a.add(d.mul(t)).to(x) <= eps { t } else { rl(-1.0) }
+}
+
+/// The loops round what `rule` makes of `a` and `b`, with the inside on their left: outlines
+/// counter-clockwise, holes clockwise. All sides are cut where they meet; the pieces that have the
+/// inside on one side only are the outline.
+#[inline(never)]
+pub fn region(a: &Loops, b: &Loops, rule: u8) -> Loops {
+    let (ends, own, size) = sides(a, b);
+    let eps = size * 1e-8;
+    let mut pts: Vec<V3> = Vec::new();
+    let mut ids = PGrid::for_weld(eps, ends.len());
+    // The outline, each piece once, as the numbers of the points it goes from and to.
+    let mut keys: Vec<u64> = Vec::new();
+    for (i, (p, q)) in ends.iter().enumerate() {
+        let (p, q) = (*p, *q);
+        let d = q.sub(p);
+        // The points on this side: how far along, and their numbers.
+        let (mut far, mut on) = (Vec::new(), Vec::new());
+        for (j, (r, s)) in ends.iter().enumerate() {
+            let (r, s) = (*r, *s);
+            // Twice as far apart as they reach.
+            if p.add(q).to(r.add(s)) > p.to(q) + r.to(s) + eps * 4.0 {
+                continue;
+            }
+            // Where an end of the other is on this one, and else where they cross.
+            let mut touch = i == j;
+            let (t, u) = (along(p, q, r, eps), along(p, q, s, eps));
+            for (t, x) in [(t, r), (u, s)] {
+                calm();
+                if t >= rl(0.0) {
+                    far.put(fkey(t));
+                    on.put(ids.join(x, eps, &mut pts));
+                    touch = true;
+                }
+            }
+            let (n, o) = (side(r, s, p), side(r, s, q));
+            if !touch && along(r, s, p, eps) < rl(0.0) && along(r, s, q, eps) < rl(0.0) && side(p, q, r) * side(p, q, s) < rl(0.0) && n * o < rl(0.0) {
+                let t = n / (n - o);
+                far.put(fkey(t));
+                on.put(ids.join(p.lerp(q, t), eps, &mut pts));
+            }
+        }
+        // A little to the left.
+        let left = v3(-d.y, d.x, rl(0.0)).norm().mul(eps * 4.0);
+        let order = sort_order(&far);
+        for k in 1..order.len() {
+            let (u, v) = (*on.at(*order.at(k.minus(1))), *on.at(*order.at(k)));
+            if u == v {
+                continue;
+            }
+            let m = pts.at(u as usize).lerp(*pts.at(v as usize), rl(0.5));
+            let one = inside(&ends, own, rule, m.add(left));
+            if one != inside(&ends, own, rule, m.sub(left)) {
+                keys.put(if one { pkey(u, v) } else { pkey(v, u) });
+            }
+        }
+        discard(order);
+        discard(far);
+        discard(on);
+    }
+    discard(ends);
+    discard(ids);
+    sort_dedup(&mut keys);
+    // Round from piece to piece; where several meet, along the edge of the same inside.
+    let mut res = Vec::new();
+    let mut used = filled(keys.len(), false);
+    let place = |k: u64| *pts.at((k & 0xffff_ffff) as usize);
+    for i in 0..keys.len() {
+        let mut l: Vec<P> = Vec::new();
+        let mut k = i;
+        while !*used.at(k) {
+            *used.at_mut(k) = true;
+            let key = *keys.at(k);
+            let (p, here) = (place(key >> 32), place(key));
+            l.put((p.x, p.y));
+            let back = p.sub(here);
+            let mut least = rl(9.0);
+            let from = (key & 0xffff_ffff) << 32;
+            let mut j = keys.partition_point(|x| *x < from);
+            while j < keys.len() && *keys.at(j) >> 32 == from >> 32 {
+                calm();
+                let d = place(*keys.at(j)).sub(here);
+                let g = d.cross(back).z.atan2(d.dot(back));
+                let g = if g <= rl(0.0) { g + 2.0 * PI } else { g };
+                if g < least {
+                    (least, k) = (g, j);
+                }
+                j = j.up();
+            }
+        }
+        let o = tidy(&l);
+        discard(l);
+        if area2(&o).abs() > eps * size {
+            res.put(o);
+        } else {
+            discard(o);
+        }
+    }
+    discard(used);
+    discard(keys);
+    discard(pts);
+    res
+}
+
+/// The loop without points that are on the line through the two next to them.
+#[inline(never)]
+pub fn tidy(from: &Vec<P>) -> Vec<P> {
+    let mut size = rl(0.0);
+    for p in from {
+        calm();
+        size = fmax(size, fmax(p.0.abs(), p.1.abs()));
+    }
+    let mut l = Vec::new();
+    loop {
+        // The first time the loop itself, then what is left of it.
+        let n = l.len();
+        let from = if n == 0 { from } else { &l };
+        let mut o: Vec<P> = Vec::new();
+        for i in 0..from.len() {
+            calm();
+            let a = flat(o.last().unwrap_or(from.at(from.len().minus(1))));
+            let (b, c) = (flat(from.at(i)), flat(if i.up() < from.len() { from.at(i.up()) } else { o.first().unwrap_or(from.at(0)) }));
+            if b.sub(a).cross(c.sub(a)).z.abs() > size * 2e-8 * a.to(c) {
+                o.put(*from.at(i));
+            }
+        }
+        discard(std::mem::replace(&mut l, o));
+        if l.len() == n || l.len() < 3 {
+            return l;
+        }
+    }
+}
+
+/// The loops moved outward by `d`, or inward below 0. Corners that open are a point, or cut off when
+/// that is more than 4 `d` away; or with `segs` arcs of so many sides for a quarter turn.
+#[inline(never)]
+pub fn offset(ls: &Loops, d: Real, segs: usize) -> Loops {
+    let (mut out, mut holes) = (Vec::new(), Vec::new());
+    for l in ls {
+        let mut l = tidy(l);
+        let turned = area2(&l) < rl(0.0);
+        let hole = turned && ls.len() > 1;
+        if turned {
+            l.reverse();
+        }
+        let mut o: Vec<P> = Vec::new();
+        for i in 0..l.len() {
+            let (b, u, v, _, _) = corner(&l, i);
+            let (n, m) = (v3(-u.1, u.0, rl(0.0)), v3(v.1, -v.0, rl(0.0)));
+            let mut at = |x: V3, k: Real| o.put((b.0 + x.x * k, b.1 + x.y * k));
+            let g = n.cross(m).z.atan2(n.dot(m));
+            let k = rl(1.0) + n.dot(m);
+            if g * d < rl(0.0) {
+                // It closes: what this goes round the wrong way is dropped after.
+                at(n, d);
+                at(n, rl(0.0));
+                at(m, d);
+            } else if segs > 0 {
+                let s = clamp((g.abs() * segs.f64() * 2.0 / PI - 1e-9).ceil(), rl(1.0), rl(segs.f64())).to_usize();
+                for j in 0..s.plus(1) {
+                    let t = g * j.f64() / s.f64();
+                    at(v3(n.x * t.cos() - n.y * t.sin(), n.x * t.sin() + n.y * t.cos(), rl(0.0)), d);
+                }
+            } else if k >= rl(0.125) {
+                at(n.add(m), d / k);
+            } else {
+                at(n, d);
+                at(m, d);
+            }
+        }
+        discard(l);
+        if hole { holes.put(o) } else { out.put(o) }
+    }
+    let r = region(&out, &holes, AROUND);
+    discard(out);
+    discard(holes);
+    r
+}
+
+/// The prism between z0 and z1 over loops from `region`.
+#[inline(never)]
+pub fn extrude(ls: &Loops, z0: Real, z1: Real) -> BoxMesh {
+    let mut m = Mesh::new();
+    if ls.is_empty() {
+        return m;
+    }
+    let mut rings = Vec::new();
+    let at = |p: V3, z: Real| v3(p.x, p.y, z);
+    for l in ls {
+        let mut r: Vec<V3> = room(l.len());
+        for p in l {
+            calm();
+            r.put(flat(p));
+        }
+        let mut p = *r.at(r.len().minus(1));
+        for q in &r {
+            add_face(&mut m, &[at(p, z0), at(*q, z0), at(*q, z1), at(p, z1)]);
+            p = *q;
+        }
+        rings.put(r);
+    }
+    let fs = triangulate_loops(rings, vf(0.0, 0.0, 1.0), rl(0.0)).unwrap_or(Vec::new());
+    for f in &fs {
+        let mut top = room(f.len());
+        let mut low = room(f.len());
+        for p in f {
+            calm();
+            top.put(at(*p, z1));
+            low.put(at(*p, z0));
+        }
+        low.reverse();
+        add_face(&mut m, &top);
+        add_face(&mut m, &low);
+        discard(top);
+        discard(low);
+    }
+    if fs.is_empty() {
+        m.faces.clear();
+    }
+    discard(fs);
+    weld(&mut m, rl(1e-12));
+    split_nonmanifold(&mut m);
+    m
+}

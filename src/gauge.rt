@@ -1,0 +1,108 @@
+// How far two parts are from each other, as they are and while one of them moves.
+
+use crate::at::At;
+use crate::conv::{Strict, ToF64};
+use crate::csg::*;
+use crate::lang::clearance;
+use crate::math::*;
+use crate::mesh::*;
+
+/// How near the segments p to q and r to s come between their ends, or a lot.
+#[inline(never)]
+fn between(p: V3, q: V3, r: V3, s: V3) -> Real {
+    let (d, e, w) = (q.sub(p), s.sub(r), p.sub(r));
+    let (dd, ee, de) = (d.len2(), e.len2(), d.dot(e));
+    let m = dd * ee - de * de;
+    let (t, u) = ((de * e.dot(w) - ee * d.dot(w)) / m, (dd * e.dot(w) - de * d.dot(w)) / m);
+    if m > dd * ee * 1e-12 && t > rl(0.0) && t < rl(1.0) && u > rl(0.0) && u < rl(1.0) {
+        w.add(d.mul(t)).sub(e.mul(u)).len()
+    } else {
+        rl(1e300)
+    }
+}
+
+/// The edges of a triangle mesh, each once.
+#[inline(never)]
+pub fn edges(m: &(Vec<V3>, Vec<[u32; 3]>)) -> Vec<(V3, V3)> {
+    let mut keys = Vec::new();
+    for [a, b, c] in &m.1 {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            calm();
+            keys.put(pkey(*u.min(v), *u.max(v)));
+        }
+    }
+    sort_dedup(&mut keys);
+    let mut out = Vec::new();
+    for k in &keys {
+        calm();
+        out.put((*m.0.at((*k >> 32) as usize), *m.0.at((*k & 0xffff_ffff) as usize)));
+    }
+    discard(keys);
+    out
+}
+
+/// The least distance between two parts: 0 where they touch, a millionth below it where they share
+/// room.
+#[inline(never)]
+pub fn gap(a: &Mesh, b: &Mesh) -> Real {
+    let ((al, ah), (bl, bh)) = (a.bbox(), b.bbox());
+    if boxes_overlap(al, ah, bl, bh, rl(0.0)) {
+        let both = boolean(a, b, Op::Intersect);
+        let least = fmin(al.to(ah), bl.to(bh));
+        let v = both.volume();
+        discard(both);
+        if v > least * least * least * 1e-12 {
+            return rl(-1e-6);
+        }
+    }
+    let (p, q) = (a.tri_mesh(), b.tri_mesh());
+    // From the corners of each to the faces of the other, then edge to edge.
+    let mut best = clearance(&p, &q, rl(1e300), rl(0.0));
+    let (es, fs) = (edges(&p), edges(&q));
+    discard(p);
+    discard(q);
+    let mut boxes = Vec::new();
+    for (r, s) in &fs {
+        calm();
+        boxes.put((r.min(*s), r.max(*s)));
+    }
+    let mut grid = Grid::new(boxes);
+    let mut near = Vec::new();
+    for (p, q) in &es {
+        grid.query(p.min(*q), p.max(*q), best, &mut near);
+        for j in &near {
+            let (r, s) = *fs.at(*j as usize);
+            best = fmin(best, between(*p, *q, r, s));
+        }
+    }
+    discard(grid);
+    discard(near);
+    discard(es);
+    discard(fs);
+    best
+}
+
+/// The least gap between b and a while `to` moves the corners of a, in `steps` steps up to `end` and,
+/// with `more`, that much farther both ways; and where it was. The first place that is no gap ends it.
+#[inline(never)]
+pub fn gap_on_way(a: &Mesh, b: &Mesh, end: Real, steps: usize, more: Real, to: &dyn Fn(V3, Real) -> V3) -> (Real, Real) {
+    let more = if end < rl(0.0) { -more } else { more };
+    let mut best = (rl(1e300), rl(0.0));
+    for i in 0..steps.plus(3) {
+        let t = if i == 0 { -more } else if i > steps.up() { end + more } else { end * i.minus(1).f64() / steps.f64() };
+        let mut m = a.dup();
+        for p in m.verts.iter_mut() {
+            calm();
+            *p = to(*p, t);
+        }
+        let d = gap(&m, b);
+        discard(m);
+        if d < best.0 {
+            best = (d, t);
+        }
+        if d <= rl(0.0) {
+            break;
+        }
+    }
+    best
+}

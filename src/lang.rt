@@ -8,6 +8,11 @@ use crate::csg::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::anim::{self, Path, Spring, Swing, Tip};
+use crate::blend::blend;
+use crate::flat;
+use crate::gauge::*;
+use crate::mend::*;
+use crate::unwrap::unwrap;
 use crate::ops;
 use crate::rig::{self, Rig};
 use std::sync::Arc;
@@ -424,6 +429,29 @@ impl Parser {
         }
     }
 
+    /// assert as a call: what is compared, how, and the message.
+    #[inline(never)]
+    fn claim(&mut self, line: usize) -> Stmt {
+        let at = self.at();
+        self.step();
+        let e = self.expr();
+        let mut args = room(4);
+        let op = if let Expr::Bin(op @ OP_EQ..=OP_GE, x, y, _) = e {
+            args.put(*x);
+            args.put(*y);
+            op
+        } else {
+            args.put(e);
+            args.put(Expr::Num(rl(0.0)));
+            OP_NE
+        };
+        args.put(Expr::Num(rl(f64::from(op))));
+        if self.skip(b',') {
+            args.put(self.expr());
+        }
+        Stmt::Expr(Expr::Call(Box::new((st("assert"), args, Vec::new())), at, Cell::new(0)), line)
+    }
+
     fn program(&mut self) -> Vec<Stmt> {
         let mut out = Vec::new();
         loop {
@@ -458,6 +486,9 @@ impl Parser {
                 self.expect(b'=');
             }
             return Stmt::Def(std::rc::Rc::new(Func { name, params, body: self.expr() }));
+        }
+        if self.is_id(w!("assert")) && !sym_is(self.peek_at(1), b'=') {
+            return self.claim(line);
         }
         match self.key() {
             Some(name) => Stmt::Assign(name, std::rc::Rc::new(self.expr()), line),
@@ -1280,10 +1311,10 @@ fn known_unit(u: String) -> Result<String, Fail> {
 const UNITS: &str = " m meter meters metre metres mm millimeter millimeters millimetre millimetres cm centimeter centimeters centimetre centimetres um micron microns micrometer micrometers micrometre micrometres in inch inches ft foot feet ";
 
 /// Sculta's other names for keywords, as " alias:name " pairs.
-const ALIASES: &str = " thickness:thick width:thick radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u z:teeth n:teeth m:module pa:pressure_angle bore_r:bore r_min:r_minor r_in:r_minor r0:r_minor r:r_minor r_maj:r_major r_out:r_major r1:r_major p:pitch n:turns p:part tag:name amount:amt r:r0 r:ro rough:roughness target:look position:at pos:at energy:power intensity:power deg:degree pts:points ";
+const ALIASES: &str = " thickness:thick width:thick radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u z:teeth n:teeth m:module pa:pressure_angle bore_r:bore r_min:r_minor r_in:r_minor r0:r_minor r:r_minor r_maj:r_major r_out:r_major r1:r_major p:pitch n:turns p:part tag:name amount:amt r:r0 r:ro rough:roughness target:look position:at pos:at energy:power intensity:power deg:degree pts:points len:length l:length w:width sides:n profile:points delta:d dist:d distance:d distance:dist other:b other:tool b:tool k:r size:voxel_size tol:weld_tol amp:amount moving:a part:a obstacle:b pivot:origin at:origin angle:deg max_deg:deg ";
 
 /// The round shapes, which take a diameter, d= or diameter=, in place of r= (or r0=, ro=).
-const ROUND: &str = " cyl cylinder cone sphere uvsphere icosphere pipe tube_cyl polygon ngon tube arc_tube ";
+const ROUND: &str = " cyl cylinder cone sphere uvsphere icosphere pipe tube_cyl polygon ngon tube arc_tube circle2d regpoly2d ";
 
 /// Halves a number, or each one of a list.
 #[inline(never)]
@@ -1767,6 +1798,27 @@ fn to_pts3(v: &Value) -> Option<Vec<V3>> {
         }
         _ => None,
     }
+}
+
+const CAPS: &str = "flat round round_tip";
+
+/// How large a sweep's profile is along its path: 1 to scale_end=, or scale= or scales=, one number or
+/// some.
+#[inline(never)]
+fn scales(a: &Args) -> Vec<Real> {
+    let mut v = Vec::new();
+    if let Some(Value::Num(e)) = a.kw(w!("scale_end")).or(a.kw(w!("taper"))) {
+        v.put(rl(1.0));
+        v.put(*e);
+    } else {
+        v = nums(a.kw(w!("scales")).or(a.kw(w!("scale"))), rl(1.0)).unwrap_or(v);
+    }
+    // Only an end can be a point.
+    let last = v.len().wrapping_sub(1);
+    if v.is_empty() || v.iter().enumerate().any(|(i, x)| !x.is_finite() || *x < rl(0.0) || *x == rl(0.0) && (last == 0 || i > 0 && i < last)) {
+        a.fail(words!(a.fname, t!(": scales must be numbers from 0 on, and 0 only at an end")), ());
+    }
+    v
 }
 
 /// loft(): Sculta's [(z, [(x, y), ...]), ...] or Bob's [[(x, y, z), ...], ...] sections.
@@ -2516,6 +2568,8 @@ impl Interp {
                     }
                     Ok(Value::List(xs))
                 }
+                // dir=-x: a way, not a number.
+                Value::Sym(w) if among(&w, " x y z ") => Ok(Value::Sym(Box::new(cat!('-', w)))),
                 v => Err(words!("cannot negate a ", v.kind())),
             },
             Expr::Not(a) => {
@@ -2582,7 +2636,7 @@ impl Interp {
                     kw.put((k.as_str(), *alias, self.eval(v)?));
                 }
                 // A part that is only measured is still shown and written.
-                if self.scene.used.len() > mark && among(name, " volume bbox section clearance print ") {
+                if self.scene.used.len() > mark && among(name, " volume bbox section clearance print assert scatter grounded connected swing_clear slide_clear section_loops section_area size_x size_y size_z ") {
                     self.unuse(mark);
                 }
                 if let (true, Some(Expr::Name(n))) = (is(name, "inst") || is(name, "instance"), args.first()) {
@@ -2747,6 +2801,12 @@ impl Interp {
             return Ok(mesh_val(place(m, &a)?));
         }
         if let Some(v) = self.rig_op(name, a)? {
+            return Ok(v);
+        }
+        if let Some(v) = sketch(name, a)? {
+            return Ok(v);
+        }
+        if let Some(v) = about(name, a, &mut self.scene.log)? {
             return Ok(v);
         }
         // Operations on meshes (first argument).
@@ -3479,7 +3539,7 @@ impl Interp {
             /* clearance */ 18 => {
                 let m1 = a.base(w!("a"))?;
                 let m2 = a.mesh(1, w!("b"))?;
-                let d = part_clearance(&m1, &m2);
+                let d = gap(&m1, &m2);
                 discard(m1);
                 discard(m2);
                 self.scene.log.put(cat!(w!("clearance: "), Fixed(d, 4)));
@@ -3676,7 +3736,7 @@ impl Interp {
     /// The operations that take a part first and give back a changed part.
     /// An operation on the mesh in the first argument; None if `name` is not one.
     fn part_op(&mut self, name: &str, a: &mut Args) -> Result<Option<BoxMesh>, Fail> {
-        let k: u8 = match which(name, "move translate rot rotate scale mirror remesh array radial bevel chamfer fillet shell solidify hollow inset offset subsurf subdivide align align_z0 on mat material color shader deform bisect decimate lod fur hair") {
+        let k: u8 = match which(name, "move translate rot rotate scale mirror remesh array radial bevel chamfer fillet shell solidify hollow inset offset subsurf subdivide align align_z0 on mat material color shader deform bisect decimate lod fur hair unwrap smooth_add smooth_cut smooth_intersect sadd scut sintersect repair intent") {
             /* move translate */ 0 | 1 => 0,
             /* rot rotate */ 2 | 3 => 1,
             /* scale */ 4 => 2,
@@ -3701,6 +3761,10 @@ impl Interp {
             /* bisect */ 27 => 19,
             /* decimate lod */ 28 | 29 => 22,
             /* fur hair */ 30 | 31 => 23,
+            /* unwrap */ 32 => 24,
+            /* smooth_add smooth_cut smooth_intersect sadd scut sintersect */ 33..=38 => 25,
+            /* repair */ 39 => 26,
+            /* intent */ 40 => 27,
             _ => return Ok(None),
         };
         let mut m = a.base(w!("part"))?;
@@ -3815,9 +3879,9 @@ impl Interp {
             }
             11 => {
                 let l = count_of(a, 1, w!("levels"), rl(1.0), 0.0, 4.0)?;
-                // crease= an angle in degrees, or true for Sculta's 55 (true reads as 1).
+                // crease= an angle in degrees, or true for Sculta's 20 (true reads as 1).
                 let c = a.num(2, w!("crease"), rl(0.0));
-                ops::subsurf(&m, l, if c == rl(1.0) { rl(55.0) } else { c })
+                ops::subsurf(&m, l, if c == rl(1.0) { rl(20.0) } else { c })
             }
             12 => {
                 let ax = a.axis(1, 2);
@@ -3868,17 +3932,81 @@ impl Interp {
                 fur(&mut m.mat, a);
                 m
             }
+            24 => {
+                let (angle, margin) = (a.num(1, w!("angle"), rl(45.0)), a.num(2, w!("margin"), rl(0.01)));
+                if angle >= rl(0.0) && angle <= rl(180.0) && margin >= rl(0.0) && !m.faces.is_empty() {
+                    let uv = unwrap(&m, angle, margin);
+                    if uv.is_empty() {
+                        a.fail(t!("unwrap: the margin leaves the pieces no room").fail(), ());
+                    }
+                    m.mat.set(None, uv);
+                } else {
+                    a.fail(t!("unwrap: needs a part, an angle from 0 to 180 and a margin from 0 on").fail(), ());
+                }
+                m
+            }
+            25 => {
+                let op = which(name, "smooth_add sadd smooth_cut scut smooth_intersect sintersect") / 2;
+                let (r, size) = (a.num(2, w!("r"), rl(0.1)), a.num(3, w!("voxel_size"), rl(0.0)));
+                a.pos.truncate(2);
+                blend(&m, &*self.tool(a)?, op as u8, r, size)?
+            }
+            27 => {
+                // For Sculta's checks only.
+                a.get(1, w!("kind"));
+                m
+            }
+            26 => {
+                let tol = a.num(1, w!("weld_tol"), rl(0.0));
+                let ok = tol >= rl(0.0) && tol.is_finite();
+                repair(&mut m, if ok { tol } else { rl(0.0) }, a.boolean(2, w!("fill_holes"), true), a.boolean(3, w!("fix_winding"), true));
+                if !ok || m.faces.is_empty() {
+                    a.fail(t!("repair: nothing is left, or weld_tol is not a number from 0 on").fail(), ());
+                }
+                m
+            }
             21 => ops::remesh(&m, a.num(1, w!("voxel_size"), rl(0.0)), &mut self.scene.warn)?,
             18 => {
                 // Sculta's deform(mode, ...): bend, twist and taper take axis and angle or factor,
                 // lattice 8 corners; curve bends along a 3D path.
-                let md = match which(a.word(1, w!("mode"), "").as_str(), "bend twist taper lattice curve") {
+                let md = match which(a.word(1, w!("mode"), "").as_str(), "bend twist taper lattice curve shear noise") {
                     /* bend */ 0 => 0,
                     /* twist */ 1 => 1,
                     /* taper */ 2 => 2,
                     /* lattice */ 3 => 4,
                     /* curve */ 4 => 5,
-                    _ => return Err(t!("deform: mode must be bend, twist, taper, lattice or curve").fail()),
+                    /* shear */ 5 => {
+                        // Along the axis, the part moves the way of dir=.
+                        let ax = a.axis(2, 2);
+                        let d = way(a, 99, w!("dir"), if ax == 2 { "x" } else { "z" });
+                        let k = match a.get(3, w!("angle")) {
+                            Some(Value::Num(g)) if g.abs() < rl(89.0) => deg(*g).tan(),
+                            None => a.num(3, w!("factor"), rl(0.5)),
+                            _ => rl(f64::NAN),
+                        };
+                        if d.axis(ax).abs() > rl(1e-9) || !k.is_finite() || a.kw(w!("angle")).is_some() && a.kw(w!("factor")).is_some() {
+                            a.fail(t!("deform: shear needs dir= across axis= (x, y, z, -x, -y or -z) and an angle below 89 or a factor, not both").fail(), ());
+                        }
+                        let l0 = m.bbox().0.axis(ax);
+                        m.hold();
+                        for v in m.verts.iter_mut() {
+                            calm();
+                            *v = v.add(d.mul(k * (v.axis(ax) - l0)));
+                        }
+                        m.drape(None);
+                        return Ok(Some(m));
+                    }
+                    /* noise */ 6 => {
+                        let (by, scale, seed) = (a.num(99, w!("amount"), rl(0.2)), a.num(99, w!("scale"), rl(1.0)), a.num(99, w!("seed"), rl(0.0)));
+                        let (oct, n) = (whole(a, 99, w!("octaves"), 4, 1, 12), whole(a, 99, w!("subdivs"), 0, 0, 256));
+                        if !(by + scale + seed).is_finite() || m.faces.is_empty() {
+                            a.fail(t!("deform: needs a part and finite numbers").fail(), ());
+                        } else {
+                            m = roughen(m, by, scale, seed, oct, n);
+                        }
+                        return Ok(Some(m));
+                    }
+                    _ => return Err(t!("deform: mode must be bend, twist, taper, shear, lattice, curve or noise").fail()),
                 };
                 if md == 5 {
                     if m.faces.is_empty() {
@@ -4565,17 +4693,9 @@ fn any_inside(p: &Mesh, q: &Mesh) -> bool {
     p.verts.iter().any(|v| boxes_overlap(*v, *v, lo, hi, rl(0.0)) && g.inside(*v))
 }
 
-fn part_clearance(a: &Mesh, b: &Mesh) -> Real {
-    let (a, b) = (a.tri_mesh(), b.tri_mesh());
-    let d = clearance(&a, &b, rl(1e300), rl(0.0));
-    discard(a);
-    discard(b);
-    d
-}
-
 /// The smallest distance from a vertex of either mesh to a triangle of the other, or `cap`
 /// if none is smaller. It stops at the first one that is no more than `enough`.
-fn clearance(a: &(Vec<V3>, Vec<[u32; 3]>), b: &(Vec<V3>, Vec<[u32; 3]>), cap: Real, enough: Real) -> Real {
+pub fn clearance(a: &(Vec<V3>, Vec<[u32; 3]>), b: &(Vec<V3>, Vec<[u32; 3]>), cap: Real, enough: Real) -> Real {
     let mut best = cap;
     for (p, q) in [(a, b), (b, a)] {
         // The part of q within reach of p.
@@ -4943,29 +5063,38 @@ fn pts_val(ps: &Vec<V3>) -> Value {
 const OP: usize = 99;
 const OWN: usize = 100;
 /// Those of one number come first: they are the ones that points are made with.
-const MATH: &str = "sqrt sin cos tan asin acos atan abs floor ceil round radians rad degrees deg exp log int ease float atan2 pow rand lerp clamp min max len sum range linspace resample spline bezier str zip keys nurbs bspline";
+const MATH: &str = "sqrt sin cos tan asin acos atan abs floor ceil round radians rad degrees deg exp log int ease float atan2 pow rand lerp clamp min max len sum range linspace resample spline bezier str zip keys nurbs bspline noise";
+
+/// Sculta's rand(i, seed=0): a number in [0, 1) fixed by two whole numbers, from the same
+/// SplitMix64 mix of their bits, so it gives Sculta's numbers.
+#[inline(never)]
+fn rand(i: Real, seed: Real) -> Real {
+    let mix = |x: u64| -> u64 {
+        let x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    };
+    rl((mix((i + 0.0).get().to_bits() ^ mix((seed + 0.0).get().to_bits())) >> 11).f64_in()) * (rl(1.0) / 9007199254740992.0)
+}
 
 fn math_fn(k: usize, name: &str, a: &Args) -> Result<Option<Value>, Fail> {
     if k < 20 {
         return fn_of_x(k, name, a);
     }
     let r = match k.minus(20) {
+        /* noise */ 19 => {
+            let p = v3(a.req(0, w!("x")), a.num(1, w!("y"), rl(0.0)), a.num(2, w!("z"), rl(0.0)));
+            noise(p, a.num(3, w!("seed"), rl(0.0)), 4)
+        }
         /* atan2 */ 0 => a.req(0, w!("y")).atan2(a.req(1, w!("x"))),
         /* pow */ 1 => a.req(0, w!("x")).powf(a.req(1, w!("y"))),
-        // Sculta's rand(i, seed=0): a number in [0, 1) fixed by two whole numbers, from the same
-        // SplitMix64 mix of their bits, so it gives Sculta's numbers.
         /* rand */ 2 => {
             let (i, sd) = (a.req(0, w!("i")), a.num(1, w!("seed"), rl(0.0)));
             if i != i.floor() || sd != sd.floor() || i.abs().max(sd.abs()) > rl(4294967296.0) {
                 return Err(t!("rand: i and seed must be whole numbers from -2^32 to 2^32").fail());
             }
-            let mix = |x: u64| -> u64 {
-                let x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                x ^ (x >> 31)
-            };
-            rl((mix((i + 0.0).get().to_bits() ^ mix((sd + 0.0).get().to_bits())) >> 11).f64_in()) * (rl(1.0) / 9007199254740992.0)
+            rand(i, sd)
         }
         /* keys */ 16 => return keys(a).map(Some),
         /* lerp */ 3 => {
@@ -5098,6 +5227,240 @@ fn math_fn(k: usize, name: &str, a: &Args) -> Result<Option<Value>, Fail> {
     Ok(Some(Value::Num(r)))
 }
 
+/// The loops of a sketch: a list of points, or a list of loops or sketches.
+#[inline(never)]
+fn loops_of(v: &Value) -> Option<flat::Loops> {
+    let mut out = Vec::new();
+    if add_loops(v, &mut out) && !out.is_empty() { Some(out) } else { None }
+}
+
+fn add_loops(v: &Value, out: &mut flat::Loops) -> bool {
+    match to_pts2(v) {
+        Some(l) => out.put(l),
+        None => return !items(v).is_empty() && items(v).iter().all(|x| add_loops(x, out)),
+    }
+    true
+}
+
+/// A direction: x, y, z, -x, -y, -z or a vector.
+#[inline(never)]
+fn way(a: &Args, i: usize, name: Word, dflt: &str) -> V3 {
+    let v = a.get(i, name);
+    let k = which(v.map_or(dflt, word), "x y z -x -y -z");
+    let d = if k < 6 { AXES[k % 3].mul(rl(if k > 2 { -1.0 } else { 1.0 })) } else { v.and_then(to_v3).unwrap_or(V3::zero()) };
+    if d.len2() > rl(0.0) { d.norm() } else { a.fail(words!(a.fname, w!(": "), name, t!(" must be x, y, z, -x, -y, -z or a vector")), AXES[2]) }
+}
+
+/// What asks something of parts, and assert. An unknown name gives None.
+#[inline(never)]
+fn about(name: &str, a: &Args, log: &mut Vec<String>) -> Result<Option<Value>, Fail> {
+    let k = which(name, "assert scatter grounded connected section_loops section_area size_x size_y size_z swing_clear slide_clear");
+    if k > 10 {
+        return Ok(None);
+    }
+    if k == 0 {
+        // What is compared, with what, how, and the message.
+        let (x, y, op) = (a.pos.at(0), a.pos.at(1), a.num(2, w!("op"), rl(0.0)).to_usize() as u8);
+        a.get(1, w!("b"));
+        let holds = match (x, y) {
+            (Value::Num(x), Value::Num(y)) if op <= OP_NE => ((*x - *y).abs() <= fmax(x.abs(), rl(1.0)) * 1e-9) == (op == OP_EQ),
+            _ => truthy(&binop(op, x.clone(), y.clone())?),
+        };
+        let m = a.get(3, w!("msg")).map_or("it does not hold", word);
+        return if holds { Ok(Some(Value::None)) } else { Err(words!(w!("assert: "), m, w!(" ("), &show(x), ' ', op_name(op), ' ', &show(y), w!(" is false)"))) };
+    }
+    let m = a.mesh(0, if k < 9 { w!("part") } else { w!("a") })?;
+    let (lo, hi) = m.bbox();
+    let z = if matches!(k, 2 | 4 | 5) { a.num(1, w!("z"), rl(0.0)) } else { rl(0.0) };
+    let v = match k {
+        1 => {
+            let (n, seed) = (whole(a, 1, w!("count"), 10, 1, 65536), a.num(2, w!("seed"), rl(0.0)));
+            let ps = scatter(&m, n, a.word(3, w!("faces"), "").as_str(), &|i: usize| rand(rl(i.f64()), seed));
+            if ps.is_empty() {
+                a.fail(t!("scatter: faces= must be what some face of the part is: top bottom left right front back sides all").fail(), ());
+            }
+            let v = pts_val(&ps);
+            discard(ps);
+            v
+        }
+        /* grounded */ 2 => Value::Num(bool_num((lo.z - z).abs() <= a.num(2, w!("tol"), rl(1e-4)))),
+        /* connected */ 3 => {
+            let mut c = m.dup();
+            weld(&mut c, fmax(a.num(1, w!("tol"), rl(1e-4)), rl(1e-9)));
+            let n = shells(&c);
+            discard(c);
+            Value::Num(bool_num(n == 1))
+        }
+        /* section_loops section_area */ 4 | 5 => {
+            let s = ops::section(&m, z);
+            Value::Num(if k == 4 { rl(s.1.f64()) } else { s.0 })
+        }
+        /* size_x size_y size_z */ 6..=8 => Value::Num(hi.sub(lo).axis(k.minus(6))),
+        /* swing_clear slide_clear */ _ => {
+            let b = a.mesh(1, w!("b"))?;
+            let turns = k == 9;
+            let o = if turns { a.vec3(2, w!("origin"), V3::zero()) } else { V3::zero() };
+            let i = if turns { 3 } else { 2 };
+            let d = way(a, i, if turns { w!("axis") } else { w!("dir") }, if turns { "z" } else { "x" });
+            let end = a.num(i.plus(1), if turns { w!("deg") } else { w!("dist") }, rl(if turns { 90.0 } else { 1.0 }));
+            let (steps, tol) = (whole(a, i.plus(2), w!("steps"), 24, 1, 512), a.num(i.plus(3), w!("tol"), rl(0.0)));
+            let mut g = rl(0.0);
+            if end.is_finite() && tol >= rl(0.0) && tol.is_finite() {
+                let at;
+                (g, at) = gap_on_way(&m, &b, end, steps, tol, &|p: V3, t: Real| {
+                    if !turns {
+                        return p.add(d.mul(t));
+                    }
+                    // Round the place on the axis beside it.
+                    let c = o.add(d.mul(d.dot(p.sub(o))));
+                    let (p, t) = (p.sub(c), deg(t));
+                    c.add(p.mul(t.cos())).add(d.cross(p).mul(t.sin()))
+                });
+                g = fmax(g, rl(0.0));
+                log.put(cat!(name, w!(": "), Fixed(g, 4), w!(" at "), fmt_num(at)));
+            } else {
+                a.fail(words!(name, t!(": needs finite numbers, tol from 0 on")), ());
+            }
+            Value::Num(g)
+        }
+    };
+    Ok(Some(v))
+}
+
+/// A sketch's segs=.
+#[inline(never)]
+fn segs2(a: &Args, i: usize, dflt: f64, lo: f64) -> usize {
+    count_of(a, i, w!("segs"), rl(dflt), lo, 256.0).unwrap_or_else(|e| a.fail(e, 4))
+}
+
+/// A sketch's argument that is a sketch.
+#[inline(never)]
+fn loops_at(a: &Args, i: usize, name: Word) -> flat::Loops {
+    match a.get(i, name).and_then(loops_of) {
+        Some(l) => l,
+        None => a.fail(words!(a.fname, w!(": '"), name, t!("' must be a sketch: a loop [(x, y), ...] or a list of loops")), Vec::new()),
+    }
+}
+
+/// The 2D sketches: a loop of points counter-clockwise, or a list of loops when there are several. An
+/// unknown name gives None.
+#[inline(never)]
+fn sketch(name: &str, a: &Args) -> Result<Option<Value>, Fail> {
+    let k = which(name, "rect2d circle2d ellipse2d slot2d regpoly2d fillet2d chamfer2d offset2d union2d cut2d intersect2d");
+    if k > 10 {
+        return Ok(None);
+    }
+    // What must be above 0, and how corners are cut: at this distance, or with this radius and so many
+    // sides.
+    let (mut least, mut w, mut r, mut n) = (rl(1.0), rl(0.0), rl(0.0), 1);
+    let mut ls;
+    if k < 5 {
+        // A loop of size 1, made x and y times as large, turned and moved.
+        let (x, mut y, mut turn) = (a.req((k == 4) as usize, match k { 0 => w!("width"), 2 => w!("rx"), 3 => w!("length"), _ => w!("r") }), rl(1.0), rl(0.0));
+        let l = if k % 3 == 0 {
+            y = a.req(1, if k == 0 { w!("h") } else { w!("width") });
+            // Each end's half: a side, or for a slot half a circle.
+            let (mut m, mut q) = (1, rl(0.0));
+            if k == 0 {
+                (r, n) = (a.num(3, w!("r"), rl(0.0)), segs2(a, 4, 8.0, 2.0));
+            } else {
+                (m, q) = (segs2(a, 3, 16.0, 4.0), y / x);
+                if x < y {
+                    y = rl(0.0);
+                }
+            }
+            let mut l = Vec::new();
+            for i in 0..m.up().times(2) {
+                calm();
+                let s = rl(if i > m { -0.5 } else { 0.5 });
+                let t = PI * (i.minus((i > m) as usize).f64() / m.f64() - 0.5);
+                l.put(((t.cos() * 0.5 - s) * q + s, t.sin() * 0.5));
+            }
+            l
+        } else {
+            y = if k == 2 { a.req(1, w!("ry")) } else { x };
+            let mut n = 3;
+            if k == 4 {
+                turn = deg(a.num(3, w!("rot"), rl(0.0)));
+                n = whole(a, 0, w!("n"), 6, 3, 4096);
+            } else {
+                n = segs2(a, k.plus(1), 32.0, if k == 1 { 3.0 } else { 6.0 });
+            }
+            circle(rl(1.0), n)
+        };
+        least = if (x + y).is_finite() { fmin(x, y) } else { rl(0.0) };
+        let at = a.vec3(if k == 1 { 1 } else { 2 }, w!("at"), V3::zero());
+        let (c, s) = (turn.cos(), turn.sin());
+        let mut o = Vec::new();
+        for p in &l {
+            calm();
+            let (u, v) = (p.0 * x, p.1 * y);
+            o.put((u * c - v * s + at.x, u * s + v * c + at.y));
+        }
+        discard(l);
+        ls = room(1);
+        ls.put(flat::tidy(&o));
+        discard(o);
+    } else {
+        ls = loops_at(a, 0, if k > 7 { w!("a") } else { w!("points") });
+        if k > 7 {
+            let b = loops_at(a, 1, w!("b"));
+            let o = flat::region(&ls, &b, k.minus(8) as u8);
+            discard(b);
+            discard(std::mem::replace(&mut ls, o));
+        } else {
+            let d = a.req(1, if k == 5 { w!("r") } else { w!("d") });
+            if k == 7 {
+                let round = a.choice(2, w!("join"), 0, "miter round");
+                let o = flat::offset(&ls, d, round.times(segs2(a, 3, 6.0, 2.0)));
+                discard(std::mem::replace(&mut ls, o));
+            } else {
+                // 0 leaves the corners as they are.
+                least = d + 1e-300;
+                if k == 5 {
+                    (r, n) = (d, segs2(a, 2, 6.0, 2.0));
+                } else {
+                    w = d;
+                }
+            }
+        }
+    }
+    if fmax(r, w) > rl(0.0) && least > rl(0.0) {
+        let mut o = Vec::new();
+        for l in &ls {
+            let l = flat::tidy(l);
+            if let Some((l, own)) = ops::round_outline(&l, w, n, r) {
+                discard(own);
+                if l.len() > 2 {
+                    o.put(l);
+                } else {
+                    discard(l);
+                }
+            }
+            discard(l);
+        }
+        discard(std::mem::replace(&mut ls, o));
+    }
+    let fine = least > rl(0.0) && least.is_finite();
+    if !fine || ls.is_empty() {
+        let why = if fine { t!(": nothing is left, or the outline crosses itself") } else if k == 3 { t!(": the width must be above 0 and the length no less") } else { t!(": sizes must be numbers above 0") };
+        return Err(words!(a.fname, why));
+    }
+    let mut out = Vec::new();
+    for l in &ls {
+        let mut o = Vec::new();
+        for p in l {
+            let mut q = room(2);
+            q.put(Value::Num(p.0));
+            q.put(Value::Num(p.1));
+            o.put(list_val(q));
+        }
+        out.put(list_val(o));
+    }
+    discard(ls);
+    Ok(if out.len() == 1 { out.pop() } else { Some(list_val(out)) })
+}
+
 /// A whole-number count argument (segments, copies, levels). Like Sculta, values outside
 /// `lo..=hi` are clamped rather than rejected, so `segs=2` or `segs=1e9` still build.
 fn count_of(a: &Args, i: usize, name: Word, dflt: Real, lo: f64, hi: f64) -> Result<usize, Fail> {
@@ -5106,6 +5469,16 @@ fn count_of(a: &Args, i: usize, name: Word, dflt: Real, lo: f64, hi: f64) -> Res
         return Err(words!(a.fname, w!(": "), name, t!(" must be a finite number")));
     }
     Ok(clamp(s, rl(lo), rl(hi)).to_usize())
+}
+
+/// Such a count that must be a whole number of at least `lo`; an error is recorded.
+#[inline(never)]
+fn whole(a: &Args, i: usize, name: Word, dflt: u32, lo: u32, hi: u32) -> usize {
+    let s = a.num(i, name, rl(dflt.f64()));
+    if s == s.floor() && s >= rl(lo.f64()) {
+        return fmin(s, rl(hi.f64())).to_usize();
+    }
+    a.fail(words!(a.fname, w!(": "), name, t!(" must be a whole number of at least "), lo), lo as usize)
 }
 
 /// Copy count for array and radial: 1..=256 as in Sculta; more is an error, not a clamp,
@@ -5129,6 +5502,38 @@ fn default_rings(segs: usize) -> Real {
 #[inline(never)]
 fn segs_of(a: &Args, i: usize, dflt: Real) -> Result<usize, Fail> {
     count_of(a, i, w!("segs"), dflt, 3.0, 4096.0)
+}
+
+/// extrude2d() of the outline and holes= in a, from z0 up to z1.
+#[inline(never)]
+fn extruded(a: &Args, z0: Real, z1: Real, strict: bool, warn: &mut Vec<String>, line: usize) -> Result<BoxMesh, Fail> {
+    let all = a.get(0, w!("pts")).and_then(loops_of).unwrap_or_else(|| a.fail(t!("extrude2d: points must be [(x, y), ...]").fail(), Vec::new()));
+    let holes = a.kw(w!("holes")).map_or(Some(Vec::new()), loops_of).unwrap_or_else(|| a.fail(t!("extrude2d: bad hole").fail(), Vec::new()));
+    let mut m = Mesh::new();
+    let mut ok = if z0 == z1 { Err(t!("extrude2d: z0 and z1 must differ").fail()) } else { Ok(()) };
+    if all.len() > 1 {
+        // The loops of a sketch: one in another is a hole, and one in that is solid again.
+        let s = flat::region(&all, &holes, flat::NESTED);
+        m = flat::extrude(&s, z0, z1);
+        if ok.is_ok() && m.faces.is_empty() {
+            ok = Err(t!("extrude2d: nothing is inside these loops").fail());
+        }
+        discard(s);
+    } else if let (Some(l), true) = (all.first(), ok.is_ok()) {
+        ok = no_crossing("extrude2d", "outline", l, strict, warn, line);
+        m = extrude2d(l, z0, z1);
+        for l in &holes {
+            if ok.is_ok() {
+                ok = no_crossing("extrude2d", "hole", l, strict, warn, line);
+                let h = extrude2d(l, z0 - (z1 - z0), z1 + (z1 - z0));
+                m = boolean(&m, &h, Op::Subtract);
+                discard(h);
+            }
+        }
+    }
+    discard(all);
+    discard(holes);
+    ok.map(|_| m)
 }
 
 fn primitive(name: &str, a: &Args, assets: &mut Vec<Loaded>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool, warn: &mut Vec<String>) -> Result<Option<BoxMesh>, Fail> {
@@ -5202,7 +5607,6 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<Loaded>, missing: &mut Vec<(
             revolve(&rev_profile(&prof, strict, warn, line)?, segs, rl(0.0))
         }
         /* extrude2d prism */ 13 | 14 => {
-            let pts = match a.get(0, w!("pts")).and_then(to_pts2) { Some(x) => x, None => return Err(t!("extrude2d: points must be [(x, y), ...]").fail()) };
             let (mut z0, mut z1, h) = (a.num(1, w!("z0"), rl(0.0)), a.num(2, w!("z1"), rl(1.0)), a.num(99, w!("h"), rl(0.0)));
             if h != rl(0.0) {
                 z1 = z0 + h;
@@ -5210,23 +5614,7 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<Loaded>, missing: &mut Vec<(
                 // One number is the height.
                 (z0, z1) = (rl(0.0), z0);
             }
-            if z0 == z1 {
-                return Err(t!("extrude2d: z0 and z1 must differ").fail());
-            }
-            no_crossing("extrude2d", "outline", &pts, strict, warn, line)?;
-            let mut m = extrude2d(&pts, z0, z1);
-            if let Some(Value::List(holes)) = a.kw(w!("holes")) {
-                for h in holes.iter() {
-                    let hp = match to_pts2(h) { Some(x) => x, None => return Err(t!("extrude2d: bad hole").fail()) };
-                    no_crossing("extrude2d", "hole", &hp, strict, warn, line)?;
-                    let d = (z1 - z0).abs();
-                    let hm = extrude2d(&hp, fmin(z0, z1) - d, fmax(z0, z1) + d);
-                    m = boolean(&m, &hm, Op::Subtract);
-                    discard(hm);
-                    discard(hp);
-                }
-            }
-            m
+            extruded(a, fmin(z0, z1), fmax(z0, z1), strict, warn, line)?
         }
         /* polygon ngon */ 15 | 16 => {
             let n = count_of(a, 0, w!("n"), rl(6.0), 3.0, 4096.0)?;
@@ -5245,11 +5633,15 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<Loaded>, missing: &mut Vec<(
             let path = match a.get(0, w!("path")).and_then(to_pts3) { Some(x) => x, None => return Err(t!("tube: path must be [(x,y,z), ...]").fail()) };
             let rs = match nums(a.get(1, w!("r")), rl(0.08)) { Some(x) => x, None => return Err(t!("tube: r must be a radius or a list of radii").fail()) };
             let segs = count_of(a, 2, w!("segs"), rl(12.0), 6.0, 4096.0)?;
-            let closed = a.boolean(99, w!("closed"), false);
-            let m = if rs.len() == 1 { tube(&path, *rs.at(0), segs, closed) } else { sweep(&path, &circle(rl(1.0), segs), &rs, rl(0.0), closed, false) };
+            let sc = scales(a);
+            let one = rs.len() == 1;
+            let ring = circle(if one { *rs.at(0) } else { rl(1.0) }, segs);
+            let m = sweep(&path, &ring, if one { &sc } else { &rs }, rl(0.0), a.boolean(99, w!("closed"), false), false, V3::zero(), a.choice(99, w!("cap"), 0, CAPS));
+            discard(ring);
+            discard(sc);
+            discard(rs);
+            discard(path);
             if m.faces.is_empty() {
-                discard(m);
-                discard(rs);
                 return Err(t!("tube: path needs at least 2 distinct points (3 if closed)").fail());
             }
             m
@@ -5257,17 +5649,15 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<Loaded>, missing: &mut Vec<(
         /* sweep */ 18 => {
             let prof = match a.get(0, w!("profile")).and_then(to_pts2) { Some(x) => x, None => return Err(t!("sweep: profile must be [(x, y), ...]").fail()) };
             let path = match a.get(1, w!("path")).and_then(to_pts3) { Some(x) => x, None => return Err(t!("sweep: path must be [(x,y,z), ...]").fail()) };
-            let sc = match a.kw(w!("scale_end")).or(a.kw(w!("taper"))) {
-                Some(Value::Num(e)) => vec![rl(1.0), clamp(*e, rl(0.05), rl(10.0))],
-                _ => match nums(a.kw(w!("scale")), rl(1.0)) { Some(x) => x, None => return Err(t!("sweep: scale must be a number or a list").fail()) },
-            };
+            let sc = scales(a);
             let closed = a.boolean(99, w!("closed"), false);
-            let m = sweep(&path, &prof, &sc, a.num(99, w!("twist"), rl(0.0)), closed, true);
+            let top = a.vec3(99, w!("up"), V3::zero());
+            let m = sweep(&path, &prof, &sc, a.num(99, w!("twist"), rl(0.0)), closed, true, top, a.choice(99, w!("cap"), 0, CAPS));
             if m.faces.is_empty() {
                 return Err(fail(st(if closed {
                     "sweep: needs a profile of 3 or more points and a closed path of 3 or more distinct points that does not double back"
                 } else {
-                    "sweep: needs a profile of 3 or more points and a path of 2 or more distinct points"
+                    "sweep: needs a profile of 3 or more points and a path of 2 or more distinct points, never along up="
                 })));
             }
             discard(closed);

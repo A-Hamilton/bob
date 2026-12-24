@@ -19,7 +19,8 @@ pub struct EdgeInfo {
 }
 
 /// Whether face `f` visits `a` immediately followed by `b`.
-fn runs(f: &Vec<u32>, a: u32, b: u32) -> bool {
+#[inline(never)]
+pub fn runs(f: &Vec<u32>, a: u32, b: u32) -> bool {
     let k = f.len();
     let mut i = 0;
     while i < k {
@@ -31,40 +32,35 @@ fn runs(f: &Vec<u32>, a: u32, b: u32) -> bool {
     false
 }
 
+/// The sides of all faces, by their ends: the lower number, the higher, and the face.
+#[inline(never)]
+pub fn face_sides(m: &Mesh) -> Vec<(u32, u32, usize)> {
+    let mut list: Vec<(u32, u32, usize)> = Vec::new();
+    let mut ks: Vec<u64> = Vec::new();
+    for (fi, f) in m.faces.iter().enumerate() {
+        let mut a = *f.at(0);
+        for i in 0..f.len() {
+            let b = *f.at(if i.up() < f.len() { i.up() } else { 0 });
+            let (u, v) = (a.min(b), a.max(b));
+            list.put((u, v, fi));
+            ks.put(pkey(u, v));
+            a = b;
+        }
+    }
+    let ord = sort_order(&ks);
+    discard(ks);
+    let mut out = room(list.len());
+    for i in &ord {
+        out.put(*list.at(*i));
+    }
+    discard(ord);
+    discard(list);
+    out
+}
+
 /// Every manifold edge with its two face normals.
 pub fn edges(m: &Mesh) -> Vec<EdgeInfo> {
-    let mut list: Vec<(u32, u32, usize)> = Vec::new();
-    let mut fi = 0;
-    while fi < m.faces.len() {
-        let f = &m.faces[fi];
-        let k = f.len();
-        let mut i = 0;
-        while i < k {
-            let a = f[i];
-            let b = f[(i + 1) % k];
-            if a < b {
-                list.put((a, b, fi));
-            } else {
-                list.put((b, a, fi));
-            }
-            i = i.up();
-        }
-        fi = fi.up();
-    }
-    {
-        let mut ks: Vec<u64> = room(list.len());
-        for x in &list {
-            ks.put(pkey(x.0, x.1));
-        }
-        let ord = sort_order(&ks);
-        discard(ks);
-        let mut s = room(list.len());
-        for i in &ord {
-            s.put((*list.at(*i)));
-        }
-        discard(ord);
-        list = s;
-    }
+    let list = face_sides(m);
     let mut normals: Vec<V3> = room(m.faces.len());
     for f in &m.faces {
         normals.put(m.face_normal(f));
@@ -510,7 +506,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
         // all: the vertical edges rounded first, then both rims of the rounded outline.
         // all (as chamfers): the walls follow the outline with its corners cut, and the caps
         // the outline set in, each cap point repeated for its corner's points on the wall.
-        let (cut, own) = if sel == "all" && segs == 1 { round_outline(&pts, w, 1).unwrap_or((Vec::new(), Vec::new())) } else { (Vec::new(), Vec::new()) };
+        let (cut, own) = if sel == "all" && segs == 1 { round_outline(&pts, w, 1, rl(-1.0)).unwrap_or((Vec::new(), Vec::new())) } else { (Vec::new(), Vec::new()) };
         let cap: Vec<(Real, Real)> = if cut.is_empty() {
             Vec::new()
         } else {
@@ -523,7 +519,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
             cap
         };
         let r = if sel == "vertical" {
-            round_outline(&pts, w, segs).map(|o| extrude2d(&o.0, z0, z1))
+            round_outline(&pts, w, segs, rl(-1.0)).map(|o| extrude2d(&o.0, z0, z1))
         } else if top && bot && sel == "all" {
             if cut.is_empty() { None } else { rim_rings(&cut, z0, z1, w, 1, true, true, &cap) }
         } else if top || bot {
@@ -909,22 +905,25 @@ pub fn crosses(p: &Vec<(Real, Real)>) -> bool {
 }
 
 /// The outline with each corner turning 20 degrees or more cut back by up to w along
-/// both sides (no more than half of either), chamfered or rounded with segs segments.
+/// both sides (no more than half of either), chamfered or rounded with segs segments. As in Sculta's
+/// sketches with `r` 0 or more: every corner, cut back by w and as an arc of radius r needs, no more
+/// than 0.48 of a side.
 #[inline(never)]
-fn round_outline(p: &Vec<(Real, Real)>, w: Real, segs: usize) -> Option<(Vec<(Real, Real)>, Vec<usize>)> {
+pub fn round_outline(p: &Vec<(Real, Real)>, w: Real, segs: usize, r: Real) -> Option<(Vec<(Real, Real)>, Vec<usize>)> {
     let mut out: Vec<(Real, Real)> = Vec::new();
     let mut own: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < p.len() {
         let (b, u1, u2, l1, l2) = corner(p, i);
         let dot = u1.0 * u2.0 + u1.1 * u2.1;
-        if dot < rl(-0.9396926) {
+        if dot < rl(if r < rl(0.0) { -0.9396926 } else { -1.0 + 1e-12 }) {
             out.put(b);
             own.put(i);
         } else {
             // A circular arc tangent to both sides where they are cut back by d.
-            let d = fmin(w, fmin(l1, l2) * 0.5);
             let half = dot.acos() * 0.5;
+            let side = fmin(l1, l2);
+            let d = if r < rl(0.0) { fmin(w, side * 0.5) } else { fmin(w + r / half.tan(), side * 0.48) };
             let dc = d / half.cos() / (2.0 + 2.0 * dot).sqrt();
             let ctr = (b.0 + (u1.0 + u2.0) * dc, b.1 + (u1.1 + u2.1) * dc);
             let rr = d * half.tan();
@@ -1438,7 +1437,7 @@ fn next_sharp(e: &Vec<Rim>, sharp: &Vec<bool>, h: usize) -> usize {
 
 /// Adds a face of its own corners.
 #[inline(never)]
-fn add_face(o: &mut Mesh, f: &[V3]) {
+pub fn add_face(o: &mut Mesh, f: &[V3]) {
     for p in f {
         o.add_vert(*p);
     }
@@ -2183,34 +2182,7 @@ fn catmull_clark(m: &Mesh, crease: Real) -> BoxMesh {
     let nv = m.verts.len();
     // Two faces meeting at more than `crease` have normals whose dot is below ct; -2 never is.
     let ct = if crease > rl(0.0) { deg(crease).cos() } else { rl(-2.0) };
-    // Edge table.
-    let mut list: Vec<(u32, u32, usize)> = Vec::new();
-    let mut fi = 0;
-    while fi < m.faces.len() {
-        let f = &m.faces[fi];
-        let k = f.len();
-        let mut i = 0;
-        while i < k {
-            let a = f[i];
-            let b = f[(i + 1) % k];
-            list.put(if a < b { (a, b, fi) } else { (b, a, fi) });
-            i = i.up();
-        }
-        fi = fi.up();
-    }
-    {
-        let mut ks: Vec<u64> = room(list.len());
-        for x in &list {
-            ks.put(pkey(x.0, x.1));
-        }
-        let ord = sort_order(&ks);
-        let mut s = room(list.len());
-        for i in &ord {
-            s.put((*list.at(*i)));
-        }
-        list = s;
-        discard(ord);
-    }
+    let list = face_sides(m);
     // Unique edges with up to two faces.
     let mut ekeys: Vec<(u32, u32)> = Vec::new();
     let mut efaces: Vec<(usize, usize)> = Vec::new();
@@ -2382,7 +2354,7 @@ fn add_tri(o: &mut Mesh, a: V3, b: V3, c: V3) {
 
 /// Cuts every triangle of `m` into `n` x `n` pieces and welds the shared vertices.
 #[inline(never)]
-fn deform_grid(m: &Mesh, tv: &Vec<V3>, ts: &Vec<[u32; 3]>, n: usize, tol: Real) -> BoxMesh {
+pub fn deform_grid(m: &Mesh, tv: &Vec<V3>, ts: &Vec<[u32; 3]>, n: usize, tol: Real) -> BoxMesh {
     let mut o = m.dup();
     o.verts = Vec::new();
     o.faces = Vec::new();
@@ -2823,7 +2795,7 @@ pub fn section(m: &Mesh, z: Real) -> (Real, usize) {
 
 /// Rasterize the oriented triangles along one grid axis. Accumulate crossings
 /// before taking the winding sum, so overlaps fill and reversed cavities stay empty.
-fn voxel_sweep(tris: &Vec<(V3, V3, V3)>, dims: [usize; 3], step: [usize; 3], axis: usize,
+pub fn voxel_sweep(tris: &Vec<(V3, V3, V3)>, dims: [usize; 3], step: [usize; 3], axis: usize,
                votes: &mut Vec<u8>, dist: &mut Vec<Real>) -> bool {
     let mut simple = true;
     let u = axis.plus(1) % 3;
@@ -2911,7 +2883,7 @@ fn uniform_cell(p: usize, step: [usize; 3], votes: &Vec<u8>) -> bool {
 /// an edge. Two opposite corners in an otherwise uniform cell would
 /// also pinch two separate fans into one vertex. Fill the outside sample
 /// nearest the surface. Each pass only adds samples, never removes them.
-fn separate_cells(step: [usize; 3], votes: &mut Vec<u8>, dist: &Vec<Real>) -> bool {
+pub fn separate_cells(step: [usize; 3], votes: &mut Vec<u8>, dist: &Vec<Real>) -> bool {
     let end = votes.len().minus(step[0]).minus(step[1]).minus(step[2]);
     let mut pass = 0;
     while pass < 8 {
@@ -2964,13 +2936,14 @@ fn separate_cells(step: [usize; 3], votes: &mut Vec<u8>, dist: &Vec<Real>) -> bo
 }
 
 // Each grid axis has at most 128 samples and four padding cells.
-fn grid_point(x: usize, y: usize, z: usize) -> V3 {
+pub fn grid_point(x: usize, y: usize, z: usize) -> V3 {
     vf(x.u32().f64(), y.u32().f64(), z.u32().f64())
 }
 
 /// One vertex at the mean of the crossings in each mixed cell. A crossing
 /// at the low corner joins that cell to three already visited neighbours.
-fn surface_net(dims: [usize; 3], step: [usize; 3], votes: &Vec<u8>, dist: &Vec<Real>) -> BoxMesh {
+/// Crossings stay `rim` away from the samples.
+pub fn surface_net(dims: [usize; 3], step: [usize; 3], votes: &Vec<u8>, dist: &Vec<Real>, rim: Real) -> BoxMesh {
     let mut out = Mesh::new();
     // A quad only refers to the current and previous z slices.
     let window = step[2].times(2);
@@ -3003,7 +2976,7 @@ fn surface_net(dims: [usize; 3], step: [usize; 3], votes: &Vec<u8>, dist: &Vec<R
             if inside == (*votes.at(j) >= 2) { continue; }
             // Leave room at both ends. Near a thin wall two adjacent cells
             // can otherwise fold across one another during volume recovery.
-            let t = clamp(*dist.at(i) / (*dist.at(i) + *dist.at(j)), rl(0.2), rl(0.8));
+            let t = clamp(*dist.at(i) / (*dist.at(i) + *dist.at(j)), rim, 1.0 - rim);
             let mut pt = unit.at(axis).mul(t);
             if corner == 1 || corner == 3 { pt = pt.add(*unit.at(b)); }
             if corner >= 2 { pt = pt.add(*unit.at(c)); }
@@ -3062,7 +3035,7 @@ pub fn remesh(m: &Mesh, size: Real, warn: &mut Vec<String>) -> Result<BoxMesh, F
         return Err(t!("remesh: ambiguous cells, try a smaller voxel_size").fail());
     }
     let mut thin = closed && !sampled(&tris, &step, &votes);
-    let mut out = surface_net(dims, step, &votes, &dist);
+    let mut out = surface_net(dims, step, &votes, &dist, rl(0.2));
     discard(dist);
     if out.faces.is_empty() || !is_watertight(&out) {
         discard(votes);
