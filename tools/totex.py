@@ -12,7 +12,7 @@ import math
 import re
 import sys
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageOps
 
 
 # Radiance packets contain 4..127 repeated bytes or 1..128 literal bytes.
@@ -102,7 +102,9 @@ def main(a):
     if len(a) < 2:
         sys.exit(__doc__)
     cap = int(a[a.index("--max") + 1]) if "--max" in a else 1024
-    im = rgb8(Image.open(a[0]))
+    with Image.open(a[0]) as source:
+        # Radiance has no EXIF orientation tag, so bake it into the pixels.
+        im = rgb8(ImageOps.exif_transpose(source))
     s = min(1.0, cap / max(im.size))
     if s < 1:
         im = im.resize((max(8, round(im.width * s)), max(8, round(im.height * s))), Image.LANCZOS)
