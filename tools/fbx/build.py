@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Build a separate Bob with FBX support. The stock sources and builds stay unchanged."""
+"""Build a separate Bob with FBX support. The stock sources and builds stay unchanged.
+
+A copy of the sources gets the FBX modules, fbx_cli.rt at the end of cli.rt, where it may use what is private, and
+the lines in `prepare`. Each has to find its place once, or the build stops; test_build.py looks on every check."""
 import argparse
+import re
 import shutil
 import subprocess
 import sys
@@ -11,34 +15,64 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
 
+MODULES = ("fbx", "fbx_bin", "fbx_anim", "fbx_shape")
+# Functions of export.rt that the FBX modules call too.
+SHARED = ("level", "mean_color", "group_of", "parent", "origin", "part_pivot", "number", "pose")
+
+
+def edit(path, old, new):
+    text, found = re.subn(old, lambda m: m.expand(new), path.read_text(encoding="utf-8"), flags=re.M)
+    if found != 1:
+        raise ValueError(f"{path.name}: expected once, found {found} times: {old}")
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
 def prepare(work):
-    """Apply the integration patch to disposable inputs, then regenerate the packed help."""
+    """Copy the sources, tie the FBX modules in, then pack the help again."""
     for name in ("src", "kernel", "tools/metal", "tools/native", "tools/text"):
         shutil.copytree(ROOT / name, work / name, ignore=shutil.ignore_patterns("__pycache__"))
-    for source in HERE.glob("*.rt"):
-        shutil.copy(source, work / "src")
-    # Do not let Git discover a parent checkout when TMPDIR is inside it.
-    # Read as text so a Windows checkout also feeds LF patch lines to Git.
-    patch = (HERE / "export.patch").read_text(encoding="utf-8").encode()
-    subprocess.run(["git", "--git-dir=.git", "-c", "core.autocrlf=input", "apply", "--no-index"],
-                   input=patch, cwd=work, check=True)
+    src = work / "src"
+    for name in MODULES:
+        shutil.copy(HERE / (name + ".rt"), src)
+    edit(src / "main.rt", r"^mod export;$", "mod export;\n" + "\n".join(f"mod {name};" for name in MODULES))
+    for name in SHARED:
+        edit(src / "export.rt", rf"^( *)(?:pub )?fn {name}\b", rf"\1pub fn {name}")
+    cli = src / "cli.rt"
+    # The loop over the arguments is in fbx_cli.rt, once for both uses, as ../native changes it for Windows.
+    edit(cli, r"let mut args = Vec::new\(\);\n    for a in std::env::args\(\) \{\n        args\.put\(a\);\n    \}\n    match real_main\(&args\) \{$",
+         "let args = fbx_given();\n    match fbx_main(&args) {")
+    edit(cli, r"^    for path in &o\.outs \{$", r"""\g<0>
+        if fbx_wanted(o, path) {
+            let data = fbx_file(&mut it, &chosen, src, o, n, fps)?;
+            write_file(path, &data)?;
+            written.put(st(path));
+            continue;
+        }""")
+    with cli.open("a", encoding="utf-8", newline="\n") as f:
+        f.write((HERE / "fbx_cli.rt").read_text(encoding="utf-8"))
+    help_text = (HERE / "spec.txt").read_text(encoding="utf-8")
+    edit(src / "spec.txt", r"^@cli$", help_text.replace("\\", r"\\") + "@cli")
+    edit(src / "spec.txt", r"\|sculta\|cli\|all$", "|sculta|fbx|cli|all")
     subprocess.run([sys.executable, "tools/text/pack.py"], cwd=work, check=True)
 
 
 def rattle(work, target):
     checkout = (ROOT / "third_party/rattle").resolve(strict=True)
-    for name in ("BUILD.bazel", "MODULE.bazel", ".bazelrc", ".bazelversion"):
-        shutil.copy(ROOT / name, work)
-    shutil.copytree(ROOT / "tools/strip", work / "tools/strip")
+    for name in ("BUILD.bazel", "MODULE.bazel", ".bazelrc", ".bazelversion", "user.bazelrc"):
+        if name != "user.bazelrc" or (ROOT / name).exists():  # your own options, if any
+            shutil.copy(ROOT / name, work)
+    for name in ("tools/strip", "proofs"):
+        shutil.copytree(ROOT / name, work / name)
     (work / "third_party").mkdir()
     (work / "third_party/rattle").symlink_to(checkout, target_is_directory=True)
-    subprocess.run(["bazel", "--batch", "build", "//:" + target], cwd=work, check=True)
+    # Bazel keeps gigabytes for each folder that it builds in, so all of these builds share one place.
+    subprocess.run(["bazel", "--batch", f"--output_base={ROOT / 'target/fbx-bazel'}", "build", "//:" + target], cwd=work, check=True)
     return work / "bazel-bin" / target
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", choices=["windows", "windows-msvc", "macos", "macos-intel", "linux", "bob", "bob_proved"],
+    parser.add_argument("target", choices=["windows", "macos", "macos-intel", "linux", "bob", "bob_proved"],
                         help="native build platform, or bob / bob_proved for Linux with Rattle")
     target = parser.parse_args().target
     with tempfile.TemporaryDirectory(prefix="bob-fbx-") as tmp:

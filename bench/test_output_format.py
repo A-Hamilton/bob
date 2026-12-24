@@ -56,9 +56,7 @@ class OutputFormat(unittest.TestCase):
     def test_invalid_missing_and_batch_format_errors(self):
         result = self.run_bob("--out", "x.tmp", "--format", "xml")
         self.assertEqual(result.returncode, 1)
-        help_text = subprocess.check_output([BOB, "spec", "cli"], text=True, timeout=10)
-        formats = "glb, stl, obj, 3mf or fbx" if ".fbx" in help_text else "glb, stl, obj or 3mf"
-        self.assertIn(f"--format expects {formats}, not 'xml'", result.stderr)
+        self.assertIn("--format expects glb, stl, obj or 3mf, not 'xml'", result.stderr)
 
         missing = subprocess.run([BOB, "eval", "--format"], input=BOX, text=True,
                                  capture_output=True, timeout=10)

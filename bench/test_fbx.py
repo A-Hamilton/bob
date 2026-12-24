@@ -344,6 +344,32 @@ light("point",at=(0,1,2),power=2+amount)'''
         self.assertIn("topology", result.stdout + result.stderr)
         self.assertFalse(Document(self.path.read_bytes()).get("Geometry", "Shape"))
 
+    def test_mirrored_part(self):
+        """A part whose scale passes zero is mirrored: Bob turns its faces over, and an FBX reader does by the scale."""
+        for frames in (6, 5):  # also where only the last frame is mirrored
+            result = self.run_bob("x=box(1,2,3) | move(0.2,0.1,0) | scale(1.05-%s*frame,1,1)\nrender(frames=%d,fps=4)" % (0.3 if frames == 6 else 0.22, frames),
+                                  "--out", self.path)
+            self.assertNotIn("FBX", result.stdout + result.stderr)
+            doc = Document(self.path.read_bytes())
+            self.assertFalse(doc.get("Geometry", "Shape"))
+            stretch = [c.value("KeyValueFloat") for c in doc.get("AnimationCurve")]
+            self.assertTrue(any(min(v) == -max(v) < 0 for v in stretch), stretch)
+        # A shape of its own and mirrored: the points are right, and a warning tells of the faces.
+        bend = "x=join(box(1),box(1) | move(2,0,t)) | scale(1-2.2*t,1,1)\nrender(frames=4,fps=4)"
+        result = self.run_bob(bend, "--out", self.path)
+        self.assertIn("x: mirrored in some frames", result.stdout + result.stderr)
+        self.assertEqual(len(Document(self.path.read_bytes()).get("Geometry", "Shape")), 4)
+
+    def test_clips_are_told_once(self):
+        script = 'clips("walk","run")\nx=box(1) | move(0,0,t)'
+        for outs in ([self.path], [self.path, self.folder / "x.glb"], [self.folder / "x.glb", self.path]):
+            result = self.run_bob(script, *[a for out in outs for a in ("--out", out)])
+            self.assertEqual((result.stdout + result.stderr).count("clip walk: "), 1)
+
+    def test_last_frame_with_other_faces_is_reported(self):
+        result = self.run_bob("x=sphere(1,segs=10+(1 if frame==3 else 0))\nrender(frames=3)", "--out", self.path)
+        self.assertIn("x: its faces change in the last frame", result.stdout + result.stderr)
+
     def test_blend_shapes_before_skinning(self):
         source = RIG.replace("box(0.2)", "box(0.2,0.2+t,0.2+grip)")
         doc = self.export("grip=0\n" + source + "render(frames=4,fps=4)", "--shape", "grip=1")

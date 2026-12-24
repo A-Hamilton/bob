@@ -23,6 +23,10 @@ pub struct Track {
     // Zero = neutral, otherwise one plus the index in shapes.
     frames: Vec<usize>,
     pub changed_skin: bool,
+    /// The last frame had other faces, and has the shape of the one before.
+    pub held: bool,
+    /// A frame with a shape of its own is mirrored: a shape cannot turn the faces over.
+    pub turned: bool,
 }
 
 /// A guard against unbounded frame-by-vertex storage on lengthy deformations.
@@ -32,9 +36,15 @@ pub fn matches_mesh(base: &Mesh, target: &Mesh) -> bool {
     base.verts.len() == target.verts.len() && base.faces == target.faces
 }
 
+/// Bob turns the faces of a mirrored part over.
+fn mirrored(base: &Mesh, target: &Mesh) -> bool {
+    base.verts.len() == target.verts.len() && base.faces.len() == target.faces.len()
+        && base.faces.iter().zip(target.faces.iter()).all(|(a, b)| a.len() == b.len() && a.iter().zip(b.iter().rev()).all(|(i, j)| *i == *j))
+}
+
 impl Track {
     pub fn new() -> Track {
-        Track { shapes: Vec::new(), frames: Vec::new(), changed_skin: false }
+        Track { shapes: Vec::new(), frames: Vec::new(), changed_skin: false, held: false, turned: false }
     }
 
     pub fn has_shapes(&self) -> bool {
@@ -81,8 +91,9 @@ impl Track {
     /// Use a transform while it explains every vertex. On the first non-rigid
     /// frame, convert earlier rigid frames into the same shape coordinate system.
     pub fn sample(&mut self, base: &Mesh, part: Option<&Mesh>, path: &Vec<Moved>, end: bool, limit: &mut usize) -> Result<Option<Moved>, String> {
-        let Some(now) = part.filter(|m| matches_mesh(base, m)) else {
+        let Some(now) = part.filter(|m| matches_mesh(base, m) || mirrored(base, m)) else {
             if end {
+                self.held |= part.is_some();
                 if self.active() {
                     self.repeat();
                 }
@@ -106,6 +117,7 @@ impl Track {
                 self.add(cat!("frame_", self.frames.len()), delta, true, limit)?;
             }
         }
+        self.turned |= !matches_mesh(base, now);
         self.capture(base, now, cat!("frame_", self.frames.len()), true, limit)?;
         // The caller uses the length of the path to detect missing frames.
         Ok(Some(crate::fbx_anim::position(V3::zero())))
@@ -120,14 +132,17 @@ impl Track {
                     self.frames.put(0);
                     return Ok(());
                 }
-                if matches_mesh(base, now) && b.rest.len() == base.verts.len() && crate::rig::alike(&a.rig, &b.rig) {
+                let turned = mirrored(base, now);
+                if (turned || matches_mesh(base, now)) && b.rest.len() == base.verts.len() && crate::rig::alike(&a.rig, &b.rig) {
                     // FBX skin weights are fixed across all animation stacks.
                     self.changed_skin |= a.rest.iter().zip(b.rest.iter()).any(|(x, y)| x.s.b != y.s.b || x.s.w != y.s.w);
+                    self.turned |= turned;
                     return self.capture(base, now, cat!("frame_", self.frames.len()), true, limit);
                 }
             }
         }
         self.changed_skin |= !end;
+        self.held |= end && part.is_some();
         self.repeat();
         Ok(())
     }
