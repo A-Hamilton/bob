@@ -287,7 +287,7 @@ pub enum Expr {
     Neg(Box<Expr>),
     Not(Box<Expr>),
     /// A call, where its name is, and what the name was found to be (see `call_in`).
-    Call(String, Vec<Expr>, Vec<Kwarg>, Pos, Cell<u64>),
+    Call(Box<(String, Vec<Expr>, Vec<Kwarg>)>, Pos, Cell<u64>),
     Index(Box<Expr>, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
 }
@@ -362,10 +362,15 @@ impl Parser {
     #[inline(never)]
     fn next(&mut self) -> Tok {
         let t = (*self.toks.at(self.pos)).t.clone();
+        self.step();
+        t
+    }
+    /// Goes past the next token.
+    #[inline(never)]
+    fn step(&mut self) {
         if self.pos.plus(1) < self.toks.len() {
             self.pos = self.pos.plus(1);
         }
-        t
     }
     /// The OP_ operator in lo..=hi that the next token is.
     fn op_at(&self, lo: u8, hi: u8) -> Option<u8> {
@@ -390,7 +395,7 @@ impl Parser {
     fn skip(&mut self, c: u8) -> bool {
         let is_next = self.is_sym(c);
         if is_next {
-            self.next();
+            self.step();
         }
         is_next
     }
@@ -422,7 +427,7 @@ impl Parser {
         let mut out = Vec::new();
         loop {
             while *self.peek() == Tok::Nl {
-                self.next();
+                self.step();
             }
             if *self.peek() == Tok::Eof {
                 return out;
@@ -437,7 +442,7 @@ impl Parser {
     fn stmt(&mut self) -> Stmt {
         let line = self.line();
         if self.is_id(w!("def")) {
-            self.next();
+            self.step();
             let name = self.name(line, ": expected a name after def, found ");
             self.expect(b'(');
             let mut params = Vec::new();
@@ -466,7 +471,7 @@ impl Parser {
             return None;
         }
         let name = self.name(0, "");
-        self.next();
+        self.step();
         Some(name)
     }
 
@@ -484,7 +489,7 @@ impl Parser {
             if self.is_sym(b'(') {
                 self.call_args(&mut args, &mut kwargs);
             }
-            lhs = Expr::Call(name, args, kwargs, at, Cell::new(0));
+            lhs = Expr::Call(Box::new((name, args, kwargs)), at, Cell::new(0));
         }
         self.depth = self.depth.minus(1);
         lhs
@@ -495,14 +500,14 @@ impl Parser {
         if !self.is_id(w!("if")) {
             return a;
         }
-        self.next();
+        self.step();
         let c = self.binary(0);
         if !self.is_id(w!("else")) {
             discard(a);
             discard(c);
             return self.fail(cat!(self.at(), ": expected else"));
         }
-        self.next();
+        self.step();
         let b = self.deeper(0);
         Expr::Cond(bx(c), bx(a), bx(b))
     }
@@ -523,7 +528,7 @@ impl Parser {
     #[inline(never)]
     fn binary(&mut self, k: u8) -> Expr {
         if k == 2 && self.is_id(w!("not")) {
-            self.next();
+            self.step();
             return Expr::Not(bx(self.deeper(2)));
         }
         if k >= 6 {
@@ -536,7 +541,7 @@ impl Parser {
             let a = self.postfix();
             if self.op_at(OP_POW, OP_POW).is_some() {
                 let at = self.at();
-                self.next();
+                self.step();
                 return Expr::Bin(OP_POW, bx(a), bx(self.deeper(6)), at);
             }
             return a;
@@ -553,7 +558,7 @@ impl Parser {
             };
             let Some(op) = op else { return a };
             let at = self.at();
-            self.next();
+            self.step();
             let b = self.binary(k.plus(1));
             a = Expr::Bin(op, bx(a), bx(b), at);
             if k == 3 {
@@ -614,7 +619,7 @@ impl Parser {
                 let mut args = Vec::new();
                 let mut kwargs = Vec::new();
                 self.call_args(&mut args, &mut kwargs);
-                Expr::Call(name, args, kwargs, at, Cell::new(0))
+                Expr::Call(Box::new((name, args, kwargs)), at, Cell::new(0))
             }
             t => {
                 let round = sym_is(&t, b'(');
@@ -643,7 +648,7 @@ impl Parser {
     fn comprehension(&mut self, first: Expr, line: usize) -> Expr {
         let mut clauses: Vec<(Vec<String>, Expr, Option<Box<Expr>>)> = Vec::new();
         while self.is_id(w!("for")) {
-            self.next();
+            self.step();
             let mut vars = Vec::new();
             let paren = self.skip(b'(');
             loop {
@@ -659,11 +664,11 @@ impl Parser {
             if !self.is_id(w!("in")) {
                 self.fail(cat!(Line(line), ": expected 'in'"));
             }
-            self.next();
+            self.step();
             let iter = self.binary(0);
             let mut filt = None;
             if self.is_id(w!("if")) {
-                self.next();
+                self.step();
                 filt = Some(bx(self.binary(0)));
             }
             clauses.put((vars, iter, filt));
@@ -711,12 +716,24 @@ pub fn parse(src: &str) -> Result<Vec<Stmt>, Fail> {
 #[derive(Drop, Debug)]
 pub enum Value {
     Num(Real),
-    Str(String),
-    List(Vec<Value>),
+    Str(Box<String>),
+    List(Box<Vec<Value>>),
     Mesh(BoxMesh),
-    Sym(String),
+    Sym(Box<String>),
     Rig(Box<Rig>),
     None,
+}
+
+/// A list as a value.
+#[inline(never)]
+fn list_val(v: Vec<Value>) -> Value {
+    Value::List(Box::new(v))
+}
+
+/// A text as a value.
+#[inline(never)]
+fn text_val(s: String) -> Value {
+    Value::Str(Box::new(s))
 }
 
 impl Clone for Value {
@@ -725,10 +742,10 @@ impl Clone for Value {
     fn clone(&self) -> Value {
         match self {
             Value::Num(x) => Value::Num(*x),
-            Value::Str(s) => Value::Str(st(s)),
-            Value::List(xs) => Value::List(xs.clone()),
+            Value::Str(s) => text_val(st(s)),
+            Value::List(xs) => list_val((**xs).clone()),
             Value::Mesh(m) => Value::Mesh(m.dup()),
-            Value::Sym(s) => Value::Sym(st(s)),
+            Value::Sym(s) => Value::Sym(Box::new(st(s))),
             Value::Rig(r) => Value::Rig(r.clone()),
             Value::None => Value::None,
         }
@@ -1672,7 +1689,7 @@ fn to_mesh(v: &Value) -> Option<BoxMesh> {
         Value::Mesh(m) => Some(m.dup()),
         Value::List(xs) => {
             let mut parts = Vec::new();
-            for x in xs {
+            for x in xs.iter() {
                 parts.put(to_mesh(x)?);
             }
             Some(union_all(parts))
@@ -1686,7 +1703,7 @@ fn to_pts2(v: &Value) -> Option<Vec<(Real, Real)>> {
     match v {
         Value::List(xs) => {
             let mut out = Vec::new();
-            for x in xs {
+            for x in xs.iter() {
                 let p = to_v3(x)?;
                 out.put((p.x, p.y));
             }
@@ -1701,7 +1718,7 @@ fn to_pts3(v: &Value) -> Option<Vec<V3>> {
     match v {
         Value::List(xs) => {
             let mut out = Vec::new();
-            for x in xs {
+            for x in xs.iter() {
                 out.put(to_v3(x)?);
             }
             Some(out)
@@ -1713,7 +1730,7 @@ fn to_pts3(v: &Value) -> Option<Vec<V3>> {
 /// loft(): Sculta's [(z, [(x, y), ...]), ...] or Bob's [[(x, y, z), ...], ...] sections.
 #[inline(never)]
 fn loft_prim(a: &Args) -> Result<BoxMesh, Fail> {
-    let xs = match a.get(0, w!("sections")) { Some(Value::List(xs)) => xs.clone(), _ => Vec::new() };
+    let xs = match a.get(0, w!("sections")) { Some(Value::List(xs)) => (**xs).clone(), _ => Vec::new() };
     let zs = z_sections(&xs);
     // Every keyword of either form is known, whichever form the sections take.
     let _ = (a.kw(w!("segs")), a.kw(w!("t")), a.kw(w!("align")), a.kw(w!("closed")));
@@ -1764,7 +1781,7 @@ fn loft_prim(a: &Args) -> Result<BoxMesh, Fail> {
 fn sheet_prim(a: &Args) -> Result<BoxMesh, Fail> {
     let mut g = Vec::new();
     if let Some(Value::List(rows)) = a.get(0, w!("rows")) {
-        for r in rows {
+        for r in rows.iter() {
             g.put(to_pts3(r).unwrap_or(Vec::new()));
         }
     }
@@ -1810,7 +1827,7 @@ fn nums(v: Option<&Value>, dflt: Real) -> Option<Vec<Real>> {
         Some(Value::Num(x)) => Some(vec![*x]),
         Some(Value::List(xs)) if !xs.is_empty() => {
             let mut out = Vec::new();
-            for x in xs {
+            for x in xs.iter() {
                 match x {
                     Value::Num(n) => out.put(*n),
                     _ => return None,
@@ -2227,17 +2244,27 @@ impl Interp {
         let r = match e {
             Expr::Num(v) => Ok(Value::Num(*v)),
             // What comes with --set is on the first line of a text of its own.
-            Expr::Call(_, _, _, at, _) | Expr::Bin(_, _, _, at) if self.keep && at.0 > 1 => self.eval_kept(e, *at),
+            Expr::Call(_, at, _) | Expr::Bin(_, _, _, at) if self.keep && at.0 > 1 => self.eval_kept(e, *at),
             _ => self.eval_inner(e),
         };
         self.eval_depth = self.eval_depth.minus(1);
         r
     }
 
+    /// The values of `items`.
+    #[inline(never)]
+    fn all(&mut self, items: &Vec<Expr>) -> Result<Vec<Value>, Fail> {
+        let mut out = room(items.len());
+        for it in items {
+            out.put(self.eval(it)?);
+        }
+        Ok(out)
+    }
+
     fn eval_inner(&mut self, e: &Expr) -> Result<Value, Fail> {
         match e {
             Expr::Num(v) => Ok(Value::Num(*v)),
-            Expr::Str(s) => Ok(Value::Str(st(s))),
+            Expr::Str(s) => Ok(text_val(st(s))),
             Expr::Name(n) => {
                 self.timed = self.timed || which(n, &self.moved) != usize::MAX;
                 if let Some(v) = self.lookup(n) {
@@ -2267,14 +2294,10 @@ impl Interp {
                     return Ok(Value::Num(rl(0.0)));
                 }
                 // Bare words are selectors and axis names.
-                Ok(Value::Sym(st(n)))
+                Ok(Value::Sym(Box::new(st(n))))
             }
             Expr::List(items) => {
-                let mut out = room(items.len());
-                for it in items {
-                    out.put(self.eval(it)?);
-                }
-                Ok(Value::List(out))
+                Ok(list_val(self.all(items)?))
             }
             Expr::Comp(elem, vars, iter, filt) => {
                 let it = self.eval(iter)?;
@@ -2285,7 +2308,7 @@ impl Interp {
                 let mark = self.vars.len();
                 let mut out = Vec::new();
                 let keep = std::mem::replace(&mut self.keep, false);
-                for x in xs {
+                for x in *xs {
                     if vars.len() == 1 {
                         self.vars.put((st(&vars[0]), x));
                     } else {
@@ -2315,23 +2338,23 @@ impl Interp {
                     self.vars.truncate(mark);
                 }
                 self.keep = keep;
-                Ok(Value::List(out))
+                Ok(list_val(out))
             }
             Expr::Flat(inner) => match self.eval(inner)? {
                 Value::List(groups) => {
                     let mut out = Vec::new();
-                    for g in groups {
+                    for g in *groups {
                         calm();
                         match g {
                             Value::List(xs) => {
-                                for x in xs {
+                                for x in *xs {
                                     out.put(x);
                                 }
                             }
                             v => out.put(v),
                         }
                     }
-                    Ok(Value::List(out))
+                    Ok(list_val(out))
                 }
                 v => Ok(v),
             },
@@ -2339,13 +2362,13 @@ impl Interp {
                 Value::Num(v) => Ok(Value::Num(-v)),
                 Value::List(xs) => {
                     let mut out = Vec::new();
-                    for x in xs {
+                    for x in *xs {
                         match x {
                             Value::Num(v) => out.put(Value::Num(-v)),
                             _ => return Err(t!("cannot negate a list of non-numbers").fail()),
                         }
                     }
-                    Ok(Value::List(out))
+                    Ok(list_val(out))
                 }
                 v => Err(fail(cat!("cannot negate a ", v.kind()))),
             },
@@ -2410,12 +2433,10 @@ impl Interp {
                 }
                 binop(*op, av, bv)
             }
-            Expr::Call(name, args, kwargs, at, what) => {
+            Expr::Call(it, at, what) => {
+                let (name, args, kwargs) = &**it;
                 let mark = self.scene.used.len();
-                let mut pos = room(args.len());
-                for a in args {
-                    pos.put(self.eval(a)?);
-                }
+                let pos = self.all(args)?;
                 let mut kw = room(kwargs.len());
                 for (k, alias, v) in kwargs {
                     kw.put((k.as_str(), *alias, self.eval(v)?));
@@ -2425,7 +2446,7 @@ impl Interp {
                     self.unuse(mark);
                 }
                 if let (true, Some(Expr::Name(n))) = (is(name, "inst") || is(name, "instance"), args.first()) {
-                    kw.put(("_n", false, Value::Str(st(n.trim_start_matches('_')))));
+                    kw.put(("_n", false, text_val(st(n.trim_start_matches('_')))));
                 }
                 let mut a = Args { pos, kw, fname: name, asked: Cell::new(String::new()), used: Cell::new(0), npos: Cell::new(0), twice: Cell::new(String::new()), bad: Cell::new(String::new()) };
                 let r = self.call(name, &mut a, what).and_then(|v| a.unknown().map(|_| v));
@@ -2582,7 +2603,7 @@ impl Interp {
 
     /// Skeletons: skeleton, pose, reach, bone and bind. An unknown name gives None.
     #[inline(never)]
-    fn rig_op(&mut self, name: &str, a: &Args) -> Result<Option<Value>, Fail> {
+    fn rig_op(&mut self, name: &str, a: &mut Args) -> Result<Option<Value>, Fail> {
         let k = match which(name, "skeleton pose reach bone bind cycle follow clips jiggle") {
             /* skeleton */ 0 => 0,
             /* pose */ 1 => 1,
@@ -2651,7 +2672,7 @@ impl Interp {
         self.clip = i;
         self.time = [f, self.scene.clips.at(i).frames(fps), fps];
         let name = st(&self.scene.clips.at(i).name);
-        self.set_var("clip", Value::Str(name));
+        self.set_var("clip", text_val(name));
         self.note_moved("clip");
         discard(once);
         Ok(Value::None)
@@ -2992,9 +3013,9 @@ impl Interp {
 
     /// part | bind(pose, bones=): the part bent with the skeleton, or with those bones only.
     #[inline(never)]
-    fn bind(&mut self, a: &Args) -> Result<Value, Fail> {
+    fn bind(&mut self, a: &mut Args) -> Result<Value, Fail> {
         self.timed = true;
-        let mut out = mesh_val(a.mesh(0, w!("part"))?);
+        let mut out = mesh_val(a.base(w!("part"))?);
         if let Value::Mesh(m) = &mut out {
             self.bend(m, a.get(1, w!("rig")).unwrap_or(&Value::None).clone(), a)?;
         }
@@ -3187,7 +3208,7 @@ impl Interp {
                 let g = a.word(0, w!("path"), "");
                 let n = self.scene.tags.len();
                 if let Some(Value::List(xs)) = a.get(1, w!("parts")) {
-                    for x in xs {
+                    for x in xs.iter() {
                         let w = match x { Value::Str(w) => w.as_str(), _ => "" };
                         let mut i = 0;
                         while i < self.scene.parts.len() {
@@ -3299,7 +3320,7 @@ impl Interp {
                 let (area, loops) = ops::section(&m, z);
                 discard(m);
                 self.scene.log.put(cat!(w!("section z="), fmt_num(z), w!(": area="), Fixed(area, 4), w!(" loops="), loops));
-                Ok(Value::List(vec![Value::Num(area), Value::Num(rl(loops.f64()))]))
+                Ok(list_val(vec![Value::Num(area), Value::Num(rl(loops.f64()))]))
             }
             /* clearance */ 18 => {
                 let m1 = a.base(w!("a"))?;
@@ -3318,7 +3339,7 @@ impl Interp {
                 let m = a.base(w!("part"))?;
                 let (lo, hi) = m.bbox();
                 discard(m);
-                Ok(Value::List(vec![v3val(lo), v3val(hi)]))
+                Ok(list_val(vec![v3val(lo), v3val(hi)]))
             }
             /* print */ 21 => {
                 let mut s = String::new();
@@ -3408,7 +3429,7 @@ impl Interp {
                 w.sun_color = a.col(99, w!("sun_color"), w.sun_color);
                 w.sun_size = a.num(99, w!("sun_size"), w.sun_size);
                 if let Some(Value::Str(f)) = a.kw(w!("hdri")) {
-                    w.hdri = f.clone();
+                    w.hdri = st(f);
                 }
                 w.hdri_rot = a.num(99, w!("rotation"), w.hdri_rot);
                 Ok(Value::None)
@@ -3765,7 +3786,7 @@ impl Interp {
         let mut o = Vec::new();
         for i in 1..a.pos.len().max(2) {
             let xs = match a.get(i, w!("tool")) {
-                Some(Value::List(xs)) if is_meshes(a.get(i, w!("tool")).unwrap()) => xs.clone(),
+                Some(Value::List(xs)) if is_meshes(a.get(i, w!("tool")).unwrap()) => (**xs).clone(),
                 _ => vec![mesh_val(a.mesh(i, w!("tool"))?)],
             };
             for x in &xs {
@@ -3889,7 +3910,7 @@ fn set_bone(r: &mut Rig, fname: &str, w: &str, v: &Value) -> Result<(), Fail> {
 
 #[inline(never)]
 fn v3val(p: V3) -> Value {
-    Value::List(vec![Value::Num(p.x), Value::Num(p.y), Value::Num(p.z)])
+    list_val(vec![Value::Num(p.x), Value::Num(p.y), Value::Num(p.z)])
 }
 
 pub fn show(v: &Value) -> String {
@@ -3912,7 +3933,7 @@ pub fn show(v: &Value) -> String {
         Value::List(xs) => {
             let mut s = w!("[").text();
             let mut first = true;
-            for x in xs {
+            for x in xs.iter() {
                 if !first {
                     put!(s, w!(", "));
                 }
@@ -4521,25 +4542,25 @@ fn binop(op: u8, a: Value, b: Value) -> Result<Value, Fail> {
             };
             Ok(Value::Num(r))
         }
-        (Value::Str(x), y) if op == OP_ADD => Ok(Value::Str(cat!(x, show(&y)))),
-        (x, Value::Str(y)) if op == OP_ADD => Ok(Value::Str(cat!(show(&x), y))),
+        (Value::Str(x), y) if op == OP_ADD => Ok(text_val(cat!(x, show(&y)))),
+        (x, Value::Str(y)) if op == OP_ADD => Ok(text_val(cat!(show(&x), y))),
         (Value::Str(x), Value::Str(y)) if op == OP_EQ || op == OP_NE => Ok(Value::Num(bool_num(is(&x, &y) == (op == OP_EQ)))),
         (Value::Sym(x), Value::Sym(y)) if op == OP_EQ => Ok(Value::Num(bool_num(is(&x, &y)))),
         (Value::List(mut x), Value::List(y)) if op == OP_ADD => {
-            for v in y {
+            for v in *y {
                 x.put(v);
             }
-            Ok(Value::List(x))
+            Ok(list_val(*x))
         }
         (Value::List(x), Value::Num(s)) if op == OP_MUL || op == OP_DIV => {
             let mut out = Vec::new();
-            for v in x {
+            for v in *x {
                 match v {
                     Value::Num(n) => out.put(Value::Num(if op == OP_MUL { n * s } else { n / s })),
                     _ => return Err(t!("vector arithmetic needs numbers").fail()),
                 }
             }
-            Ok(Value::List(out))
+            Ok(list_val(out))
         }
         (Value::Mesh(x), Value::Mesh(y)) => match op {
             OP_ADD => Ok(mesh_val(boolean(&x, &y, Op::Union))),
@@ -4667,7 +4688,7 @@ fn between(a: &Value, b: &Value, k: Real) -> Result<Value, Fail> {
                 calm();
                 out.put(between(x, y, k)?);
             }
-            Value::List(out)
+            list_val(out)
         }
         (Value::Rig(x), Value::Rig(y)) if is(&x.names, &y.names) => {
             let mut r = x.clone();
@@ -4764,7 +4785,7 @@ fn pts_val(ps: &Vec<V3>) -> Value {
     for p in ps {
         out.put(v3val(*p));
     }
-    Value::List(out)
+    list_val(out)
 }
 
 /// What `call_in` notes for names that are not in MATH: this, less one before it is known to be an
@@ -4824,7 +4845,7 @@ fn math_fn(k: usize, name: &str, a: &Args) -> Result<Option<Value>, Fail> {
         /* sum */ 8 => match a.pos.get(0) {
             Some(Value::List(v)) => {
                 let mut s = rl(0.0);
-                for x in v {
+                for x in v.iter() {
                     calm();
                     match x {
                         Value::Num(n) => s += *n,
@@ -4854,7 +4875,7 @@ fn math_fn(k: usize, name: &str, a: &Args) -> Result<Option<Value>, Fail> {
                     return Err(fail(st("range too long")));
                 }
             }
-            return Ok(Some(Value::List(out)));
+            return Ok(Some(list_val(out)));
         }
         /* linspace */ 10 => {
             let lo = a.req(0, w!("start"));
@@ -4867,7 +4888,7 @@ fn math_fn(k: usize, name: &str, a: &Args) -> Result<Option<Value>, Fail> {
                 out.put(Value::Num(lo + (hi - lo) * t));
                 i += 1;
             }
-            return Ok(Some(Value::List(out)));
+            return Ok(Some(list_val(out)));
         }
         /* resample */ 11 => {
             let p = match a.get(0, w!("pts")).and_then(to_pts3) {
@@ -4908,17 +4929,17 @@ fn math_fn(k: usize, name: &str, a: &Args) -> Result<Option<Value>, Fail> {
             };
             return Ok(Some(pts_val(&nurbs(&c, &w, degree, n))));
         }
-        /* str */ 14 => return Ok(Some(Value::Str(show(a.pos.get(0).unwrap_or(&Value::None))))),
+        /* str */ 14 => return Ok(Some(text_val(show(a.pos.get(0).unwrap_or(&Value::None))))),
         /* zip */ 15 => {
             match (a.pos.get(0), a.pos.get(1)) {
                 (Some(Value::List(x)), Some(Value::List(y))) => {
                     let mut out = Vec::new();
                     let mut i = 0;
                     while i < x.len() && i < y.len() {
-                        out.put(Value::List(vec![x[i].clone(), y[i].clone()]));
+                        out.put(list_val(vec![x[i].clone(), y[i].clone()]));
                         i += 1;
                     }
-                    return Ok(Some(Value::List(out)));
+                    return Ok(Some(list_val(out)));
                 }
                 _ => return Err(t!("zip needs two lists").fail()),
             }
@@ -5048,7 +5069,7 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, BoxMesh)>, missing:
             no_crossing("extrude2d", "outline", &pts, strict, warn, line)?;
             let mut m = extrude2d(&pts, z0, z1);
             if let Some(Value::List(holes)) = a.kw(w!("holes")) {
-                for h in holes {
+                for h in holes.iter() {
                     let hp = match to_pts2(h) { Some(x) => x, None => return Err(t!("extrude2d: bad hole").fail()) };
                     no_crossing("extrude2d", "hole", &hp, strict, warn, line)?;
                     let d = (z1 - z0).abs();
