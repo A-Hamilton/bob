@@ -376,14 +376,29 @@ impl Bsp {
 }
 
 /// Convex polygons of a mesh, each with the index of its face.
+///
+/// The corners of a warped quad, as in the wall of a loft, are in no one plane: cut in the plane between
+/// them it does not meet the faces beside it. So it goes as the two triangles it is drawn as, tagged HALF
+/// for from_polys to join again.
 #[inline(never)]
 fn to_polys(m: &Mesh) -> Vec<(Poly, usize)> {
     let mut out = Vec::with_capacity(m.faces.len());
     let mut single = Mesh::new();
+    let ws = splits(m);
     let mut fi = 0;
     while fi < m.faces.len() {
         let f = &m.faces[fi];
-        if f.len() > 3 && !face_is_convex(m, f) {
+        let w = *ws.at(fi);
+        if w == 1 || w == 2 {
+            let (a, b) = quad_halves(f, w);
+            for t in [a, b] {
+                let v = vec![(*m.verts.at(t[0] as usize)), (*m.verts.at(t[1] as usize)), (*m.verts.at(t[2] as usize))];
+                if let Some(mut p) = Poly::from_pts(v) {
+                    p.tag = HALF;
+                    out.put((p, fi));
+                }
+            }
+        } else if f.len() > 3 && !face_is_convex(m, f) {
             // BSP splitting assumes convex polygons.
             single.verts.clear();
             discard(std::mem::take(&mut single.faces));
@@ -417,29 +432,66 @@ fn to_polys(m: &Mesh) -> Vec<(Poly, usize)> {
         fi += 1;
     }
     discard(single);
+    discard(ws);
     out
 }
 
 /// Welded at 1e-7 of `d`, or of its own size if `d` is 0. The corners start with `seed`,
-/// which keep their places, as a weld keeps the first of close corners.
+/// which keep their places, as a weld keeps the first of close corners. Two HALF triangles that
+/// the cut left whole, and that no corner was put in, are the quad they were made from again.
 fn from_polys(polys: Vec<Poly>, mat: &Material, smooth: Real, eps: Real, seed: Vec<V3>) -> BoxMesh {
     let mut m = Mesh::new();
     m.verts = seed;
     *m.mat = mat.clone();
     m.smooth = smooth;
+    // The halves go first: what follows keeps the faces in order.
+    let mut rest = room(polys.len());
     for p in polys {
+        let half = p.tag == HALF;
         let mut f = room(p.v.len());
         for v in p.v {
             f.put(m.add_vert(v));
         }
-        m.faces.put(f);
+        if half { m.faces.put(f); } else { rest.put(f); }
     }
+    let halves = m.faces.len();
+    m.faces.append(&mut rest);
     if eps > rl(0.0) && eps.is_finite() {
         weld(&mut m, eps);
     } else {
         cleanup(&mut m);
     }
+    if halves > 1 {
+        join_halves(&mut m, halves);
+    }
     m
+}
+
+/// Joins each two of the first `n` faces, one after the other, that are the triangles tri_mesh makes of
+/// one warped quad.
+#[inline(never)]
+fn join_halves(m: &mut Mesh, n: usize) {
+    let faces = std::mem::take(&mut m.faces);
+    let mut out: Vec<Vec<u32>> = room(faces.len());
+    let mut i = 0;
+    for f in faces {
+        i = i.up();
+        if i <= n && f.len() == 3 {
+            if let Some(q) = out.last_mut() {
+                // Turned over, the second half has its third corner first.
+                let d = if q.len() != 3 { 3 } else if q[0] == f[0] && q[2] == f[1] { 2 } else if q[0] == f[1] && q[2] == f[2] { 0 } else { 3 };
+                if d < 3 {
+                    q.put(f[d]);
+                    if warped_quad(m, q) == 1 {
+                        continue;
+                    }
+                    q.truncate(3);
+                }
+            }
+        }
+        out.put(f);
+    }
+    m.faces = out;
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -3216,6 +3268,8 @@ pub fn cell_of(v: Real, lo: Real, c: Real, n: usize) -> usize {
 const ON_NONE: u8 = 0;
 const ON_SAME: u8 = 1;
 const ON_OPP: u8 = 2;
+/// Not of split_local: a triangle that is half of a warped quad.
+const HALF: u8 = 3;
 
 /// Moves the polygons of `from` to the end of `to`.
 #[inline(never)]
