@@ -1027,6 +1027,7 @@ pub fn boolean_near(a: &mut Mesh, b: &Mesh, tools: &[&Mesh], op: Op, same: bool,
     } else {
         fix_tjunctions(&mut r, eps);
     }
+    let loose = drop_flat(&mut r, eps);
     r.pivot = a.pivot.clone();
     // The seeds keep their index; the other corners fill the holes, then go at the end.
     let k = seed.len();
@@ -1080,7 +1081,7 @@ pub fn boolean_near(a: &mut Mesh, b: &Mesh, tools: &[&Mesh], op: Op, same: bool,
     while let Some(f) = src.pop() {
         a.faces.put(f);
     }
-    if ok && !holes.is_empty() {
+    if ok && (loose || !holes.is_empty()) {
         drop_unused(a);
     }
     discard(holes);
@@ -2275,7 +2276,17 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
 /// fan of faces around a vertex its own copy of the vertex, so such pieces
 /// become separate closed shells. Only applied when every edge is balanced
 /// (as many a->b as b->a half-edges); open or inconsistent meshes are left as is.
+/// Then drops the corners that are none.
 pub fn split_nonmanifold(m: &mut Mesh) {
+    split_touching(m);
+    let (lo, hi) = m.bbox();
+    if drop_flat(m, 1e-7 * hi.sub(lo).len()) {
+        drop_unused(m);
+    }
+}
+
+#[inline(never)]
+fn split_touching(m: &mut Mesh) {
     let mut orig: Option<BoxMesh> = None;
     if !split_fans(m, true, &mut orig) {
         return;
@@ -2606,6 +2617,66 @@ fn cleanup_at(m: &mut Mesh, diag: Real) {
     // fix_tjunctions only threads existing vertices into edges, so a second
     // weld would change nothing.
     fix_tjunctions(m, eps);
+}
+
+/// Takes the corners out of `m` that are none: on the line between their neighbours, to 2 eps, with
+/// only the two faces on each side of it. Both of those could cut one off as an ear, and four
+/// triangles would then meet in one edge. Their vertices stay, unused; gives whether there are any.
+#[inline(never)]
+fn drop_flat(m: &mut Mesh, eps: Real) -> bool {
+    // How many corners each vertex is, and the first: its face, and those before and after it.
+    let mut seen: Vec<(u32, u32, u32, u32)> = filled(m.verts.len(), (0, 0, 0, 0));
+    let mut two: Vec<u32> = Vec::new();
+    let mut fi = 0u32;
+    for f in &m.faces {
+        let mut a = f.last().copied().unwrap_or(0);
+        for (i, v) in f.iter().enumerate() {
+            let c = *f.at(if i.up() < f.len() { i.up() } else { 0 });
+            let s = seen.at_mut(*v as usize);
+            if s.0 == 0 {
+                *s = (1, fi, a, c);
+            } else if s.0 == 1 && a == s.3 && c == s.2 && a != c {
+                // The other face, in place of the corner before, which that face has after.
+                *s = (2, s.1, fi, c);
+                two.put(*v);
+            } else {
+                s.0 = 3;
+            }
+            a = *v;
+        }
+        fi = fi.plus(1);
+    }
+    let mut some = false;
+    for v in &two {
+        calm();
+        let (n, f, g, _) = *seen.at(*v as usize);
+        let (p, q) = (m.faces.at(f as usize), m.faces.at(g as usize));
+        if n != 2 || p.len() < 3 || q.len() < 3 || p.len().plus(q.len()) < 7 {
+            continue;
+        }
+        let i = p.iter().position(|x| x == v).unwrap_or(0);
+        // As these are now, without those taken out.
+        let at = |i: usize| *m.verts.at(*p.at(i.modulo(p.len())) as usize);
+        let (a, b, c) = (at(i.plus(p.len()).minus(1)), at(i), at(i.up()));
+        let (d, e) = (c.sub(a), b.sub(a));
+        if e.dot(d) > rl(0.0) && e.dot(d) < d.len2() && e.cross(d).len2() <= eps * eps * 4.0 * d.len2() {
+            for k in [f, g] {
+                let f = m.faces.at_mut(k as usize);
+                f.retain(|x| x != v);
+                if f.len() < 3 {
+                    // A triangle that lay on the other face.
+                    f.clear();
+                }
+            }
+            some = true;
+        }
+    }
+    discard(seen);
+    discard(two);
+    if some {
+        m.faces.retain(|f| !f.is_empty());
+    }
+    some
 }
 
 /// Inserts every vertex that lies on the interior of a face edge into that edge.
