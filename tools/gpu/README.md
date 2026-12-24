@@ -6,8 +6,8 @@ driver of the card and nothing else, but on Linux with an AMD card also ROCm's H
 Linux has to be glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9 and what came after.
 
 ```sh
-curl -LO https://github.com/Bndrwe/bob/releases/download/v1.2.2/bob-gpu-linux-x86_64
-curl -LO https://github.com/Bndrwe/bob/releases/download/v1.2.2/SHA256SUMS-gpu
+curl -LO https://github.com/Bndrwe/bob/releases/download/v1.3/bob-gpu-linux-x86_64
+curl -LO https://github.com/Bndrwe/bob/releases/download/v1.3/SHA256SUMS-gpu
 sha256sum -c --ignore-missing SHA256SUMS-gpu
 mkdir -p ~/.local/bin && install -m 755 bob-gpu-linux-x86_64 ~/.local/bin/bob-gpu
 ```
@@ -15,7 +15,7 @@ mkdir -p ~/.local/bin && install -m 755 bob-gpu-linux-x86_64 ~/.local/bin/bob-gp
 On Windows, in PowerShell:
 
 ```powershell
-curl.exe -Lo bob-gpu.exe https://github.com/Bndrwe/bob/releases/download/v1.2.2/bob-gpu-windows-x86_64.exe
+curl.exe -Lo bob-gpu.exe https://github.com/Bndrwe/bob/releases/download/v1.3/bob-gpu-windows-x86_64.exe
 .\bob-gpu.exe devices
 ```
 
