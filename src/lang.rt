@@ -13,6 +13,8 @@ use crate::rig::{self, Rig};
 use std::sync::Arc;
 use crate::num::parse_f64;
 use crate::packed;
+use crate::export::unit_mm;
+use crate::read::Loaded;
 use crate::text::{fail, Fail, Words, among, bool_word, find, has, is, same, lower, pack, st, Fixed, which, Word};
 
 // ------------------------------------------------------------------ lexer
@@ -106,7 +108,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Fail> {
     let b = src.as_bytes();
     let mut out: Vec<Token> = Vec::new();
     // Some editors on Windows put a byte order mark first.
-    let mut i = if src.starts_with('\u{feff}') { 3 } else { 0 };
+    let mut i = if src.starts_with("\u{feff}") { 3 } else { 0 };
     let mut line = 1;
     // Where the line starts, for columns.
     let mut ls = i;
@@ -1171,7 +1173,7 @@ pub struct Interp {
     /// Where the innermost failed call is, for the error.
     err_at: Option<Pos>,
     /// Mesh files read by the CLI, keyed by their path.
-    pub assets: Vec<(String, BoxMesh)>,
+    pub assets: Vec<Loaded>,
     /// Mesh paths the script asked for that are not loaded yet, with their line.
     pub missing_assets: Vec<(String, usize)>,
     /// Whether a self-crossing outline is an error (`--strict`, the default) or a warning.
@@ -1263,6 +1265,15 @@ fn reads(e: &Expr, n: &str) -> bool {
         Expr::Call(it, _, _) => it.1.iter().any(|x| reads(x, n)) || it.2.iter().any(|x| reads(&x.2, n)),
         Expr::Cond(a, b, c) => reads(a, n) || reads(b, n) || reads(c, n),
     }
+}
+
+/// `u` if it is the name of a unit.
+#[inline(never)]
+fn known_unit(u: String) -> Result<String, Fail> {
+    if !among(lower(u.trim()).as_str(), UNITS) {
+        return Err(words!(t!("units: unknown unit '"), u, t!("' (valid: m, cm, mm, um, in, ft)")));
+    }
+    Ok(u)
 }
 
 /// The unit names Sculta takes, in any case.
@@ -1687,16 +1698,22 @@ fn hexd(c: u8) -> Option<usize> {
 /// A colour as a script gives it, sRGB as in CSS: (r, g, b) from 0 to 1 or "#rrggbb"; linear.
 #[inline(never)]
 fn colour(v: &Value) -> Option<V3> {
-    if let Value::Str(s) = v {
-        let b = s.as_bytes();
-        if b.len() != 7 || b[0] != b'#' {
-            return None;
-        }
-        let (r0, r1, g0, g1, u0, u1) = (hexd(b[1])?, hexd(b[2])?, hexd(b[3])?, hexd(b[4])?, hexd(b[5])?, hexd(b[6])?);
-        let h = |x: usize, y: usize| rl(x.f64()) * 16.0 + rl(y.f64());
-        return Some(lin(v3(h(r0, r1), h(g0, g1), h(u0, u1)).mul(rl(1.0 / 255.0))));
+    if let Value::Str(s) = v { hex(s) } else { to_v3(v).map(lin) }
+}
+
+/// The linear colour of "#rrggbb".
+#[inline(never)]
+pub fn hex(s: &str) -> Option<V3> {
+    let b = s.as_bytes();
+    if b.len() != 7 || b[0] != b'#' {
+        return None;
     }
-    to_v3(v).map(lin)
+    let mut v = 0;
+    for c in b.span(1, 7) {
+        v = v << 4 | hexd(*c)?;
+    }
+    let f = |k: usize| rl((v >> k & 255).f64());
+    Some(lin(v3(f(16), f(8), f(0)).mul(rl(1.0 / 255.0))))
 }
 
 /// A mesh, or a list of nothing but meshes.
@@ -2229,7 +2246,7 @@ impl Interp {
                     self.more = self.waits(name, e, prog, i);
                     let v = self.stmt_value(e, line, true)?;
                     let v = match v {
-                        Value::List(_) if is_meshes(&v) && !name.starts_with('_') => mesh_val(to_mesh(&v).unwrap()),
+                        Value::List(_) if is_meshes(&v) && !name.starts_with("_") => mesh_val(to_mesh(&v).unwrap()),
                         other => other,
                     };
                     if is_meshes(&v) {
@@ -2569,7 +2586,11 @@ impl Interp {
                     self.unuse(mark);
                 }
                 if let (true, Some(Expr::Name(n))) = (is(name, "inst") || is(name, "instance"), args.first()) {
-                    kw.put(("_n", false, text_val(st(n.trim_start_matches('_')))));
+                    let mut n = n.as_str();
+                    while n.starts_with("_") {
+                        n = n.get(1..).unwrap_or("");
+                    }
+                    kw.put(("_n", false, text_val(st(n))));
                 }
                 let mut a = Args { pos, kw, fname: name, asked: Cell::new(String::new()), used: Cell::new(0), npos: Cell::new(0), twice: Cell::new(String::new()), bad: Cell::new(None) };
                 self.more = more;
@@ -3221,7 +3242,7 @@ impl Interp {
             return Ok(mesh_val(m));
         }
         let more = std::mem::replace(&mut self.more, false);
-        let k = which(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor photo snow rain fog wind");
+        let k = which(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor photo snow rain fog wind load import");
         // All but the booleans and join() may change more than a part.
         self.timed = self.timed || k > 5 && k != 12;
         match k {
@@ -3319,11 +3340,21 @@ impl Interp {
                 Ok(mesh_val(m))
             }
             /* units unit */ 9 | 10 => {
-                let u = a.word(0, w!("unit"), "m");
-                if !among(lower(u.trim()).as_str(), UNITS) {
-                    return Err(words!(t!("units: unknown unit '"), u, t!("' (valid: m, cm, mm, um, in, ft)")));
+                self.scene.units = known_unit(a.word(0, w!("unit"), "m"))?;
+                Ok(Value::None)
+            }
+            /* load import */ 37 | 38 => {
+                // With parts=true: all of the file, in its unit.
+                let line = self.line;
+                if let Some(f) = loaded(a, &self.assets, &mut self.missing_assets, line)? {
+                    let from = known_unit(a.word(99, w!("from"), if f.unit.is_empty() { "mm" } else { &f.unit }))?;
+                    let to = known_unit(a.word(99, w!("to"), &from))?;
+                    let k = unit_mm(&from) / unit_mm(&to);
+                    for (n, m) in &f.parts {
+                        self.scene.set_part(n, m.transformed(&Mat::scale(V3::splat(k))), None);
+                    }
+                    self.scene.units = to;
                 }
-                self.scene.units = u;
                 Ok(Value::None)
             }
             /* group */ 11 => {
@@ -5100,7 +5131,7 @@ fn segs_of(a: &Args, i: usize, dflt: Real) -> Result<usize, Fail> {
     count_of(a, i, w!("segs"), dflt, 3.0, 4096.0)
 }
 
-fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, BoxMesh)>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool, warn: &mut Vec<String>) -> Result<Option<BoxMesh>, Fail> {
+fn primitive(name: &str, a: &Args, assets: &mut Vec<Loaded>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool, warn: &mut Vec<String>) -> Result<Option<BoxMesh>, Fail> {
     let m = match which(name, "box cube cyl cylinder cone sphere uvsphere icosphere torus pipe tube_cyl revolve lathe extrude2d prism polygon ngon tube sweep loft sheet arc_tube terrain text3d text plane gear thread helix load import") {
         /* box cube */ 0 | 1 => {
             let sx = a.num(0, w!("sx"), rl(1.0));
@@ -5294,31 +5325,19 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, BoxMesh)>, missing:
         }
         /* gear */ 26 => gear_prim(a)?,
         /* thread helix */ 27 | 28 => thread_prim(a)?,
-        /* load import */ 29 | 30 => {
-            let pv = match a.kw(w!("path")) {
-                Some(v) => Some(v),
-                None => match a.kw(w!("file")) {
-                    Some(v) => Some(v),
-                    None => a.get(0, w!("path")),
-                },
-            };
-            let path = match pv {
-                Some(Value::Str(s)) => st(s),
-                Some(Value::Sym(s)) => st(s),
-                _ => return Err(t!("load: missing path string").fail()),
-            };
+        /* load import */ 29 | 30 if a.kw(w!("parts")).is_none() => {
             let up = a.boolean(99, w!("yup"), false);
-            let mut i = 0;
-            let mut found: Option<BoxMesh> = None;
-            while i < assets.len() {
-                if (*assets.at(i)).0 == path {
-                    found = Some((*assets.at(i)).1.dup());
-                    break;
-                }
-                i = i.plus(1);
-            }
-            match found {
-                Some(mut m) => {
+            let part = a.word(99, w!("part"), "");
+            match loaded(a, assets, missing, line)? {
+                Some(f) => {
+                    let mut m = f.mesh(&part);
+                    if !part.is_empty() && m.faces.is_empty() {
+                        let mut e = words!(t!("load: the file has no part '"), part, t!("', only"));
+                        for p in f.parts.iter().take(30) {
+                            put!(*e, ' ', p.0);
+                        }
+                        return Err(e);
+                    }
                     if up {
                         m.hold();
                         for v in m.verts.iter_mut() {
@@ -5330,15 +5349,34 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, BoxMesh)>, missing:
                     }
                     m
                 }
-                None => {
-                    missing.put((path, line));
-                    Mesh::new()
-                }
+                None => Mesh::new(),
             }
         }
         _ => return Ok(None),
     };
     Ok(Some(m))
+}
+
+/// The file that load() names, or None if it is still to be read, which `missing` then says.
+#[inline(never)]
+fn loaded<'a>(a: &Args, assets: &'a Vec<Loaded>, missing: &mut Vec<(String, usize)>, line: usize) -> Result<Option<&'a Loaded>, Fail> {
+    let pv = match a.kw(w!("path")) {
+        Some(v) => Some(v),
+        None => match a.kw(w!("file")) {
+            Some(v) => Some(v),
+            None => a.get(0, w!("path")),
+        },
+    };
+    let path = match pv {
+        Some(Value::Str(s)) => st(s),
+        Some(Value::Sym(s)) => st(s),
+        _ => return Err(t!("load: missing path string").fail()),
+    };
+    let f = assets.iter().find(|f| f.path == path);
+    if f.is_none() {
+        missing.put((path, line));
+    }
+    Ok(f)
 }
 
 /// thread(r_minor, r_major=1.15 r_minor, pitch=0.3 r_minor, turns=4, segs=28): Sculta's screw
@@ -5627,12 +5665,11 @@ pub fn spec_text(t: &str) -> String {
 
 /// One of the packed texts. 0, 1 and 2 are the skeletons that come with Bob (biped, bird, quadruped), as
 /// lists of (name, head, tail, parent) at a size of 1 (biped: its height; bird: its wingspan; quadruped:
-/// the height of its shoulders), facing -y; 3 and 4 the first two files of a 3MF; 5 the motions; 6 the
-/// language.
+/// the height of its shoulders), facing -y; 3 and 4 are empty; 5 the motions; 6 the
+/// language; from 7 on the patterns of files.txt.
 #[inline(never)]
 pub fn unpacked(k: usize) -> String {
-    let at: &[usize] = &packed::STARTS;
-    let (from, end) = (*at.at(k), *at.at(k.up()));
+    let (from, end) = (*packed::STARTS.at(k) as usize, *packed::STARTS.at(k.up()) as usize);
     let b = crate::uv::inflate(packed::DATA, end);
     st(std::str::from_utf8(&b).unwrap_or("").get(from..end).unwrap_or(""))
 }

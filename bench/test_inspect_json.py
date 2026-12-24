@@ -50,8 +50,8 @@ class InspectJson(unittest.TestCase):
                                       "bbox=[8.50,19.00,29.50]..[11.50,21.00,30.50]\n")
 
     def test_json_errors_keep_one_reply_and_exit_nonzero(self):
-        cases = [((self.glb,), "STL or OBJ"), ((self.stl.with_suffix(".missing.stl"),), "reading"),
-                 ((), "needs one STL or OBJ file"), ((self.stl, self.obj), "needs one STL or OBJ file")]
+        cases = [((Path(__file__),), "unsupported mesh format"), ((self.stl.with_suffix(".missing.stl"),), "reading"),
+                 ((), "needs one file"), ((self.stl, self.obj), "needs one file")]
         for paths, error in cases:
             with self.subTest(paths=paths):
                 proc = bob("inspect", "--json", *paths)
@@ -82,7 +82,7 @@ class InspectJson(unittest.TestCase):
         for args in (("--help",), ("spec", "cli")):
             proc = bob(*args)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertIn("bob inspect [--json] f.stl|f.obj", proc.stdout)
+            self.assertIn("bob inspect [--json] FILE", proc.stdout)
 
 
 if __name__ == "__main__":

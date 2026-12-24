@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack src/lines.txt, src/anim.txt and src/spec.txt into src/packed.rt, which Bob unpacks when it needs them.
+"""Pack src/lines.txt, src/anim.txt, src/spec.txt and src/files.txt into src/packed.rt, which Bob unpacks when it needs them.
 
 Run it after each change to a text. Zopfli makes the data about 450 bytes shorter: with its program on
 the PATH it is used, else zlib. With --check it only says whether src/packed.rt has the present texts.
@@ -10,9 +10,9 @@ SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
 
 def texts():
-    """Each line of lines.txt, then the other two."""
-    lines, anim, spec = ((SRC / (n + ".txt")).read_text().removesuffix("\n") for n in ("lines", "anim", "spec"))
-    return [*lines.split("\n"), anim, spec]
+    """Each line of lines.txt, then the motions and the language, then each line of files.txt."""
+    lines, anim, spec, files = ((SRC / (n + ".txt")).read_text().removesuffix("\n") for n in ("lines", "anim", "spec", "files"))
+    return [*lines.split("\n"), anim, spec, *files.split("\n")]
 
 
 def deflate(data):
@@ -28,10 +28,10 @@ def deflate(data):
 def module(all_texts, data):
     starts = [len("".join(all_texts[:i])) for i in range(len(all_texts) + 1)]
     lit = "".join("\\x%02x" % b for b in data)
-    return f'''// Made by tools/text/pack.py from lines.txt, anim.txt and spec.txt. Change those, not this.
+    return f'''// Made by tools/text/pack.py from lines.txt, anim.txt, spec.txt and files.txt. Change those, not this.
 
-/// Where each text starts, the lines, the motions and the language, and where the last one ends.
-pub const STARTS: [usize; {len(starts)}] = {starts};
+/// Where each text starts, the lines, the motions, the language and the file patterns, and where the last one ends.
+pub const STARTS: [u16; {len(starts)}] = {starts};
 
 /// All, as deflate (RFC 1951) data after two bytes.
 pub const DATA: &[u8] = b"\\0\\0{lit}";

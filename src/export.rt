@@ -254,7 +254,7 @@ fn tex_path<'a>(scene: Option<&'a Scene>, ti: u8) -> &'a str {
 /// moves with bones, and then of each new vertex: corners of different ones stay apart, since the
 /// bones may move them apart. It is empty for other parts.
 #[inline(never)]
-fn weld(sh: &Shaded, src: &mut Vec<u32>) -> Box<Shaded> {
+pub fn weld(sh: &Shaded, src: &mut Vec<u32>) -> Box<Shaded> {
     let n = sh.pos.len();
     let mut cap = 64;
     while cap < n {
@@ -403,7 +403,7 @@ pub fn obj(parts: &Vec<(&str, &Mesh)>) -> Vec<u8> {
 
 /// Text in an XML attribute. A character XML has no way to write becomes `_`.
 #[derive(Clone, Copy)]
-struct Xml<'a>(&'a str);
+pub struct Xml<'a>(pub &'a str);
 
 impl<'a> Piece for Xml<'a> {
     #[inline(never)]
@@ -441,90 +441,62 @@ pub fn unit_mm(unit: &str) -> Real {
 
 /// A linear colour channel as two sRGB hex digits.
 #[inline(never)]
-fn put_channel(s: &mut String, x: Real) {
-    let v = (clamp(crate::render::srgb(x), rl(0.0), rl(1.0)) * 255.0).round().to_usize();
+pub fn put_channel(s: &mut String, x: Real) {
+    put_hex(s, (clamp(crate::render::srgb(x), rl(0.0), rl(1.0)) * 255.0).round().to_usize());
+}
+
+/// The last byte of `v` as two hex digits.
+#[inline(never)]
+pub fn put_hex(s: &mut String, v: usize) {
     put!(*s, (*b"0123456789ABCDEF".at(v / 16 & 15)) as char, (*b"0123456789ABCDEF".at(v & 15)) as char);
 }
 
-/// An attribute with a length in millimetres, to a nanometre.
+/// Adds to `why` what keeps a part out of a file of `kind`, which takes closed solids only.
 #[inline(never)]
-fn put_length(s: &mut String, key: &str, x: Real) {
-    put!(*s, key, (x * 1e6).round() / 1e6 + 0.0, '"');
+pub fn solid(kind: &str, name: &str, m: &Mesh, why: &mut String) {
+    let r = report(m);
+    let (mut vs, ts) = m.tri_mesh();
+    // Near the origin the volume keeps its digits.
+    let o = vs.first().map_or(V3::zero(), |p| *p);
+    for p in &mut vs {
+        calm();
+        *p = p.sub(o);
+    }
+    let v = tri_volume(&vs, &ts);
+    let leaks = !r.watertight && r.tris > 0;
+    if leaks || !v.is_finite() || v <= rl(0.0) {
+        put!(*why, kind, w!(": part '"), name);
+        if leaks {
+            put!(*why, t!("' is not watertight ("), r.boundary_edges, w!(" open and "), r.nonmanifold_edges, t!(" non-manifold edges)"));
+        } else {
+            put!(*why, t!("' is empty, flat or inside out"));
+        }
+    }
 }
 
-/// Core 3MF: each part is an object with its name and base colour, in millimetres, Z up. Copies made
-/// by inst are parts of their own, already in place. Coordinates are rounded to a nanometre.
-#[inline(never)]
-pub fn mf3(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, Fail> {
-    if parts.is_empty() {
-        return Err(t!("3MF: no parts to write").fail());
-    }
-    let mm = unit_mm(unit);
-    let mut s = t!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources><basematerials id=\"1\">").text();
-    for (_, m) in parts {
-        let mt = &m.mat;
-        put!(s, w!("<base name=\""), Xml(&mt.name), t!("\" displaycolor=\"#"));
-        let c = mean_color(mt);
-        put_channel(&mut s, c.x);
-        put_channel(&mut s, c.y);
-        put_channel(&mut s, c.z);
-        put!(s, "\"/>");
-    }
-    put!(s, "</basematerials>");
-    for (i, (name, m)) in parts.iter().enumerate() {
-        let r = report(m);
-        if !r.watertight && r.tris > 0 {
-            return Err(words!(w!("3MF: part '"), name, t!("' is not watertight ("), r.boundary_edges, w!(" open and "), r.nonmanifold_edges, t!(" non-manifold edges)")));
-        }
-        let (mut vs, ts) = m.tri_mesh();
-        put!(s, w!("<object id=\""), i.plus(2), w!("\" name=\""), Xml(name), t!("\" pid=\"1\" pindex=\""), i, t!("\"><mesh><vertices>"));
-        let o = vs.first().map_or(V3::zero(), |p| *p);
-        for p in &mut vs {
-            put!(s, "<vertex");
-            put_length(&mut s, " x=\"", p.x * mm);
-            put_length(&mut s, " y=\"", p.y * mm);
-            put_length(&mut s, " z=\"", p.z * mm);
-            put!(s, "/>");
-            // From here on only the volume is wanted: near the origin it keeps its digits.
-            *p = p.sub(o);
-        }
-        let v = tri_volume(&vs, &ts);
-        discard(vs);
-        if !v.is_finite() || v <= rl(0.0) {
-            return Err(words!(w!("3MF: part '"), name, t!("' is empty, flat or inside out")));
-        }
-        put!(s, t!("</vertices><triangles>"));
-        for t in &ts {
-            put!(s, "<triangle v1=\"", t[0], "\" v2=\"", t[1], "\" v3=\"", t[2], "\"/>");
-        }
-        discard(ts);
-        put!(s, t!("</triangles></mesh></object>"));
-    }
-    put!(s, t!("</resources><build>"));
-    for i in 0..parts.len() {
-        put!(s, "<item objectid=\"", i.plus(2), "\"/>");
-    }
-    put!(s, "</build></model>");
-    if s.len() > 1 << 30 {
-        return Err(t!("3MF: the model is too large").fail());
-    }
-    Ok(zip([
-        ("[Content_Types].xml", &unpacked(3)),
-        ("_rels/.rels", &unpacked(4)),
-        ("3D/3dmodel.model", &s),
-    ]))
-}
 
-/// A zip archive of three deflated files, dated 1980-01-01 so equal models give equal bytes.
-fn zip(files: [(&str, &str); 3]) -> Vec<u8> {
+/// A zip archive of files, deflated if `small`, dated 1980-01-01 so equal models give equal bytes. `files`
+/// has the name and the text of each, all with a `\u{1}` between them.
+#[inline(never)]
+pub fn zip(files: &str, small: bool) -> Vec<u8> {
     let (mut out, mut dir) = (Vec::new(), Vec::new());
     let table = crc_table();
-    for (name, text) in files {
-        let data = text.as_bytes();
-        let z = deflate(data);
+    let (mut n, mut i) = (0u32, 0);
+    while i < files.len() {
+        let cut = |i: usize| crate::text::find(files, "\u{1}", i).unwrap_or(files.len());
+        let (a, b) = (cut(i), cut(cut(i).plus(1)));
+        let (name, data) = (files.span(i, a), files.span(a.plus(1), b).as_bytes());
+        n = n.up();
+        i = b.plus(1);
+        // Data that is not packed starts at a multiple of 64 bytes, as USDZ wants it.
+        let pad = if small { 0 } else { 98usize.minus(out.len().plus(name.len()) & 63) & 63 | 64 };
+        let packed = if small { deflate(data) } else { Vec::new() };
+        let z: &[u8] = if small { &packed } else { data };
         let (at, from) = (out.len().u32(), dir.len());
-        add(&mut dir, b"PK\x01\x02\x14\0\x14\0\0\0\x08\0\0\0\x21\0");
-        for v in [crc(&table, data), z.len().u32(), data.len().u32(), name.len().u32()] {
+        add(&mut dir, b"PK\x01\x02\x14\0\x14\0\0\0");
+        dir.put(if small { 8 } else { 0 });
+        add(&mut dir, b"\0\0\0\x21\0");
+        for v in [crc(&table, data), z.len().u32(), data.len().u32(), name.len().plus(pad.times(65536)).u32()] {
             push_u32(&mut dir, v);
         }
         // The local header is the central one without its signature and first version.
@@ -534,13 +506,22 @@ fn zip(files: [(&str, &str); 3]) -> Vec<u8> {
         push_u32(&mut dir, at);
         add(&mut dir, name.as_bytes());
         add(&mut out, name.as_bytes());
-        add(&mut out, &z);
-        discard(z);
+        if pad > 0 {
+            let mut gap = filled(pad, 0u8);
+            // Its kind and size.
+            (*gap.at_mut(0), *gap.at_mut(1), *gap.at_mut(2)) = (0x86, 0x19, (pad.minus(4) & 255) as u8);
+            add(&mut out, &gap);
+            add(&mut dir, &gap);
+            discard(gap);
+        }
+        add(&mut out, z);
+        discard(packed);
     }
     discard(table);
     let at = out.len().u32();
     add(&mut out, &dir);
-    add(&mut out, b"PK\x05\x06\0\0\0\0\x03\0\x03\0");
+    add(&mut out, b"PK\x05\x06\0\0\0\0");
+    push_u32(&mut out, n.times(65537));
     push_u32(&mut out, dir.len().u32());
     discard(dir);
     push_u32(&mut out, at);
@@ -552,7 +533,7 @@ fn zip(files: [(&str, &str); 3]) -> Vec<u8> {
 
 /// The colour of a material where Bob's procedural shaders are unknown: the pattern's mean.
 #[inline(never)]
-fn mean_color(mt: &Material) -> V3 {
+pub fn mean_color(mt: &Material) -> V3 {
     if mt.shader.is_empty() { mt.color } else { mt.color.add(mt.color2).mul(rl(0.5)) }
 }
 
@@ -646,7 +627,7 @@ fn origin(tags: &Vec<(String, String, V3)>, g: &str) -> V3 {
 
 /// The node origin of `m`: its own pivot, else the scene default, resolved in world space.
 #[inline(never)]
-fn part_pivot(m: &Mesh, default_mode: u8) -> V3 {
+pub fn part_pivot(m: &Mesh, default_mode: u8) -> V3 {
     let (mode, at) = m.pivot.as_ref().map_or((default_mode, V3::zero()), |p| (p.mode, p.at));
     if mode == 1 {
         return at;
@@ -1472,7 +1453,7 @@ fn glb_container(json: Vec<u8>, bin: Vec<u8>) -> Vec<u8> {
     kernel::glb(json, bin).expect("model is too large for one GLB file")
 }
 
-fn yup(p: V3) -> V3 {
+pub fn yup(p: V3) -> V3 {
     v3(p.x, p.z, -p.y)
 }
 
@@ -1588,10 +1569,14 @@ fn lit(w: &mut BitWriter, v: u32) {
     }
 }
 
-pub const LBASE: [u32; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
-pub const LEXT: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
-pub const DBASE: [u32; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
-pub const DEXT: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+pub const LBASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+pub const DBASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+
+/// How many more bits a length (`per` 4) or a distance (`per` 2) with code `i` has.
+#[inline(never)]
+pub fn extra(i: usize, per: usize) -> usize {
+    if per > 2 && i > 27 { 0 } else { (i.min(29) / per.max(2)).max(1).minus(1) }
+}
 
 #[inline(never)]
 pub fn deflate(data: &[u8]) -> Vec<u8> {
@@ -1631,20 +1616,22 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
         }
         if best_len >= 3 {
             let mut li = 0;
-            while li < 28 && LBASE[li + 1] <= best_len.u32() {
+            while li < 28 && LBASE[li + 1] as u32 <= best_len.u32() {
                 li += 1;
             }
             lit(&mut w, 257.plus(li.u32()));
-            if (*LEXT.at(li)) > 0 {
-                w.put(best_len.u32().minus((*LBASE.at(li))), (*LEXT.at(li)));
+            let bits = extra(li, 4).u32();
+            if bits > 0 {
+                w.put(best_len.u32().minus(*LBASE.at(li) as u32), bits);
             }
             let mut di = 0;
-            while di < 29 && DBASE[di + 1] <= best_d.u32() {
+            while di < 29 && DBASE[di + 1] as u32 <= best_d.u32() {
                 di += 1;
             }
             w.put_rev(di.u32(), 5);
-            if (*DEXT.at(di)) > 0 {
-                w.put(best_d.u32().minus((*DBASE.at(di))), (*DEXT.at(di)));
+            let bits = extra(di, 2).u32();
+            if bits > 0 {
+                w.put(best_d.u32().minus(*DBASE.at(di) as u32), bits);
             }
             // Index the skipped positions.
             let mut k = i + 1;
@@ -1776,12 +1763,12 @@ pub fn y4m(w: usize, h: usize, fps: usize, px: &Vec<u8>, head: bool) -> Vec<u8> 
     out
 }
 
-const BAYER: [usize; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
 /// The colour-cube index of pixel `i` of a picture `w` wide, ordered-dithered.
 #[inline(never)]
 fn cube(px: &Vec<u8>, w: usize, i: usize) -> usize {
-    let b = (*BAYER.at((i.over(w) & 3) * 4 + (i.modulo(w) & 3))).min(15) * 510 + 255;
+    let b = (*BAYER.at((i.over(w) & 3) * 4 + (i.modulo(w) & 3)) & 15) as usize * 510 + 255;
     let q = |j: usize, l: usize| ((*px.at(i.times(3).plus(j))) as usize).times(l.times(32)).plus(b) / 8160;
     q(0, 5).times(42).plus(q(1, 6).times(6)).plus(q(2, 5)).min(255)
 }

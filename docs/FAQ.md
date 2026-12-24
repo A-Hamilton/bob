@@ -194,25 +194,31 @@ STL counts triangles, because STL stores triangles.
 
 ## Can Bob import `.blend` files? What about OBJ and STL?
 
-`load("file.obj")` and `load("file.stl")` read those meshes. `import()` is the same call.
-`yup=true` rotates a Y-up file into Bob's Z-up space.
+`load("file.obj")` reads a mesh, and so it goes for STL, GLB, glTF, 3MF, PLY and OFF. `import()` is the
+same call. `yup=true` rotates a Y-up file into Bob's Z-up space; a GLB is turned without it.
+`load("file.glb", part="lid")` takes one part of a file, and `load("file.glb", parts=true)` on a line of
+its own adds all of them under their names. Colours and the other factors of a material come along,
+textures and animation do not.
 
 `.blend` is not a mesh format Bob reads. `load("file.blend")` stops with
-`unsupported mesh format`. The same applies to GLB, 3MF and STEP. An optional
+`unsupported mesh format`. The same applies to STEP, which Bob writes only. An optional
 [STEP inspector](STEP_INSPECTION.md) can list solids in a STEP file; it does not import the
 file into Bob.
 
-To bring a Blender scene into Bob, export OBJ or STL from Blender and `load()` that. To open
+To bring a Blender scene into Bob, export GLB, OBJ or STL from Blender and `load()` that. To open
 Bob's work in Blender, export GLB (File > Import > glTF) or use
 [Bob's add-on](../tools/blender/README.md).
 
 ## Which export formats does Bob write? What is missing?
 
-`--out file.glb`, `--out file.stl`, `--out file.obj` and `--out file.3mf`. GLB carries PBR materials, the
+`--out file.glb`, `.stl`, `.obj`, `.3mf`, `.step`, `.usdz`, `.usda`, `.ply`, `.off`, `.amf`, `.dae`, `.x3d` and `.wrl`. GLB carries PBR materials, the
 lights and the camera; `--scene` only makes it carry every part instead of the last. STL is for
 3D printing. OBJ is the plain mesh. 3MF is for 3D printing too: it keeps each part's name and base
 colour, and its size in millimetres, converted from `units()` (metres unless the script says
-otherwise). Every part in it must be watertight.
+otherwise). Every part in it must be watertight. STEP is for CAD programs, with the same names, colours,
+units and rule: its faces are planes, so a cylinder is a prism with many sides.
+USDZ opens on an iPhone or iPad, USDA is the same as text; they have names, plain materials and metres.
+The rest is for programs that ask for them.
 
 `--out` writes the last part, or, when parts are bound to a skeleton, all of the bound parts, in any
 format, and a warning names the parts it left out. `--scene` writes every part.
