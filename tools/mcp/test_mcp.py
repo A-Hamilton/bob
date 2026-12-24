@@ -298,6 +298,10 @@ def test_batch(c, d):
     r = c.call("eval", {"script": sized, "ext": ["stl"], "cwd": d})
     check(not r["result"]["isError"] and os.path.isfile(os.path.join(d, "model.stl")),
           "batch: ext alone writes model.<ext>, as in the CLI")
+    r = c.call("eval", {"script": "render(size=(32,24), spp=1, frames=2)\nb = box(1) | move(t,0,0)\n", "ext": ["png"], "cwd": d})
+    check(not r["result"]["isError"] and "<name>_0000.png" in body(r).splitlines()[0]
+          and all(os.path.isfile(os.path.join(d, "model_%04d.png" % i)) for i in range(2)),
+          "batch: the files hint names numbered PNG frames")
 
 
 def process_alive(pid):
