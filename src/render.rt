@@ -45,28 +45,29 @@ struct Node {
     count: u32,
 }
 
-/// The two children of an inner node, for traversal: their boxes as lanes (left, right) of
-/// lo.x, hi.x, lo.y, hi.y, lo.z, hi.z, and each child as (start, count) with count > 0 for a
-/// leaf (its first quad and its number of triangles) and (pair, 0) for an inner node's children.
+/// Up to eight nodes of the tree: the low and the high ends of their boxes on each axis, rounded outward to
+/// single precision, and what each is: 32 k for the eight below it at k, 32 k + n for a leaf of n
+/// triangles from quad k. Unused ones have boxes that no ray meets, and lead to a quad without triangles, as
+/// numbers beyond single precision or that are none do meet them.
 #[derive(Clone, Copy)]
-struct Pair {
-    b: [[f64x2; 2]; 3],
-    kid: [(u32, u32); 2],
+struct Wide {
+    b: [[f32x8; 2]; 3],
+    kid: [u32; 8],
 }
 
 /// Up to four triangles of a leaf as lanes: p0, e1 and e2 by component (zero in unused lanes),
-/// and the index of the first.
+/// the index of the first, and the numbers that they had before the tree put them in its order.
 #[derive(Clone, Copy)]
 struct Quad {
     p: [f64x4; 9],
     base: u32,
+    was: [u32; 4],
 }
 
 #[derive(Drop)]
 struct Bvh {
-    pairs: Vec<Pair>,
+    wides: Vec<Wide>,
     quads: Vec<Quad>,
-    root: (u32, u32),
     tris: Vec<Tri>,
     attrs: Vec<TriAttr>,
     /// Whether the triangles are pieces of strands: from p0 along e1, with the radius e2.x and how much
@@ -79,13 +80,14 @@ struct Bvh {
 /// way across it that is thinnest.
 type Place = (V3, Real, V3, V3);
 
-/// A ray on its way through a tree: where it starts and 1 / its direction, as lanes, which plane of a box it
-/// meets first on each axis, how far it goes, and how many nodes are deferred.
+/// A ray on its way through a tree, as lanes in single precision: where it starts, moved outward for the near
+/// and for the far planes of the boxes, 1 / its direction, which plane of a box it meets first on each axis,
+/// how far it goes, and how many nodes are deferred.
 #[derive(Drop)]
 struct Ray {
-    o: [f64x2; 3],
-    i: [f64x2; 3],
-    n: [usize; 3],
+    o: [f32; 3],
+    f: [f32; 3],
+    i: [f32; 3],
     best: Real,
     sp: usize,
 }
@@ -94,15 +96,21 @@ impl Ray {
     /// The root of the tree is the first node deferred.
     #[inline(always)]
     fn new(o: V3, d: V3, best: Real) -> Ray {
-        let two = |x: Real| f64x2::splat(x.get());
         let i = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
-        let side = |x: Real| if x < rl(0.0) { 1usize } else { 0 };
-        Ray { o: [two(o.x), two(o.y), two(o.z)], i: [two(i.x), two(i.y), two(i.z)], n: [side(i.x), side(i.y), side(i.z)], best, sp: 1 }
+        // More than rounding to single precision moves it.
+        let off = |o: Real, i: Real| (o.abs() * 1.5e-7 + 1e-40) * if i < rl(0.0) { -1.0 } else { 1.0 };
+        let e = v3(off(o.x, i.x), off(o.y, i.y), off(o.z, i.z));
+        let (a, b) = (o.add(e), o.sub(e));
+        Ray { o: [a.x.to_f32(), a.y.to_f32(), a.z.to_f32()], f: [b.x.to_f32(), b.y.to_f32(), b.z.to_f32()], i: [i.x.to_f32(), i.y.to_f32(), i.z.to_f32()], best, sp: 1 }
     }
 }
 
-/// Deferred BVH nodes as (start, count) and their entry distances.
-type Stack = [(u32, u32, Real); 64];
+/// Deferred nodes, as `Wide` has them, and how far off each is. A ray defers up to 7 at each level, and the
+/// tree is no deeper than `DEEP` levels and the 30 that halving 2^32 triangles takes, so they always fit
+/// below the last three, which tell of a flake.
+type Stack = [(u32, f32); STACK];
+const STACK: usize = 512;
+const DEEP: usize = 40;
 
 #[derive(Drop)]
 struct Hit {
@@ -246,8 +254,8 @@ fn lanes(t: &[Tri; 4], c: usize) -> f64x4 {
     f64x4::from_array([f(&t[0]), f(&t[1]), f(&t[2]), f(&t[3])])
 }
 
-/// Each leaf's triangles in quads, and the first quad of each node.
-fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
+/// Each leaf's triangles in quads, with one at the end that has none, and the first quad of each node.
+fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>, idx: &Vec<u32>) -> (Vec<Quad>, Vec<u32>) {
     let mut qs: Vec<Quad> = room(tris.len() / 2);
     let mut first = room(nodes.len());
     let z = Tri { p0: V3::zero(), e1: V3::zero(), e2: V3::zero() };
@@ -256,13 +264,13 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
         let mut k = nd.start as usize;
         let end = k.plus(nd.count as usize);
         while k < end {
-            let mut t = [z; 4];
+            let (mut t, mut was) = ([z; 4], [0; 4]);
             let mut j = 0;
             while j < 4 && k.plus(j) < end {
-                t[j] = (*tris.at(k.plus(j)));
+                (t[j], was[j]) = (*tris.at(k.plus(j)), *idx.at(k.plus(j)));
                 j = j.up();
             }
-            let mut q = Quad { p: [f64x4::splat(0.0); 9], base: k.u32_in() };
+            let mut q = Quad { p: [f64x4::splat(0.0); 9], base: k.u32_in(), was };
             let mut c = 0;
             while c < 9 {
                 q.p[c] = lanes(&t, c);
@@ -272,7 +280,68 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
             k = k.plus(4);
         }
     }
+    qs.put(Quad { p: [f64x4::splat(0.0); 9], base: 0, was: [0; 4] });
     (qs, first)
+}
+
+/// `x` in single precision, rounded down.
+fn below(x: Real) -> f32 {
+    x.to_f32().next_down()
+}
+
+/// The nodes with up to eight children each: of a node's children, the largest gives way to its own two until
+/// there are eight or only leaves.
+#[inline(never)]
+fn widen(nodes: &Vec<Node>, first: &Vec<u32>, blank: u32) -> Vec<Wide> {
+    // More than it takes: as much as was free again, so that it needs no new memory.
+    let mut wides: Vec<Wide> = room(nodes.len() / 4);
+    let mut todo: Vec<usize> = Vec::new();
+    todo.put(0);
+    let mut i = 0;
+    while i < todo.len() {
+        let mut on = [0usize; 8];
+        let mut n = 1usize;
+        on[0] = *todo.at(i);
+        let mut grow = true;
+        while grow && n < 8 {
+            let (mut k, mut most, mut j) = (8usize, rl(-1.0), 0usize);
+            while j < n {
+                let nd = nodes.at(on[j % 8]);
+                let a = area_of(nd.lo, nd.hi);
+                if nd.count == 0 && nd.start > 0 && a > most {
+                    (k, most) = (j, a);
+                }
+                j = j.up();
+            }
+            grow = k < 8;
+            if grow {
+                let l = nodes.at(on[k % 8]).start as usize;
+                (on[k % 8], on[n % 8]) = (l, l.plus(1));
+                n = n.up();
+            }
+        }
+        let (mut lo, mut hi, mut kid) = ([[f32::INFINITY; 8]; 3], [[f32::NEG_INFINITY; 8]; 3], [blank << 5 | 1; 8]);
+        let mut j = 0;
+        while j < n {
+            let k = on[j % 8];
+            let nd = nodes.at(k);
+            for a in [0, 1, 2] {
+                lo[a % 3][j % 8] = below(nd.lo.axis(a));
+                hi[a % 3][j % 8] = -below(-nd.hi.axis(a));
+            }
+            if nd.count > 0 {
+                kid[j % 8] = *first.at(k) << 5 | nd.count;
+            } else if nd.start > 0 {
+                kid[j % 8] = todo.len().u32_in() << 5;
+                todo.put(k);
+            }
+            j = j.up();
+        }
+        let two = |a: usize| [f32x8::from_array(lo[a % 3]), f32x8::from_array(hi[a % 3])];
+        wides.put(Wide { b: [two(0), two(1), two(2)], kid });
+        i = i.up();
+    }
+    wides
 }
 
 impl Bvh {
@@ -285,7 +354,7 @@ impl Bvh {
             let r = f64x4::splat(if hair { t.e2.x.get() } else { 0.0 });
             boxes.put((b.0 - r, b.1 + r));
         }
-        let mut idx = iota(n);
+        let mut idx = iota32(n.u32_in());
         // Boxes and counts of the bins of each axis, and boxes of each bin with those after it.
         // Vectors, as the compiler unrolls loops over an array of known length.
         const B: usize = 12;
@@ -293,12 +362,12 @@ impl Bvh {
         let mut counts = filled(B * 3, 0usize);
         let mut tail = filled(B, none());
         let mut nodes: Vec<Node> = room(n);
-        // Work stack: node index, start, end and the box around the middles.
-        let mut stack: Vec<(usize, usize, usize, Bin)> = Vec::new();
+        // Work stack: node index, start, end, how deep it is, and the box around the middles.
+        let mut stack: Vec<(usize, usize, usize, usize, Bin)> = Vec::new();
         let (all, mids) = around(&boxes, 0, n);
         nodes.put(node(&all));
-        stack.put((0, 0, n, mids));
-        while let Some((ni, s, e, (clo, chi))) = stack.pop() {
+        stack.put((0, 0, n, 0, mids));
+        while let Some((ni, s, e, deep, (clo, chi))) = stack.pop() {
             let nd = nodes.at_mut(ni);
             let count = e.minus(s);
             if count <= 4 {
@@ -366,8 +435,8 @@ impl Bvh {
                 continue;
             }
             let mut mid = s;
-            if same {
-                // All middles coincide: split halfway.
+            if same || deep >= DEEP {
+                // All middles coincide, or the tree gets too deep: split halfway.
                 mid = (s.plus(e)) / 2;
             } else {
                 let mut b = e;
@@ -387,7 +456,7 @@ impl Bvh {
             for (i, s, e) in [(l, s, mid), (l.plus(1), mid, e)] {
                 let (all, mids) = around(&boxes, s, e);
                 nodes.put(node(&all));
-                stack.put((i, s, e, mids));
+                stack.put((i, s, e, deep.up(), mids));
             }
         }
         // Free the build temporaries before reordering the triangles in place.
@@ -397,10 +466,9 @@ impl Bvh {
         let mut q = filled(n, 0usize);
         let mut k = 0;
         while k < n {
-            (*q.at_mut((*idx.at(k)))) = k;
+            (*q.at_mut((*idx.at(k)) as usize)) = k;
             k += 1;
         }
-        idx = Vec::new();
         let mut i = 0;
         while i < n {
             while (*q.at(i)) != i {
@@ -412,24 +480,11 @@ impl Bvh {
             i += 1;
         }
         discard(q);
-        let (quads, first) = quads(&nodes, &tris);
-        // Inner node i has children 2p + 1 and 2p + 2: pair p.
-        let kid = |i: usize| -> (u32, u32) {
-            let nd = &(*nodes.at(i));
-            if nd.count > 0 { ((*first.at(i)), nd.count) } else { (nd.start / 2, 0) }
-        };
-        let mut pairs: Vec<Pair> = room(nodes.len() / 2);
-        let mut i = 1;
-        while i.plus(1) < nodes.len() {
-            let (l, r) = (&(*nodes.at(i)), &(*nodes.at(i.plus(1))));
-            let two = |a: Real, b: Real| f64x2::from_array([a.get(), b.get()]);
-            pairs.put(Pair {
-                b: [[two(l.lo.x, r.lo.x), two(l.hi.x, r.hi.x)], [two(l.lo.y, r.lo.y), two(l.hi.y, r.hi.y)], [two(l.lo.z, r.lo.z), two(l.hi.z, r.hi.z)]],
-                kid: [kid(i), kid(i.plus(1))],
-            });
-            i = i.plus(2);
-        }
-        Bvh { pairs, quads, root: kid(0), tris, attrs, hair }
+        let (quads, first) = quads(&nodes, &tris, &idx);
+        idx = Vec::new();
+        discard(idx);
+        let wides = widen(&nodes, &first, quads.len().minus(1).u32_in());
+        Bvh { wides, quads, tris, attrs, hair }
     }
 
     /// Closest hit; with `opaque`, an any-hit query that returns a hit on an
@@ -437,18 +492,20 @@ impl Bvh {
     /// transmittance of every see-through triangle into `tr` (order-free).
     fn traverse(&self, o: V3, d: V3, tmax: Real, shadow: Option<(&Vec<bool>, &Vec<Material>)>, tr: &mut V3, stack: &mut Stack) -> Option<Hit> {
         let mut ray = Ray::new(o, d, tmax);
-        stack[0] = (self.root.0, self.root.1, rl(-1.0));
+        stack[0] = (0, -1.0);
         let mut at = [f64x4::splat(0.0); 3];
         let mut best: Option<Hit> = None;
+        // How far to look, and the nearest hit so far: how far off it counts as, coarsely, and which triangle.
         let mut tbest = tmax;
+        let mut nearest = (u64::MAX, u32::MAX);
         loop {
-            let (cs, cc) = self.leaf(&mut ray, stack);
-            if cc == 0 {
+            let c = self.leaf(&mut ray, stack);
+            if c == 0 {
                 return best;
             }
             {
                 // Four triangles at a time, as lanes; then the hits in order.
-                let (mut g, mut left) = (cs as usize, cc as usize);
+                let (mut g, mut left) = ((c >> 5) as usize, (c & 31) as usize);
                 while left > 0 {
                     let qd = &(*self.quads.at(g));
                     let mut bits = if self.hair { touch(qd, o, d, tbest, &mut at) } else { meet(qd, o, d, tbest, &mut at) };
@@ -464,11 +521,19 @@ impl Bvh {
                                     None => {
                                         // Where two surfaces lie in one plane, as those of a glass and
                                         // the table under it, a ray enters the one, and does not leave
-                                        // the other into a gap that is not there.
+                                        // the other into a gap that is not there. Of two alike, it meets
+                                        // the one that came first, whatever the tree.
                                         let t = self.tris.at(k);
-                                        tbest = tt * if t.e1.cross(t.e2).dot(d) < rl(0.0) { 1.0 - 1e-9 } else { 1.0 + 1e-9 };
-                                        ray.best = tbest;
-                                        best = Some(Hit { t: tt, u, v, tri: k });
+                                        let far = tt * if t.e1.cross(t.e2).dot(d) < rl(0.0) { 1.0 - 1e-9 } else { 1.0 + 1e-9 };
+                                        let was = qd.was[j % 4];
+                                        // Without the last 19 bits, equal is what differs by a ten billionth.
+                                        let cell = far.get().to_bits() >> 19;
+                                        if cell < nearest.0 || cell == nearest.0 && was < nearest.1 {
+                                            nearest = (cell, was);
+                                            tbest = fmin(tmax, far * (1.0 + 2e-9));
+                                            ray.best = tbest;
+                                            best = Some(Hit { t: tt, u, v, tri: k });
+                                        }
                                     }
                                     Some(_) if self.hair => {
                                         // Light goes on through a strand, and takes on its colour.
@@ -495,59 +560,82 @@ impl Bvh {
                     left = left.minus(left.min(4));
                     g = g.plus(1);
                 }
+                if ray.sp == 0 {
+                    return best;
+                }
             }
         }
     }
 
-    /// The next leaf that the ray meets, nearer ones first: its first quad and its number of triangles, 0
-    /// when there are no more. On its own, so that all it needs stays in registers.
+    /// The next leaf that the ray meets, nearer ones first, as `Wide` has it, 0 when there are no more. On its
+    /// own, so that all it needs stays in registers.
     #[inline(never)]
-    fn leaf(&self, r: &mut Ray, stack: &mut Stack) -> (u32, u32) {
-        let ([ox, oy, oz], [ix, iy, iz], [nx, ny, nz]) = (r.o, r.i, r.n);
-        let (zero, best) = (f64x2::splat(0.0), f64x2::splat(r.best.get()));
+    fn leaf(&self, r: &mut Ray, stack: &mut Stack) -> u32 {
+        let all = |x: f32| f32x8::splat(x);
+        let side = |x: f32| if x < 0.0 { 1usize } else { 0 };
+        let (ox, oy, oz) = (all(r.o[0]), all(r.o[1]), all(r.o[2]));
+        let (fx, fy, fz) = (all(r.f[0]), all(r.f[1]), all(r.f[2]));
+        let (ix, iy, iz) = (all(r.i[0]), all(r.i[1]), all(r.i[2]));
+        let (nx, ny, nz) = (side(r.i[0]), side(r.i[1]), side(r.i[2]));
+        // Rounding may not lose a box.
+        let most = r.best.to_f32() * 1.000001;
+        let (zero, best) = (f32x8::splat(0.0), f32x8::splat(r.best.to_f32()));
         let mut sp = r.sp;
         while sp > 0 {
             // The next deferred node that can still beat the best hit.
             sp = sp.minus(1);
             let e = (*stack.at(sp));
-            let (mut cs, mut cc) = (e.0, e.1);
-            let mut on = e.2 < r.best;
+            let mut c = e.0;
+            let mut on = e.1 <= most;
             while on {
-                if cc > 0 {
+                if c & 31 > 0 {
                     r.sp = sp;
-                    return (cs, cc);
+                    return c;
                 }
-                // Test both children (the slab test of each, as lanes), descend into the
-                // nearer, defer the other.
-                let Pair { b, kid } = &(*self.pairs.at(cs as usize));
-                let lt = |a: f64x2, b: f64x2| a.simd_lt(b).select(a, b);
-                let gt = |a: f64x2, b: f64x2| a.simd_gt(b).select(a, b);
+                // Test the children (the slab test of each, as lanes), descend into the nearest, defer the others.
+                let Wide { b, kid } = &(*self.wides.at((c >> 5) as usize));
+                let lt = |a: f32x8, b: f32x8| a.simd_lt(b).select(a, b);
+                let gt = |a: f32x8, b: f32x8| a.simd_gt(b).select(a, b);
                 // The distances inside each box, from 0 and to the best hit. NaNs from 0 * inf
                 // leave the other operand.
                 let tn = gt((b[0][nx % 2] - ox) * ix, gt((b[1][ny % 2] - oy) * iy, gt((b[2][nz % 2] - oz) * iz, zero)));
-                let tf = lt((b[0][1 - nx % 2] - ox) * ix, lt((b[1][1 - ny % 2] - oy) * iy, lt((b[2][1 - nz % 2] - oz) * iz, best)));
-                // Rounding may not lose a box.
-                let m = tn.simd_le(tf * f64x2::splat(1.0000001) + f64x2::splat(1e-12)).to_bitmask();
-                if m == 3 {
-                    let [l, r] = tn.to_array();
-                    let (near, far, t) = if l <= r { (kid[0], kid[1], r) } else { (kid[1], kid[0], l) };
-                    if sp < 64 {
-                        stack[sp] = (far.0, far.1, rl(t));
-                        sp = sp.plus(1);
-                    }
-                    (cs, cc) = near;
-                } else if m == 1 {
-                    // Branches, not a choice by m: the next node is then fetched before the test is done.
-                    (cs, cc) = kid[0];
-                } else if m == 2 {
-                    (cs, cc) = kid[1];
-                } else {
+                let tf = lt((b[0][1 - nx % 2] - fx) * ix, lt((b[1][1 - ny % 2] - fy) * iy, lt((b[2][1 - nz % 2] - fz) * iz, best)));
+                let mut m = tn.simd_le(tf * f32x8::splat(1.000001)).to_bitmask();
+                if m == 0 {
                     on = false;
+                } else {
+                    let k = m.trailing_zeros() as usize;
+                    m &= m.wrapping_sub(1);
+                    c = kid[k % 8];
+                    if m != 0 {
+                        let ts = tn.to_array();
+                        let mut t = ts[k % 8];
+                        let base = sp;
+                        while m != 0 {
+                            // The nearest so far in hand, the others deferred, farther ones first.
+                            let k = m.trailing_zeros() as usize;
+                            m &= m.wrapping_sub(1);
+                            let (mut fc, mut ft) = (kid[k % 8], ts[k % 8]);
+                            if ft < t {
+                                (c, t, fc, ft) = (fc, ft, c, t);
+                            }
+                            let mut at = sp;
+                            while at > base && stack.at(at.minus(1)).1 < ft {
+                                let e = *stack.at(at.minus(1));
+                                *stack.at_mut(at) = e;
+                                at = at.minus(1);
+                            }
+                            if at < STACK - 3 {
+                                *stack.at_mut(at) = (fc, ft);
+                                sp = sp.plus(1);
+                            }
+                        }
+                    }
                 }
             }
         }
         r.sp = 0;
-        (0, 0)
+        0
     }
 }
 
@@ -2071,9 +2159,9 @@ pub fn turned(v: V3, from: &[V3; 3], to: &[V3; 3]) -> V3 {
 
 #[inline(never)]
 fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<(Real, Surf)> {
-    if st[63].0 == FLAKE {
-        let t = st[63].2;
-        st[63].0 = 0;
+    if st[STACK - 1].0 == FLAKE {
+        let t = rl(f64::from_bits(u64::from(st[STACK - 2].0) << 32 | u64::from(st[STACK - 3].0)));
+        st[STACK - 1].0 = 0;
         return Some((t, Surf { p: o.add(d.mul(t)), n: d.neg(), ng: d.neg(), front: false, mat: c.mats.len().minus(1), on: (AIR, rl(if c.air.rain { 0.85 } else { 0.45 }), rl(0.0)) }));
     }
     let mut best_t = tmax;
@@ -2285,7 +2373,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
     let mut pend: [Branch; 4] = [Branch { o: V3::zero(), d: V3::zero(), beta: V3::zero(), sig: (V3::zero(), rl(0.0)), bounce: 0 }; 4];
     let mut sig = (V3::zero(), rl(0.0)); // absorption of the medium the ray is in
     // The light on a flake need not have come far.
-    let mut most = if st[63].0 == FLAKE { c.bounces.min(1) } else { c.bounces };
+    let mut most = if st[STACK - 1].0 == FLAKE { c.bounces.min(1) } else { c.bounces };
     let (mut fur, mut coat) = (false, false); // the last thing hit was a strand, and the first
     let mut np = 0usize;
     let mut splits = 0usize;
@@ -2886,7 +2974,7 @@ const KEPT: usize = 12;
 fn drift(c: &Ctx, cam: &Cam, from: usize, seed: u64, spp: usize, open: Real, w: usize, h: usize) -> Vec<f32> {
     let a = &c.air;
     let mut out = Vec::new();
-    let mut st: Stack = [(0, 0, rl(0.0)); 64];
+    let mut st: Stack = [(0, 0.0); STACK];
     let half = [rl(w.f64_in()) * 0.5, rl(h.f64_in()) * 0.5];
     let mut i = from;
     while i < from.plus(1024) {
@@ -2997,7 +3085,8 @@ fn flake(c: &Ctx, cam: &Cam, i: usize, st: &mut Stack, seed: u64, spp: usize, op
     let mut n = 0;
     while n < spp {
         rng.start(n.u32_in());
-        st[63] = (FLAKE, 0, far_off);
+        let far = far_off.get().to_bits();
+        (st[STACK - 3].0, st[STACK - 2].0, st[STACK - 1].0) = (far as u32, (far >> 32) as u32, FLAKE);
         l = l + wide(trace(c, o, d, &mut rng, st).0);
         n = n.up();
     }
@@ -3217,7 +3306,7 @@ fn photograph(cam: &mut Cam, sc: &Scene, bvh: &Bvh, aspect: Real, unit: Real) {
     if c.focus <= rl(0.0) && sc.render.frames <= rl(1.0) {
         let aim = cam.pos.add(cam.fwd.mul(cam.focus));
         let mut near = rl(1e300);
-        let mut st: Stack = [(0, 0, rl(0.0)); 64];
+        let mut st: Stack = [(0, 0.0); STACK];
         let mut dummy = V3::zero();
         for i in 0..289 {
             let (o, d) = cam.ray((i.modulo(17).f64_in() * rl(1.0) - 8.0) / 14.0, (i.over(17).f64_in() * rl(1.0) - 8.0) / 14.0, aspect);
@@ -4162,7 +4251,7 @@ pub fn visibility(sc: &Scene) -> Visibility {
     // Each part's pixels, and their bounds: left, top, right, bottom.
     let mut found: Vec<(usize, [usize; 4])> = filled(n, (0, [usize::MAX, usize::MAX, 0, 0]));
     let mut dummy = V3::zero();
-    let mut st: Stack = [(0, 0, rl(0.0)); 64];
+    let mut st: Stack = [(0, 0.0); STACK];
     let mut y = 0;
     while y < h {
         let py = 1.0 - (rl(y.f64()) + 0.5) / h.f64() * 2.0;
@@ -4728,7 +4817,7 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
     let mut rc = filled(w.times(if falls { 20 } else if ctx_ref.clear { 13 } else { 12 }).plus(8), 0.0f32);
     let mut far = Vec::new();
     // BVH traversal stack, set up once per row.
-    let mut st: Stack = [(0, 0, rl(0.0)); 64];
+    let mut st: Stack = [(0, 0.0); STACK];
     let mut from = 0;
     while from < w {
         let to = from.plus(BLOCK).min(w);
