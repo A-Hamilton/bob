@@ -195,7 +195,7 @@ STL counts triangles, because STL stores triangles.
 `yup=true` rotates a Y-up file into Bob's Z-up space.
 
 `.blend` is not a mesh format Bob reads. `load("file.blend")` stops with
-`unsupported mesh format`. The same applies to GLB, 3MF and STEP. An optional
+`unsupported mesh format`. The same applies to FBX, GLB, 3MF and STEP. An optional
 [STEP inspector](STEP_INSPECTION.md) can list solids in a STEP file; it does not import the
 file into Bob.
 
@@ -205,7 +205,11 @@ Bob's work in Blender, export GLB (File > Import > glTF) or use
 
 ## Which export formats does Bob write? What is missing?
 
-`--out file.glb`, `--out file.stl`, `--out file.obj` and `--out file.3mf`. GLB carries PBR materials, the
+The [optional FBX build](FBX.md) writes binary FBX with `--out file.fbx`. It includes UVs, embedded
+maps, hierarchy, rigs and animation. Use `--shape blink=1` for a named blend shape on a model
+with a top-level `blink` parameter and stable topology.
+
+Other outputs are `--out file.glb`, `--out file.stl`, `--out file.obj` and `--out file.3mf`. GLB carries PBR materials, the
 lights and the camera; `--scene` only makes it carry every part instead of the last. STL is for
 3D printing. OBJ is the plain mesh. 3MF is for 3D printing too: it keeps each part's name and base
 colour, and its size in millimetres, converted from `units()` (metres unless the script says

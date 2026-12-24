@@ -3,12 +3,14 @@
 
     python3 tools/native/build.py              for this system
     python3 tools/native/build.py windows      target/bob-windows-x86_64.exe, from any system
+    python3 tools/native/build.py windows-msvc  target/bob-windows-msvc.exe, with the MSVC Rust toolchain on Windows
     python3 tools/native/build.py macos        target/bob-macos-arm64, with Metal; only on a Mac, with Xcode's Command Line Tools
     python3 tools/native/build.py macos-intel  target/bob-macos-x86_64, on the processor alone; only on a Mac
     python3 tools/native/build.py linux        target/bob-linux-rust: the same code on Linux, for tests
 
-Needs rustc and cargo 1.97 with `rustup component add rust-src`; for another system than this one also `rustup target
-add` of its target, and for Windows llvm-dlltool. Set RUSTC, CARGO or DLLTOOL to name another one, BOB_SYSROOT for a
+The windows-msvc build uses the installed Rust standard library and Visual Studio linker.
+The other targets need rustc and cargo 1.97 with `rustup component add rust-src`; for another system than this one also `rustup target
+add` of its target, and for Windows GNU llvm-dlltool. Set RUSTC, CARGO or DLLTOOL to name another one, BOB_SYSROOT for a
 folder with other targets and rust-src.
 """
 import hashlib
@@ -30,6 +32,7 @@ sys.path.insert(0, str(HERE.parent / "metal"))
 from compat import translate  # noqa: E402
 
 TARGETS = {
+    "windows-msvc": ("x86_64-pc-windows-msvc", "bob-windows-msvc.exe"),
     "windows": ("x86_64-pc-windows-gnu", "bob-windows-x86_64.exe"),
     "macos": ("aarch64-apple-darwin", "bob-macos-arm64"),
     "macos-intel": ("x86_64-apple-darwin", "bob-macos-x86_64"),
@@ -142,7 +145,9 @@ def compile(work, target, out, *more, std=True):
     if target.startswith("x86_64"):
         # As the Linux file: AVX2 and fused multiply-add. host.rs looks for them first.
         flags += ["-Ctarget-cpu=x86-64-v3"]
-    if "windows" in target:
+    if target.endswith("windows-msvc"):
+        flags += ["-Clink-arg=/STACK:16777216"]
+    elif target.endswith("windows-gnu"):
         # The stack of the first thread, 1 MB otherwise: a script may call itself, as on Linux.
         flags += ["-Clinker=rust-lld", "-Clink-self-contained=yes", f"-L{mingw(sysroot, target)}",
                   "-Clink-arg=--stack=16777216", "-Clink-arg=--gc-sections"]
@@ -153,7 +158,7 @@ def compile(work, target, out, *more, std=True):
     made = work / "bob.out"
     if std:
         library(sysroot)
-        if "windows" in target:
+        if target.endswith("windows-gnu"):
             flags += [f"-Cdlltool={dlltool()}"]
         (work / "Cargo.toml").write_text(CARGO, encoding="utf-8")
         if os.environ.get("BOB_SYSROOT"):
@@ -193,9 +198,9 @@ def build(name, out=None):
         host(work)
         if name != "linux":
             words(work)
-        if name == "windows":
+        if name.startswith("windows"):
             windows(work)
-        compile(work, target, out, *more)
+        compile(work, target, out, *more, std=name != "windows-msvc")
     print(f"Built {out}, {out.stat().st_size} bytes")
 
 

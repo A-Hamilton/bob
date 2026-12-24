@@ -1,5 +1,9 @@
 # Bob as an MCP server
 
+For [optional FBX export](../../docs/FBX.md), set `BOB` to the full path of the FBX build and
+`BOB_FBX=1` in the server environment. Restart the server to expose the `fbx` topic, `.fbx` outputs
+and `shapes` argument. The standard server omits them.
+
 `bob-mcp.py` lets any MCP client (Claude Desktop, Cursor, Claude Code, and others) use Bob as a
 tool. It is one Python 3 file with no dependencies (Python 3.8 or newer, standard library only).
 It speaks MCP over stdio and runs the `bob` command, so it works wherever `bob` works, also where the
@@ -48,8 +52,8 @@ On macOS it also adds the usual Docker folders (`/usr/local/bin`, `/opt/homebrew
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
-| `spec` | optional `topic` (`materials`, `scene`, `anim`, `rig`, `sculta`, `cli`, `all`) | the language reference (`bob spec`) |
-| `eval` | `script`, optional `out` (list of `.glb`/`.stl`/`.obj`/`.3mf`), `scene`, `cwd`; for a batch `scripts`, `sets`, `out_dir`, `ext` (below) | a line of checks for every part, with any warnings (such as parts that almost touch); a batch returns a JSON line per model |
+| `spec` | optional `topic` (`materials`, `scene`, `anim`, `rig`, `sculta`, `fbx`, `cli`, `all`) | the language reference (`bob spec`) |
+| `eval` | `script`, optional `out` (list of `.glb`/`.stl`/`.obj`/`.3mf`/`.fbx`), optional `shapes` (FBX parameter values, e.g. `{"blink":1}`), `scene`, `cwd`; for a batch `scripts`, `sets`, `out_dir`, `ext` (below) | a line of checks for every part, with any warnings (such as parts that almost touch); a batch returns a JSON line per model |
 | `render` | `script`, `out` (`.png`/`.gif`/`.y4m`), optional `preview`, `size` (`WxH`), `spp`, `frames`, `show`, `cwd` | the written paths, warnings, any leaky parts and, for PNG, the picture itself |
 | `live_preview` | `path` (`.pipe`), optional `script` (written to `path` first), `lan`, `stop`, `cwd` | the link of a [live 3D view](../live/README.md) that updates on every save, and whether the script built |
 | `inspect` | `path` (`.stl`/`.obj`), optional `cwd` | the checks for an existing mesh |
@@ -72,7 +76,7 @@ An agent pays tokens for every call, so `eval` also builds many models at once, 
   number, a string (a Bob string, such as a material name), a boolean or a list (a tuple).
 - `scripts`: several scripts, `{"name": script}`. With `sets` too, every script gets every variant.
 - `out_dir` writes `out_dir/<name>.<ext>`, or `out_dir/<name>_<k>.<ext>` for variant k (from 0);
-  `ext` is a list of `glb` (the default), `stl`, `obj`, `3mf`, `png`. A lone `script` is named `model`.
+  `ext` is a list of `glb` (the default), `stl`, `obj`, `3mf`, `fbx`, `png`. A lone `script` is named `model`.
 
 The result is one line `N/M ok; files: ...`, then one compact JSON line per model with its `name`.
 A failing model does not stop the others; the call is marked as an error if any failed. Building

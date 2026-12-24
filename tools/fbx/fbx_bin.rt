@@ -1,0 +1,384 @@
+// FBX 7.4 binary records. Write directly to one byte vector. Each node starts with
+// three little-endian u32s (absolute end, property count and property byte count).
+// Patch them in place so even a large mesh needs no intermediate tree.
+use crate::at::{At, AtMut};
+use crate::conv::{Strict, ToF64, ToU32};
+use crate::math::*;
+use crate::text::{is, st, Piece};
+
+const VERSION: u32 = 7400;
+const NULL: [u8; 13] = [0; 13];
+
+/// FBX time before the 7.7 change of clock.
+pub fn ticks(frame: usize, fps: usize) -> u64 {
+    (rl(frame.f64()) * 46186158000.0 / fps.f64()).round().to_usize() as u64
+}
+
+#[derive(Drop)]
+pub struct File {
+    buf: Vec<u8>,
+    invalid: bool,
+    next: u64,
+    // Source object, destination object, optional destination property.
+    links: Vec<(u64, u64, &'static str)>,
+    counts: Vec<(&'static str, usize, u32)>,
+    takes: Vec<(String, u64)>,
+    total: usize,
+    objects: usize,
+}
+
+impl File {
+    fn patch(&mut self, pos: usize, value: u32) {
+        for (i, byte) in value.to_le_bytes().iter().enumerate() {
+            *self.buf.at_mut(pos.plus(i)) = *byte;
+        }
+    }
+
+    pub fn raw32(&mut self, n: u32) {
+        self.buf.extend_from_slice(&n.to_le_bytes());
+    }
+
+    pub fn raw64(&mut self, n: u64) {
+        self.buf.extend_from_slice(&n.to_le_bytes());
+    }
+
+    pub fn sample(&mut self, n: Real) {
+        let bits = n.to_f32().to_bits();
+        self.invalid = self.invalid || (bits & 0x7f800000) == 0x7f800000;
+        self.raw32(bits);
+    }
+
+    pub fn real(&mut self, n: Real) {
+        self.invalid = self.invalid || !n.is_finite();
+        self.raw64(n.0.to_bits());
+    }
+
+    pub fn point(&mut self, p: V3) {
+        self.real(p.x);
+        self.real(p.y);
+        self.real(p.z);
+    }
+
+    fn size(&mut self, n: usize) -> u32 {
+        if n > 4294967295 {
+            self.invalid = true;
+            return 0;
+        }
+        n.u32()
+    }
+
+    pub fn begin(&mut self, name: &str) -> usize {
+        let start = self.buf.len();
+        self.buf.extend_from_slice(&NULL);
+        // Only fixed, internal FBX field names appear here.
+        *self.buf.at_mut(start.plus(12)) = name.len().min(255) as u8;
+        self.buf.extend_from_slice(name.as_bytes());
+        start
+    }
+
+    pub fn props(&mut self, start: usize, count: u32) {
+        let first = start.plus(13).plus(*self.buf.at(start.plus(12)) as usize);
+        let bytes = self.size(self.buf.len().minus(first));
+        self.patch(start.plus(4), count);
+        self.patch(start.plus(8), bytes);
+    }
+
+    pub fn leaf(&mut self, start: usize, count: u32) {
+        self.props(start, count);
+        let end = self.size(self.buf.len());
+        self.patch(start, end);
+    }
+
+    pub fn end(&mut self, start: usize) {
+        self.buf.extend_from_slice(&NULL);
+        let end = self.size(self.buf.len());
+        self.patch(start, end);
+    }
+
+    pub fn int(&mut self, x: u32) {
+        self.buf.put(b'I');
+        self.raw32(x);
+    }
+
+    pub fn long(&mut self, x: u64) {
+        self.buf.put(b'L');
+        self.raw64(x);
+    }
+
+    pub fn double(&mut self, x: Real) {
+        self.buf.put(b'D');
+        self.real(x);
+    }
+
+    fn bytes(&mut self, tag: u8, data: &[u8]) {
+        self.buf.put(tag);
+        let n = self.size(data.len());
+        self.raw32(n);
+        self.buf.extend_from_slice(data);
+    }
+
+    pub fn string(&mut self, s: &str) {
+        self.bytes(b'S', s.as_bytes());
+    }
+
+    pub fn blob(&mut self, name: &str, data: &[u8]) {
+        let a = self.begin(name);
+        self.bytes(b'R', data);
+        self.leaf(a, 1);
+    }
+
+    pub fn text(&mut self, name: &str, s: &str) {
+        let a = self.begin(name);
+        self.string(s);
+        self.leaf(a, 1);
+    }
+
+    pub fn integer(&mut self, name: &str, v: u32) {
+        let a = self.begin(name);
+        self.int(v);
+        self.leaf(a, 1);
+    }
+
+    pub fn number(&mut self, name: &str, v: Real) {
+        let a = self.begin(name);
+        self.double(v);
+        self.leaf(a, 1);
+    }
+
+    pub fn id(&mut self, name: &str, v: u64) {
+        let a = self.begin(name);
+        self.long(v);
+        self.leaf(a, 1);
+    }
+
+    /// Array of uncompressed doubles, longs, floats or ints. The caller appends
+    /// exactly n values and closes the leaf.
+    pub fn array(&mut self, name: &str, kind: u8, n: usize) -> usize {
+        let a = self.begin(name);
+        self.buf.put(kind);
+        let count = self.size(n);
+        let bytes = self.size(n.times(if kind == b'd' || kind == b'l' { 8 } else { 4 }));
+        self.raw32(count);
+        self.raw32(0);
+        self.raw32(bytes);
+        a
+    }
+
+    pub fn property(&mut self, name: &str, typ: &str, sub: &str, flags: &str) -> usize {
+        let a = self.begin("P");
+        self.string(name);
+        self.string(typ);
+        self.string(sub);
+        self.string(flags);
+        a
+    }
+
+    pub fn p_int(&mut self, name: &str, typ: &str, v: u32) {
+        let a = self.property(name, typ, if is(typ, "int") { "Integer" } else { "" }, "");
+        self.int(v);
+        self.leaf(a, 5);
+    }
+
+    pub fn p_time(&mut self, name: &str, v: u64) {
+        let a = self.property(name, "KTime", "Time", "");
+        self.long(v);
+        self.leaf(a, 5);
+    }
+
+    pub fn p_real(&mut self, name: &str, v: Real) {
+        let a = self.property(name, "double", "Number", "");
+        self.double(v);
+        self.leaf(a, 5);
+    }
+
+    pub fn p_text(&mut self, name: &str, v: &str) {
+        let a = self.property(name, "KString", "", "");
+        self.string(v);
+        self.leaf(a, 5);
+    }
+
+    pub fn p_vec(&mut self, name: &str, typ: &str, v: V3) {
+        let a = self.property(name, typ, "", "A");
+        self.double(v.x);
+        self.double(v.y);
+        self.double(v.z);
+        self.leaf(a, 7);
+    }
+
+    pub fn reserve(&mut self) -> u64 {
+        let id = self.next;
+        self.next = id.up();
+        id
+    }
+
+    pub fn object(&mut self, kind: &str, id: u64, name: &str, sub: &str) -> usize {
+        for (k, _, n) in self.counts.iter_mut() {
+            if is(kind, k) {
+                *n = n.up();
+                break;
+            }
+        }
+        let class = match kind {
+            "AnimationStack" => "AnimStack",
+            "AnimationLayer" => "AnimLayer",
+            "AnimationCurveNode" => "AnimCurveNode",
+            "AnimationCurve" => "AnimCurve",
+            "Deformer" if is(sub, "Cluster") || is(sub, "BlendShapeChannel") => "SubDeformer",
+            _ => kind,
+        };
+        let a = self.begin(kind);
+        self.long(id);
+        self.string(&cat!(name, "\0\x01", class));
+        self.string(sub);
+        self.props(a, 3);
+        a
+    }
+
+    pub fn link(&mut self, from: u64, to: u64, prop: &'static str) {
+        self.links.put((from, to, prop));
+    }
+
+    fn header(&mut self, fps: usize, last: usize) {
+        self.buf.extend_from_slice(b"Kaydara FBX Binary  \0\x1a\0");
+        self.raw32(VERSION);
+        let h = self.begin("FBXHeaderExtension");
+        self.integer("FBXHeaderVersion", 1003);
+        self.integer("FBXVersion", VERSION);
+        self.integer("EncryptionType", 0);
+        // Use the fixed timestamp and identifiers accepted by FBX readers for
+        // reproducible exports (the same convention as Blender).
+        let stamp = self.begin("CreationTimeStamp");
+        self.integer("Version", 1000);
+        self.integer("Year", 1970);
+        self.integer("Month", 1);
+        self.integer("Day", 1);
+        self.integer("Hour", 10);
+        self.integer("Minute", 0);
+        self.integer("Second", 0);
+        self.integer("Millisecond", 0);
+        self.end(stamp);
+        self.text("Creator", "Bob FBX");
+        self.end(h);
+        self.blob("FileId", b"\x28\xb3\x2a\xeb\xb6\x24\xcc\xc2\xbf\xc8\xb0\x2a\xa9\x2b\xfc\xf1");
+        self.text("CreationTime", "1970-01-01 10:00:00:000");
+        self.text("Creator", "Bob FBX");
+        let g = self.begin("GlobalSettings");
+        self.integer("Version", 1000);
+        let p = self.begin("Properties70");
+        // Right handed, +Z up, +X right. All lengths are in centimetres.
+        self.p_int("UpAxis", "int", 2);
+        self.p_int("UpAxisSign", "int", 1);
+        self.p_int("FrontAxis", "int", 1);
+        self.p_int("FrontAxisSign", "int", u32::MAX);
+        self.p_int("CoordAxis", "int", 0);
+        self.p_int("CoordAxisSign", "int", 1);
+        self.p_int("OriginalUpAxis", "int", 2);
+        self.p_int("OriginalUpAxisSign", "int", 1);
+        self.p_real("UnitScaleFactor", rl(1.0));
+        self.p_real("OriginalUnitScaleFactor", rl(1.0));
+        let mode = match fps {
+            120 => 1, 100 => 2, 60 => 3, 50 => 4, 48 => 5, 30 => 6, 25 => 10,
+            24 => 11, 96 => 15, 72 => 16, _ => 14,
+        };
+        self.p_int("TimeMode", "enum", mode);
+        self.p_real("CustomFrameRate", rl(fps.f64()));
+        self.p_time("TimeSpanStart", 0);
+        self.p_time("TimeSpanStop", ticks(last, fps));
+        self.end(p);
+        self.end(g);
+        let docs = self.begin("Documents");
+        self.integer("Count", 1);
+        let doc = self.begin("Document");
+        self.long(1);
+        self.string("Scene");
+        self.string("Scene");
+        self.props(doc, 3);
+        let p = self.begin("Properties70");
+        self.p_text("ActiveAnimStackName", "");
+        self.end(p);
+        self.id("RootNode", 0);
+        self.end(doc);
+        self.end(docs);
+        let refs = self.begin("References");
+        self.end(refs);
+    }
+
+    pub fn new(fps: usize, last: usize) -> File {
+        let mut f = File { buf: Vec::new(), invalid: false, next: 1000, links: Vec::new(), counts: Vec::new(), takes: Vec::new(), total: 0, objects: 0 };
+        f.header(fps, last);
+        let defs = f.begin("Definitions");
+        f.integer("Version", 100);
+        f.integer("Count", 0);
+        f.total = f.buf.len().minus(4);
+        for kind in ["GlobalSettings", "Model", "NodeAttribute", "Geometry", "Material", "Texture", "Video", "Pose", "Deformer", "AnimationStack", "AnimationLayer", "AnimationCurveNode", "AnimationCurve"] {
+            let item = f.begin("ObjectType");
+            f.string(kind);
+            f.props(item, 1);
+            f.integer("Count", 0);
+            f.counts.put((kind, f.buf.len().minus(4), if is(kind, "GlobalSettings") { 1 } else { 0 }));
+            f.end(item);
+        }
+        f.end(defs);
+        f.objects = f.begin("Objects");
+        f
+    }
+
+    pub fn take(&mut self, name: &str, stop: u64) {
+        self.takes.put((st(name), stop));
+    }
+
+    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        self.end(self.objects);
+        let mut total = 0u32;
+        for (_, at, n) in std::mem::take(&mut self.counts) {
+            self.patch(at, n);
+            total = total.plus(n);
+        }
+        self.patch(self.total, total);
+        let links = self.begin("Connections");
+        for (from, to, prop) in std::mem::take(&mut self.links) {
+            let a = self.begin("C");
+            self.string(if prop.is_empty() { "OO" } else { "OP" });
+            self.long(from);
+            self.long(to);
+            if !prop.is_empty() {
+                self.string(prop);
+            }
+            self.leaf(a, if prop.is_empty() { 3 } else { 4 });
+        }
+        self.end(links);
+        // Maya enumerates takes from this index before loading the animation stacks.
+        let index = std::mem::take(&mut self.takes);
+        if !index.is_empty() {
+            let takes = self.begin("Takes");
+            self.text("Current", &index.at(0).0);
+            for (name, stop) in index {
+                let take = self.begin("Take");
+                self.string(&name);
+                self.props(take, 1);
+                self.text("FileName", &cat!(&name, ".tak"));
+                for key in ["LocalTime", "ReferenceTime"] {
+                    let range = self.begin(key);
+                    self.long(0);
+                    self.long(stop);
+                    self.leaf(range, 2);
+                }
+                self.end(take);
+            }
+            self.end(takes);
+        }
+        self.buf.extend_from_slice(&NULL);
+        self.buf.extend_from_slice(b"\xfa\xbc\xab\x09\xd0\xc8\xd4\x66\xb1\x76\xfb\x83\x1c\xf7\x26\x7e");
+        self.raw32(0);
+        for _ in 0..16usize.minus(self.buf.len() % 16) {
+            self.buf.put(0);
+        }
+        self.raw32(VERSION);
+        self.buf.extend_from_slice(&[0; 120]);
+        self.buf.extend_from_slice(b"\xf8\x5a\x8c\x6a\xde\xf5\xd9\x7e\xec\xe9\x0c\xe3\x75\x8f\x29\x0b");
+        if self.invalid || self.buf.len() > 4294967295 {
+            return Err(t!("FBX: non-finite value or file too large for FBX 7.4").text());
+        }
+        Ok(std::mem::take(&mut self.buf))
+    }
+}

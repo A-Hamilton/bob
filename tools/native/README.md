@@ -9,7 +9,10 @@ python3 tools/native/build.py macos        # target/bob-macos-arm64, with Metal,
 python3 tools/native/build.py macos-intel  # target/bob-macos-x86_64, on the processor alone, on a Mac
 ```
 
-It needs Python 3.9 and Rust 1.97 with the target (`rustup target add x86_64-pc-windows-gnu`) and the source of its
+For a local Windows build, `python tools/native/build.py windows-msvc` uses the MSVC Rust toolchain,
+its installed standard library and the Visual Studio linker. It writes `target/bob-windows-msvc.exe`.
+
+The release builder needs Python 3.9 and Rust 1.97 with the target (`rustup target add x86_64-pc-windows-gnu`) and the source of its
 standard library (`rustup component add rust-src`); on a Mac also Xcode's Command Line Tools. For Windows it needs
 `llvm-dlltool` (in LLVM's package), and it fetches the import libraries (`rust-mingw`) from static.rust-lang.org and
 checks their checksum.
