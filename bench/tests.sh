@@ -46,6 +46,9 @@ if ! python3 bench/test_live.py; then status=1; fi
 echo "== batch runs and --set (bench/test_batch.py)"
 if ! python3 bench/test_batch.py | grep -v '^ok '; then status=1; fi
 
+echo "== cuts and adds in a row (bench/test_chains.py)"
+if ! python3 bench/test_chains.py; then status=1; fi
+
 echo "== holes and blocks on parts of many faces (bench/test_dense_cuts.py)"
 if ! python3 bench/test_dense_cuts.py; then status=1; fi
 

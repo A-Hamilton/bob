@@ -1345,10 +1345,15 @@ fn boolean_checked(a: &Mesh, b: &Mesh, op: Op) -> (BoxMesh, bool) {
         return (boolean_impl(a, b, op), false);
     }
     let mut flush = false;
-    let local = boolean_regions(a, b, op, false, false, &mut flush);
+    let mut local = boolean_regions(a, b, op, false, false, &mut flush);
     let c = is_watertight(&local);
     if c || !(is_watertight(a) && is_watertight(b)) {
         return (local, c);
+    }
+    // Closed, but for edges or corners where the solid only touches itself.
+    split_nonmanifold(&mut local);
+    if is_watertight(&local) {
+        return (local, true);
     }
     // Where faces of both lie in one plane, as at the flush end of a tool.
     if flush {
@@ -2998,16 +3003,7 @@ pub fn at_once(m: &Mesh, steps: &Vec<Step>) -> Option<BoxMesh> {
         if *op == Op::Union && !(m.mat.uv().is_empty() && ts.iter().all(|t| t.mat.uv().is_empty())) {
             return None;
         }
-        let mut us: Vec<BoxMesh> = room(ts.len());
         for t in ts {
-            us.put(t.dup());
-        }
-        let mut ts = us;
-        if ts.len() > 1 && !all_apart(&ts) {
-            ts = vec![union_all(ts)];
-        }
-        ts.reverse();
-        while let Some(t) = ts.pop() {
             let (l, h) = t.bbox();
             // The first round it can join: past any of its own kind, and past others apart from it.
             let mut to = rounds.len();
@@ -3027,7 +3023,7 @@ pub fn at_once(m: &Mesh, steps: &Vec<Step>) -> Option<BoxMesh> {
                 rounds.put((*op, Vec::new(), Vec::new()));
             }
             let r = rounds.at_mut(to);
-            r.1.put(t);
+            r.1.put(t.dup());
             r.2.put((l, h));
         }
     }
@@ -3037,22 +3033,36 @@ pub fn at_once(m: &Mesh, steps: &Vec<Step>) -> Option<BoxMesh> {
     let mut r = m.dup();
     for (op, mut ts, _) in rounds {
         let n = if op == Op::Union { shells(&r) } else { 0 };
+        let mut closed = false;
         if r.faces.len() < 4096 {
-            let mut all = ts.remove(0);
-            for t in ts.iter_mut() {
-                all.take(t);
+            let mut all = ts.at(0).dup();
+            for t in ts.iter().skip(1) {
+                all.append(t);
             }
-            ts = vec![all];
+            // With `sides`: without, a face that a tool ends flush with would be cut by the planes
+            // of all the tools.
+            let mut o = boolean_regions(&r, &all, op, false, true, &mut false);
+            discard(all);
+            split_nonmanifold(&mut o);
+            closed = is_watertight(&o);
+            if closed {
+                std::mem::swap(&mut r, &mut o);
+            }
+            discard(o);
         }
-        for t in &ts {
-            r = boolean_in(r, t, op);
+        // One by one where that does not close, and where boolean_near takes them.
+        if !closed {
+            for t in &ts {
+                r = boolean_in(r, t, op);
+            }
+            closed = is_watertight(&r);
         }
         discard(ts);
-        if op == Op::Union && shells(&r) != n {
+        if !closed || op == Op::Union && shells(&r) != n {
             return None;
         }
     }
-    if is_watertight(&r) { Some(r) } else { None }
+    Some(r)
 }
 
 // ------------------------------------------------------------ local booleans
