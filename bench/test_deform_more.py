@@ -38,6 +38,18 @@ def ngon(n, r):
     return n * r * r * math.sin(2 * math.pi / n) / 2
 
 
+# Bend and twist keep the volume, and a taper by k makes a box 1 + k + k * k / 3 times as large. Faces are
+# cut across the axis only as far as they turn or bend.
+for shape, v in (("box(0.7,0.7,3)", 1.47), ("cyl(0.4,3,axis=z,segs=24)", ngon(24, 0.4) * 3), ("cyl(0.4,1.2,axis=x,segs=24)", ngon(24, 0.4) * 1.2),
+                 ("box(0.6,0.5,3) | cut(cyl(0.1,2,axis=y))", 0.9 - ngon(64, 0.1) * 0.5), ("box(0.4,0.6,1.5) | rotate((20,30,40))", 0.36)):
+    for how in ('"twist", axis=%s, angle=90', '"bend", axis=%s, angle=-60', '"taper", axis=%s, factor=0.8'):
+        for ax in "xyz":
+            q = part("%s | deform(%s)" % (shape, how % ax))
+            check(q["watertight"] and ("taper" in how or near(q["volume"], v, 0.006)), "%s %s: %s, not %s" % (shape, how % ax, q["volume"], v))
+            check(q["faces"] <= 8000, "%s %s: %d faces" % (shape, how % ax, q["faces"]))
+q = part('box(0.8,0.8,3) | deform("taper", axis=z, factor=0.6)')
+check(near(q["volume"], 1.92 * (1 + 0.6 + 0.36 / 3), 1e-3) and q["faces"] <= 200, "taper: %s, %d faces" % (q["volume"], q["faces"]))
+
 # Shear moves each height sideways: the volume stays, the box gets wider by height x tan(angle).
 for args, wide in [('"shear", angle=30', 2 * math.tan(math.radians(30))), ('"shear", factor=0.25, dir=x', 0.5), ('"shear", angle=-45, dir=-x', 2)]:
     p = part("box(1, 1, 2) | deform(%s)" % args)
