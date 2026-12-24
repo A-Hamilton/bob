@@ -745,7 +745,7 @@ impl Clone for Value {
             Value::Str(s) => text_val(st(s)),
             Value::List(xs) => list_val((**xs).clone()),
             Value::Mesh(m) => Value::Mesh(m.dup()),
-            Value::Sym(s) => Value::Sym(Box::new(st(s))),
+            Value::Sym(s) => sym_val(s),
             Value::Rig(r) => Value::Rig(r.clone()),
             Value::None => Value::None,
         }
@@ -1525,6 +1525,19 @@ fn gather(v: &mut Value, r: &mut BoxMesh) {
     discard(std::mem::replace(v, Value::None));
 }
 
+#[inline(never)]
+fn sym_val(s: &str) -> Value {
+    Value::Sym(Box::new(st(s)))
+}
+
+/// Puts the items of the list `xs` behind those in `to`.
+#[inline(never)]
+fn add_items(xs: Box<Vec<Value>>, to: &mut Vec<Value>) {
+    for x in *xs {
+        to.put(x);
+    }
+}
+
 /// `F: argument 'NAME' must be WHAT`, then `tail`.
 #[inline(never)]
 fn bad_arg(fname: &str, name: &str, what: &str, tail: &str) -> String {
@@ -2294,7 +2307,7 @@ impl Interp {
                     return Ok(Value::Num(rl(0.0)));
                 }
                 // Bare words are selectors and axis names.
-                Ok(Value::Sym(Box::new(st(n))))
+                Ok(sym_val(n))
             }
             Expr::List(items) => {
                 Ok(list_val(self.all(items)?))
@@ -2325,10 +2338,7 @@ impl Interp {
                         }
                     }
                     let pass = match filt {
-                        Some(f) => {
-                            let c = self.eval(f)?;
-                            truthy(&c)
-                        }
+                        Some(f) => self.holds(f)?,
                         None => true,
                     };
                     if pass {
@@ -2346,11 +2356,7 @@ impl Interp {
                     for g in *groups {
                         calm();
                         match g {
-                            Value::List(xs) => {
-                                for x in *xs {
-                                    out.put(x);
-                                }
-                            }
+                            Value::List(xs) => add_items(xs, &mut out),
                             v => out.put(v),
                         }
                     }
@@ -2360,29 +2366,23 @@ impl Interp {
             },
             Expr::Neg(a) => match self.eval(a)? {
                 Value::Num(v) => Ok(Value::Num(-v)),
-                Value::List(xs) => {
-                    let mut out = Vec::new();
-                    for x in *xs {
+                Value::List(mut xs) => {
+                    for x in xs.iter_mut() {
                         match x {
-                            Value::Num(v) => out.put(Value::Num(-v)),
+                            Value::Num(v) => *v = -*v,
                             _ => return Err(t!("cannot negate a list of non-numbers").fail()),
                         }
                     }
-                    Ok(list_val(out))
+                    Ok(Value::List(xs))
                 }
                 v => Err(fail(cat!("cannot negate a ", v.kind()))),
             },
             Expr::Not(a) => {
-                let v = self.eval(a)?;
-                Ok(Value::Num(if truthy(&v) { rl(0.0) } else { rl(1.0) }))
+                Ok(Value::Num(if self.holds(a)? { rl(0.0) } else { rl(1.0) }))
             }
             Expr::Cond(c, a, b) => {
-                let cv = self.eval(c)?;
-                if truthy(&cv) {
-                    self.eval(a)
-                } else {
-                    self.eval(b)
-                }
+                let e = if self.holds(c)? { a } else { b };
+                self.eval(e)
             }
             Expr::Index(a, i) => {
                 let mut path = Vec::new();
@@ -2401,21 +2401,10 @@ impl Interp {
                 }
             }
             Expr::Bin(op, a, b, _) => {
-                if *op == OP_AND {
-                    let av = self.eval(a)?;
-                    if !truthy(&av) {
-                        return Ok(av);
-                    }
-                    return self.eval(b);
-                }
-                if *op == OP_OR {
-                    let av = self.eval(a)?;
-                    if truthy(&av) {
-                        return Ok(av);
-                    }
-                    return self.eval(b);
-                }
                 let av = self.eval(a)?;
+                if *op == OP_AND || *op == OP_OR {
+                    return if truthy(&av) == (*op == OP_OR) { Ok(av) } else { discard(av); self.eval(b) };
+                }
                 let bv = self.eval(b)?;
                 // Most are of two numbers.
                 if let (Value::Num(x), Value::Num(y)) = (&av, &bv) {
@@ -2473,6 +2462,13 @@ impl Interp {
 
     /// Follows `list[i][j]` on a variable that holds a list without copying the list: `path` gets
     /// the variable's place and then each index. False, with nothing evaluated, for anything else.
+    /// Whether `e` holds.
+    #[inline(never)]
+    fn holds(&mut self, e: &Expr) -> Result<bool, Fail> {
+        let v = self.eval(e)?;
+        Ok(truthy(&v))
+    }
+
     #[inline(never)]
     fn index_path(&mut self, e: &Expr, path: &mut Vec<usize>) -> Result<bool, Fail> {
         match e {
@@ -4547,20 +4543,18 @@ fn binop(op: u8, a: Value, b: Value) -> Result<Value, Fail> {
         (Value::Str(x), Value::Str(y)) if op == OP_EQ || op == OP_NE => Ok(Value::Num(bool_num(is(&x, &y) == (op == OP_EQ)))),
         (Value::Sym(x), Value::Sym(y)) if op == OP_EQ => Ok(Value::Num(bool_num(is(&x, &y)))),
         (Value::List(mut x), Value::List(y)) if op == OP_ADD => {
-            for v in *y {
-                x.put(v);
-            }
+            add_items(y, &mut x);
             Ok(list_val(*x))
         }
         (Value::List(x), Value::Num(s)) if op == OP_MUL || op == OP_DIV => {
-            let mut out = Vec::new();
-            for v in *x {
+            let mut x = x;
+            for v in x.iter_mut() {
                 match v {
-                    Value::Num(n) => out.put(Value::Num(if op == OP_MUL { n * s } else { n / s })),
+                    Value::Num(n) => *n = if op == OP_MUL { *n * s } else { *n / s },
                     _ => return Err(t!("vector arithmetic needs numbers").fail()),
                 }
             }
-            Ok(list_val(out))
+            Ok(Value::List(x))
         }
         (Value::Mesh(x), Value::Mesh(y)) => match op {
             OP_ADD => Ok(mesh_val(boolean(&x, &y, Op::Union))),
