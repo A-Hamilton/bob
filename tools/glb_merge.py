@@ -9,6 +9,9 @@ Left as they are: parts that a clip moves, parts on a skeleton, blendshapes, and
 inst(), which share one mesh as it is. An engine culls a merged mesh as a whole, so merge what is
 seen together.
 
+Bob stores the normals and triangles of equal parts once for all of them. A merged mesh needs its own
+for each part, so a file with many copies can grow.
+
 usage: glb_merge.py IN.glb OUT.glb
 """
 import argparse

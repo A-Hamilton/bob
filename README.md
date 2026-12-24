@@ -287,7 +287,8 @@ bob eval --out-dir out --variant w=0.8 --variant 'w=1.6;top="steel"' table.pipe 
 
 In a scene GLB, copies from one `inst` call share a mesh and material. Each copy keeps its own
 node name and transform. Bob bakes a stretched copy separately when the stretch could change
-crease angles or how a non-planar quad splits into triangles.
+crease angles or how a non-planar quad splits into triangles. Other parts that are equal up to
+their place and material store their normals and triangles once.
 
 Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so other tools get
 their base colour, with the shader's settings stored in the material's `extras`. Photo maps
