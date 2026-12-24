@@ -35,7 +35,7 @@ _PALETTE = bytes(
 )
 
 
-def _gif(stream, rgb, fps, first):
+def _gif(stream, rgb, fps, frame):
     h, w = rgb.shape[:2]
     dither = np.tile(_BAYER * 510 + 255, ((h + 3) // 4, (w + 3) // 4))[:h, :w]
     indices = np.zeros((h, w), np.uint8)
@@ -44,10 +44,11 @@ def _gif(stream, rgb, fps, first):
         indices += (value // 8160 * stride).astype(np.uint8)
     image = Image.fromarray(indices)
     image.putpalette(_PALETTE)
-    if first:
+    if frame == 0:
         header, _ = GifImagePlugin.getheader(image, info={"loop": 0})
         stream.writelines(header)
-    delay_ms = 10 * max(2, 100 // fps)
+    # Round frame boundaries as in src/export.rt so 30 fps gets 3, 3, 4 centiseconds.
+    delay_ms = 10 * max(2, (frame + 1) * 100 // fps - frame * 100 // fps)
     stream.writelines(GifImagePlugin.getdata(image, duration=delay_ms, disposal=1))
 
 
@@ -148,8 +149,10 @@ def render_animation(
                             size = result.shape[:2]
                         elif result.shape[:2] != size:
                             raise ValueError("Video frame dimensions must stay constant")
-                        writer = _gif if ext == ".gif" else _y4m
-                        writer(stream, _rgb(result), rate, k == 0)
+                        if ext == ".gif":
+                            _gif(stream, _rgb(result), rate, k)
+                        else:
+                            _y4m(stream, _rgb(result), rate, k == 0)
                     del result
                     reports.append(
                         dict(stats, frame=k, bob_scene_ms=scene_ms, encode_ms=_ms(encode))
