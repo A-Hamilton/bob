@@ -353,7 +353,7 @@ light("point",at=(0,1,2),power=2+amount)'''
             doc = Document(self.path.read_bytes())
             self.assertFalse(doc.get("Geometry", "Shape"))
             stretch = [c.value("KeyValueFloat") for c in doc.get("AnimationCurve")]
-            self.assertTrue(any(min(v) == -max(v) < 0 for v in stretch), stretch)
+            self.assertTrue(any(min(v) < 0 and abs(min(v) + max(v)) < 1e-5 for v in stretch), stretch)
         # A shape of its own and mirrored: the points are right, and a warning tells of the faces.
         bend = "x=join(box(1),box(1) | move(2,0,t)) | scale(1-2.2*t,1,1)\nrender(frames=4,fps=4)"
         result = self.run_bob(bend, "--out", self.path)

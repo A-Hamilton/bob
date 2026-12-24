@@ -34,7 +34,8 @@ The [release workflow](../../.github/workflows/release.yml) publishes the Linux 
 Mac with an Intel processor): the exports of every case, task and example against those of the Linux file, two
 pictures by the processor, the regression cases, files and encodings, the MCP server, the live view and the installer.
 A program that fails one of them is not attached; the others are. The log names the test, and the program is among
-the artifacts of the run. After a fix on `main`, start the workflow by hand with the tag of the release (Actions >
+the artifacts of the run. `bob-fbx` comes last, when the others are
+on the release: its tests are those of [FBX](../../docs/FBX.md), the exports and the MCP server. After a fix on `main`, start the workflow by hand with the tag of the release (Actions >
 release > Run workflow): it does that part again.
 
 The programs are experimental until people have used them. Please [report](https://github.com/Bndrwe/bob/issues) what

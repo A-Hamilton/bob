@@ -132,6 +132,15 @@ reported that it passed on one AMD card too, a Radeon 880M on Linux. AMD on Wind
 have not run yet, so AMD stays experimental: `bob-gpu check` [tries yours](tools/gpu/README.md#try-your-card) and
 writes one file to send.
 
+For FBX files with rigs, clips and blend shapes there is `bob-fbx`, a program of its own too. For Linux
+([Windows and macOS](docs/FBX.md)):
+
+```sh
+curl -fL --create-dirs -o ~/.local/bin/bob-fbx https://github.com/bndrwe/bob/releases/download/v1.2.2/bob-fbx-linux-x86_64
+chmod +x ~/.local/bin/bob-fbx
+bob-fbx eval --scene --out scene.fbx scene.pipe
+```
+
 To download the binary by hand, take it from the
 [latest release](https://github.com/bndrwe/bob/releases/latest). Each new binary on `main` is
 kept in [`dist/`](dist) and published as a release automatically.
@@ -224,7 +233,7 @@ More scenes are in [examples/](examples).
   [walk_cycle.pipe](examples/walk_cycle.pipe), [game_character.pipe](examples/game_character.pipe)).
 - **Export:** compact GLB with PBR materials, lights and camera (corners that share a position and
   normal share one vertex, 16-bit indices when the mesh fits, and photo-texture paths in the
-  material extras), [optional binary FBX](docs/FBX.md) with rigs, animation clips and blend shapes,
+  material extras), binary FBX with rigs, clips and blend shapes ([`bob-fbx`](docs/FBX.md), a separate download),
   plus STL and OBJ. A scene with only a camera and lights still exports a valid GLB.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
