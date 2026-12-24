@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 
-BOB = os.environ.get("BOB", Path(__file__).resolve().parents[1] / "bazel-bin" / "bob")
+BOB = Path(os.environ.get("BOB", Path(__file__).resolve().parents[1] / "bazel-bin" / "bob")).resolve()
 EMPTY = {
     "empty": "",
     "comment": "# nothing yet\n",
@@ -28,7 +28,7 @@ class EmptyRender(unittest.TestCase):
         self.dir = Path(d.name)
 
     def run_bob(self, *args, source=None):
-        return subprocess.run([BOB, *map(str, args)], input=source, text=True, capture_output=True, timeout=60)
+        return subprocess.run([BOB, *map(str, args)], input=source, text=True, capture_output=True, timeout=60, cwd=self.dir)
 
     def test_a_picture_of_nothing_is_an_error(self):
         png = self.dir / "a.png"
