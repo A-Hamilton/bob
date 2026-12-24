@@ -33,6 +33,8 @@ def convert(name: str, source: str) -> str:
     # substitutions to whole attribute lines, leaving strings/comments alone.
     source = re.sub(r"^#\[(?:total|unconfined|derive\(Drop\))\]$", "", source, flags=re.M)
     source = re.sub(r"^#\[derive\(Drop, (\w+(?:, \w+)*)\)\]$", r"#[derive(\1)]", source, flags=re.M)
+    # Unstable in rustc. The room is there, so it is the same as push.
+    source = re.sub(r"let _ = (\w+)\.push_within_capacity\(", r"\1.push(", source)
     if name in ("main", "kernel"):
         edit('#![targets("x86_64-linux")]', "")
     if name == "kernel":
@@ -66,6 +68,7 @@ def convert(name: str, source: str) -> str:
         edit("use std::simd::cmp::SimdPartialEq;", '#[path = "render/lanes.rs"]\nmod wide;')
         edit("use std::simd::u8x32;", "use wide::u8x32;")
     elif name == "math":
+        edit("while out.len() < n && out.push_within_capacity(v).is_ok() {", "while out.len() < n {\n        out.push(v);")
         edit("use std::simd::u32x8;", '#[path = "render/lanes.rs"]\nmod lanes;\nuse lanes::u32x8;')
         # Rattle's Drop bound means "owns a destructor"; Rust's Drop trait does not.
         edit("pub fn discard<T: Drop>(x: T)", "pub fn discard<T>(x: T)")

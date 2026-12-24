@@ -69,10 +69,7 @@ def host(work):
     shutil.copy(HERE / "host.rs", work)
     edit(work / "main.rs", ("mod kernel;", "mod kernel;\nmod host;"), ("    cli::run();", "    host::start(cli::run);"))
     edit(work / "cli.rs",
-         ("        std::io::stdin().read_to_string(&mut s).map_err(|e| words!(\"reading stdin: \", e))?;\n        Ok(s)",
-          "        let mut b = Vec::new();\n        std::io::stdin().read_to_end(&mut b).and_then(|_| crate::host::text(b)).map_err(|e| words!(\"reading stdin: \", e))"),
-         ("        let mut s = String::new();\n        let mut b", "        let mut b"),
-         ("std::fs::read_to_string(path).map_err(", "std::fs::read(path).and_then(crate::host::text).map_err("),
+         ("String::from_utf8(b)", "crate::host::text(b)"),
          ("""match std::thread::available_parallelism() {
             Ok(n) => n.get(),
             Err(_) => 4,
@@ -90,7 +87,7 @@ def windows(work):
     edit(work / "cli.rs",
          ("b'/' => (lo, hi)", "b'/' | b'\\\\' => (lo, hi)"),
          ("b'.' | b'/')", "b'.' | b'/' | b'\\\\')"),
-         ("path.split('/').last()", "path.split(['/', '\\\\']).last()"),
+         ("after(path, b'/')", "path.split(['/', '\\\\']).last().unwrap_or(\"\")"),
          ("for a in std::env::args() {", "for a in crate::host::args() {"))
 
 
