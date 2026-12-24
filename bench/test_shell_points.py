@@ -1,5 +1,5 @@
-"""The walls of shell() never shrink to nothing at a point or along an edge. A reader of the file joins
-the corners there again, so a part that Bob calls watertight would not be."""
+"""The walls of shell() have no holes: they never shrink to nothing at a point or along an edge, where a
+reader of the file joins the corners again, and the inside of a closed shell never comes out."""
 from collections import defaultdict
 import json
 import os
@@ -16,6 +16,14 @@ TIGHT = (
     "cone(0.41, 0.214, 1.464, segs=7, rot=(36.584,-147.414,-129.38), at=(-0.5,-0.25,-0.5)) | mirror(x) | shell(0.08)",
     "box(0.735, 1.319, 0.759, rot=(-109.867,-17.242,148.009), at=(0.5,-0.5,0)) | mirror(x) | shell(0.1)",
 )
+# The inner surface comes out through the outside; in the last one by about 0.0005 of the size.
+THROUGH = (
+    "sphere(0.512, segs=7, rot=(46.573,-22.266,-64.004), at=(0.25,0,-0.5)) | mirror(z) | mirror(x) | shell(0.05, open_top=false)",
+    "box(1.158, 1.494, 1.006, rot=(0,0,32.119), at=(0.25,0.5,-0.5)) | mirror(z) | cut(cone(0.422, 0.157, 1.193, segs=7, "
+    "rot=(0,0,29.631), at=(-0.5,0.5,-0.25))) | shell(0.03, open_top=false)",
+)
+# A whole wall, though a loose piece of the inner surface lies outside the part.
+LOOSE = "cone(0.431, 0.29, 0.911, segs=6, rot=(67.906,49.092,137.936), at=(-0.5,-0.5,0.25)) | mirror(y) | shell(0.1, open_top=false)"
 L = "extrude2d([(0,0),(1,0),(1,0.4),(0.4,0.4),(0.4,1),(0,1)], 0.566) | rot(0,0,12.373)"
 
 
@@ -58,6 +66,20 @@ class ShellPoints(unittest.TestCase):
         for script in TIGHT:
             with self.subTest(script):
                 self.assertEqual(self.shell(script), ([], True))
+
+    def test_the_inside_does_not_come_out(self):
+        for script in THROUGH:
+            with self.subTest(script):
+                self.assertEqual(self.shell(script), ([], True))
+
+    def test_whole_walls_stay(self):
+        for script in (LOOSE, "torus(1, 0.4) | shell(0.05, open_top=false)", L + " | shell(0.05, open_top=false)"):
+            with self.subTest(script):
+                self.assertEqual(self.shell(script), ([], False))
+
+    def test_a_wall_of_nothing_ends(self):
+        # The result has no corners, but the surfaces that it is made from have many.
+        subprocess.run([BOB, "eval", "-"], input="p = torus(1, 0.4, segs=64, rings=32) | shell(0)\n", text=True, capture_output=True, timeout=60)
 
     def test_a_thinner_wall_has_room(self):
         self.assertEqual(self.shell(TIGHT[0].replace("0.05)", "0.04)")), ([], False))
