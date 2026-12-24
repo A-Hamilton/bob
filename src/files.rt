@@ -65,6 +65,8 @@ struct Fill<'a> {
     word: &'static str,
     /// What a measure of a drawing says.
     label: String,
+    /// How many triangles its lines were held against.
+    work: usize,
     /// The normal of the plane that is looked at.
     along: V3,
     /// The mesh of the part that `load` read last, each vertex with its normal if they are asked for,
@@ -127,11 +129,16 @@ impl Piece for Dot {
     }
 }
 
+#[inline(never)]
+fn no_mesh() -> Box<Shaded> {
+    Box::new(Shaded { pos: Vec::new(), nrm: Vec::new(), idx: Vec::new(), uv: Vec::new() })
+}
+
 impl<'a> Fill<'a> {
     #[inline(never)]
     fn new(parts: &'a Vec<(&'a str, &'a Mesh)>) -> Box<Fill<'a>> {
         let end = STARTS.len().minus(1);
-        Box::new(Fill { texts: inflate(DATA, *STARTS.at(end) as usize), out: String::new(), parts, part: 0, at: V3::zero(), lists: [String::new(), String::new()], base: 0, ids: [0; 3], list: Vec::new(), word: "", label: String::new(), along: V3::zero(), sh: Box::new(Shaded { pos: Vec::new(), nrm: Vec::new(), idx: Vec::new(), uv: Vec::new() }), from: 0, known: Vec::new(), wide: 0, lots: Vec::new(), all: [0; 2], start: true, kind: 0, size: rl(1.0), mid: V3::zero(), fine: rl(1e9) })
+        Box::new(Fill { texts: inflate(DATA, *STARTS.at(end) as usize), out: String::new(), parts, part: 0, at: V3::zero(), lists: [String::new(), String::new()], base: 0, ids: [0; 3], list: Vec::new(), word: "", label: String::new(), work: 0, along: V3::zero(), sh: no_mesh(), from: 0, known: Vec::new(), wide: 0, lots: Vec::new(), all: [0; 2], start: true, kind: 0, size: rl(1.0), mid: V3::zero(), fine: rl(1e9) })
     }
 
     /// Adds pattern `k`.
@@ -512,6 +519,13 @@ impl<'a> Fill<'a> {
         self.of(MADE, v)
     }
 
+    /// Empties both lists.
+    #[inline(never)]
+    fn fresh(&mut self) {
+        self.lists[0].clear();
+        self.lists[1].clear();
+    }
+
     /// Makes list `k` of `lots`, which is empty then, the one for the next entity.
     #[inline(never)]
     fn open(&mut self, k: usize) {
@@ -688,8 +702,7 @@ impl<'a> Fill<'a> {
                 *size.at_mut(*r) = rl(0.0);
             }
         }
-        self.lists[0].clear();
-        self.lists[1].clear();
+        self.fresh();
         for r in &roots {
             if *size.at(*r) != rl(0.0) {
                 self.open(g.plus(*r));
@@ -765,9 +778,13 @@ fn paper(x: Real) -> Dot {
 impl<'a> Fill<'a> {
     /// Whether nothing is in front of the line of `w` at `t` of its way.
     #[inline(never)]
-    fn seen(&self, w: &mut View, t: Real) -> bool {
+    fn seen(&mut self, w: &mut View, t: Real) -> bool {
+        if self.work > 1 << 27 {
+            return true;
+        }
         let p = w.a.add(w.way.mul(t)).add(w.off);
         w.boxes.candidates(p, v3(p.x, p.y, rl(1e3)), rl(0.0), &mut w.near);
+        self.work = self.work.saturating_add(w.near.len());
         for t in &w.near {
             calm();
             let at = |i: usize| *w.pos.at(self.start((*t as usize).times(3).plus(i)));
@@ -810,8 +827,11 @@ impl<'a> Fill<'a> {
     #[inline(never)]
     fn measure(&mut self, x: Real, k: Real, unit: &str, at: V3) {
         self.at = at;
-        self.lists = [cat!(paper(x * k)), cat!(paper(x * k / 2.0))];
-        self.label = cat!(Dot(x, rl(1000.0), false), ' ', unit);
+        self.fresh();
+        put!(self.lists[0], paper(x * k));
+        put!(self.lists[1], paper(x * k / 2.0));
+        self.label.clear();
+        put!(self.label, Dot(x, rl(1000.0), false), ' ', unit);
         self.add(DRAWING + 2);
     }
 
@@ -820,7 +840,7 @@ impl<'a> Fill<'a> {
     #[inline(never)]
     fn draw(&mut self, unit: &str) {
         // All parts as one mesh.
-        let mut all = Box::new(Shaded { pos: Vec::new(), nrm: Vec::new(), idx: Vec::new(), uv: Vec::new() });
+        let mut all = no_mesh();
         for (name, m) in self.parts {
             self.load(name, m);
             let n = all.pos.len().u32();
@@ -844,22 +864,22 @@ impl<'a> Fill<'a> {
         self.at = v3(x + s.y + 15.0, y + 15.0, rl(0.0));
         self.add(DRAWING);
         for i in 0..3usize {
-            let mut w = Box::new(View { pos: Vec::new(), boxes: Grid::new(Vec::new()), near: Vec::new(), a: V3::zero(), way: V3::zero(), off: V3::zero() });
+            let mut pos = Vec::new();
             for p in &self.sh.pos {
                 calm();
-                w.pos.put(turned(p.sub(lo).mul(k), i));
+                pos.put(turned(p.sub(lo).mul(k), i));
             }
             let (mut boxes, mut three) = (Vec::new(), Vec::new());
             for s in 0..self.sh.idx.len() {
-                three.put(*w.pos.at(self.start(s)));
+                three.put(*pos.at(self.start(s)));
                 if s % 3 == 2 {
                     boxes.put(extent(&three));
                     three.clear();
                 }
             }
             discard(three);
-            w.boxes = Grid::new(boxes);
-            self.lists = [String::new(), String::new()];
+            let mut w = Box::new(View { pos, boxes: Grid::new(boxes), near: Vec::new(), a: V3::zero(), way: V3::zero(), off: V3::zero() });
+            self.fresh();
             for s in 0..self.sh.idx.len() {
                 let t = self.of(TWIN, s);
                 if t >= s && self.rim(s) {
@@ -929,9 +949,9 @@ pub fn write(to: usize, parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8
     } else {
         f.add(if to == 3 { MF3 } else { PLY.plus(to.min(12).minus(6)) });
     }
-    let out = std::mem::take(&mut f.out);
+    let (out, work) = (std::mem::take(&mut f.out), f.work);
     discard(f);
-    if out.len() > 1 << 30 {
+    if out.len().max(work.saturating_mul(8)) > 1 << 30 {
         return Err(t!("the model is too large for this format").fail());
     }
     // 3MF and USDZ are zip archives.
