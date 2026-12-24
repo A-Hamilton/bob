@@ -1,32 +1,57 @@
 #!/usr/bin/env python3
-"""Pack src/anim.txt and src/spec.txt into src/packed.rt, which Bob unpacks when it needs them.
+"""Pack src/lines.txt, src/anim.txt and src/spec.txt into src/packed.rt, which Bob unpacks when it needs them.
 
-Run it after each change to a text. With --check it only says whether src/packed.rt is up to date.
+Run it after each change to a text. Zopfli makes the data about 450 bytes shorter: with its program on
+the PATH it is used, else zlib. With --check it only says whether src/packed.rt has the present texts.
 """
-import pathlib, sys, zlib
+import pathlib, re, shutil, subprocess, sys, tempfile, zlib
 
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
 
-def packed():
-    anim, spec = ((SRC / (n + ".txt")).read_text().removesuffix("\n") for n in ("anim", "spec"))
-    c = zlib.compressobj(9, zlib.DEFLATED, 15, 9)
-    data = c.compress((anim + spec).encode()) + c.flush()
-    lit = "".join("\\x%02x" % b for b in data[2:-4])
-    return f'''// Made by tools/text/pack.py from anim.txt and spec.txt. Change those, not this.
+def texts():
+    """Each line of lines.txt, then the other two."""
+    lines, anim, spec = ((SRC / (n + ".txt")).read_text().removesuffix("\n") for n in ("lines", "anim", "spec"))
+    return [*lines.split("\n"), anim, spec]
 
-/// How long the texts are: the motions, and both.
-pub const ANIM: usize = {len(anim)};
-pub const ALL: usize = {len(anim + spec)};
 
-/// Both, as deflate (RFC 1951) data after two bytes.
+def deflate(data):
+    if shutil.which("zopfli"):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(data)
+            f.flush()
+            return subprocess.run(["zopfli", "--i200", "--deflate", "-c", f.name], stdout=subprocess.PIPE, check=True).stdout
+    c = zlib.compressobj(9, zlib.DEFLATED, -15, 9)
+    return c.compress(data) + c.flush()
+
+
+def module(all_texts, data):
+    ends = [len("".join(all_texts[:i + 1])) for i in range(len(all_texts))]
+    lit = "".join("\\x%02x" % b for b in data)
+    return f'''// Made by tools/text/pack.py from lines.txt, anim.txt and spec.txt. Change those, not this.
+
+/// Where each text ends: the lines, the motions, the language.
+pub const ENDS: [usize; {len(ends)}] = {ends};
+
+/// All, as deflate (RFC 1951) data after two bytes.
 pub const DATA: &[u8] = b"\\0\\0{lit}";
 '''
 
 
+def up_to_date(have, want):
+    """Whether the module holds just these texts, however well they are packed."""
+    try:
+        data = bytes.fromhex(re.search(r'b"\\0\\0([^"]*)"', have)[1].replace("\\x", ""))
+        d = zlib.decompressobj(-15)
+        same = d.decompress(data) == "".join(want).encode() and d.eof and not d.unused_data
+    except (TypeError, ValueError, zlib.error):
+        return False
+    return same and have == module(want, data)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
-        ok = (SRC / "packed.rt").read_text() == packed()
+        ok = up_to_date((SRC / "packed.rt").read_text(), texts())
         print("ok" if ok else "src/packed.rt is out of date: run tools/text/pack.py")
         sys.exit(not ok)
-    (SRC / "packed.rt").write_text(packed())
+    (SRC / "packed.rt").write_text(module(texts(), deflate("".join(texts()).encode())))
