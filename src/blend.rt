@@ -1,0 +1,159 @@
+// smooth_add, smooth_cut and smooth_intersect: two parts become one with a round where they meet.
+//
+// Both are distance fields on a grid: how far each sample is from the nearest triangle, counted
+// below 0 inside. The polynomial smooth minimum of the two (Quilez) is the new part's field, and
+// remesh's Surface Net makes the mesh.
+
+use crate::at::{At, AtMut};
+use crate::conv::{Strict, ToF64, ToU32, ToUsize};
+use crate::csg::*;
+use crate::lang::point_tri_dist;
+use crate::math::*;
+use crate::mesh::*;
+use crate::ops::*;
+use crate::text::Fail;
+
+/// How far each sample is from the surface of m, up to `band` voxels, below 0 inside. Samples are
+/// `o` + (x, y, z) h.
+#[inline(never)]
+fn field(m: &Mesh, o: V3, h: Real, dims: [usize; 3], step: [usize; 3], band: Real) -> Vec<Real> {
+    let n = step[2].times(dims[2]);
+    let mut ts = tri_list(m);
+    for t in ts.iter_mut() {
+        let f = |p: V3| p.sub(o).mul(rl(1.0) / h);
+        *t = (f(t.0), f(t.1), f(t.2));
+    }
+    let (mut votes, mut dist) = (filled(n, 0u8), filled(n, rl(1.0)));
+    for a in 0..3 {
+        voxel_sweep(&ts, dims, step, a, &mut votes, &mut dist);
+    }
+    // Each sample's nearest triangle, first of those within about a voxel, then by way of the
+    // samples around it for as long as that finds a nearer one.
+    for d in dist.iter_mut() {
+        *d = band;
+    }
+    let mut near = filled32(n, u32::MAX);
+    let mut queue: Vec<u32> = Vec::new();
+    let mut told = filled(n, false);
+    let place = |i: usize| grid_point(i.modulo(step[1]), i.over(step[1]).modulo(dims[1]), i.over(step[2]));
+    for (j, t) in ts.iter().enumerate() {
+        let (lo, hi) = tri_box(t.0, t.1, t.2);
+        let normal = t.1.sub(t.0).cross(t.2.sub(t.0)).norm();
+        for z in lo.z.to_usize()..hi.z.to_usize().plus(2) {
+            for y in lo.y.to_usize()..hi.y.to_usize().plus(2) {
+                for x in lo.x.to_usize()..hi.x.to_usize().plus(2) {
+                    let p = grid_point(x, y, z);
+                    if p.sub(t.0).dot(normal).abs() < rl(1.8) {
+                        let i = x.plus(y.times(step[1])).plus(z.times(step[2]));
+                        let d = point_tri_dist(p, t.0, t.1, t.2);
+                        if d < *dist.at(i) {
+                            *dist.at_mut(i) = d;
+                            *near.at_mut(i) = j.u32();
+                            if !*told.at(i) {
+                                *told.at_mut(i) = true;
+                                queue.put(i.u32());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while !queue.is_empty() {
+        let mut more = Vec::new();
+        for i in &queue {
+            let i = *i as usize;
+            *told.at_mut(i) = false;
+            let t = ts.at(*near.at(i) as usize);
+            for k in 0..6 {
+                let s = *step.at(k / 2);
+                let q = if k % 2 == 0 { i.plus(s) } else { i.wrapping_sub(s) };
+                // Around the grid's edge the next row is a place as good as another.
+                if q < n && *dist.at(q) > *dist.at(i) - 1.0 {
+                    let d = point_tri_dist(place(q), t.0, t.1, t.2);
+                    if d < *dist.at(q) - 1e-9 {
+                        *dist.at_mut(q) = d;
+                        *near.at_mut(q) = *near.at(i);
+                        if !*told.at(q) {
+                            *told.at_mut(q) = true;
+                            more.put(q.u32());
+                        }
+                    }
+                }
+            }
+        }
+        discard(std::mem::replace(&mut queue, more));
+    }
+    for (d, v) in dist.iter_mut().zip(&votes) {
+        *d = if *v > 1 { -*d } else { *d };
+    }
+    discard(told);
+    discard(near);
+    discard(votes);
+    discard(ts);
+    dist
+}
+
+/// a joined with b (`op` 0), without b (1) or where both are (2), rounded where they meet by about
+/// `r`, from samples `size` apart (0: by itself).
+#[inline(never)]
+pub fn blend(a: &Mesh, b: &Mesh, op: u8, r: Real, size: Real) -> Result<BoxMesh, Fail> {
+    if !(r > rl(0.0) && r.is_finite() && size >= rl(0.0) && size.is_finite()) || a.faces.is_empty() || b.faces.is_empty() {
+        return Err(t!("smooth: needs two parts, a radius above 0 and a voxel_size from 0 on").fail());
+    }
+    let ((mut lo, mut hi), (bl, bh)) = (a.bbox(), b.bbox());
+    if op == 0 {
+        lo = lo.min(bl);
+        hi = hi.max(bh);
+    }
+    // The round reaches r / 2 beyond the parts.
+    let long = hi.sub(lo).max_comp() + r * if op == 0 { 1.0 } else { 6.0 };
+    let h = if size > rl(0.0) { fmax(size, long / 128.0) } else { clamp(r * 0.25, long / 96.0, long / 40.0) };
+    let k = r * 2.0 / h;
+    let pad = V3::splat(r * 0.5 + h * 2.0);
+    let (lo, hi) = (lo.sub(pad), hi.add(pad));
+    // What of b is out of reach may be large: a box around a cuts it off.
+    let far = V3::splat(r * 2.0 + h * 2.0);
+    let (cl, ch) = (lo.sub(far), hi.add(far));
+    let clip = op > 0 && (bl.min(cl) != cl || bh.max(ch) != ch);
+    let cut;
+    let b = if clip {
+        let c = ch.sub(cl);
+        let mut tool = make_box(c.x, c.y, c.z);
+        tool.transform(&Mat::translate(cl.lerp(ch, rl(0.5))));
+        cut = boolean(b, &tool, Op::Intersect);
+        &*cut
+    } else {
+        b
+    };
+    let (lo, hi) = if op > 0 { (cl.min(lo), ch.max(hi)) } else { (lo, hi) };
+    let count = |d: Real| (d / h).ceil().to_usize().plus(3);
+    let s = hi.sub(lo);
+    let dims = [count(s.x), count(s.y), count(s.z)];
+    let step = [1usize, dims[0], dims[0].times(dims[1])];
+    // Off the places where parts often have corners.
+    let o = lo.sub(vf(0.713, 0.727, 0.739).mul(h));
+    let mut fa = field(a, o, h, dims, step, k + 2.0);
+    let fb = field(b, o, h, dims, step, k + 2.0);
+    let mut votes = filled(fa.len(), 0u8);
+    for ((x, y), v) in fa.iter_mut().zip(&fb).zip(votes.iter_mut()) {
+        let (p, q) = (if op == 0 { *x } else { -*x }, if op == 2 { -*y } else { *y });
+        let g = fmax(k - (p - q).abs(), rl(0.0));
+        let d = fmin(p, q) - g * g / (k * 4.0);
+        *v = if (d < rl(0.0)) == (op == 0) { 3 } else { 0 };
+        *x = fmax(d.abs(), rl(1e-9));
+    }
+    discard(fb);
+    let ok = separate_cells(step, &mut votes, &fa);
+    let mut out = surface_net(dims, step, &votes, &fa, rl(0.01));
+    discard(fa);
+    discard(votes);
+    if !ok || out.faces.is_empty() || !is_watertight(&out) {
+        return Err(t!("smooth: nothing is left, or too thin for this voxel_size").fail());
+    }
+    out.look_of(a);
+    for p in out.verts.iter_mut() {
+        *p = o.add(p.mul(h));
+    }
+    Ok(out)
+}
