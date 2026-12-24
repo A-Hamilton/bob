@@ -994,6 +994,7 @@ pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, tol: Real, out: &mut Vec<[u32
     let mut e = Ears::new(ps.len());
     let (mut lo, mut hi) = (rl(1e300), rl(-1e300));
     for p in ps {
+        calm();
         lo = fmin(lo, p.dot(n));
         hi = fmax(hi, p.dot(n));
     }
@@ -1001,8 +1002,8 @@ pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, tol: Real, out: &mut Vec<[u32
     let size = bhi.sub(blo).max(V3::splat(rl(1e-9)));
     // Rounding, and how far the outline is from flat: a corner counts wherever it is along n.
     let pad = 1e-6 * (size.x + size.y + size.z) + (hi - lo) / n.len();
-    // Many corners are looked up in a grid, few one after the other.
-    // It is made again with those left when most are clipped.
+    // Those that could be in an ear, looked up in a grid if they are many, one after the other if
+    // few. Found again among those left when half are clipped.
     let mut g = Grid::new(Vec::new());
     let (mut ids, mut least_left) = (Vec::new(), usize::MAX);
     while e.left > 3 {
@@ -1020,35 +1021,43 @@ pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, tol: Real, out: &mut Vec<[u32
             let holds = |i: usize| {
                 let p = *ps.at(i);
                 (!wide || p.x >= lo.x && p.y >= lo.y && p.z >= lo.z && p.x <= hi.x && p.y <= hi.y && p.z <= hi.z) && *e.next.at(i) != usize::MAX
-                    && p != a && p != b && p != c && (point_in_tri(p, a, b, c, n) || tol > rl(0.0) && near_tri(p, a, b, c, n, tol))
+                    && p != a && p != b && p != c && near_tri(p, a, b, c, n, tol)
             };
             // Any one will do: the corner is looked at again when that one is clipped. So the one
             // from the last time first.
             q = *e.blocked.at(ib);
             if q == usize::MAX || !holds(q) {
                 q = usize::MAX;
-                if wide && e.left > MANY {
-                    if ids.is_empty() || e.left < least_left {
-                        discard(std::mem::replace(&mut ids, e.rest()));
+                if e.left < least_left {
+                    // Where any corner is in the triangle, so is one that the outline does not turn
+                    // left at, and one that turns left goes on doing so.
+                    ids.clear();
+                    for i in e.rest() {
+                        let p = *ps.at(i);
+                        let (u, v) = (p.sub(*ps.at(*e.prev.at(i))), ps.at(*e.next.at(i)).sub(p));
+                        if bends(u, v, n, u.len() * v.len()) {
+                            ids.put(i);
+                        }
+                    }
+                    if ids.len() > MANY {
                         let mut points = room(ids.len());
                         for i in &ids {
                             points.put((*ps.at(*i), *ps.at(*i)));
                         }
                         discard(std::mem::replace(&mut g, Grid::new(points)));
-                        least_left = e.left / 2;
                     }
-                    let k = g.first(lo, hi, &|k: usize| holds(*ids.at(k)));
-                    if k != usize::MAX {
-                        q = *ids.at(k);
-                    }
+                    least_left = e.left / 2;
+                }
+                let mut k = 0;
+                if wide && ids.len() > MANY {
+                    k = g.first(lo, hi, &|k: usize| holds(*ids.at(k)));
                 } else {
-                    let mut i = (*e.next.at(ic));
-                    while i != ia && q == usize::MAX {
-                        if holds(i) {
-                            q = i;
-                        }
-                        i = (*e.next.at(i));
+                    while k < ids.len() && !holds(*ids.at(k)) {
+                        k = k.up();
                     }
+                }
+                if k < ids.len() {
+                    q = *ids.at(k);
                 }
             }
         }
@@ -1062,22 +1071,16 @@ pub fn clip_ears(ps: &Vec<V3>, n: V3, least: Real, tol: Real, out: &mut Vec<[u32
     e.rest()
 }
 
-/// Corners of an outline from which on a grid finds those near a triangle sooner.
-const MANY: usize = 256;
-
-#[inline(never)]
-pub fn point_in_tri(p: V3, a: V3, b: V3, c: V3, n: V3) -> bool {
-    let left = |u: V3, v: V3| v.sub(u).cross(p.sub(u)).dot(n) >= rl(0.0);
-    // The side across an ear first: most points near one are past it.
-    left(c, a) && left(a, b) && left(b, c)
-}
+/// Corners from which on a grid finds those near a triangle sooner.
+const MANY: usize = 64;
 
 /// Whether p, in the plane of a, b and c with the unit normal n, is in their triangle, or outside
 /// the line of a side by at most `tol` of the side's length.
 #[inline(never)]
-fn near_tri(p: V3, a: V3, b: V3, c: V3, n: V3, tol: Real) -> bool {
+pub fn near_tri(p: V3, a: V3, b: V3, c: V3, n: V3, tol: Real) -> bool {
     let within = |u: V3, v: V3| v.sub(u).cross(p.sub(u)).dot(n) >= -tol * v.sub(u).len2();
-    within(a, b) && within(b, c) && within(c, a)
+    // The side across an ear first: most points near one are past it.
+    within(c, a) && within(a, b) && within(b, c)
 }
 
 // ---------------------------------------------------------------- primitives
