@@ -81,8 +81,8 @@ The agent reads that, attaches the handle, and runs it again:
 
 One solid part with one hole through it (`g=1`, the handle loop). Then Bob renders the scene.
 
-**4. Get your files.** Pictures as PNG, animations as GIF or video, and models as GLB, STL, OBJ
-or 3MF for Blender, a 3D printer, a game engine or a web page.
+**4. Get your files.** Pictures as PNG, animations as GIF or video, and models as GLB, STL, OBJ,
+3MF or STEP for Blender, a 3D printer, CAD, a game engine or a web page.
 
 **See it live.** `bob-live scene.pipe` opens the scene in a live window on Windows, Linux and macOS
 and updates it on every save;
@@ -250,8 +250,11 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 - **3D printing and slicers:** use 3MF or STL. `bob eval --scene --out model.3mf part.pipe` keeps each
   part's name and colour and writes millimetres, so set `units("mm")` (the default is metres). Every
   part must be watertight. It holds no printer settings or bed layout. `bob inspect --json part.stl`
-  reports an STL's bounds, volume and watertightness (OBJ works too).
+  reports a file's bounds, volume and watertightness.
+- **CAD:** STEP. Each part is a solid with its name, colour and size; coplanar triangles are one face,
+  curved sides stay facets.
 - **Everything else:** OBJ.
+- **From one to another:** `bob convert part.glb part.step --from mm`.
 
 For a small, reproducible STL-to-slicer check, see the [3D printing handoff](docs/3d-printing.md).
 
@@ -321,8 +324,9 @@ Prerequisites are in [bench/README.md](bench/README.md).
 - **Renders on:** the CPU, on every core. Or a graphics card, with [`bob-gpu`](tools/gpu/README.md), a separate download: NVIDIA on Linux and
   Windows, AMD experimental. Experimental builds:
   [Metal on Apple Silicon](tools/metal/README.md) and [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
-- **Imports:** OBJ and STL, with `load("file.obj")` (`yup=true` turns Y-up files).
-- **Exports:** GLB, OBJ, STL and 3MF.
+- **Imports:** GLB, glTF, STL, OBJ, 3MF, PLY and OFF, with `load("file.glb")` (`yup=true` turns Y-up files
+  that do not say so). Shapes and plain materials; no textures or animation.
+- **Exports:** GLB, STL, OBJ, 3MF and STEP.
 - **Sculta scripts:** scripts that use only operations and options Bob has run unchanged. An
   unknown option is an error that names it, never a silent change.
 - **Materials:** one per part. `a | add(b)` keeps `a`'s and warns; keep differently coloured

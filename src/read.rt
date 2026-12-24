@@ -1,0 +1,842 @@
+// Readers of mesh files beside OBJ and STL: GLB and glTF, 3MF, PLY and OFF. They get the bytes of a file
+// that may be broken or made to do harm: every number in it is looked at before it is used, and what
+// a small file can ask for is limited. What is missing reads as nothing or 0, and `Got::bad` says it.
+
+use crate::at::cold::{At, AtMut};
+use crate::conv::{Shift, Strict, ToF64, ToU32};
+use crate::lang::{hex, lin};
+use crate::math::*;
+use crate::mesh::*;
+use crate::num::parse_f64;
+use crate::text::{find as find_text, has, is, parse_usize, st, which, Fail};
+use crate::uv::{byte, inflate};
+
+/// The parts of a file with their names.
+pub type Parts = Vec<(String, BoxMesh)>;
+
+/// A file that load() read: all of it as one mesh, and its parts.
+#[derive(Drop)]
+pub struct Loaded {
+    pub path: String,
+    pub all: BoxMesh,
+    pub parts: Parts,
+    /// The unit of its numbers, "" if it does not say.
+    pub unit: String,
+}
+
+/// What is read of a file.
+#[derive(Drop)]
+pub struct Got {
+    pub parts: Parts,
+    pub unit: String,
+    /// Whether the file is broken or cut short.
+    pub bad: bool,
+    /// How much may still be made of it: a small file can name a mesh again and again.
+    left: usize,
+}
+
+/// Nothing: an index that is missing.
+const NO: usize = usize::MAX;
+
+impl Got {
+    pub fn new(size: usize) -> Got {
+        Got { parts: Vec::new(), unit: String::new(), bad: false, left: size.times(32).plus(1 << 27) }
+    }
+
+    /// Whether `n` more steps are few enough. The file is bad if not, or if it was.
+    #[inline(never)]
+    fn go(&mut self, n: usize) -> bool {
+        self.bad = self.bad || n > self.left;
+        if !self.bad {
+            self.left = self.left.minus(n);
+        }
+        !self.bad
+    }
+
+    /// Adds a part with a name of its own, if it has faces.
+    #[inline(never)]
+    fn add(&mut self, name: &str, m: BoxMesh) {
+        if m.faces.is_empty() {
+            return;
+        }
+        let name = if name.is_empty() { "part" } else { name };
+        let mut s = st(name);
+        let mut k = self.parts.len();
+        // Each vertex counts for 64, so that there are some millions at most.
+        while self.go(self.parts.len().plus(m.verts.len().plus(m.faces.len()).times(32))) && self.parts.iter().any(|p| is(&p.0, &s)) {
+            s.clear();
+            put!(s, name, '_', k);
+            // Not one by one, for which a file could have all names taken.
+            k = k.wrapping_mul(3).wrapping_add(1);
+        }
+        if !self.bad {
+            self.parts.put((s, m));
+        }
+    }
+}
+
+/// The number of `n` bytes at `i`, the last byte the highest or, with `big`, the first; there are
+/// zeros after the end.
+#[inline(never)]
+fn raw(b: &[u8], i: usize, n: usize, big: bool) -> usize {
+    (0..n).fold(0, |v: usize, k| v << 8 | byte(b, i.wrapping_add(if big { k } else { n.wrapping_sub(k).wrapping_sub(1) })))
+}
+
+/// The little-endian number of four bytes at `i`.
+#[inline(never)]
+fn word(b: &[u8], i: usize) -> usize {
+    raw(b, i, 4, false)
+}
+
+/// The bytes of a number of each type: char, uchar, short, ushort, int, uint, float and double.
+const SIZES: [usize; 8] = [1, 1, 2, 2, 4, 4, 4, 8];
+
+/// The number of type `t`, as `SIZES` has them, at `i`.
+#[inline(never)]
+fn number(b: &[u8], i: usize, t: usize, big: bool) -> Real {
+    let n = *SIZES.at(t & 7);
+    let v = raw(b, i, n, big);
+    let top = 128usize.lsh((n & 7).times(8).u32()) / 256;
+    rl(match t & 7 {
+        6 => crate::cli::wide_f32(v.u32()),
+        7 => f64::from_bits(v as u64),
+        0 | 2 | 4 if v >= top => -top.times(2).wrapping_sub(v).f64(),
+        _ => v.f64(),
+    })
+}
+
+/// `x` as an index: a wrong one becomes one that no mesh has.
+#[inline(never)]
+fn index(x: Real) -> u32 {
+    if x >= rl(0.0) { x.to_usize().min(NO >> 32).u32() } else { u32::MAX }
+}
+
+// ------------------------------------------------------------------ JSON
+
+/// JSON as a list of its values in order: where each starts and ends in the text, and the number of the
+/// value after it and all in it. An object has its keys and values in turn.
+#[derive(Drop)]
+pub struct Json<'a> {
+    s: &'a str,
+    t: Vec<(usize, usize, usize)>,
+    /// Whether it is cut short.
+    bad: bool,
+}
+
+impl<'a> Json<'a> {
+    #[inline(never)]
+    pub fn new(s: &'a str) -> Json<'a> {
+        let b = s.as_bytes();
+        let (mut t, mut open): (Vec<(usize, usize, usize)>, Vec<usize>) = (Vec::new(), Vec::new());
+        let mut i = 0;
+        while i < b.len() {
+            let from = i;
+            let c = *b.at(i);
+            i = i.up();
+            match c {
+                b'{' | b'[' => {
+                    open.put(t.len());
+                    t.put((from, i, 0));
+                }
+                b'}' | b']' => {
+                    let n = t.len();
+                    if let Some(o) = open.pop().and_then(|o| t.get_mut(o)) {
+                        (o.1, o.2) = (i, n);
+                    }
+                }
+                b'"' => {
+                    while i < b.len() && byte(b, i) != 34 {
+                        i = i.plus(if byte(b, i) == 92 { 2 } else { 1 });
+                    }
+                    t.put((from.up(), i, t.len().up()));
+                    i = i.up();
+                }
+                b':' | b',' | 0..=32 => {}
+                _ => {
+                    while i < b.len() && !matches!(*b.at(i), b':' | b',' | b'}' | b']' | 0..=32) {
+                        i = i.up();
+                    }
+                    t.put((from, i, t.len().up()));
+                }
+            }
+        }
+        let bad = !open.is_empty() || t.is_empty();
+        discard(open);
+        Json { s, t, bad }
+    }
+
+    /// The text of value `v`, without its quotes.
+    #[inline(never)]
+    fn text(&self, v: usize) -> &'a str {
+        self.t.get(v).and_then(|t| self.s.get(t.0..t.1)).unwrap_or("")
+    }
+
+    /// The first `most` values in `v`, none of a missing one: the items of a list, or keys and values.
+    #[inline(never)]
+    fn items(&self, v: usize, most: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        if let Some(o) = self.t.get(v).filter(|_| matches!(byte(self.text(v).as_bytes(), 0), 91 | 123)) {
+            let mut i = v.up();
+            while i < o.2 && out.len() < most {
+                out.put(i);
+                i = self.t.at(i).2.max(i.up());
+            }
+        }
+        out
+    }
+
+    /// The items of the list `key` of the whole.
+    #[inline(never)]
+    fn list(&self, key: &str) -> Vec<usize> {
+        self.items(self.get(0, key), NO)
+    }
+
+    /// The value of `key` in object `o`, or `NO`. No object of a glTF file has many keys.
+    #[inline(never)]
+    fn get(&self, o: usize, key: &str) -> usize {
+        let l = self.items(o, 128);
+        let i = l.iter().position(|k| is(self.text(*k), key)).unwrap_or(1);
+        let out = if i % 2 == 0 { l.get(i.up()).copied().unwrap_or(NO) } else { NO };
+        discard(l);
+        out
+    }
+
+    /// The number at `v`, or `or`.
+    #[inline(never)]
+    fn num(&self, v: usize, or: f64) -> Real {
+        rl(parse_f64(self.text(v)).filter(|x| x.is_finite()).unwrap_or(or))
+    }
+
+    /// The whole number under `key`, or `NO`.
+    #[inline(never)]
+    fn int(&self, o: usize, key: &str) -> usize {
+        let x = self.real(o, key, -1.0);
+        if x < rl(0.0) { NO } else { x.to_usize() }
+    }
+
+    /// The first four numbers in the list under `key`, or those of `or`.
+    #[inline(never)]
+    fn nums(&self, o: usize, key: &str, or: [f64; 4]) -> [Real; 4] {
+        let l = self.items(self.get(o, key), 4);
+        let mut out = [rl(0.0); 4];
+        for i in 0..4usize {
+            *out.at_mut(i) = self.num(l.get(i).copied().unwrap_or(NO), *or.at(i));
+        }
+        discard(l);
+        out
+    }
+
+    /// The number under `key`, or `or`.
+    #[inline(never)]
+    fn real(&self, o: usize, key: &str, or: f64) -> Real {
+        self.num(self.get(o, key), or)
+    }
+
+    /// The text under `key`, with what is written with a `\` in it read.
+    #[inline(never)]
+    fn name(&self, o: usize, key: &str) -> String {
+        let mut out = String::new();
+        let s = self.text(self.get(o, key));
+        let mut i = 0;
+        while let Some(c) = s.get(i..).and_then(|s| s.chars().next()) {
+            i = i.plus(c.len_utf8());
+            if c != '\\' {
+                put!(out, c);
+                continue;
+            }
+            let c = byte(s.as_bytes(), i);
+            i = i.up();
+            let mut n = if c == 110 { 10 } else if c == 116 { 9 } else { c };
+            if c == 117 {
+                n = 0;
+                for k in i..i.plus(4) {
+                    let d = byte(s.as_bytes(), k);
+                    n = n * 16 + if d > 64 { (d & 7) + 9 } else { d & 15 };
+                }
+                i = i.plus(4);
+            }
+            put!(out, char::from_u32(n.u32()).unwrap_or('_'));
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------------ glTF
+
+/// The JSON of a GLB or glTF file, and the binary chunk of the first.
+#[inline(never)]
+pub fn gltf_text(b: &[u8]) -> (&str, &[u8]) {
+    let mut n = word(b, 12);
+    let glb = b.starts_with(b"glTF");
+    let json = if glb { b.get(20..n.plus(20)) } else { Some(b) };
+    n = n.plus(28);
+    let bin = if glb { b.get(n..) } else { None };
+    (json.and_then(|j| std::str::from_utf8(j).ok()).unwrap_or(""), bin.unwrap_or(&[]))
+}
+
+/// The names of the files that a glTF file has its data in, and, where it is in the file itself, that
+/// data: for each buffer one of the two.
+#[inline(never)]
+pub fn buffers(j: &Json) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for b in j.list("buffers") {
+        let s = j.name(b, "uri");
+        let d = if s.starts_with("data:") { base64(&s) } else { Vec::new() };
+        out.put((if d.is_empty() { s } else { String::new() }, d));
+    }
+    out
+}
+
+/// The bytes that stand after the comma of `s` in base 64.
+#[inline(never)]
+fn base64(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut v, mut n) = (0u32, 0u32);
+    for c in s.bytes().skip_while(|c| *c != b',') {
+        let k = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        v = (v & 0xffff) << 6 | k as u32;
+        n = n.plus(6);
+        if n >= 8 {
+            n = n.minus(8);
+            out.put((v.rsh(n) & 255) as u8);
+        }
+    }
+    out
+}
+
+#[derive(Drop)]
+struct Gltf<'a> {
+    j: &'a Json<'a>,
+    files: &'a Vec<(String, Vec<u8>)>,
+    bin: &'a [u8],
+    accessors: &'a Vec<usize>,
+    views: &'a Vec<usize>,
+}
+
+impl<'a> Gltf<'a> {
+    /// The numbers of accessor `a`, `n` to an item; none if they are not all there.
+    #[inline(never)]
+    fn values(&self, a: usize, n: usize) -> Vec<Real> {
+        let j = self.j;
+        let mut out = Vec::new();
+        let a = self.accessors.get(a).copied().unwrap_or(NO);
+        let v = self.views.get(j.int(a, "bufferView")).copied().unwrap_or(NO);
+        let k = j.int(v, "buffer");
+        let mut b: &[u8] = self.files.get(k).map_or(&[], |f| &f.1);
+        if k == 0 && b.is_empty() {
+            b = self.bin;
+        }
+        let whole = |o: usize, key: &str| j.real(o, key, 0.0).to_usize().min(1 << 40);
+        let (from, t) = (whole(v, "byteOffset").plus(whole(a, "byteOffset")), j.int(a, "componentType").wrapping_sub(5120));
+        let size = *SIZES.at(t & 7);
+        let (count, mut step) = (whole(a, "count"), whole(v, "byteStride"));
+        if step == 0 {
+            step = size.times(n);
+        }
+        if t > 6 || count == 0 || count > b.len() || from.plus(count.minus(1).saturating_mul(step)).saturating_add(size.times(n)) > b.len() {
+            return out;
+        }
+        let part = is(j.text(j.get(a, "normalized")), "true");
+        for i in 0..count.times(n) {
+            let x = number(b, from.plus(i.over(n).times(step)).plus(i.modulo(n).times(size)), t, false);
+            // The highest number of the type is 1.
+            out.put(if part && t < 4 { x / *[127.0, 255.0, 32767.0, 65535.0].at(t) } else { x });
+        }
+        out
+    }
+
+    /// The look of material `k`.
+    #[inline(never)]
+    fn material(&self, k: usize, m: &mut Material) {
+        let j = self.j;
+        let p = j.get(k, "pbrMetallicRoughness");
+        let e = j.get(k, "extensions");
+        m.name = j.name(k, "name");
+        let c = j.nums(p, "baseColorFactor", [1.0; 4]);
+        (m.color, m.alpha) = (v3(c[0], c[1], c[2]), c[3]);
+        let c = j.nums(k, "emissiveFactor", [0.0; 4]);
+        m.emissive = v3(c[0], c[1], c[2]);
+        m.metallic = j.real(p, "metallicFactor", 1.0);
+        m.roughness = j.real(p, "roughnessFactor", 1.0);
+        m.emission_strength = j.real(j.get(e, "KHR_materials_emissive_strength"), "emissiveStrength", 1.0);
+        m.transmission = j.real(j.get(e, "KHR_materials_transmission"), "transmissionFactor", 0.0);
+        m.ior = j.real(j.get(e, "KHR_materials_ior"), "ior", 1.5);
+        m.clearcoat = j.real(j.get(e, "KHR_materials_clearcoat"), "clearcoatFactor", 0.0);
+    }
+
+    /// Adds one part of a mesh to `m`, where `at` puts it. Returns whether it is all there.
+    #[inline(never)]
+    fn primitive(&self, p: usize, at: &Mat, m: &mut Mesh) -> bool {
+        let j = self.j;
+        let xs = self.values(j.int(j.get(p, "attributes"), "POSITION"), 3);
+        for i in 0..xs.len() / 3 {
+            let k = i.times(3);
+            let q = at.point(v3(*xs.at(k), *xs.at(k.plus(1)), *xs.at(k.plus(2))));
+            m.verts.put(v3(q.x, -q.z, q.y));
+        }
+        let k = j.int(p, "indices");
+        let mut ids = Vec::new();
+        for x in &self.values(k, 1) {
+            ids.put(index(*x));
+        }
+        if k == NO {
+            ids = iota32(m.verts.len().u32());
+        }
+        // Triangles one by one, or in a strip or a fan; no points and lines.
+        let mode = j.int(p, "mode");
+        let step = if mode == 5 || mode == 6 { 1 } else { 3 };
+        let flip = at.det() < rl(0.0);
+        let mut i = 0;
+        while i.plus(2) < ids.len() && mode > 3 {
+            let (a, b, c) = (*ids.at(if mode == 6 { 0 } else { i }), *ids.at(i.plus(1)), *ids.at(i.plus(2)));
+            if flip != (mode == 5 && i % 2 == 1) { m.tri(a, c, b) } else { m.tri(a, b, c) }
+            i = i.plus(step);
+        }
+        let ok = !xs.is_empty() && !ids.is_empty();
+        discard(xs);
+        discard(ids);
+        ok
+    }
+}
+
+/// The parts of a glTF file, Z up: one for each mesh that a node of its scene shows, by the name of the
+/// node, or for each material on it. `files` has the data of the buffers, `bin` that of a GLB.
+pub fn gltf(j: &Json, files: &Vec<(String, Vec<u8>)>, bin: &[u8], got: &mut Got) {
+    let (accessors, views, nodes, meshes, looks) = (j.list("accessors"), j.list("bufferViews"), j.list("nodes"), j.list("meshes"), j.list("materials"));
+    got.bad = j.bad;
+    let g = Gltf { j, files, bin, accessors: &accessors, views: &views };
+    let scenes = j.list("scenes");
+    // The nodes to go through, each with where its parent puts it: those of the scene, then all under
+    // them. A node that comes twice is in a circle, or in two places.
+    let mut todo = vec![(scenes.get(j.real(0, "scene", 0.0).to_usize()).copied().unwrap_or(NO), Mat::ident())];
+    let mut done = 0;
+    while done < todo.len() && got.go(1 << 10) {
+        let (o, up) = *todo.at(done);
+        let mut at = up;
+        if done > 0 {
+            if o == NO || todo.len() > nodes.len().up() {
+                got.bad = true;
+                break;
+            }
+            let t = j.nums(o, "translation", [0.0; 4]);
+            let [x, y, z, w] = j.nums(o, "rotation", [0.0, 0.0, 0.0, 1.0]);
+            let s = j.nums(o, "scale", [1.0; 4]);
+            let m = [
+                (1.0 - 2.0 * (y * y + z * z)) * s[0], 2.0 * (x * y - z * w) * s[1], 2.0 * (x * z + y * w) * s[2], t[0],
+                2.0 * (x * y + z * w) * s[0], (1.0 - 2.0 * (x * x + z * z)) * s[1], 2.0 * (y * z - x * w) * s[2], t[1],
+                2.0 * (x * z - y * w) * s[0], 2.0 * (y * z + x * w) * s[1], (1.0 - 2.0 * (x * x + y * y)) * s[2], t[2],
+            ];
+            let l = j.items(j.get(o, "matrix"), 16);
+            at = Mat { m };
+            if l.len() == 16 {
+                for i in 0..12usize {
+                    *at.m.at_mut(i) = j.num(*l.at((i & 3).times(4).plus(i / 4)), 0.0);
+                }
+            }
+            discard(l);
+            at = up.mul(&at);
+        }
+        for n in &j.items(j.get(o, if done > 0 { "children" } else { "nodes" }), NO) {
+            todo.put((nodes.get(j.num(*n, -1.0).to_usize()).copied().unwrap_or(NO), at));
+        }
+        done = done.up();
+        let mesh = meshes.get(j.int(o, "mesh")).copied().unwrap_or(NO);
+        let mut name = j.name(o, "name");
+        if name.is_empty() {
+            name = j.name(mesh, "name");
+        }
+        for p in &j.items(j.get(mesh, "primitives"), NO) {
+            let mut m = Mesh::new();
+            got.bad = got.bad || !g.primitive(*p, &at, &mut m);
+            if got.bad {
+                break;
+            }
+            if let Some(k) = looks.get(j.int(*p, "material")) {
+                g.material(*k, &mut m.mat);
+            }
+            got.add(&name, m);
+        }
+        discard(name);
+    }
+    discard(todo);
+    for l in [scenes, accessors, views, nodes, meshes, looks] {
+        discard(l);
+    }
+}
+
+/// The extension that a glTF file needs and Bob does not read, or "".
+#[inline(never)]
+pub fn needs<'a>(j: &Json<'a>) -> &'a str {
+    let l = j.list("extensionsRequired");
+    let e = l.iter().map(|e| j.text(*e)).find(|e| has(e, "_compression") || has(e, "_instancing"));
+    discard(l);
+    e.unwrap_or("")
+}
+
+// ------------------------------------------------------------------ zip and XML
+
+/// The files in a zip archive whose names end in `end`.
+#[inline(never)]
+fn unzip<'a>(b: &'a [u8], end: &str, got: &mut Got) -> Vec<(&'a str, Vec<u8>)> {
+    let mut i = b.len().saturating_sub(22);
+    while word(b, i) != 0x0605_4b50 && i > 0 {
+        i = i.minus(1);
+    }
+    let two = |i: usize| raw(b, i, 2, false);
+    let mut at = word(b, i.plus(16));
+    let mut out = Vec::new();
+    for _ in 0..two(i.plus(10)) {
+        let (packed, size, long, from) = (word(b, at.plus(20)), word(b, at.plus(24)), two(at.plus(28)), word(b, at.plus(42)));
+        let name = b.get(at.plus(46)..at.plus(46).plus(long)).and_then(|n| std::str::from_utf8(n).ok()).unwrap_or("");
+        let stored = two(at.plus(10)) == 0;
+        got.bad = got.bad || word(b, at) != 0x0201_4b50;
+        if name.ends_with(end) {
+            // `inflate` starts after two bytes. Nothing is packed closer than 1032 to 1.
+            let from = from.plus(28).plus(two(from.plus(26))).plus(two(from.plus(28)));
+            let z = b.get(from..from.plus(packed).plus(2)).unwrap_or(&[]);
+            got.go(size.saturating_mul(if size / 1032 > packed { NO } else { 1 }));
+            if got.bad {
+                break;
+            }
+            let d = if stored { z.get(2..).unwrap_or(&[]).to_vec() } else { inflate(z, size) };
+            got.bad = d.len() != size;
+            out.put((name, d));
+        }
+        at = at.plus(46).plus(long).plus(two(at.plus(30))).plus(two(at.plus(32)));
+    }
+    out
+}
+
+/// The tags of an XML text, one after the other.
+#[derive(Drop)]
+struct Tags<'a> {
+    s: &'a str,
+    i: usize,
+}
+
+impl<'a> Tags<'a> {
+    /// The next tag: its name without a prefix, but with `/` in front if it ends an element, and what
+    /// stands after the name.
+    #[inline(never)]
+    fn next(&mut self) -> Option<(&'a str, &'a str)> {
+        let b = self.s.as_bytes();
+        loop {
+            let from = find_text(self.s, "<", self.i)?.up();
+            let note = b.get(from..).is_some_and(|b| b.starts_with(b"!--"));
+            let end = find_text(self.s, if note { "-->" } else { ">" }, from)?;
+            self.i = end.up();
+            if note {
+                continue;
+            }
+            let t = self.s.get(from..end)?;
+            let k = t.bytes().position(|c| c <= 32).unwrap_or(t.len());
+            let k = if k == t.len() && k > 1 && t.ends_with("/") { k.minus(1) } else { k };
+            let (name, rest) = (t.get(..k)?, t.get(k..)?);
+            let p = name.bytes().position(|c| c == b':').map_or(0, |p| p.up());
+            return Some((name.get(p..)?, rest));
+        }
+    }
+}
+
+/// The value of attribute `key`, or "".
+#[inline(never)]
+fn attr<'a>(t: &'a str, key: &str) -> &'a str {
+    let b = t.as_bytes();
+    let mut i = 0;
+    while let Some(k) = find_text(t, key, i) {
+        let q = k.plus(key.len());
+        // A prefix may stand before it.
+        if k > 0 && matches!(byte(b, k.minus(1)), 0..=32 | 58) && byte(b, q) == 61 {
+            let c = if byte(b, q.up()) == 39 { "'" } else { "\"" };
+            let from = q.plus(2);
+            return t.get(from..find_text(t, c, from).unwrap_or(from)).unwrap_or("");
+        }
+        i = q;
+    }
+    ""
+}
+
+/// Text of XML with `&lt;` and the like read.
+#[inline(never)]
+fn plain(s: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while let Some(c) = s.get(i..).and_then(|s| s.chars().next()) {
+        let end = s.bytes().skip(i).take(6).position(|c| c == b';').map_or(i, |n| i.plus(n));
+        let k = which(s.get(i..end).unwrap_or(""), "&amp &lt &gt &quot &apos");
+        if k < 5 {
+            put!(out, *b"&<>\"'".at(k) as char);
+            i = end.up();
+        } else {
+            put!(out, c);
+            i = i.plus(c.len_utf8());
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ 3MF
+
+/// An object by the file it is in and its number, and where it goes.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    file: &'a str,
+    id: &'a str,
+    at: Mat,
+}
+
+/// An object of a 3MF: its name, its mesh, and the objects it is made of.
+#[derive(Drop)]
+struct Object<'a> {
+    file: &'a str,
+    id: &'a str,
+    name: &'a str,
+    m: BoxMesh,
+    of: Vec<Place<'a>>,
+}
+
+/// The matrix in a transform attribute.
+#[inline(never)]
+fn matrix(s: &str) -> Mat {
+    let mut m = Mat::ident();
+    for (n, x) in s.split_whitespace().enumerate().take(12) {
+        // By columns, the shift last.
+        *m.m.at_mut((n % 3 * 4).plus(n / 3)) = real(x);
+    }
+    m
+}
+
+/// The number that `s` is, or none.
+#[inline(never)]
+fn real(s: &str) -> Real {
+    rl(parse_f64(s).unwrap_or(f64::NAN))
+}
+
+/// The parts of a 3MF, one for each mesh that is on its build plate, in the unit that it gives.
+pub fn mf3(b: &[u8], got: &mut Got) {
+    let files = unzip(b, ".model", got);
+    let mut all: Vec<Object> = Vec::new();
+    // What is on the plate, and later how deep each is in other objects.
+    let mut todo: Vec<(Place, usize)> = Vec::new();
+    // The colours: file, list, name, colour.
+    let mut looks: Vec<(&str, &str, &str, V3)> = Vec::new();
+    for (file, d) in &files {
+        let file: &str = file;
+        let mut t = Tags { s: std::str::from_utf8(d).unwrap_or(""), i: 0 };
+        let mut list = "";
+        while let Some((tag, a)) = t.next() {
+            let num = |k: &str| real(attr(a, k));
+            let kind = which(tag, "vertex triangle component item object basematerials base model");
+            if kind == 4 {
+                all.put(Object { file, id: attr(a, "id"), name: attr(a, "name"), m: Mesh::new(), of: Vec::new() });
+                let o = all.last_mut();
+                let n = num("pindex");
+                let id = attr(a, "pid");
+                // One look through the colours for each object, within limits.
+                let l = if got.go(looks.len()) { looks.iter().filter(|l| is(l.0, file) && is(l.1, id)).nth(index(n) as usize) } else { None };
+                if let (Some(o), Some(l)) = (o, l) {
+                    o.m.mat.name = plain(l.2);
+                    o.m.mat.color = l.3;
+                }
+            } else if kind == 5 {
+                list = attr(a, "id");
+            } else if kind == 6 {
+                let c = attr(a, "displaycolor");
+                looks.put((file, list, attr(a, "name"), hex(c.get(..7).unwrap_or("")).unwrap_or(V3::splat(rl(0.8)))));
+            } else if kind == 7 {
+                got.unit = st(attr(a, "unit"));
+            } else if kind == 2 || kind == 3 {
+                let path = attr(a, "path").trim_start_matches('/');
+                let p = Place { file: if path.is_empty() { file } else { path }, id: attr(a, "objectid"), at: matrix(attr(a, "transform")) };
+                match all.last_mut() {
+                    Some(o) if kind == 2 => o.of.put(p),
+                    _ => todo.put((p, 0)),
+                }
+            } else if let Some(o) = all.last_mut() {
+                if kind == 0 {
+                    o.m.verts.put(v3(num("x"), num("y"), num("z")));
+                } else if kind == 1 {
+                    o.m.tri(index(num("v1")), index(num("v2")), index(num("v3")));
+                }
+            }
+        }
+    }
+    todo.reverse();
+    while let Some((p, deep)) = todo.pop() {
+        let o = all.iter().find(|o| is(o.id, p.id) && is(o.file, p.file));
+        let n = o.map_or(NO, |o| o.of.len().times(64).plus(all.len()));
+        // An object is not made of itself.
+        if !got.go(if deep > 64 { NO } else { n }) {
+            break;
+        }
+        if let Some(o) = o {
+            for c in o.of.iter().rev() {
+                todo.put((Place { file: c.file, id: c.id, at: p.at.mul(&c.at) }, deep.up()));
+            }
+            let s = plain(o.name);
+            got.add(&s, o.m.transformed(&p.at));
+            discard(s);
+        }
+    }
+    discard(all);
+    discard(looks);
+    discard(files);
+}
+
+// ------------------------------------------------------------------ PLY and OFF
+
+/// The numbers of a file one after the other: as text, or (1) little or (2) big endian.
+#[derive(Drop)]
+struct Numbers<'a> {
+    b: &'a [u8],
+    i: usize,
+    kind: usize,
+    bad: bool,
+}
+
+/// The types of numbers in a PLY file: each by its two names.
+const TYPES: &str = "char uchar short ushort int uint float double int8 uint8 int16 uint16 int32 uint32 float32 float64 list";
+
+impl<'a> Numbers<'a> {
+    /// Goes to the end of the line.
+    #[inline(never)]
+    fn line(&mut self) {
+        while self.i < self.b.len() && byte(self.b, self.i) != 10 {
+            self.i = self.i.up();
+        }
+    }
+
+    /// The next word of the text, "" at the end. What follows a `#` is not read.
+    #[inline(never)]
+    fn word(&mut self) -> &'a str {
+        while self.i < self.b.len() && byte(self.b, self.i) <= 35 {
+            if byte(self.b, self.i) == 35 {
+                self.line();
+            }
+            self.i = self.i.up();
+        }
+        let from = self.i;
+        while byte(self.b, self.i) > 32 {
+            self.i = self.i.up();
+        }
+        self.b.get(from..self.i).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("")
+    }
+
+    /// The next number, of type `t`.
+    #[inline(never)]
+    fn next(&mut self, t: usize) -> Real {
+        let x = if self.kind == 0 {
+            real(self.word())
+        } else {
+            let i = self.i;
+            self.i = i.plus(*SIZES.at(t & 7));
+            self.bad = self.bad || self.i > self.b.len();
+            number(self.b, i, t, self.kind == 2)
+        };
+        self.bad = self.bad || !x.is_finite();
+        x
+    }
+
+    /// A list of as many indices of type `t` as the number of type `l` before them says.
+    #[inline(never)]
+    fn list(&mut self, l: usize, t: usize) -> Vec<u32> {
+        let n = self.next(l).to_usize();
+        let mut f = Vec::new();
+        while f.len() < n && !self.bad {
+            f.put(index(self.next(t)));
+        }
+        f
+    }
+}
+
+/// The one mesh of a PLY file, in the colour of its vertices if they all have the same, or of an OFF
+/// file, whose colours are not read.
+pub fn ply(b: &[u8], got: &mut Got) {
+    let mut r = Numbers { b, i: 0, kind: 0, bad: false };
+    // Element: 0 vertices, 1 faces or others, how many, and for each property its type, that of its
+    // length if it is a list, and its name.
+    let mut all: Vec<(usize, usize, Vec<(usize, usize, usize)>)> = Vec::new();
+    let text = r.word().ends_with("OFF");
+    if text {
+        for k in 0..3 {
+            let n = r.next(0).to_usize();
+            // An edge is not in the file.
+            all.put((k, if k < 2 { n } else { 0 }, if k == 0 { vec![(7, NO, 0), (7, NO, 1), (7, NO, 2)] } else { vec![(5, 5, 6)] }));
+        }
+    }
+    while !text && !r.bad {
+        match which(r.word(), "comment obj_info format element property end_header") {
+            0 | 1 => r.line(),
+            2 => r.kind = which(r.word(), "ascii binary_little_endian binary_big_endian"),
+            3 => {
+                let k = which(r.word(), "vertex face");
+                all.put((k, parse_usize(r.word()).unwrap_or(NO), Vec::new()));
+            }
+            4 => {
+                let (mut t, mut l) = (which(r.word(), TYPES), NO);
+                if t == 16 {
+                    l = which(r.word(), TYPES).min(16);
+                    t = which(r.word(), TYPES);
+                }
+                r.bad = t > 15 || l == 16;
+                let name = which(r.word(), "x y z red green blue vertex_indices vertex_index");
+                if let Some(e) = all.last_mut() {
+                    e.2.put((t, l, name));
+                }
+            }
+            5 => break,
+            _ => r.bad = r.i >= b.len(),
+        }
+    }
+    r.bad = r.bad || r.kind > 2;
+    // Binary data starts on the next line.
+    if !text {
+        r.line();
+        r.i = r.i.up();
+    }
+    let mut m = Mesh::new();
+    // The colour, and whether it is that of all.
+    let (mut look, mut same) = (V3::zero(), false);
+    for (e, n, props) in &all {
+        let mut k = 0;
+        while k < *n && !r.bad && !props.is_empty() {
+            let mut v = [rl(0.0); 6];
+            for (t, l, name) in props {
+                if *l == NO {
+                    let x = r.next(*t);
+                    if let Some(v) = v.get_mut(*name) {
+                        *v = if *t == 1 || *t == 9 { x / 255.0 } else { x };
+                    }
+                } else {
+                    let f = r.list(*l, *t);
+                    if *e == 1 && f.len() > 2 && *name > 5 && *name < 8 {
+                        m.faces.put(f);
+                    }
+                }
+            }
+            if *e == 0 {
+                m.verts.put(v3(v[0], v[1], v[2]));
+                let c = v3(v[3], v[4], v[5]);
+                same = if k == 0 { props.iter().any(|p| p.2 == 3) } else { same && c == look };
+                look = c;
+            }
+            if text {
+                r.line();
+            }
+            k = k.up();
+        }
+    }
+    if same {
+        m.mat.color = lin(look);
+    }
+    discard(all);
+    got.bad = got.bad || r.bad;
+    got.add("", m);
+}
