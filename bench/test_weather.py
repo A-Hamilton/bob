@@ -49,6 +49,14 @@ class Weather(unittest.TestCase):
         open_, snow = (picture(FAR + CAM + "world(color=(0.05,0.05,0.05))\n" + SUN + s + look()) for s in ("", "snow(3, fog=0, drift=0)\n"))
         self.assertGreater(apart(open_, snow), 0.8)
 
+    def test_a_lamp_lights_what_falls_near_it(self):
+        # What falls stands out in the scene. When the way to it got lost, all of it was lit as if it were
+        # at the camera: a lamp there was the brightest, and one two metres ahead was weaker.
+        for what in ("snow", "rain"):
+            here, ahead = (mean(picture(FAR + CAM + DARK + "light('point', at=(0,%d,1.5), power=40, radius=0.05)\n%s(3, fog=0, drift=0)\n" % (y, what) + look(1))) for y in (-4, -2))
+            self.assertGreater(here, 0, what)
+            self.assertGreater(ahead, 2 * here, what)
+
     def test_wind_drives_what_falls(self):
         for what in ("snow", "rain"):
             calm, storm = (slant(picture(FAR + CAM + DARK + SUN + "%s(2, wind=(%s,0,0), gust=0, fog=0, drift=0)\n" % (what, k) + look())) for k in (0, 25))
