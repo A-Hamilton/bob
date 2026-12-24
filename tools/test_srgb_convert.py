@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 
-from srgb_convert import MARK, main
+from srgb_convert import MARK, convert, main
 
 
 class SrgbConvertTests(unittest.TestCase):
@@ -33,6 +33,52 @@ class SrgbConvertTests(unittest.TestCase):
     def test_marker_skips_an_already_converted_file(self):
         text = "mat(1, color=(0.5, 0.5, 0.5))\n" + MARK + " (tools/srgb_convert.py)\n"
         self.assertEqual(self.convert(text), text)
+
+    def test_a_colour_from_an_expression_is_left_with_a_warning(self):
+        kw, op = "is not plain numbers", "is not called with three plain numbers"
+        for call, what in (
+            ("mat(a, color=c)", "color="),
+            ("mat(a, emissive = pick(1))", "emissive="),
+            ("mat(a, color=-k)", "color="),
+            ("mat(a, color=[0.5, 0.2, 0.1])", "color="),
+            ("mat(a, color=(0.5, 0.2, 0.1) * k)", "color="),
+            ("mat(a, color=(0.5, 0.2, 0.1) if k else (0.1, 0.2, 0.3))", "color="),
+            ("mat(a, color=0.5 * k)", "color="),
+            ('mat(a, color="#cc2222" if k else (0.5, 0.2, 0.1))', "color="),
+            ("world(top=c)", "top="),
+            ("a | color(c)", "color()"),
+            ("color(a, c)", "color()"),
+            ('a | color("#cc2222" if k else c)', "color()"),
+            ("a | color((0.5, 0.2, 0.1))", "color()"),
+        ):
+            with self.subTest(call):
+                why = op if what == "color()" else kw
+                self.assertEqual(convert(call, "a.pipe"),
+                                 (call, [f"a.pipe: line 1: {what} {why}, left linear"]))
+
+    def test_no_warning_without_an_expression(self):
+        for call, want in (
+            ("mat(a, color=(1, 0.5, 0), metallic=1)", "mat(a, color=(1, 0.735, 0), metallic=1)"),
+            ("mat(a, color=(1, 0.5, 0) metallic=1)", "mat(a, color=(1, 0.735, 0) metallic=1)"),
+            ("mat(a, color=(1, 0.5, 0) # * k\n)", "mat(a, color=(1, 0.735, 0) # * k\n)"),
+            ("mat(a, color=0.5)", "mat(a, color=0.735)"),
+            ("a | color(1, 0.5, 0)", "a | color(1, 0.735, 0)"),
+            ('mat(a, color="#cc2222")', 'mat(a, color="#cc2222")'),
+            ('a | color("#cc2222")', 'a | color("#cc2222")'),
+            ("a | color()", "a | color()"),
+            ("box(1, top=c)", "box(1, top=c)"),
+            ("color = c", "color = c"),
+        ):
+            with self.subTest(call):
+                self.assertEqual(convert(call, "a.pipe"), (want, []))
+
+    def test_the_warning_names_the_right_line(self):
+        # A line that ends with a name or with the = of a colour counts too.
+        for before in ("b = a\nc = b\n", "mat(a, color=\n0.5)\n"):
+            with self.subTest(before):
+                _, warns = convert(before + "mat(a, color=c)\n", "a.pipe")
+                self.assertEqual(len(warns), 1)
+                self.assertIn("line 3:", warns[0])
 
 
 if __name__ == "__main__":

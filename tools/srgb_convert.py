@@ -18,6 +18,9 @@ MARK = "# colours: sRGB"
 ANY = {"color", "color2", "emissive", "edge", "sss_color", "fog_color", "sun_color"}
 SKY = {"top", "horizon", "bottom", "glow"}
 NUM = re.compile(r"\s*-?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*$")
+STR = re.compile(r"\"[^\"\n]*\"|'[^'\n]*'")
+# What follows a value that is only a part of an expression, as in (r, g, b) * k.
+MORE = re.compile(r"(\s|#.*\n)*([-+*/%<>=!|\[]|(if|and|or)\b)")
 
 
 def srgb(c):
@@ -95,16 +98,21 @@ def convert(text, name):
                         if depth == 0:
                             break
                         j += 1
-                    items = conv_items(split_args(text[v + 1:j]), f"line {line}", warn)
-                    out.append(text[i:v + 1] + ",".join(items) + ")")
-                    line += text[i:j + 1].count("\n")
-                    i = j + 1
-                    continue
+                    if not MORE.match(text, j + 1):
+                        items = conv_items(split_args(text[v + 1:j]), f"line {line}", warn)
+                        out.append(text[i:v + 1] + ",".join(items) + ")")
+                        line += text[i:j + 1].count("\n")
+                        i = j + 1
+                        continue
                 nm = re.match(r"-?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?", text[v:])
-                if nm:
+                if nm and not MORE.match(text, v + nm.end()):
                     out.append(text[i:v] + srgb(float(nm.group(0))))
+                    line += text[i:v].count("\n")
                     i = v + nm.end()
                     continue
+                s = STR.match(text, v)  # "#rrggbb" alone is sRGB already
+                if not s or MORE.match(text, s.end()):
+                    warn(f"line {line}: {word}= is not plain numbers, left linear")
             if word == "color" and rest < n and text[rest] == "(" and not kw:
                 depth, j = 0, rest
                 while j < n:
@@ -122,7 +130,12 @@ def convert(text, name):
                     line += text[i:j + 1].count("\n")
                     i = j + 1
                     continue
+                last = items[-1].strip()
+                s = STR.match(last)
+                if last and (not s or MORE.match(last, s.end())):
+                    warn(f"line {line}: color() is not called with three plain numbers, left linear")
             out.append(text[i:rest])
+            line += text[i:rest].count("\n")
             if rest < n and text[rest] == "(":
                 stack.append(word)
                 out.append("(")
