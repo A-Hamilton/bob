@@ -23,10 +23,10 @@ fn sample(p: V3, step: [usize; 3]) -> u32 {
 /// Where sample i is.
 #[inline(never)]
 fn place(i: usize, step: [usize; 3]) -> V3 {
-    let z = i.over(step[2]);
-    let i = i.minus(z.times(step[2]));
-    let y = i.over(step[1]);
-    grid_point(i.minus(y.times(step[1])), y, z)
+    // In 32 bits, which the samples fit in: dividing takes a third of the time.
+    let (i, r, l) = (i.u32_in(), step[1].u32_in().max(1), step[2].u32_in().max(1));
+    let (z, i) = (i / l, i % l);
+    grid_point((i % r) as usize, (i / r) as usize, z as usize)
 }
 
 /// How far each sample is from a part's surface, up to some band, in voxels and below 0 inside; the
@@ -91,6 +91,8 @@ fn field(m: &Mesh, o: V3, h: Real, dims: [usize; 3], step: [usize; 3], mut dist:
     // Each sample's nearest triangle: first those by the corners and the middle of each, then by way
     // of the samples around it for as long as that finds a nearer one.
     let mut near = filled32(n, u32::MAX);
+    // The triangle each was last put in the queue with.
+    let mut tried = filled32(n, u32::MAX);
     let mut queue: Vec<(u32, u32)> = Vec::new();
     for (j, t) in ts.iter().enumerate() {
         let ps = [t.0, t.1, t.2, t.0.add(t.1).add(t.2).mul(rl(1.0 / 3.0))];
@@ -118,8 +120,9 @@ fn field(m: &Mesh, o: V3, h: Real, dims: [usize; 3], step: [usize; 3], mut dist:
                 // Around the grid's edge the next row is a place as good as another. A step makes d no
                 // more than 1 less.
                 let q = if k % 2 == 0 { i.plus(s) } else { i.wrapping_sub(s) };
-                if q < n && *near.at(q) != *j && *dist.at(q) > d - 1.0 {
-                    more.put((q.u32(), *j));
+                if q < n && *near.at(q) != *j && *dist.at(q) > d - 1.0 && *tried.at(q) != *j {
+                    *tried.at_mut(q) = *j;
+                    more.put((q.u32_in(), *j));
                 }
                 k = k.up();
             }
@@ -127,6 +130,7 @@ fn field(m: &Mesh, o: V3, h: Real, dims: [usize; 3], step: [usize; 3], mut dist:
         discard(std::mem::replace(&mut queue, more));
     }
     discard(queue);
+    discard(tried);
     for (d, v) in dist.iter_mut().zip(&votes) {
         calm();
         *d = if *v > 1 { -*d } else { *d };
@@ -231,15 +235,24 @@ pub fn blend(a: &Mesh, b: &Mesh, op: u8, r: Real, size: Real) -> Result<BoxMesh,
     for v in out.verts.iter_mut() {
         let c = sample(*v, step) as usize;
         let from = place(c, step);
-        let (mut p, mut pull) = (*v, rl(0.8));
-        for i in 0..96usize {
-            calm();
+        // Each corner of the cell: its number, its place and how little it counts.
+        let mut cs = [(0usize, from, rl(1.0)); 8];
+        let mut j = 0;
+        while j < 8 {
+            let i = j;
+            j = j.up();
             let (x, y, z) = (i & 1, i >> 1 & 1, i >> 2 & 1);
             let i = c.plus(x).plus(y.times(step[1])).plus(z.times(step[2]));
-            let c = slope.at(i);
             let s = from.add(grid_point(x, y, z));
-            p = p.add(way_out(op, k, *fa.dist.at(i), *fb.dist.at(i), c, p.sub(s)).mul(pull / (1.0 + 4.0 * v.sub(s).sub(c[2]).len2())));
+            *cs.at_mut(j.minus(1)) = (i, s, 1.0 + 4.0 * v.sub(s).sub(slope.at(i)[2]).len2());
+        }
+        let (mut p, mut pull) = (*v, rl(0.8));
+        let mut j = 0;
+        while j < 96 {
+            let (i, s, w) = *cs.at(j & 7);
+            p = p.add(way_out(op, k, *fa.dist.at(i), *fb.dist.at(i), slope.at(i), p.sub(s)).mul(pull / w));
             pull = pull * 0.98;
+            j = j.up();
         }
         *v = o.add(p.max(from.add(V3::splat(rl(0.01)))).min(from.add(V3::splat(rl(0.99)))).mul(h));
     }

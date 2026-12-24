@@ -2292,19 +2292,8 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
 /// (as many a->b as b->a half-edges); open or inconsistent meshes are left as is.
 /// Then drops the corners that are none.
 pub fn split_nonmanifold(m: &mut Mesh) {
-    split_touching(m);
-    let (lo, hi) = m.bbox();
-    if drop_flat(m, 1e-7 * hi.sub(lo).len()) {
-        drop_unused(m);
-    }
-}
-
-#[inline(never)]
-fn split_touching(m: &mut Mesh) {
     let mut orig: Option<BoxMesh> = None;
-    if !split_fans(m, true, &mut orig) {
-        return;
-    }
+    split_fans(m, true, &mut orig);
     // Pairing faces by the solid between them can disagree with how the fans
     // at the edge's ends connect; keep whichever split leaves fewer open edges.
     if let Some(mut o) = orig {
@@ -2313,6 +2302,10 @@ fn split_touching(m: &mut Mesh) {
             std::mem::swap(m, &mut o);
         }
         discard(o);
+    }
+    let (lo, hi) = m.bbox();
+    if drop_flat(m, 1e-7 * hi.sub(lo).len()) {
+        drop_unused(m);
     }
 }
 
@@ -2639,48 +2632,58 @@ fn cleanup_at(m: &mut Mesh, diag: Real) {
 #[inline(never)]
 fn drop_flat(m: &mut Mesh, eps: Real) -> bool {
     // How many corners each vertex is, and the first: its face, and those before and after it.
-    let mut seen: Vec<(u32, u32, u32, u32)> = filled(m.verts.len(), (0, 0, 0, 0));
+    // Then the other face, in place of the corner before, which that face has after.
+    let mut seen: Vec<[u32; 4]> = filled(m.verts.len(), [0; 4]);
     let mut two: Vec<u32> = Vec::new();
     let mut fi = 0u32;
     for f in &m.faces {
-        let mut a = f.last().copied().unwrap_or(0);
-        for (i, v) in f.iter().enumerate() {
-            let c = *f.at(if i.up() < f.len() { i.up() } else { 0 });
-            let s = seen.at_mut(*v as usize);
-            if s.0 == 0 {
-                *s = (1, fi, a, c);
-            } else if s.0 == 1 && a == s.3 && c == s.2 && a != c {
-                // The other face, in place of the corner before, which that face has after.
-                *s = (2, s.1, fi, c);
-                two.put(*v);
+        let mut j = 0;
+        while j < f.len() {
+            let v = *f.at(j);
+            let (a, c) = (around(f, j.plus(f.len()).minus(1)), around(f, j.up()));
+            let s = seen.at_mut(v as usize);
+            if s[0] == 0 {
+                *s = [1, fi, a, c];
+            } else if s[0] == 1 && a == s[3] && c == s[2] && a != c {
+                *s = [2, s[1], fi, c];
+                two.put(v);
             } else {
-                s.0 = 3;
+                s[0] = 3;
             }
-            a = *v;
+            j = j.up();
         }
         fi = fi.plus(1);
     }
     let mut some = false;
     for v in &two {
         calm();
-        let (n, f, g, _) = *seen.at(*v as usize);
-        let (p, q) = (m.faces.at(f as usize), m.faces.at(g as usize));
-        if n != 2 || p.len() < 3 || q.len() < 3 || p.len().plus(q.len()) < 7 {
+        let s = *seen.at(*v as usize);
+        let (p, q) = (m.faces.at(s[1] as usize), m.faces.at(s[2] as usize));
+        if s[0] != 2 || p.len() < 3 || q.len() < 3 || p.len().plus(q.len()) < 7 {
             continue;
         }
-        let i = p.iter().position(|x| x == v).unwrap_or(0);
         // As these are now, without those taken out.
-        let at = |i: usize| *m.verts.at(*p.at(i.modulo(p.len())) as usize);
-        let (a, b, c) = (at(i.plus(p.len()).minus(1)), at(i), at(i.up()));
-        let (d, e) = (c.sub(a), b.sub(a));
+        let mut i = 0;
+        while i.plus(1) < p.len() && *p.at(i) != *v {
+            i = i.up();
+        }
+        let at = |v: u32| *m.verts.at(v as usize);
+        let a = at(around(p, i.plus(p.len()).minus(1)));
+        let (d, e) = (at(around(p, i.up())).sub(a), at(*v).sub(a));
         if e.dot(d) > rl(0.0) && e.dot(d) < d.len2() && e.cross(d).len2() <= eps * eps * 4.0 * d.len2() {
-            for k in [f, g] {
-                let f = m.faces.at_mut(k as usize);
-                f.retain(|x| x != v);
-                if f.len() < 3 {
-                    // A triangle that lay on the other face.
-                    f.clear();
+            let mut k = 1;
+            while k < 3 {
+                let f = m.faces.at_mut(*s.at(k) as usize);
+                k = k.up();
+                let mut n = 0;
+                let mut j = 0;
+                while j < f.len() {
+                    let x = *f.at(j);
+                    *f.at_mut(n) = x;
+                    n = if x == *v { n } else { n.up() };
+                    j = j.up();
                 }
+                f.truncate(n);
             }
             some = true;
         }
@@ -2688,9 +2691,19 @@ fn drop_flat(m: &mut Mesh, eps: Real) -> bool {
     discard(seen);
     discard(two);
     if some {
-        m.faces.retain(|f| !f.is_empty());
+        // Without triangles that lay on the other face.
+        for f in std::mem::take(&mut m.faces) {
+            calm();
+            if f.len() < 3 { discard(f) } else { m.faces.put(f) }
+        }
     }
     some
+}
+
+/// The corner i of face f, counted on from the last to the first.
+#[inline(never)]
+fn around(f: &Vec<u32>, i: usize) -> u32 {
+    *f.at(if i < f.len() { i } else { i.minus(f.len()) })
 }
 
 /// Inserts every vertex that lies on the interior of a face edge into that edge.
@@ -2881,7 +2894,8 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
                         let proj = a.add(d.mul(t));
                         // Of a triangle as small as that only the longest side gets a corner: with
                         // one in each it would go round twice, and twice as often in the next step.
-                        if proj.sub(p).len2() <= eps * eps * 4.0 && fmax(p.sub(a).len2(), p.sub(b).len2()) < l2 {
+                        let h2 = proj.sub(p).len2();
+                        if h2 <= eps * eps * 4.0 && h2 < l2 * fmin(t * (2.0 - t), 1.0 - t * t) {
                             hits.put((t, vi));
                         }
                     }
@@ -4036,6 +4050,7 @@ fn chain_region(edges: Vec<(V3, V3)>, np: V3, eps: Real, tol: Real, pinch: bool)
 fn part_pinches(de: &mut Vec<(u32, u32)>, pts: &mut Vec<V3>, n: V3) {
     let mut leave = filled32(pts.len(), 0);
     for e in de.iter() {
+        calm();
         let c = leave.at_mut(e.0 as usize);
         *c = c.plus(1);
     }
