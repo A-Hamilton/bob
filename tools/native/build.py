@@ -69,8 +69,8 @@ def host(work):
     shutil.copy(HERE / "host.rs", work)
     edit(work / "main.rs", ("mod kernel;", "mod kernel;\nmod host;"), ("    cli::run();", "    host::start(cli::run);"))
     edit(work / "cli.rs",
-         ("        std::io::stdin().read_to_string(&mut s).map_err(|e| cat!(\"reading stdin: \", e))?;\n        Ok(s)",
-          "        let mut b = Vec::new();\n        std::io::stdin().read_to_end(&mut b).and_then(|_| crate::host::text(b)).map_err(|e| fail(cat!(\"reading stdin: \", e)))"),
+         ("        std::io::stdin().read_to_string(&mut s).map_err(|e| words!(\"reading stdin: \", e))?;\n        Ok(s)",
+          "        let mut b = Vec::new();\n        std::io::stdin().read_to_end(&mut b).and_then(|_| crate::host::text(b)).map_err(|e| words!(\"reading stdin: \", e))"),
          ("        let mut s = String::new();\n        let mut b", "        let mut b"),
          ("std::fs::read_to_string(path).map_err(", "std::fs::read(path).and_then(crate::host::text).map_err("),
          ("""match std::thread::available_parallelism() {
