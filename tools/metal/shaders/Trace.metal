@@ -6,7 +6,7 @@ inline float3 limit_energy(float3 v, float cap) {
 }
 
 // eval_material() at p on triangle tri. A part that bind() bent has it as it was before the bend, so
-// that patterns stay on it. The direction of brushed grooves does not turn back, unlike on the CPU.
+// that patterns and brushed grooves stay on it.
 inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 p, thread float3 &n,
                        uint tri, float3 d, float fp, float pix) {
     uint rest = as_type<uint>(raw.sssRadius.w);
@@ -28,9 +28,9 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
             float3 u = e1*s2.y - e2*s1.y, v = e2*s1.x - e1*s2.x;
             sheet.at = at + s1*uv.x + s2*uv.y;
             sheet.at.z = max(pix * abs(turn) / max(min(length(u), length(v)), 1e-30f), 1e-9f);
-            // Where all of a triangle has one colour, turn is 0.
-            sheet.u = unit(turn < 0.0f ? -u : u);
-            sheet.v = unit(turn < 0.0f ? -v : v);
+            // Where all of a triangle has one colour, turn is 0; match CPU V3::norm().
+            sheet.u = unit_or_z(turn < 0.0f ? -u : u);
+            sheet.v = unit_or_z(turn < 0.0f ? -v : v);
         }
     }
     if (rest == 0u) return eval_material(raw, p, n, d, fp, sc.info, sc.pixels, sheet);
@@ -40,6 +40,7 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
     sheet.u = to * (from * sheet.u);
     sheet.v = to * (from * sheet.v);
     Mat m = eval_material(raw, a + r1*uv.x + r2*uv.y, n, to * (from * d), fp, sc.info, sc.pixels, sheet);
+    m.bt = transpose(from) * (transpose(to) * m.bt);
     n = transpose(from) * (transpose(to) * n);
     return m;
 }

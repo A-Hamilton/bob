@@ -30,7 +30,7 @@ struct Mat {
     float alpha, cc_a;
     float3 edge;
     float asp;
-    float2 bt;          // horizontal rough direction before projection, zero for default
+    float3 bt;          // brushed rough direction before projection, zero for default
     bool lam;
 #ifdef BOB_FUR  // the strands of fur, in ../../gpu/fur.h
     bool strand;
@@ -59,7 +59,7 @@ struct World {
     float4 fog;       // xyz fog_color, w fog_height
     float4 hdri;      // x rotation radians; studio sweep: y and z middle, w radius (0 = none)
     float4 room;      // xyz the way to the window of a photo's studio, 0 = no room
-    uint4 image;      // width (0 = no HDRI), height, pixel offset, unused
+    uint4 image;      // width (0 = no HDRI), height, pixel offset, pixel count
 };
 
 struct Config {
@@ -86,6 +86,7 @@ struct LightSample { float3 wi; float dist; float3 radiance; float pdf; }; // di
 inline float max3(float3 v) { return max(max(v.x, v.y), v.z); }
 inline float lum(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
 inline float3 unit(float3 v) { return v * rsqrt(max(dot(v,v), 1e-30f)); }
+inline float3 unit_or_z(float3 v) { float d = dot(v, v); return d > 1e-30f ? v * rsqrt(d) : float3(0.0f, 0.0f, 1.0f); }
 inline void onb(float3 n, thread float3 &t, thread float3 &b) {
     float s = n.z >= 0.0f ? 1.0f : -1.0f;
     float a = -1.0f / (s + n.z), h = n.x * n.y * a;

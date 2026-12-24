@@ -165,8 +165,7 @@ FIELD_EXEMPT = {
 }
 # Fields Metal does not handle yet. Each pending entry is reported and does not fail.
 FIELD_PENDING = {
-    "Material.ti": "clearcoat_tex= and normal_tex= stop with an error that says to use --cpu",
-    "Material.more": "pictures on by UVs and fur (Ctx.hair) stop with an error that says to use --cpu; bones are only exported, and where bind() and rot() took the part reaches Metal as Material.rest",
+    "Material.more": "fur (Ctx.hair) stops with an error that says to use --cpu; UVs go via ctx.edges and negative tscale, bones are only exported, and where bind() and rot() took the part reaches Metal as Material.rest",
 }
 
 
