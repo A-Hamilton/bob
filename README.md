@@ -5,7 +5,7 @@
 </picture>
 </h1>
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.25 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.26 MB file, no dependencies.
 
 > **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
 > reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
@@ -15,9 +15,9 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88). Setup and capability questions: [FAQ](docs/FAQ.md).
 
-- **Small:** one static binary of 1,253,449 bytes, no dependencies.
-- **Fast:** on Bob's 31-part benchmark set, up to 626x faster than Blender (265x on average) and
-  up to 2.8x faster than Sculta 0.5.0 (2.0x on average) ([numbers and limits](#benchmarks)). Long scripts
+- **Small:** one static binary of 1,261,641 bytes, no dependencies.
+- **Fast:** on Bob's 31-part benchmark set, up to 842x faster than Blender (278x on average) and
+  up to 3.3x faster than Sculta 0.5.0 (2.0x on average) ([numbers and limits](#benchmarks)). Long scripts
   stay fast: a plate with 160 cuts, one after another, builds in 0.055 s.
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
   scattering, photo textures, depth of field and lens effects. One line, `photo()`, puts the subject
@@ -120,7 +120,7 @@ and needs only the card's driver, or on Linux with an AMD card ROCm's HIP librar
 ([Windows](tools/gpu/README.md)):
 
 ```sh
-curl -fL --create-dirs -o ~/.local/bin/bob-gpu https://github.com/bndrwe/bob/releases/download/v1.3/bob-gpu-linux-x86_64
+curl -fL --create-dirs -o ~/.local/bin/bob-gpu https://github.com/bndrwe/bob/releases/download/v1.3.1/bob-gpu-linux-x86_64
 chmod +x ~/.local/bin/bob-gpu
 bob-gpu devices                             # the cards that it can use
 bob-gpu render --out house.png house.pipe
@@ -135,7 +135,7 @@ For FBX files with rigs, clips and blend shapes there is `bob-fbx`, a program of
 ([Windows and macOS](docs/FBX.md)):
 
 ```sh
-curl -fL --create-dirs -o ~/.local/bin/bob-fbx https://github.com/bndrwe/bob/releases/download/v1.3/bob-fbx-linux-x86_64
+curl -fL --create-dirs -o ~/.local/bin/bob-fbx https://github.com/bndrwe/bob/releases/download/v1.3.1/bob-fbx-linux-x86_64
 chmod +x ~/.local/bin/bob-fbx
 bob-fbx eval --scene --out scene.fbx scene.pipe
 ```
@@ -314,25 +314,25 @@ it is not the same job. Every engine starts, builds the part and saves a GLB.
 
 | | Bob | Sculta 0.5.0 | Blender 4.0.2 |
 |---|---|---|---|
-| Whole run (start, build, save GLB) | 2.36 ms | 4.68 ms (2.0x slower) | 626 ms (265x slower) |
-| Modeling step only | 0.95 ms | 1.77 ms (1.9x slower) | 29.0 ms (31x slower) |
-| Peak memory | 1.86 MB | 7.97 MB (4.3x more) | 222 MB (120x more) |
-| Cold start | 0.85 ms | 1.53 ms | 413 ms |
-| Program size | 1.25 MB | 7.18 MB | 149 MB, plus 466 MB of libraries |
+| Whole run (start, build, save GLB) | 2.54 ms | 5.04 ms (2.0x slower) | 704 ms (278x slower) |
+| Modeling step only | 1.02 ms | 1.88 ms (1.8x slower) | 32.2 ms (31x slower) |
+| Peak memory | 1.87 MB | 8.00 MB (4.3x more) | 223 MB (119x more) |
+| Cold start | 0.94 ms | 1.50 ms | 423 ms |
+| Program size | 1.26 MB | 7.18 MB | 149 MB, plus 466 MB of libraries |
 | Script size (words and symbols) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
-Bob is faster than Sculta on all 31 parts (1.2x to 2.8x) and faster than Blender on every part's
-whole run (83x to 626x). The machine is shared, so single-part ratios carry some noise. These are
+Bob is faster than Sculta on all 31 parts (1.4x to 3.3x) and faster than Blender on every part's
+whole run (76x to 842x). The machine is shared, so single-part ratios carry some noise. These are
 Bob's own test parts, small and quick to build, so Blender's startup time dominates its numbers.
 
 The same scripts, unchanged, on Bob and on Sculta 0.5.0, from start to saved GLB (geometric mean):
 
 | | Bob is faster by | Faster on |
 |---|---|---|
-| Sculta's own cut tests | 2.3x | 8 of 8 |
-| Sculta's 100 larger models, up to 30 parts each | 1.7x | 90 of 100 |
-| Scripts that grow: cuts, joins, spheres, loops | 2.1x | 17 of 18 |
+| Sculta's own cut tests | 2.4x | 8 of 8 |
+| Sculta's 100 larger models, up to 30 parts each | 2.0x | 100 of 100 |
+| Scripts that grow: cuts, joins, spheres, loops | 2.2x | 17 of 18 |
 
 A 400-point outline bevels in about 0.01 s, a plate with four 64-sided holes and `bevel(all)` builds
 in about 0.03 s with exact rims, and a 384x192 sphere with 268 crater cuts in about 1.1 s.
