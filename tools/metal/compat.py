@@ -33,6 +33,9 @@ def convert(name: str, source: str) -> str:
     # substitutions to whole attribute lines, leaving strings/comments alone.
     source = re.sub(r"^#\[(?:total|unconfined|derive\(Drop\))\]$", "", source, flags=re.M)
     source = re.sub(r"^#\[derive\(Drop, (\w+(?:, \w+)*)\)\]$", r"#[derive(\1)]", source, flags=re.M)
+    # Rattle only: a function that asks nothing of its arguments.
+    if name != "render":
+        source = source.replace(" + Unconditional)", ")")
     # Unstable in rustc. The room is there, so it is the same as push.
     source = re.sub(r"let _ = (\w+)\.push_within_capacity\(", r"\1.push(", source)
     if name in ("main", "kernel"):
@@ -45,14 +48,10 @@ def convert(name: str, source: str) -> str:
         edit("mod at;", "mod kernel;\nmod elementary;\nmod at;")
     elif name in ("mesh", "export"):
         edit("kernel::", "crate::kernel::")
-        if name == "export":
-            edit("(dyn Fn(usize) -> [Real; 4] + Unconditional)", "dyn Fn(usize) -> [Real; 4]")
     elif name == "cli":
         # Rattle's write-failure handler takes a message and a source location.
         edit("core::panicking::abort_at(", "write_failed(", 2)
         source += '\nfn write_failed(msg: &str, _: &[u8]) -> ! { panic!("{msg}") }\n'
-    elif name == "csg":
-        edit("(impl Fn(usize) -> bool + Unconditional)", "impl Fn(usize) -> bool")
     elif name == "lang":
         edit("asked.span(", "asked.as_str().span(")
     elif name == "render":
