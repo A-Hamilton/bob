@@ -2982,6 +2982,79 @@ pub fn union_all(mut parts: Vec<BoxMesh>) -> BoxMesh {
     parts.pop().unwrap()
 }
 
+/// A cut or a union: its tools, and the line of the script it is on.
+pub type Step = (Op, Vec<BoxMesh>, usize);
+
+/// What `m` is after `steps`, with those whose tools are apart done in one: the order of two cuts, of
+/// two unions, and of any two that are apart makes no difference. None if that saves nothing, if the
+/// result is not closed, or if a union did not join its tools, which has to be told apart.
+#[inline(never)]
+pub fn at_once(m: &Mesh, steps: &Vec<Step>) -> Option<BoxMesh> {
+    if steps.len() < 2 || !is_watertight(m) {
+        return None;
+    }
+    let mut rounds: Vec<(Op, Vec<BoxMesh>, Vec<(V3, V3)>)> = Vec::new();
+    for (op, ts, _) in steps {
+        if *op == Op::Union && !(m.mat.uv().is_empty() && ts.iter().all(|t| t.mat.uv().is_empty())) {
+            return None;
+        }
+        let mut us: Vec<BoxMesh> = room(ts.len());
+        for t in ts {
+            us.put(t.dup());
+        }
+        let mut ts = us;
+        if ts.len() > 1 && !all_apart(&ts) {
+            ts = vec![union_all(ts)];
+        }
+        ts.reverse();
+        while let Some(t) = ts.pop() {
+            let (l, h) = t.bbox();
+            // The first round it can join: past any of its own kind, and past others apart from it.
+            let mut to = rounds.len();
+            let mut i = rounds.len();
+            while i > 0 {
+                i = i.minus(1);
+                let (o, _, boxes) = rounds.at(i);
+                let apart = !boxes.iter().any(|(a, b)| boxes_overlap(l, h, *a, *b, 1e-6 * (1.0 + h.sub(l).len() + b.sub(*a).len())));
+                if *o == *op && apart {
+                    to = i;
+                }
+                if *o != *op && !apart {
+                    break;
+                }
+            }
+            if to == rounds.len() {
+                rounds.put((*op, Vec::new(), Vec::new()));
+            }
+            let r = rounds.at_mut(to);
+            r.1.put(t);
+            r.2.put((l, h));
+        }
+    }
+    if rounds.len() >= steps.len() {
+        return None;
+    }
+    let mut r = m.dup();
+    for (op, mut ts, _) in rounds {
+        let n = if op == Op::Union { shells(&r) } else { 0 };
+        if r.faces.len() < 4096 {
+            let mut all = ts.remove(0);
+            for t in ts.iter_mut() {
+                all.take(t);
+            }
+            ts = vec![all];
+        }
+        for t in &ts {
+            r = boolean_in(r, t, op);
+        }
+        discard(ts);
+        if op == Op::Union && shells(&r) != n {
+            return None;
+        }
+    }
+    if is_watertight(&r) { Some(r) } else { None }
+}
+
 // ------------------------------------------------------------ local booleans
 //
 // Each polygon is split only by the planes of the other solid's polygons that
