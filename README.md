@@ -82,7 +82,7 @@ The agent reads that, attaches the handle, and runs it again:
 One solid part with one hole through it (`g=1`, the handle loop). Then Bob renders the scene.
 
 **4. Get your files.** Pictures as PNG, animations as GIF or video, and models as GLB, STL, OBJ,
-3MF or STEP for Blender, a 3D printer, CAD, a game engine or a web page.
+3MF, STEP or USDZ for Blender, a 3D printer, CAD, a game engine, an iPhone or a web page.
 
 **See it live.** `bob-live scene.pipe` opens the scene in a live window on Windows, Linux and macOS
 and updates it on every save;
@@ -253,7 +253,8 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
   reports a file's bounds, volume and watertightness.
 - **CAD:** STEP. Each part is a solid with its name, colour and size; coplanar triangles are one face,
   curved sides stay facets.
-- **Everything else:** OBJ.
+- **iPhone and iPad, USD tools:** USDZ or USDA, with names and plain materials, in metres.
+- **Everything else:** OBJ, PLY, OFF, AMF, DAE, X3D or WRL.
 - **From one to another:** `bob convert part.glb part.step --from mm`.
 
 For a small, reproducible STL-to-slicer check, see the [3D printing handoff](docs/3d-printing.md).
@@ -326,7 +327,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
   [Metal on Apple Silicon](tools/metal/README.md) and [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
 - **Imports:** GLB, glTF, STL, OBJ, 3MF, PLY and OFF, with `load("file.glb")` (`yup=true` turns Y-up files
   that do not say so). Shapes and plain materials; no textures or animation.
-- **Exports:** GLB, STL, OBJ, 3MF and STEP.
+- **Exports:** GLB, STL, OBJ, 3MF, STEP, USDZ, USDA, PLY, OFF, AMF, DAE, X3D and WRL.
 - **Sculta scripts:** scripts that use only operations and options Bob has run unchanged. An
   unknown option is an error that names it, never a silent change.
 - **Materials:** one per part. `a | add(b)` keeps `a`'s and warns; keep differently coloured

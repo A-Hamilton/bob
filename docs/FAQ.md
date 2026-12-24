@@ -208,12 +208,14 @@ Bob's work in Blender, export GLB (File > Import > glTF) or use
 
 ## Which export formats does Bob write? What is missing?
 
-`--out file.glb`, `.stl`, `.obj`, `.3mf`, `.step`. GLB carries PBR materials, the
+`--out file.glb`, `.stl`, `.obj`, `.3mf`, `.step`, `.usdz`, `.usda`, `.ply`, `.off`, `.amf`, `.dae`, `.x3d` and `.wrl`. GLB carries PBR materials, the
 lights and the camera; `--scene` only makes it carry every part instead of the last. STL is for
 3D printing. OBJ is the plain mesh. 3MF is for 3D printing too: it keeps each part's name and base
 colour, and its size in millimetres, converted from `units()` (metres unless the script says
 otherwise). Every part in it must be watertight. STEP is for CAD programs, with the same names, colours,
 units and rule: its faces are planes, so a cylinder is a prism with many sides.
+USDZ opens on an iPhone or iPad, USDA is the same as text; they have names, plain materials and metres.
+The rest is for programs that ask for them.
 
 `--out` writes the last part, or, when parts are bound to a skeleton, all of the bound parts, in any
 format, and a warning names the parts it left out. `--scene` writes every part.

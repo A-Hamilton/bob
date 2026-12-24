@@ -180,7 +180,7 @@ class Read(unittest.TestCase):
     def test_convert(self):
         doc, data = gltf([{"name": "one", "mesh": 0}, {"name": "two", "mesh": 0, "translation": [5, 0, 0]}], scene=(0, 1))
         (self.dir / "a.glb").write_bytes(glb(doc, data))
-        for to, size in (("3mf", 1000), ("stl", 1), ("obj", 1), ("glb", 1)):
+        for to, size in (("3mf", 1000), ("ply", 1), ("off", 1), ("stl", 1), ("obj", 1), ("glb", 1)):
             run = self.bob("convert", self.dir / "a.glb", self.dir / f"b.{to}")
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("parts=2", run.stdout)

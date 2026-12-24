@@ -2,17 +2,18 @@
 // `fill` goes through; the solids of a STEP file are made here.
 
 use crate::at::cold::{At, AtMut};
-use crate::conv::{Shift, Strict};
-use crate::export::{mean_color, solid, unit_mm};
+use crate::conv::{Shift, Strict, ToF64};
+use crate::export::{mean_color, part_pivot, shade, solid, unit_mm, weld, yup, zip, Xml};
 use crate::math::*;
 use crate::mesh::*;
 use crate::packed::{DATA, STARTS};
-use crate::text::{Fail, Piece, Sep};
+use crate::text::{is, Fail, Piece, Quoted, Sep};
 use crate::uv::inflate;
 
-// The patterns, by their numbers for `unpacked`.
+// The patterns, by their numbers for `unpacked`: five of STEP, then PLY and those that follow it in
+// `cli::WRITES`.
 const STEP: usize = 7;
-
+const PLY: usize = 12;
 
 /// A part as the patterns see it.
 #[derive(Clone, Copy)]
@@ -34,6 +35,20 @@ struct Fill<'a> {
     /// Lists made beforehand, and what is added to the numbers of a STEP file.
     lists: [String; 2],
     base: usize,
+    /// The mesh of the part that `load` read last, each vertex with its normal if they are asked for,
+    /// and how many vertices there were in the parts before it, if its triangles count from there.
+    vs: Vec<V3>,
+    ns: Vec<V3>,
+    ts: Vec<[u32; 3]>,
+    from: usize,
+    /// Vertices and triangles in all.
+    all: [usize; 2],
+    /// Whether this is the first round of a loop.
+    first: bool,
+    /// How a mesh is read: 0 as it is, 1 with normals, 2 as a closed solid; and how large it gets.
+    kind: usize,
+    size: Real,
+    bad: Result<(), Fail>,
 }
 
 /// A text in quotes for STEP: letters outside ASCII are written by their numbers.
@@ -62,16 +77,16 @@ impl<'a> Piece for Step<'a> {
     }
 }
 
-/// A number with a point, as STEP wants it.
+/// A number to a billionth, with a point if it is so, as STEP wants it.
 #[derive(Clone, Copy)]
-struct Dot(Real);
+struct Dot(Real, bool);
 
 impl Piece for Dot {
     #[inline(never)]
     fn put_to(self, out: &mut String) {
         let at = out.len();
         put!(*out, (self.0 * 1e9).round() / 1e9 + 0.0);
-        if !out.as_bytes().iter().skip(at).any(|b| *b == b'.') {
+        if self.1 && !out.as_bytes().iter().skip(at).any(|b| *b == b'.') {
             put!(*out, '.');
         }
     }
@@ -85,7 +100,7 @@ impl<'a> Fill<'a> {
             all.put(Shape { name, m });
         }
         let end = STARTS.len().minus(1);
-        Fill { texts: inflate(DATA, *STARTS.at(end)), out: String::new(), parts: all, part: 0, at: V3::zero(), lists: [String::new(), String::new()], base: 0 }
+        Fill { texts: inflate(DATA, *STARTS.at(end)), out: String::new(), parts: all, part: 0, at: V3::zero(), lists: [String::new(), String::new()], base: 0, vs: Vec::new(), ns: Vec::new(), ts: Vec::new(), from: 0, all: [0; 2], first: true, kind: 0, size: rl(1.0), bad: Ok(()) }
     }
 
     /// Adds pattern `k`.
@@ -108,15 +123,53 @@ impl<'a> Fill<'a> {
             }
             let c = *self.texts.at(i);
             i = i.up();
-            let p = self.parts.get(self.part);
+            if c == b')' {
+                return i;
+            }
+            if let b'p' | b'v' | b'n' | b't' = c {
+                i = self.rounds(c, i, end);
+                continue;
+            }
+            let Some(p) = self.parts.get(self.part).copied() else { continue };
+            let mt: &Material = &p.m.mat;
+            let see = v3(mt.metallic, mt.roughness, mt.alpha * (1.0 - 0.8 * mt.transmission));
             match c {
                 b';' => put!(self.out, '\n'),
-                b'x' => put!(self.out, Dot(self.at.x)),
-                b'y' => put!(self.out, Dot(self.at.y)),
-                b'z' => put!(self.out, Dot(self.at.z)),
+                b'x' => self.number(self.at.x),
+                b'y' => self.number(self.at.y),
+                b'z' => self.number(self.at.z),
                 b'i' => put!(self.out, self.part),
-                b'C' => self.at = p.map_or(V3::zero(), |p| srgb3(mean_color(&p.m.mat))),
-                b'S' => put!(self.out, Step(p.map_or("", |p| p.name))),
+                b'j' => put!(self.out, self.part.up()),
+                b'V' => put!(self.out, *self.all.at(0)),
+                b'T' => put!(self.out, *self.all.at(1)),
+                b'W' => put!(self.out, self.all.at(0).times(3)),
+                // The triangles of all parts count on.
+                b'0' => {
+                    self.vs.clear();
+                    self.from = 0;
+                }
+                b'l' => self.at = extent(&self.vs).0,
+                b'u' => self.at = extent(&self.vs).1,
+                b',' if self.first => {}
+                b',' => put!(self.out, ','),
+                b'C' => self.at = srgb3(mean_color(mt)),
+                b'D' => {
+                    let c = srgb3(mean_color(mt)).mul(rl(255.0));
+                    self.at = v3(c.x.round(), c.y.round(), c.z.round());
+                }
+                b'L' => self.at = mean_color(mt),
+                b'E' => self.at = mt.emissive.mul(mt.emission_strength),
+                b'M' => self.at = see,
+                b'U' => self.at = V3::splat(rl(1.0)).sub(see),
+                b'P' => self.at = yup(part_pivot(p.m, 0)).mul(self.size),
+                b'S' => put!(self.out, Step(p.name)),
+                b'N' => put!(self.out, Xml(p.name)),
+                b'Q' => put!(self.out, Quoted(p.name, true)),
+                b'I' => {
+                    let s = self.ident(p.name);
+                    put!(self.out, s);
+                }
+                b'h' => self.load(p),
                 b'A' => put!(self.out, &self.lists[0]),
                 b'B' => put!(self.out, &self.lists[1]),
                 b'#' => {
@@ -127,10 +180,107 @@ impl<'a> Fill<'a> {
                     }
                     put!(self.out, '#', self.base.plus(n));
                 }
-                _ => return i,
+                _ => {}
             }
         }
         i
+    }
+
+    #[inline(never)]
+    fn number(&mut self, x: Real) {
+        put!(self.out, Dot(x, self.base > 0));
+    }
+
+    /// Goes through what follows from `i` on to its `~)` once for each part, vertex, normal or triangle,
+    /// and returns the place after it.
+    #[inline(never)]
+    fn rounds(&mut self, what: u8, i: usize, end: usize) -> usize {
+        let n = match what {
+            b'p' => self.parts.len(),
+            b'v' => self.vs.len(),
+            b'n' => self.ns.len(),
+            _ => self.ts.len(),
+        };
+        for k in 0..n {
+            self.first = k == 0;
+            match what {
+                b'p' => self.part = k,
+                b'v' => self.at = *self.vs.at(k),
+                b'n' => self.at = *self.ns.at(k),
+                _ => {
+                    let f = |i: usize| rl((*self.ts.at(k).at(i) as usize).plus(self.from).f64());
+                    self.at = v3(f(0), f(1), f(2));
+                }
+            }
+            self.fill(i, end);
+        }
+        // To the end of the loop.
+        let (mut i, mut deep) = (i, 1usize);
+        while deep > 0 && i < end {
+            if *self.texts.at(i) == b'~' {
+                i = i.up();
+                match *self.texts.at(i) {
+                    b')' => deep = deep.minus(1),
+                    b'p' | b'v' | b'n' | b't' => deep = deep.up(),
+                    _ => {}
+                }
+            }
+            i = i.up();
+        }
+        i
+    }
+
+    /// Reads the mesh of a part, those with normals about the pivot of the part and Y up.
+    #[inline(never)]
+    fn load(&mut self, p: Shape) {
+        if self.kind == 0 {
+            self.from = self.from.plus(self.vs.len());
+        }
+        let got = match self.kind {
+            0 => Ok(p.m.tri_mesh()),
+            2 => solid("AMF", p.name, p.m, self.size),
+            _ => {
+                let sh = weld(&shade(p.m), &mut Vec::new());
+                let o = part_pivot(p.m, 0);
+                self.ns.clear();
+                for n in &sh.nrm {
+                    let r = |x: Real| (x * 1e4).round() / 1e4;
+                    self.ns.put(yup(v3(r(n.x), r(n.y), r(n.z))));
+                }
+                let (mut vs, mut ts) = (Vec::new(), Vec::new());
+                for v in &sh.pos {
+                    vs.put(yup(v.sub(o)).mul(self.size));
+                }
+                for t in 0..sh.idx.len() / 3 {
+                    ts.put([*sh.idx.at(t.times(3)), *sh.idx.at(t.times(3).plus(1)), *sh.idx.at(t.times(3).plus(2))]);
+                }
+                Ok((vs, ts))
+            }
+        };
+        match got {
+            Ok((vs, ts)) => (self.vs, self.ts) = (vs, ts),
+            Err(e) => self.bad = Err(e),
+        }
+        self.all = [self.vs.len(), self.ts.len()];
+    }
+
+    /// The name of a part as an identifier, not that of another part.
+    #[inline(never)]
+    fn ident(&self, name: &str) -> String {
+        let mut s = String::new();
+        for c in name.chars() {
+            if s.is_empty() && !c.is_ascii_alphabetic() {
+                put!(s, 'p');
+            }
+            put!(s, if c.is_ascii_alphanumeric() { c } else { '_' });
+        }
+        if !is(&s, name) {
+            put!(s, '_', self.part);
+            while self.parts.iter().any(|p| is(p.name, &s)) {
+                put!(s, '_');
+            }
+        }
+        s
     }
 }
 
@@ -328,7 +478,7 @@ impl<'a> Fill<'a> {
         let mut k = 0;
         for c in t.bytes() {
             if c == b'%' {
-                put!(self.out, Dot(p.x), ',', Dot(p.y), ',', Dot(p.z));
+                put!(self.out, Dot(p.x, true), ',', Dot(p.y, true), ',', Dot(p.z, true));
             } else {
                 put!(self.out, c as char);
             }
@@ -530,5 +680,24 @@ pub fn step(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, Fail> {
 
 /// A file of kind `to`, as `cli::WRITES` has them.
 pub fn write(to: usize, parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, Fail> {
-    if to == 3 { crate::export::mf3(parts, unit) } else { step(parts, unit) }
+    let k = match to {
+        3 => return crate::export::mf3(parts, unit),
+        4 | 5 => return step(parts, unit),
+        _ => to.minus(6),
+    };
+    let mut f = Fill::new(parts);
+    // PLY and OFF have the numbers as they are, AMF millimetres, the others metres.
+    f.kind = if k < 2 { 0 } else if k == 2 { 2 } else { 1 };
+    f.size = if k < 2 { rl(1.0) } else if k == 2 { unit_mm(unit) } else { unit_mm(unit) / 1000.0 };
+    for (_, m) in parts {
+        let (vs, ts) = m.tri_mesh();
+        f.all = [f.all.at(0).plus(vs.len()), f.all.at(1).plus(ts.len())];
+    }
+    f.add(PLY.plus(k.min(6)));
+    let out = std::mem::take(&mut f.out).into_bytes();
+    let bad = std::mem::replace(&mut f.bad, Ok(()));
+    discard(f);
+    bad?;
+    // USDZ is a zip archive with a USDA file.
+    Ok(if k == 7 { zip(&[("model.usda", std::str::from_utf8(&out).unwrap_or(""))], false) } else { out })
 }
