@@ -131,6 +131,18 @@ class UvTests(unittest.TestCase):
         self.assertEqual(uvs, [(0.0, 0.0)] * 6)
         self.assertEqual(len(doc['accessors']), 4)
 
+    def test_camera_only_scene_stays_json_only(self):
+        doc = {
+            'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0]}],
+            'nodes': [{'camera': 0, 'translation': [0, 1, 2]}],
+            'cameras': [{'type': 'perspective', 'perspective': {'yfov': 0.8, 'znear': 0.1}}],
+        }
+        write_glb(self.src, doc, b'')
+        self.assertEqual(main([self.src, self.dst]), 0)
+        self.assertEqual(read_glb(self.dst), (doc, bytearray()))
+        done = subprocess.run([sys.executable, CHECK, self.dst], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
     def test_output_passes_structural_check(self):
         tiny_glb(self.src, tscale=2.0)
         main([self.src, self.dst, '--double-sided'])

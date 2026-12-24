@@ -207,8 +207,6 @@ def main(argv=None):
     if not (a.scale > 0 and math.isfinite(a.scale)):
         ap.error('--scale must be a positive number')
     doc, binary = read_glb(a.src)
-    if not doc.get('buffers'):
-        doc['buffers'] = [{'byteLength': 0}]
     n = add_uvs(doc, binary, a.scale, a.double_sided)
     write_glb(a.dst, doc, binary)
     print(f'{a.dst}: TEXCOORD_0 added to {n} primitive(s)')
