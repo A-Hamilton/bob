@@ -1508,7 +1508,7 @@ pub fn extrude2d(pts: &Vec<(Real, Real)>, z0: Real, z1: Real) -> BoxMesh {
 /// Circular tube along a polyline path.
 #[inline(never)]
 pub fn tube(path_in: &Vec<V3>, r: Real, segs: usize, closed: bool) -> BoxMesh {
-    sweep(path_in, &circle(r, segs), &vec![rl(1.0)], rl(0.0), closed, false)
+    sweep(path_in, &circle(r, segs), &vec![rl(1.0)], rl(0.0), closed, false, V3::zero(), 0)
 }
 
 /// `n` points on a circle of radius `r` around the origin, counter-clockwise from +x.
@@ -1553,9 +1553,11 @@ pub fn turn(v: V3, a: V3, b: V3) -> V3 {
 /// carried along it by parallel transport. Ring i of n is scaled by `scale` (values spread evenly
 /// over the points) and turned by `twist` degrees times i / (n - 1). `up` starts the frame as
 /// Sculta does: x along d x Z (d x X when the start is within about 26 degrees of vertical) and y
-/// along d x x, where d is the start direction (p1 - p[n-1] on a closed path).
+/// along d x x, where d is the start direction (p1 - p[n-1] on a closed path). With `top`, y stays
+/// on its side all along instead, and a path that runs along it gives nothing. `cap` 1 rounds both
+/// ends of an open path, 2 the last one.
 #[inline(never)]
-pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twist: Real, closed: bool, up: bool) -> BoxMesh {
+pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twist: Real, closed: bool, up: bool, top: V3, cap: usize) -> BoxMesh {
     // Repeated points have no direction; drop them (and a closing point equal to the first).
     let mut size = rl(1.0);
     for p in prof {
@@ -1607,7 +1609,8 @@ pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twi
         let bis_len = bis.len();
         // A closed sweep cannot form a mitre where the path doubles back.
         if closed && up && bis_len <= rl(1e-9) {
-            return Mesh::new();
+            rings.clear();
+            break;
         }
         let t = if bis_len > rl(1e-9) { bis.norm_in() } else { d_in };
         // Mitre a bend: the ring lies in the bisecting plane, stretched along the bend
@@ -1618,7 +1621,13 @@ pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twi
         let k = if bend.len() > rl(1e-9) { bend.norm_in() } else { V3::zero() };
         // Parallel transport of the frame: turned with the path for sweeps, and for tubes turned
         // through the incoming leg so the frame stays aligned through mitred corners.
-        let u = if up && i > 0 {
+        let u = if top.len2() > rl(0.0) {
+            if fmin(top.cross(d_in).len(), top.cross(d_out).len()) < top.len() * 1e-6 {
+                rings.clear();
+                break;
+            }
+            t.cross(top).norm()
+        } else if up && i > 0 {
             turn(prev_u, prev_t, t)
         } else if i > 0 {
             turn(turn(prev_u, prev_t, d_in), d_in, t)
@@ -1626,7 +1635,7 @@ pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twi
             prev_u.sub(t.mul(prev_u.dot(t))).norm()
         };
         prev_t = t;
-        let w = t.cross(u);
+        let w = if top.len2() > rl(0.0) { u.cross(t) } else { t.cross(u) };
         prev_u = u;
         let f = rl(i.f64()) / (n - 1).f64();
         let s = spread(scale, f);
@@ -1641,7 +1650,48 @@ pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twi
         rings.put(ring);
         i = i.plus(1);
     }
-    skin(&rings, closed)
+    if !closed && !rings.is_empty() {
+        if cap == 1 {
+            rings.reverse();
+            round_end(&mut rings, *path.at(0), d0.neg());
+            rings.reverse();
+        }
+        if cap > 0 {
+            round_end(&mut rings, *path.at(n.minus(1)), prev_t);
+        }
+    }
+    discard(path);
+    let mut m = skin(&rings, closed);
+    discard(rings);
+    if cap > 0 || scale.iter().any(|s| *s == rl(0.0)) {
+        // A ring that is a point.
+        weld(&mut m, tol);
+        m.orient();
+    }
+    m
+}
+
+/// Puts rings on a ball round `at` after the last of `rings`, up to its tip on the side of d.
+#[inline(never)]
+fn round_end(rings: &mut Vec<Vec<V3>>, at: V3, d: V3) {
+    let end = rings.len().minus(1);
+    let mut high = rl(0.0);
+    for p in rings.at(end) {
+        calm();
+        high = fmax(high, p.to(at));
+    }
+    for j in 1..if high > rl(0.0) { 5 } else { 1 } {
+        calm();
+        let a = PI * 0.125 * j.f64();
+        // The tip is one point.
+        let (c, s) = (if j == 4 { rl(0.0) } else { a.cos() }, high * a.sin());
+        let mut ring = Vec::new();
+        for p in rings.at(end) {
+            calm();
+            ring.put(at.add(p.sub(at).mul(c)).add(d.mul(s)));
+        }
+        rings.put(ring);
+    }
 }
 
 /// Joins loops of points, all the same length, into a solid: quads between neighbours and flat caps

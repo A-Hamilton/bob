@@ -58,6 +58,12 @@ if ! python3 bench/test_unwrap.py; then status=1; fi
 echo "== smooth blends (bench/test_blend.py)"
 if ! python3 bench/test_blend.py; then status=1; fi
 
+echo "== shear, noise, scatter, caps, repair (bench/test_deform_more.py)"
+if ! python3 bench/test_deform_more.py; then status=1; fi
+
+echo "== assert and measuring (bench/test_assert.py)"
+if ! python3 bench/test_assert.py; then status=1; fi
+
 echo "== transparent render (RGBA, corner alpha 0, centre alpha 255)"
 tdir=$(mktemp -d)
 printf 'b = box(1, 1, 1)\nrender(size=(64, 36), spp=4, transparent=true)\n' > "$tdir/t.pipe"

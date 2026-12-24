@@ -10,6 +10,7 @@ import os
 import random
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 BOB = os.environ.get("BOB", str(Path(__file__).resolve().parents[1] / "bazel-bin/bob"))
@@ -61,6 +62,23 @@ for op, signs in [("add", (1, 1, 1)), ("cut", (-1, 1, -1)), ("intersect", (-1, -
         j = run("a = box(2, 2, 2) | smooth_%s(sphere(0.8, segs=96, rings=48, at=(0, 0, 1)), %g, voxel_size=0.04)" % (op, r))
         p, w = j["parts"]["a"], want(*signs, r)
         check(p["watertight"] and abs(p["volume"] - w) < 0.012 * w, "smooth_%s r=%g: volume %s, not %.4f" % (op, r, p["volume"], w))
+
+# How far the corners and the middles of the faces are from the blend, with the size of the grid left to
+# the program. Sculta 0.5.0 has 0.0011, 0.0004 and 0.0021 on average with about as many faces.
+with tempfile.TemporaryDirectory() as d:
+    for op, signs, most in [("add", (1, 1, 1), 0.0015), ("cut", (-1, 1, -1), 0.0015), ("intersect", (-1, -1, -1), 0.0035)]:
+        f = os.path.join(d, "a.obj")
+        subprocess.run([BOB, "eval", "-", "--out", f], input="a = box(2, 2, 2) | smooth_%s(sphere(0.8, segs=96, rings=48, at=(0, 0, 1)), 0.3)" % op, capture_output=True, text=True, timeout=60)
+        vs, off = [], []
+        for line in open(f):
+            w = line.split()
+            if w and w[0] == "v":
+                vs.append([float(x) for x in w[1:4]])
+            if w and w[0] == "f":
+                ps = [vs[int(x.split("/")[0]) - 1] for x in w[1:]]
+                for p in [ps[0], [sum(x) / len(ps) for x in zip(*ps)]]:
+                    off.append(abs(signs[2] * smin(signs[0] * box(*p, 1), signs[1] * ball(*p), 0.3)))
+        check(off and sum(off) / len(off) < most and max(off) < 0.05, "smooth_%s: %.4f off on average, %.4f at most" % (op, sum(off) / len(off), max(off)))
 
 for s in ["box(1, 1, 1) | smooth_add(box(1, 1, 1), 0)", "box(1, 1, 1) | smooth_add(box(1, 1, 1), -1)", "box(1, 1, 1) | smooth_add(5)",
           "box(1, 1, 1) | smooth_cut(box(3, 3, 3), 0.1)", "box(1, 1, 1) | smooth_intersect(box(1, 1, 1, at=(9, 0, 0)), 0.1)",
