@@ -1,6 +1,29 @@
 # Exporting FBX with Bob
 
-The optional build writes FBX 7.4 binary files directly. The exporter is part of the Bob executable, works offline and needs no converter, Autodesk SDK or Blender installation. Run `bob spec fbx` for a short reference.
+`bob-fbx` is Bob with one more format: it writes FBX 7.4 binary files directly. It is a download of its own, works offline and needs no converter, Autodesk SDK or Blender installation. Run `bob-fbx spec fbx` for a short reference.
+
+```sh
+curl -LO https://github.com/Bndrwe/bob/releases/download/v1.2.2/bob-fbx-linux-x86_64
+curl -LO https://github.com/Bndrwe/bob/releases/download/v1.2.2/SHA256SUMS-fbx
+sha256sum -c --ignore-missing SHA256SUMS-fbx
+mkdir -p ~/.local/bin && install -m 755 bob-fbx-linux-x86_64 ~/.local/bin/bob-fbx
+```
+
+On Windows, in PowerShell:
+
+```powershell
+curl.exe -Lo bob-fbx.exe https://github.com/Bndrwe/bob/releases/download/v1.2.2/bob-fbx-windows-x86_64.exe
+.\bob-fbx.exe spec fbx
+```
+
+On a Mac (`bob-fbx-macos-x86_64` for one with an Intel processor):
+
+```sh
+curl -fL --create-dirs -o ~/.local/bin/bob-fbx https://github.com/Bndrwe/bob/releases/download/v1.2.2/bob-fbx-macos-arm64
+chmod +x ~/.local/bin/bob-fbx
+```
+
+GitHub's machines build these files with rustc and test each one on a system of its own kind; one that fails is not on the release. The file for Linux is not the proved one and needs glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9). `bob_proved` below is proved.
 
 ## Build the exporter
 
@@ -18,7 +41,7 @@ See the [native builder](../tools/native/README.md) for Rust prerequisites. For 
 
 ## Try it
 
-Use the executable above in place of `bob` in these examples.
+Use `bob-fbx` in place of `bob` in these examples.
 
 ```sh
 bob eval --shape blink=1 --out pip.fbx examples/game_character.pipe
@@ -29,7 +52,12 @@ In Blender, choose **File → Import → FBX** and leave scale at 1. The first e
 
 ## What arrives in other programs
 
-The files were checked in Blender 5.3.1, with its own importer (**File → Import → FBX**) and with the older add-on in Python: points, faces, skeletons, clips and shapes come out as in the GLB of the same script. Maya, Unreal Engine, Unity and Godot have not been tried. GLB carries more of Bob's materials, so prefer it where a program reads both.
+The files were checked in Blender 5.3.1, with its own importer (**File → Import → FBX**) and with the older add-on in Python: points, faces, skeletons, clips and shapes come out as in the GLB of the same script. The author of the exporter [reports](https://github.com/Bndrwe/bob/pull/191) imports of Pip, the first example, into two more:
+
+- **Maya 2027**: each take, with 58 joints, ten skin clusters and a working `blink`.
+- **Unreal Engine 5.9** (Interchange): the skeletal mesh, its skeleton, six sequences and `blink`, without a warning or an error, with the import of materials and textures switched off.
+
+Unity and Godot have not been tried. GLB carries more of Bob's materials, so prefer it where a program reads both. What to expect:
 
 - **Metal and alpha**: Blender's own importer leaves both out for files that Blender did not write. The older add-on has them.
 - **Glass and clearcoat** arrive in neither importer.

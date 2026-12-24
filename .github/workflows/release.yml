@@ -5,6 +5,9 @@
 # the same sources and tested on machines of their own. A program goes on the release only if all of its tests pass;
 # one that fails stops none of the others, and the installers use their fallbacks where there is none.
 #
+# bob-fbx, the same with FBX files, comes last: it starts when everything else is on the release, so that nothing waits
+# for it, and has its own job to go there.
+#
 # To do that second part again for a release that exists, start this by hand (Actions > release > Run workflow) with
 # its tag, and with `replace` if the Linux file of dist/ is to take the place of the one there. The sources are those
 # of the branch it is started on, so a fix needs no new version. To stop waiting for a machine, cancel the run: what
@@ -426,7 +429,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: "tested-${{ matrix.name }}", path: "${{ env.BOB }}", overwrite: true }
 
-  # The only job after the first that changes the release. It runs whatever became of the others, and only one at a time.
+  # The only job after the first that changes the release, but for the one of bob-fbx. It runs whatever became of the others, and only one at a time.
   attach:
     needs: [linux, windows, macos, gpu]
     if: ${{ always() && needs.linux.result == 'success' }}
@@ -489,4 +492,132 @@ jobs:
           }
           sums SHA256SUMS bob-linux-x86_64 bob-windows-x86_64.exe bob-macos-arm64 bob-macos-x86_64
           sums SHA256SUMS-gpu bob-gpu-linux-x86_64 bob-gpu-windows-x86_64.exe
+          exit $missing
+
+  # bob-fbx (tools/fbx). Its jobs wait for `attach`, whatever became of it, and no other job waits for them.
+  fbx-windows-build:
+    needs: [linux, reference, attach]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.reference.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal --component rust-src --no-self-update --target x86_64-pc-windows-gnu
+      - run: command -v llvm-dlltool || { sudo apt-get update -qq && sudo apt-get install -y -qq llvm; }
+      - run: python3 tools/fbx/build.py windows
+      - uses: actions/upload-artifact@v4
+        with: { name: fbx-windows, path: target/bob-fbx-windows-x86_64.exe, overwrite: true }
+
+  fbx:
+    needs: [linux, reference, attach, fbx-windows-build]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.reference.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, name: linux, file: bob-fbx-linux-x86_64, target: x86_64-unknown-linux-gnu, python: python3 }
+          - { runner: windows-latest, name: windows, file: bob-fbx-windows-x86_64.exe, python: python }
+          - { runner: macos-15, name: macos, file: bob-fbx-macos-arm64, target: aarch64-apple-darwin, python: python3 }
+          - { runner: macos-15-intel, name: macos-intel, file: bob-fbx-macos-x86_64, target: x86_64-apple-darwin, python: python3 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      BOB: target/${{ matrix.file }}
+      PYTHONUTF8: 1
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: reference, path: target }
+      - uses: actions/download-artifact@v4
+        if: matrix.name == 'windows'
+        with: { name: fbx-windows, path: target }
+      - name: Build
+        if: matrix.name != 'windows'
+        run: |
+          rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal --component rust-src --no-self-update --target ${{ matrix.target }}
+          python3 tools/fbx/build.py ${{ matrix.name }}
+          [ ! -e target/bob-fbx-linux-rust ] || mv target/bob-fbx-linux-rust "$BOB"
+        timeout-minutes: 25
+      - name: Asks for no newer C library than glibc 2.34
+        if: runner.os == 'Linux'
+        run: |
+          newest=$(objdump -T $BOB | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -n 1)
+          echo "The newest is $newest."
+          [ "$(printf '%s\n' GLIBC_2.34 "$newest" | sort -V | tail -n 1)" = GLIBC_2.34 ]
+      - if: runner.os == 'macOS'
+        run: codesign --verify --verbose $BOB && otool -L $BOB && ls -l $BOB
+      - name: Starts, with the version of the release
+        id: starts
+        run: |
+          chmod +x $BOB
+          $BOB version
+          [ "v$($BOB version | awk 'NR == 1 {print $2}' | tr -d '\r')" = "${{ needs.linux.outputs.tag }}" ]
+        timeout-minutes: 5
+      - name: FBX files
+        if: ${{ !cancelled() && steps.starts.outcome == 'success' }}
+        run: ${{ matrix.python }} bench/test_fbx.py -v
+        timeout-minutes: 5
+      - name: Same results as the Linux file for the other formats
+        if: ${{ !cancelled() && steps.starts.outcome == 'success' }}
+        run: ${{ matrix.python }} tools/native/compare.py check target/same.json
+        timeout-minutes: 8
+      - name: MCP server with FBX
+        if: ${{ !cancelled() && steps.starts.outcome == 'success' }}
+        run: BOB="$PWD/$BOB" BOB_FBX=1 ${{ matrix.python }} tools/mcp/test_mcp.py -v
+        timeout-minutes: 5
+      # Only a program that passed everything above gets here. The name is not one that `attach` looks for.
+      - uses: actions/upload-artifact@v4
+        with: { name: "fbx-tested-${{ matrix.name }}", path: "${{ env.BOB }}", overwrite: true }
+
+  attach-fbx:
+    needs: [linux, fbx]
+    if: ${{ always() && needs.linux.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency: attach-fbx
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true  # there may be none
+        with: { pattern: "fbx-tested-*", path: tested, merge-multiple: true }
+      - name: Attach the programs that passed, then their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.linux.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p tested now
+          again() { local s; for s in 5 15 30 60; do "$@" && return; sleep $s; done; "$@"; }
+          for f in tested/bob-fbx-*; do
+            again gh release upload "$TAG" "$f" --clobber || echo "::error::${f#tested/} could not be uploaded."
+          done
+          again gh release view "$TAG" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' > names
+          missing=0
+          # The checksums of what is on the release now, also from an earlier run.
+          for f in bob-fbx-linux-x86_64 bob-fbx-windows-x86_64.exe bob-fbx-macos-arm64 bob-fbx-macos-x86_64; do
+            if grep -qxF "$f" names; then
+              again gh release download "$TAG" -p "$f" -D now --clobber
+              (cd now && sha256sum "$f") >> SHA256SUMS-fbx
+              state="on the release already, not from this run"
+              if [ -e "tested/$f" ]; then
+                state="passed, attached"
+                cmp "tested/$f" "now/$f" || { state="**an older one**: the new one could not be uploaded"; missing=1; }
+              fi
+              echo "- $f: $state" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::$f is not on the release: its build or a test failed, see its job."
+              echo "- $f: **missing**, see its job" >> "$GITHUB_STEP_SUMMARY"
+              missing=1
+            fi
+          done
+          if [ -s SHA256SUMS-fbx ]; then
+            cat SHA256SUMS-fbx
+            again gh release upload "$TAG" SHA256SUMS-fbx --clobber
+          fi
           exit $missing
