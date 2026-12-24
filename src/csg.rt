@@ -987,7 +987,7 @@ pub fn boolean_near(a: &mut Mesh, b: &Mesh, tools: &[&Mesh], op: Op, same: bool,
     let mut outer = filled(nv, false);
     let (mut p, ray) = near_split(a, tools, (blo, bhi), 1e-6 * scale, ahi.sub(alo).max(V3::splat(rl(1e-9))).len(), &mut outer, same).ok_or(false)?;
     p.verts = std::mem::take(&mut a.verts);
-    let polys = local_polys(&p, b, op, &ray, scale, false, sides);
+    let polys = local_polys(&p, b, op, &ray, scale, false, sides, &mut false);
     a.verts = std::mem::take(&mut p.verts);
     discard(ray);
     // The corners of p on faces that stay go first in r, so that the weld keeps them in
@@ -1328,7 +1328,7 @@ fn boolean_try(a: &Mesh, b: &Mesh, op: Op, retry: bool) -> BoxMesh {
         // Before moving the tool, try joining cut endpoints at the scale
         // of the parts. The usual tolerance can erase a short cap segment
         // on a tiny extrusion while the wall keeps its matching edge.
-        let mut local = boolean_regions(a, b, op, true, false);
+        let mut local = boolean_regions(a, b, op, true, false, &mut false);
         if is_watertight(&local) {
             split_nonmanifold(&mut local);
             discard(r);
@@ -1357,18 +1357,21 @@ fn boolean_checked(a: &Mesh, b: &Mesh, op: Op) -> (BoxMesh, bool) {
     if a.faces.is_empty() || b.faces.is_empty() || !bbox_overlap(a, b) {
         return (boolean_impl(a, b, op), false);
     }
-    let local = boolean_local(a, b, op);
+    let mut flush = false;
+    let local = boolean_regions(a, b, op, false, false, &mut flush);
     let c = is_watertight(&local);
     if c || !(is_watertight(a) && is_watertight(b)) {
         return (local, c);
     }
     // Where faces of both lie in one plane, as at the flush end of a tool.
-    let r = boolean_regions(a, b, op, false, true);
-    if is_watertight(&r) {
-        discard(local);
-        return (r, true);
+    if flush {
+        let r = boolean_regions(a, b, op, false, true, &mut flush);
+        if is_watertight(&r) {
+            discard(local);
+            return (r, true);
+        }
+        discard(r);
     }
-    discard(r);
     // Long polygons that cross at grazing angles can leave cracks that their
     // triangles don't.
     if has_polygons(a) || has_polygons(b) {
@@ -3348,15 +3351,15 @@ pub fn boolean_once(a: &Mesh, b: &Mesh, op: Op) -> BoxMesh {
 
 /// Exact local boolean.
 fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> BoxMesh {
-    boolean_regions(a, b, op, false, false)
+    boolean_regions(a, b, op, false, false, &mut false)
 }
 
-fn boolean_regions(a: &Mesh, b: &Mesh, op: Op, relative: bool, sides: bool) -> BoxMesh {
+fn boolean_regions(a: &Mesh, b: &Mesh, op: Op, relative: bool, sides: bool, flush: &mut bool) -> BoxMesh {
     let (alo, ahi) = a.bbox();
     let (blo, bhi) = b.bbox();
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
     let rays = RayGrid::new(a, blo, bhi);
-    let polys = local_polys(a, b, op, &rays, scale, relative, sides);
+    let polys = local_polys(a, b, op, &rays, scale, relative, sides, flush);
     discard(rays);
     let mut r = from_polys(polys, &a.mat, a.smooth, rl(0.0), Vec::new());
     r.pivot = a.pivot.clone();
@@ -3379,8 +3382,9 @@ fn reach(boxes: &Vec<(V3, V3)>, mut i: usize, end: usize, lo: V3, hi: V3, pad: R
     (Grid::new(some), ids)
 }
 
-/// The faces of the local boolean, with `ray_a` for points inside a.
-fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relative: bool, sides: bool) -> Vec<Poly> {
+/// The faces of the local boolean, with `ray_a` for points inside a. Sets `flush` where faces or edges
+/// of both lie on one another.
+fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relative: bool, sides: bool, flush: &mut bool) -> Vec<Poly> {
     // The parts' own size, without the metre that `scale` adds: with that floor every
     // tolerance is proportionally coarser on small parts, so at 1e-3 scale a real 1e-9
     // overlap between two boxes sat exactly at the coincidence threshold and the
@@ -3438,7 +3442,7 @@ fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relativ
                 continue;
             }
             let mut parts: Vec<Poly> = Vec::new();
-            if let Some(polys) = face_region(p, &crossing, keep_out, keep_same, keep_opp, ray, eps, tol, sides) {
+            if let Some(polys) = face_region(p, &crossing, keep_out, keep_same, keep_opp, ray, eps, tol, sides, flush) {
                 for v in polys {
                     calm();
                     parts.put(Poly { v, n: p.n, w: p.w, id: u32::MAX, tag: ON_NONE });
@@ -3569,7 +3573,7 @@ fn pt_in_convex(c: V3, v: &Vec<V3>, n: V3, tol: Real) -> bool {
 /// built straight from the cross-section segments of the crossing faces.
 /// None when the configuration is degenerate (coplanar faces, segments along
 /// p's edges unless `sides`, unmatched loops): the caller then falls back to plane splitting.
-fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: bool, keep_opp: bool, ray: &RayGrid, eps: Real, tol: Real, sides: bool) -> Option<Vec<Vec<V3>>> {
+fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: bool, keep_opp: bool, ray: &RayGrid, eps: Real, tol: Real, sides: bool, flush: &mut bool) -> Option<Vec<Vec<V3>>> {
     let np = p.n;
     let k = p.v.len();
     // Outward edge normals of p (in its plane).
@@ -3715,6 +3719,7 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
         if runs { &mut along } else { &mut segs }.put((a, b));
     }
     discard(cands);
+    *flush = *flush || !along.is_empty() || !caps.is_empty();
     if !along.is_empty() && !sides {
         return None;
     }
