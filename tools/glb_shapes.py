@@ -224,7 +224,9 @@ def add_shapes(doc, binary, versions, least=1e-6):
             'NORMAL': vectors(doc, binary, [less(n[c], nrm[c]) for c in first])} for _, p, n in moved]
         mesh['weights'] = [0] * len(moved)
         mesh.setdefault('extras', {})['targetNames'] = [name for name, *_ in moved]
-        out[names[k]] = [name for name, *_ in moved]
+        # UV-mapped instances can share a name. Keep the shapes of every such mesh.
+        reported = out.setdefault(names[k], [])
+        reported.extend(name for name, *_ in moved if name not in reported)
     doc['buffers'][0]['byteLength'] = len(binary)
     idle = [name for name, *_ in versions if not any(name in s for s in out.values())]
     if idle:
