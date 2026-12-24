@@ -1,0 +1,410 @@
+// unwrap(): image coordinates (UVs) for a part, its surface cut into pieces that lie flat.
+//
+// A piece starts as the largest triangle left and grows over the edges that turn no more than an
+// angle. A new corner goes where the triangles around it, unfolded into the plane, put it on average.
+// A triangle that this would squeeze or draw out too far, or that would lie on the piece, is left for
+// another one. So cylinders and cones unroll as they are, a ball opens like a peel, and nothing folds
+// or overlaps.
+
+use crate::at::{At, AtMut};
+use crate::conv::{Strict, ToF64, ToU32, ToUsize};
+use crate::math::*;
+use crate::mesh::*;
+
+/// How much shorter or longer than on the part something may be.
+const LIMIT: f64 = 1.6;
+
+/// No half-edge.
+const NONE: u32 = u32::MAX;
+
+/// Half-edge h is side h % 3 of triangle h / 3.
+#[derive(Drop)]
+struct Net {
+    vs: Vec<V3>,
+    ts: Vec<[u32; 3]>,
+    /// Each half-edge's other one, or NONE where the surface is cut.
+    twin: Vec<u32>,
+    /// The place in the plane of the corner each half-edge starts at.
+    uv: Vec<V3>,
+    /// The number of each triangle's piece from 1 on, or 0.
+    piece: Vec<u32>,
+}
+
+fn next(h: u32) -> u32 {
+    if h % 3 == 2 { h.minus(2) } else { h.up() }
+}
+
+/// Whether triangles a and b, counter-clockwise, have no more than an edge in common.
+#[inline(never)]
+fn apart(a: &[V3], b: &[V3], eps: Real) -> bool {
+    let beside = |a: &[V3], b: &[V3]| {
+        (0..3).any(|i| {
+            let p = *a.at(i);
+            let d = a.at(if i == 2 { 0 } else { i.up() }).sub(p);
+            let e = eps * d.len();
+            b.iter().all(|x| d.cross(x.sub(p)).z <= e)
+        })
+    };
+    beside(a, b) || beside(b, a)
+}
+
+impl Net {
+    fn vert(&self, h: u32) -> u32 {
+        self.ts.at((h / 3) as usize)[(h % 3) as usize]
+    }
+
+    fn at(&self, h: u32) -> V3 {
+        *self.vs.at(self.vert(h) as usize)
+    }
+
+    /// Where the third corner of the triangle across half-edge h goes when it is unfolded.
+    #[inline(never)]
+    fn unfold(&self, h: u32) -> V3 {
+        let g = *self.twin.at(h as usize);
+        let a = self.at(g);
+        let (e, f) = (self.at(next(g)).sub(a), self.at(next(next(g))).sub(a));
+        let (p, q) = (*self.uv.at(next(h) as usize), *self.uv.at(h as usize));
+        let d = q.sub(p);
+        let (x, y) = (f.dot(e) / e.len2(), e.cross(f).len() / (e.len() * d.len()));
+        p.add(d.mul(x)).add(v3(-d.y * y, d.x * y, rl(0.0)))
+    }
+
+    /// Whether the triangle of half-edge h lies in the plane at u without too much change.
+    #[inline(never)]
+    fn fits(&self, h: u32, u: &[V3]) -> bool {
+        let a = self.at(h);
+        let (e, f) = (self.at(next(h)).sub(a), self.at(next(next(h))).sub(a));
+        let l = e.len();
+        let (x, y) = (f.dot(e) / l, e.cross(f).len() / l);
+        let s = u.at(1).sub(*u.at(0)).mul(rl(1.0) / l);
+        let t = u.at(2).sub(*u.at(0)).sub(s.mul(x)).mul(rl(1.0) / y);
+        // The squares of the longest and the shortest that a unit length becomes.
+        let (m, d) = ((s.len2() + t.len2()) * 0.5, s.cross(t).z);
+        let r = fmax(m * m - d * d, rl(0.0)).sqrt();
+        d > rl(0.0) && m + r < rl(LIMIT * LIMIT) && m - r > rl(1.0 / (LIMIT * LIMIT))
+    }
+
+    /// The new corner c of the triangle across half-edge h, seen from all the triangles of piece n around it.
+    #[inline(never)]
+    fn middle(&self, h: u32, n: u32, c: V3, near: Real) -> V3 {
+        let g = *self.twin.at(h as usize);
+        let (mut sum, mut count) = (c, rl(1.0));
+        for right in [false, true] {
+            // Side k of the triangle comes to the corner, or leaves it. What is across comes next.
+            let mut k = if right { next(next(g)) } else { next(g) };
+            for _ in 0..64 {
+                let j = *self.twin.at(k as usize);
+                if j == NONE || j / 3 == g / 3 || *self.piece.at((j / 3) as usize) != 0 {
+                    break;
+                }
+                let (p, q) = (next(j), next(next(j)));
+                let far = if right { q } else { p };
+                k = if right { p } else { q };
+                let o = *self.twin.at(far as usize);
+                if o != NONE && *self.piece.at((o / 3) as usize) == n {
+                    let p = self.unfold(o);
+                    if p.to(c) <= near {
+                        sum = sum.add(p);
+                        count = count + 1.0;
+                    }
+                }
+            }
+        }
+        sum.mul(rl(1.0) / count)
+    }
+
+    /// Grows piece n from triangle `first`, and gives its triangles.
+    #[inline(never)]
+    fn grow(&mut self, first: u32, n: u32, cell: Real, eps: Real, cells: &mut Vec<Vec<u32>>, pos: &mut Vec<(u32, V3)>) -> Vec<u32> {
+        let mut got = Vec::new();
+        let mut queue = vec![first.times(3)];
+        let mut i = 0;
+        while i < queue.len() {
+            let h = *queue.at(i);
+            i = i.up();
+            // The first triangle lies on its own first side.
+            let start = got.is_empty();
+            let g = if start { h } else { *self.twin.at(h as usize) };
+            if g == NONE || *self.piece.at((g / 3) as usize) != 0 {
+                continue;
+            }
+            let w = self.vert(next(next(g)));
+            let (e, f) = (self.at(next(g)).sub(self.at(g)), self.at(next(next(g))).sub(self.at(g)));
+            let u = if start {
+                let l = e.len();
+                [V3::zero(), v3(l, rl(0.0), rl(0.0)), v3(f.dot(e) / l, e.cross(f).len() / l, rl(0.0))]
+            } else {
+                let c = self.unfold(h);
+                let near = fmax(f.len(), f.sub(e).len()) * 0.5;
+                let (k, old) = *pos.at(w as usize);
+                let c = if k == n && old.to(c) <= near { old } else { self.middle(h, n, c, near) };
+                [*self.uv.at(next(h) as usize), *self.uv.at(h as usize), c]
+            };
+            if !self.fits(g, &u) {
+                continue;
+            }
+            // The other triangles of the piece in the cells it is in.
+            let (lo, hi) = (u[0].min(u[1]).min(u[2]), u[0].max(u[1]).max(u[2]));
+            let (x0, y0, x1, y1) = (PGrid::along(lo.x, cell), PGrid::along(lo.y, cell), PGrid::along(hi.x, cell), PGrid::along(hi.y, cell));
+            let mut clear = true;
+            for turn in 0..2 {
+                for y in y0..y1.up() {
+                    for x in x0..x1.up() {
+                        let k = hash32((x & 0xffff_ffff) as u32 ^ hash32((y & 0xffff_ffff) as u32)) as usize & cells.len().minus(1);
+                        let c = cells.at_mut(k);
+                        if turn == 1 {
+                            c.put(g / 3);
+                        } else if clear {
+                            clear = c.iter().all(|t| {
+                                let t = *t as usize;
+                                *self.piece.at(t) != n || apart(&u, &self.uv[t.times(3)..t.times(3).plus(3)], eps)
+                            });
+                        }
+                    }
+                }
+                if !clear {
+                    break;
+                }
+            }
+            if clear {
+                *self.piece.at_mut((g / 3) as usize) = n;
+                got.put(g / 3);
+                let mut k = g;
+                for (j, p) in u.iter().enumerate() {
+                    *self.uv.at_mut(k as usize) = *p;
+                    *pos.at_mut(self.vert(k) as usize) = (n, *p);
+                    if j > 0 || start {
+                        queue.put(k);
+                    }
+                    k = next(k);
+                }
+            }
+        }
+        discard(queue);
+        got
+    }
+
+    /// Turns the piece of triangles `got` so that the box around it is small, and higher than wide,
+    /// with its corner at 0. Gives the size of the box.
+    #[inline(never)]
+    fn square(&mut self, got: &Vec<u32>) -> V3 {
+        let mut rim = Vec::new();
+        for t in got {
+            for h in t.times(3)..t.times(3).plus(3) {
+                let j = *self.twin.at(h as usize);
+                let to = |a: u32, b: u32| self.uv.at(a as usize).to(*self.uv.at(b as usize)) > rl(0.0);
+                if j == NONE || to(j, next(h)) || to(h, next(j)) {
+                    rim.put(h);
+                }
+            }
+        }
+        let mut best = (rl(1e300), V3::zero(), V3::zero(), V3::zero());
+        let mut i = 0;
+        while i < rim.len() {
+            let h = *rim.at(i);
+            let d = self.uv.at(next(h) as usize).sub(*self.uv.at(h as usize)).norm();
+            let (lo, hi) = self.boxed(&rim, d);
+            let s = hi.sub(lo);
+            if s.x * s.y < best.0 * 0.999999 {
+                best = (s.x * s.y, d, lo, s);
+            }
+            i = i.plus((rim.len() / 64).up());
+        }
+        let (_, mut d, mut lo, s) = best;
+        if s.x > s.y {
+            // Another quarter turn.
+            d = v3(-d.y, d.x, rl(0.0));
+            lo = v3(lo.y, -lo.x - s.x, rl(0.0));
+        }
+        for t in got {
+            for h in t.times(3)..t.times(3).plus(3) {
+                let p = self.uv.at_mut(h as usize);
+                *p = turned(*p, d).sub(lo);
+            }
+        }
+        discard(rim);
+        if s.x > s.y { v3(s.y, s.x, rl(0.0)) } else { s }
+    }
+
+    /// The box around the starts of the half-edges `rim`, with direction d along x.
+    fn boxed(&self, rim: &Vec<u32>, d: V3) -> (V3, V3) {
+        let (mut lo, mut hi) = (V3::splat(rl(1e300)), V3::splat(rl(-1e300)));
+        for h in rim {
+            let p = turned(*self.uv.at(*h as usize), d);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        (lo, hi)
+    }
+}
+
+/// p with direction d along x.
+fn turned(p: V3, d: V3) -> V3 {
+    v3(p.dot(d), d.cross(p).z, rl(0.0))
+}
+
+/// Puts boxes of the sizes in `size`, in `order` and `pad` larger each way, into a strip `wide`: each
+/// upright or lying, where its top is lowest. `at` gets their corners, with z 1 where one lies. Gives
+/// how far they reach.
+#[inline(never)]
+fn pack(size: &Vec<V3>, order: &Vec<usize>, pad: Real, wide: Real, at: &mut Vec<V3>) -> Real {
+    // The outline of what is there: from each x on, its height.
+    let mut sky = vec![(rl(0.0), rl(0.0))];
+    let mut reach = rl(0.0);
+    for b in order {
+        let mut best = (V3::splat(rl(1e300)), rl(0.0), 0, 0, rl(0.0));
+        for lying in [rl(0.0), rl(1.0)] {
+            let s = size.at(*b).add(V3::splat(pad));
+            let s = if lying > rl(0.0) { v3(s.y, s.x, lying) } else { v3(s.x, s.y, lying) };
+            for i in 0..sky.len() {
+                let x = sky.at(i).0;
+                let (mut top, mut last, mut j) = (rl(0.0), rl(0.0), i);
+                while j < sky.len() && sky.at(j).0 < (x + s.x) * (1.0 - 1e-12) {
+                    last = sky.at(j).1;
+                    top = fmax(top, last);
+                    j = j.up();
+                }
+                // V3: the end along x, the top, and whether it lies.
+                if top + s.y < best.0.y && (i == 0 || x + s.x <= wide) {
+                    best = (v3(x + s.x, top + s.y, lying), top, i, j, last);
+                }
+            }
+        }
+        let (end, y, i, j, last) = best;
+        let x = sky.at(i).0;
+        *at.at_mut(*b) = v3(x, y, end.z);
+        reach = fmax(reach, fmax(end.x, end.y) - pad);
+        let mut rest = vec![(x, end.y), (end.x, last)];
+        rest.extend_from_slice(&sky[j..]);
+        sky.truncate(i);
+        sky.append(&mut rest);
+        // Nothing starts at the right end.
+        if sky.last().map_or(false, |l| l.0 >= wide) {
+            sky.pop();
+        }
+    }
+    reach
+}
+
+/// The UVs of m as `More::uv` has them, in the unit square: cut where it turns more than `angle`
+/// degrees, the pieces `margin` apart. None if that leaves them no room.
+#[inline(never)]
+pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Option<Vec<V3>> {
+    let (vs, ts) = m.tri_mesh();
+    let n = ts.len();
+    let mut keys = room(n.times(3));
+    // Twice the area of each triangle, and its direction.
+    let mut dir: Vec<V3> = room(n);
+    let (mut area, mut long) = (rl(0.0), rl(0.0));
+    for t in &ts {
+        let [a, b, c] = *t;
+        let (p, q, r) = (*vs.at(a as usize), *vs.at(b as usize), *vs.at(c as usize));
+        let d = q.sub(p).cross(r.sub(p));
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            keys.put(pkey(u.min(v), u.max(v)));
+        }
+        area = area + d.len() * 0.5;
+        long = fmax(long, fmax(p.to(q), fmax(q.to(r), r.to(p))));
+        dir.put(d);
+    }
+    let mut net = Net { vs, ts, twin: filled32(n.times(3), NONE), uv: filled(n.times(3), v3(rl(0.0), rl(0.0), rl(1.0))), piece: filled32(n, 0) };
+    let order = sort_order(&keys);
+    let tight = deg(angle).cos() - 1e-9;
+    let tiny = long * long * 1e-10;
+    let mut i = 0;
+    while i.up() < order.len() {
+        let (g, h) = (*order.at(i), *order.at(i.up()));
+        let key = *keys.at(g);
+        let same = |k: usize| k < order.len() && *keys.at(*order.at(k)) == key;
+        if same(i.up()) && !same(i.plus(2)) && net.vert(g.u32()) != net.vert(h.u32()) {
+            let (a, b) = (*dir.at(g / 3), *dir.at(h / 3));
+            if fmin(a.len(), b.len()) > tiny && a.dot(b) >= tight * a.len() * b.len() {
+                *net.twin.at_mut(g) = h.u32();
+                *net.twin.at_mut(h) = g.u32();
+            }
+        }
+        i = i.up();
+        while same(i) {
+            i = i.up();
+        }
+    }
+    discard(order);
+    keys.clear();
+    for d in &dir {
+        // Rounded, so that it does not matter where the part is.
+        keys.put(fkey(-(d.len() / (long * long) * 1e7).round()));
+    }
+    let mut room_for = 64;
+    while room_for < n {
+        room_for = room_for.times(2);
+    }
+    let mut cells = lists(room_for);
+    let cell = fmax((area / n.max(1).f64()).sqrt() * 2.0, long / 64.0);
+    let mut pos = filled(net.vs.len(), (0, V3::zero()));
+    let mut size = Vec::new();
+    let mut all: Vec<Vec<u32>> = Vec::new();
+    for t in &sort_order(&keys) {
+        if *net.piece.at(*t) == 0 && dir.at(*t).len() > tiny {
+            let got = net.grow(t.u32(), all.len().up().u32(), cell, long * 1e-9, &mut cells, &mut pos);
+            size.put(net.square(&got));
+            all.put(got);
+        }
+    }
+    discard(cells);
+    discard(pos);
+    // The highest first, in strips of several widths.
+    keys.clear();
+    let mut widest = rl(0.0);
+    for s in &size {
+        widest = fmax(widest, s.x);
+        keys.put(fkey(-s.y));
+    }
+    let order = sort_order(&keys);
+    let mut at = filled(size.len(), V3::zero());
+    // Gaps as wide as the margin is of the whole: how far the pieces reach grows with the gaps, and
+    // about as fast each time.
+    let (mut pad, mut first, mut reach) = (rl(0.0), rl(0.0), rl(1.0));
+    for i in 0..12 {
+        let mut best = (rl(1e300), rl(0.0));
+        for k in 0..12 {
+            let wide = fmax(widest + pad, (area.sqrt() + pad * size.len().f64().sqrt()) * (0.9 + 0.06 * k.f64()));
+            let r = pack(&size, &order, pad, wide, &mut at);
+            if r < best.0 {
+                best = (r, wide);
+            }
+        }
+        reach = pack(&size, &order, pad, best.1, &mut at);
+        if i == 0 {
+            first = reach;
+        } else if pad >= margin * reach && pad <= margin * reach * 1.001 {
+            break;
+        }
+        let grows = if i == 0 { rl(0.0) } else { (reach - first) / pad };
+        if margin * grows >= rl(0.99) {
+            return None;
+        }
+        if margin == rl(0.0) {
+            break;
+        }
+        pad = margin * first / (1.0 - margin * grows) * 1.0001;
+    }
+    let mut out = room(n.times(6));
+    for (t, c) in net.ts.iter().enumerate() {
+        for v in c {
+            out.put(*net.vs.at(*v as usize));
+        }
+        let k = *net.piece.at(t) as usize;
+        for h in t.times(3)..t.times(3).plus(3) {
+            let p = *net.uv.at(h);
+            let p = if k > 0 {
+                let a = at.at(k.minus(1));
+                let p = if a.z > rl(0.0) { v3(size.at(k.minus(1)).y - p.y, p.x, p.z) } else { p };
+                p.add(*a).mul(rl(1.0) / reach)
+            } else {
+                p
+            };
+            out.put(v3(p.x, p.y, rl(1.0)));
+        }
+    }
+    Some(out)
+}
