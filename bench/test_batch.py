@@ -10,6 +10,7 @@ import glob
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -46,11 +47,78 @@ def report(line):
     return j
 
 
+def test_frame_collision(d):
+    # The still has the name of the second frame. Reject the later job
+    # before writing even its GLB, and leave the next job runnable.
+    paths = []
+    for name, width, frames in [("cup", 32, 2), ("cup_0001", 16, 1), ("cup_0002", 24, 1)]:
+        path = os.path.join(d, name + ".pipe")
+        with open(path, "w") as f:
+            f.write(f"render(size=({width},16),spp=1,frames={frames})\nb=box(1)\n")
+        paths.append(path)
+    for first, second in [(0, 1), (1, 0)]:
+        out = tempfile.mkdtemp(dir=d)
+        code, lines, _ = bob("eval", "--ext", "glb", "--ext", "png", "--out-dir", out,
+                             paths[first], paths[second], paths[2])
+        rows = list(map(json.loads, lines.splitlines()))
+        check(code == 1 and [r["ok"] for r in rows] == [True, False, True]
+              and "cup_0001.png" in rows[1].get("error", ""), "batch: a frame and a still cannot share a file")
+        with open(os.path.join(out, "cup_0001.png"), "rb") as f:
+            width = struct.unpack(">I", f.read(20)[16:20])[0]
+        check(width == (32 if first == 0 else 16)
+              and sorted(os.listdir(out)) == sorted(["cup_0001.png", "cup_0002.png", "cup_0002.glb"]
+                                                    + (["cup.glb", "cup_0000.png"] if first == 0 else ["cup_0001.glb"])),
+              "batch: first result survives, failed job writes nothing and next still succeeds")
+
+
+def test_repeated_output(d):
+    # Each frame after the first is appended. Asking twice must not lengthen the movie.
+    path = os.path.join(d, "turn.pipe")
+    with open(path, "w") as f:
+        f.write("render(size=(16,16),spp=1,frames=3)\np=box(1) | move(t,0,0)\n")
+    movie = os.path.join(d, "turn.y4m")
+    code, _, _ = bob("eval", "--out", movie, path)
+    with open(movie, "rb") as f:
+        expected = f.read()
+    check(code == 0 and expected.count(b"FRAME\n") == 3, "batch: three-frame reference")
+    for args in [("--out-dir", d, "--ext", "y4m", "--ext", ".y4m"),
+                 ("--out", movie, "--render", movie)]:
+        os.remove(movie)
+        code, line, _ = bob("eval", "--json", *args, path)
+        with open(movie, "rb") as f:
+            check(code == 0 and f.read() == expected and len(json.loads(line)["written"]) == 1,
+                  "batch: repeated " + args[2] + " writes the movie once")
+
+
+def test_partial_sequence(d):
+    # Frame one cannot be written. Frame zero still belongs to this job
+    # when its name comes up again after the output index has grown.
+    out = tempfile.mkdtemp(dir=d)
+    os.mkdir(os.path.join(out, "spin_0001.png"))
+    paths = []
+    for name in ["spin"] + [f"part_{i}" for i in range(33)] + ["spin_0000", "tail"]:
+        path = os.path.join(d, name + ".pipe")
+        with open(path, "w") as f:
+            width, frames = (32, 2) if name == "spin" else (16, 1)
+            f.write(f"render(size=({width},16),spp=1,frames={frames})\np=box(1)\n")
+        paths.append(path)
+    code, lines, _ = bob("eval", "--out-dir", out, "--ext", "png", *paths)
+    rows = list(map(json.loads, lines.splitlines()))
+    check(code == 1 and [r["ok"] for r in rows] == [False] + [True] * 33 + [False, True]
+          and "spin_0000.png" in rows[-2].get("error", ""), "batch: keep files from a partial sequence")
+    with open(os.path.join(out, "spin_0000.png"), "rb") as f:
+        check(struct.unpack(">I", f.read(20)[16:20])[0] == 32, "batch: first frame survives a later failure")
+
+
 def main():
     d = tempfile.mkdtemp(prefix="bob_batch_test_")
     try:
+        test_frame_collision(d)
+        test_partial_sequence(d)
+        test_repeated_output(d)
         # Every case (passing and failing) and example, in one batch and one by one.
-        files = sorted(glob.glob(os.path.join("bench", "cases", "*.pipe"))) + sorted(glob.glob(os.path.join("examples", "*.pipe")))
+        files = sorted(glob.glob(os.path.join("bench", "cases", "*.pipe"), root_dir=ROOT))
+        files += sorted(glob.glob(os.path.join("examples", "*.pipe"), root_dir=ROOT))
         for sub in ("b", "v", "x"):  # --out-dir writes into a folder that exists
             os.mkdir(os.path.join(d, sub))
         code, out, _ = bob("eval", "--scene", "--out-dir", os.path.join(d, "b"), *files)

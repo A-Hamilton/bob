@@ -51,9 +51,29 @@ fn mark() -> Option<(i32, std::ffi::OsString)> {
 
 /// Renders the scripts of a batch in two processes for every card: one reads its next scene while the other
 /// has the card. None if this is one of them, or there is nothing to share.
-pub fn halves(scripts: &[String]) -> Option<Result<(), String>> {
+pub fn halves(scripts: &[String], variants: usize) -> Option<Result<(), String>> {
     if scripts.len() < 2 || scripts.iter().any(|s| s == "-") || std::env::var_os(MARK).is_some() {
         return None;
+    }
+    // Workers cannot see each other's output paths. Leave possible clashes to the
+    // single-process check, which knows how many frames each script actually wrote.
+    let mut stems = std::collections::HashSet::new();
+    for script in scripts {
+        let stem = std::path::Path::new(script).file_stem()?.to_str()?;
+        if !stems.insert(stem) {
+            return None;
+        }
+    }
+    for stem in &stems {
+        if let Some((base, suffix)) = stem.rsplit_once('_') {
+            // A still can be a numbered frame. With variants it can also be
+            // <base>_<variant>_<frame> when the still's own index has four digits.
+            let frame = variants == 0 && suffix.len() == 4 && suffix.bytes().all(|b| b.is_ascii_digit());
+            let variant = variants > 1000 && suffix.parse::<usize>().is_ok_and(|i| i < variants);
+            if stems.contains(base) && (frame || variant) {
+                return None;
+            }
+        }
     }
     let team = bridge::team();
     // Who holds the lock on its card's file has the card: two at once would only slow each other down.
