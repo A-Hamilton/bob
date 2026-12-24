@@ -52,6 +52,28 @@ two = (box(2,2,.2) - box(.3,.3,1) - box(.3,.3,1,at=(.6,.6,0))) | inset(top, .05,
             self.assertFalse(d["ok"], s)
             self.assertIn("no room for a border this wide", d["error"])
 
+    def test_borders_that_just_meet(self):
+        # They have room or they do not, but the flat side is never open or folded over itself.
+        for y in (1, -1):
+            for h in (1, 2):
+                for amt in (.4, .5):
+                    d = run(f"p = box(6,6,.1) | cut([box(1,1,{h},at=(-1,{y},0)), box(1,1,{h},at=(1,{-y},0))]) | inset(top, {amt})\n")
+                    if amt == .5 and not d["ok"]:
+                        self.assertIn("no room for a border this wide", d["error"])
+                        continue
+                    p = d["parts"]["p"]
+                    self.assertTrue(p["watertight"])
+                    self.assertAlmostEqual(p["surface_area"], 71.2, places=9)
+
+    def test_neck_narrower_than_two_borders(self):
+        # An I with a web 1 wide.
+        plate = "p = box(6,8,.1) | cut([box(3,4,1,at=(2,0,0)), box(3,4,1,at=(-2,0,0))]) | inset(top, %s)\n"
+        d = run(plate % .4)
+        self.assertTrue(d["parts"]["p"]["watertight"])
+        self.assertAlmostEqual(d["parts"]["p"]["surface_area"], 59.8, places=9)
+        for amt in (.6, .9):
+            self.assertIn("no room for a border this wide", run(plate % amt).get("error", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
