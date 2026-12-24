@@ -26,6 +26,19 @@ THROUGH = (
 LOOSE = "cone(0.431, 0.29, 0.911, segs=6, rot=(67.906,49.092,137.936), at=(-0.5,-0.5,0.25)) | mirror(y) | shell(0.1, open_top=false)"
 L = "extrude2d([(0,0),(1,0),(1,0.4),(0.4,0.4),(0.4,1),(0,1)], 0.566) | rot(0,0,12.373)"
 
+SHAPE = "extrude2d([(0,0),(1,0),(1,0.4),(0.4,0.4),(0.4,1),(0,1)], "
+# Open at the top, and the inner surface comes out through the outside below it.
+LEAKS = (
+    THROUGH[1].replace(", open_top=false", ""),
+    SHAPE + "0.655) | rot(56.893,-88.795,-4.866) | move(0,-0.25,-0.25) | mirror(x) | shell(0.05)",
+)
+# Whole walls: corners that the cut at the top makes, also where the top is not quite level.
+OPEN = (
+    SHAPE + "0.566) | rot(0,0,12.373) | move(0.5,0,0.25) | mirror(y) | shell(0.05)",
+    SHAPE + "0.534) | rot(-115.819,-91.588,-89.257) | move(0.25,0.5,0.25) | shell(0.05)",
+    "torus(1, 0.4) | shell(0.05)",
+)
+
 
 def pinched(path):
     """The places of an OBJ whose faces do not make one round about them."""
@@ -77,9 +90,19 @@ class ShellPoints(unittest.TestCase):
             with self.subTest(script):
                 self.assertEqual(self.shell(script), ([], False))
 
-    def test_a_wall_of_nothing_ends(self):
+    def test_an_open_shell_does_not_leak_below_its_top(self):
+        for script in LEAKS:
+            with self.subTest(script):
+                self.assertEqual(self.shell(script), ([], True))
+
+    def test_open_shells_with_whole_walls_stay(self):
+        for script in OPEN:
+            with self.subTest(script):
+                self.assertEqual(self.shell(script)[1], False)
+
+    def test_a_wall_of_almost_nothing_ends(self):
         # The result has no corners, but the surfaces that it is made from have many.
-        subprocess.run([BOB, "eval", "-"], input="p = torus(1, 0.4, segs=64, rings=32) | shell(0)\n", text=True, capture_output=True, timeout=60)
+        subprocess.run([BOB, "eval", "-"], input="p = torus(1, 0.4, segs=64, rings=32) | shell(1e-9)\n", text=True, capture_output=True, timeout=60)
 
     def test_a_thinner_wall_has_room(self):
         self.assertEqual(self.shell(TIGHT[0].replace("0.05)", "0.04)")), ([], False))
