@@ -63,10 +63,11 @@ triangulation, normals and file encoding. The renderer passes the evaluated came
 lights, texture data and geometry directly to Metal. There is no GLB round trip.
 
 Metal builds a triangle acceleration structure, traces paths, samples direct lighting and handles
-glass, subsurface scattering, procedural materials, photo textures and HDR environments. The GPU
+glass, subsurface scattering, procedural materials, photo textures (boxed or by OBJ UVs with mipmaps,
+including `normal_tex` and `clearcoat_tex`) and HDR environments. The GPU
 also runs the guided denoiser, bloom, lens effects and tone mapping. Samples are accumulated in
 batches and large frames are split into tiles. Glass and alpha surfaces use transmissive shadow
-rays.
+rays. Motion blur (`shutter > 0`) runs on the CPU.
 
 With `render(transparent=true)`, Metal writes straight-alpha RGBA PNGs, including
 numbered animation frames. Alpha measures camera-ray coverage. Only hits contribute
@@ -74,8 +75,9 @@ to RGB, so antialiased edges retain their color. Reflections and refractions sti
 see the environment. As on the CPU, the ground plane, bloom and lens effects are
 disabled, and denoising leaves coverage unchanged.
 
-Metal uses single precision, so thin surfaces, distant coordinates and grazing reflections
-can differ from the CPU path. Keep small parts near the origin or use `--cpu` for those scenes.
+Metal uses single precision, so thin surfaces, distant coordinates, grazing reflections and
+extreme UV offsets (`|u|, |v| >= 2^23`) can differ from the CPU path. Keep small parts near
+the origin or use `--cpu` for those scenes.
 The bloom filter's radius scales with height. Above 16,384 rows, use `render(bloom=0)` or
 `--cpu` to avoid an excessively long GPU pass.
 

@@ -253,13 +253,14 @@ inline uint3 mat_smaller(uint3 copy) { return uint3(copy.x + copy.y*copy.z, max(
 
 // sheet() in uv.rt: between the two copies whose texels are about as big as what the ray covers.
 inline float3 mat_sheet(ImageInfo im, const device float4 *pixels, thread const Sheet &sheet, float3 offset) {
-    if (!im.width || !im.height) return float3(0.0f);
+    if (!im.width || !im.height || !im.length) return float3(0.0f);
     float2 uv = sheet.at.xy + float2(dot(offset, sheet.u) / float(im.width), dot(offset, sheet.v) / float(im.height));
+    if (!isfinite(uv.x) || !isfinite(uv.y)) return float3(0.0f);
     float n = sheet.at.z * float(max(im.width, im.height));
     uint3 copy = uint3(0u, im.width, im.height);
     for (; n >= 2.0f && copy.x < im.length; n *= 0.5f) copy = mat_smaller(copy);
     float3 c = mat_around(im, pixels, copy, uv);
-    return n > 1.0f ? mix(c, mat_around(im, pixels, mat_smaller(copy), uv), n - 1.0f) : c;
+    return n > 1.0f ? mix(c, mat_around(im, pixels, mat_smaller(copy), uv), saturate(n - 1.0f)) : c;
 }
 
 // Match turn() in render.rt. The transpose maps noise gradients back to the part.
@@ -463,8 +464,8 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
     out.edge = m.edge.xyz;
     out.asp = sqrt(1.0f - 0.9f*saturate(m.finish.z));
     // Spun grooves are circular, sunburst grooves radial. Roughness runs across them.
-    out.bt = m.images.w == 1u ? local.xy :
-             m.images.w == 2u ? float2(-local.y, local.x) : float2(0.0f);
+    out.bt = m.images.w == 1u ? float3(local.x, local.y, 0.0f) :
+             m.images.w == 2u ? float3(-local.y, local.x, 0.0f) : float3(0.0f);
     out.lam = false;
     return out;
 }

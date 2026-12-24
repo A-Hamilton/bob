@@ -217,9 +217,7 @@ def prepare(work, windows):
           "render and eval accept --gpu (the default when there is a card), --device N or --cpu"),
          ('            say(&format!("metal  {} (ray tracing)\\n", render::device()?));', "            say(&render::devices());"),
          ('        _ if is(&args[1], "devices") => {', '        _ if is(&args[1], "check") => crate::check::run(&args[2..], VERSION, PROJECT_URL),\n        _ if is(&args[1], "devices") => {'),
-         ('    if o.metal && sc.has_coat_map() {\n        return Err(st("Metal does not support clearcoat_tex; use --cpu"));\n    }\n'
-          '    if o.metal && sc.uv_maps() {\n        return Err(st("Metal does not support pictures on by UVs; use --cpu"));\n    }\n'
-          '    if o.metal && sc.furry() {\n        return Err(st("Metal does not support fur; use --cpu"));\n    }\n'
+         ('    if o.metal && sc.furry() {\n        return Err(st("Metal does not support fur; use --cpu"));\n    }\n'
           '    if o.metal && sc.air.fps > rl(0.0) {\n        return Err(st("Metal does not support snow, rain, lit fog and wind; use --cpu"));\n    }\n', ""))
     edit(work / "main.rs", ("mod anim;", "mod anim;\nmod check;\nmod process;"))
     edit(work / "export.rs", ("fn crc_table()", "pub fn crc_table()"), ("fn crc(", "pub fn crc("))
