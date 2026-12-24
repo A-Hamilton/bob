@@ -100,6 +100,13 @@ class ShellPoints(unittest.TestCase):
             with self.subTest(script):
                 self.assertEqual(self.shell(script)[1], False)
 
+    def test_a_wall_needs_a_thickness(self):
+        for call, value in (("shell(0)", "0"), ("shell(-0.05)", "-0.05"), ("solidify(0)", "0")):
+            with self.subTest(call):
+                r = subprocess.run([BOB, "eval", "-"], input=f"p = box(1) | {call}\n", text=True, capture_output=True, timeout=60)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(f"must be above 0, not {value}", r.stdout + r.stderr)
+
     def test_a_wall_of_almost_nothing_ends(self):
         # The result has no corners, but the surfaces that it is made from have many.
         subprocess.run([BOB, "eval", "-"], input="p = torus(1, 0.4, segs=64, rings=32) | shell(1e-9)\n", text=True, capture_output=True, timeout=60)
