@@ -18,7 +18,7 @@ line](#how-to-use-it). If you want to support future work on Bob,
 - **Small:** one static binary of 1,261,641 bytes, no dependencies.
 - **Fast:** on Bob's 31-part benchmark set, up to 842x faster than Blender (278x on average) and
   up to 3.3x faster than Sculta 0.5.0 (2.0x on average) ([numbers and limits](#benchmarks)). Long scripts
-  stay fast: a plate with 160 cuts, one after another, builds in 0.055 s.
+  stay fast: a plate with 160 cuts, one after another, builds in about 0.06 s.
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
   scattering, photo textures, depth of field and lens effects. One line, `photo()`, puts the subject
   in a room with window light and a camera lens.
