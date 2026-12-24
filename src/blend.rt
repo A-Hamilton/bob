@@ -22,8 +22,11 @@ fn sample(p: V3, step: [usize; 3]) -> u32 {
 
 /// Where sample i is.
 #[inline(never)]
-fn place(i: usize, dims: [usize; 3], step: [usize; 3]) -> V3 {
-    grid_point(i.modulo(step[1]), i.over(step[1]).modulo(dims[1]), i.over(step[2]))
+fn place(i: usize, step: [usize; 3]) -> V3 {
+    let z = i.over(step[2]);
+    let i = i.minus(z.times(step[2]));
+    let y = i.over(step[1]);
+    grid_point(i.minus(y.times(step[1])), y, z)
 }
 
 /// How far each sample is from a part's surface, up to some band, in voxels and below 0 inside; the
@@ -57,10 +60,11 @@ impl Field {
     #[inline(never)]
     fn slope(&self, i: usize, s: V3) -> V3 {
         let mut g = V3::zero();
-        for j in 0..3 {
-            calm();
+        let mut j = 0;
+        while j < 3 {
             let e = *AXES.at(j);
             g = g.add(e.mul((self.seen(i, s, s.add(e.mul(rl(1e-4)))) - *self.dist.at(i)) * 1e4));
+            j = j.up();
         }
         g
     }
@@ -70,15 +74,18 @@ impl Field {
 #[inline(never)]
 fn field(m: &Mesh, o: V3, h: Real, dims: [usize; 3], step: [usize; 3], mut dist: Vec<Real>) -> Field {
     let n = step[2].times(dims[2]);
-    let mut ts = tri_list(m);
-    for t in ts.iter_mut() {
+    let mut m = m.dup();
+    for p in m.verts.iter_mut() {
         calm();
-        let f = |p: V3| p.sub(o).mul(rl(1.0) / h);
-        *t = (f(t.0), f(t.1), f(t.2));
+        *p = p.sub(o).mul(rl(1.0) / h);
     }
+    let ts = tri_list(&m);
+    discard(m);
     let (mut votes, mut cuts) = (filled(n, 0u8), filled(n, rl(1.0)));
-    for a in 0..3 {
+    let mut a = 0;
+    while a < 3 {
         voxel_sweep(&ts, dims, step, a, &mut votes, &mut cuts);
+        a = a.up();
     }
     discard(cuts);
     // Each sample's nearest triangle: first those by the corners and the middle of each, then by way
@@ -86,9 +93,11 @@ fn field(m: &Mesh, o: V3, h: Real, dims: [usize; 3], step: [usize; 3], mut dist:
     let mut near = filled32(n, u32::MAX);
     let mut queue: Vec<(u32, u32)> = Vec::new();
     for (j, t) in ts.iter().enumerate() {
-        for p in [t.0, t.1, t.2, t.0.add(t.1).add(t.2).mul(rl(1.0 / 3.0))] {
-            calm();
-            queue.put((sample(p, step), j.u32()));
+        let ps = [t.0, t.1, t.2, t.0.add(t.1).add(t.2).mul(rl(1.0 / 3.0))];
+        let mut i = 0;
+        while i < 4 {
+            queue.put((sample(ps[i], step), j.u32()));
+            i = i.up();
         }
     }
     // Each round: the samples to try, and with which triangle.
@@ -97,20 +106,22 @@ fn field(m: &Mesh, o: V3, h: Real, dims: [usize; 3], step: [usize; 3], mut dist:
         for (i, j) in &queue {
             let i = *i as usize;
             let t = ts.at(*j as usize);
-            let d = point_tri_dist(place(i, dims, step), t.0, t.1, t.2);
+            let d = point_tri_dist(place(i, step), t.0, t.1, t.2);
             if d >= *dist.at(i) - 1e-9 {
                 continue;
             }
             *dist.at_mut(i) = d;
             *near.at_mut(i) = *j;
-            for k in 0..6 {
-                calm();
+            let mut k = 0;
+            while k < 6 {
                 let s = *step.at(k / 2);
-                // Around the grid's edge the next row is a place as good as another.
+                // Around the grid's edge the next row is a place as good as another. A step makes d no
+                // more than 1 less.
                 let q = if k % 2 == 0 { i.plus(s) } else { i.wrapping_sub(s) };
-                if q < n && *near.at(q) != *j {
+                if q < n && *near.at(q) != *j && *dist.at(q) > d - 1.0 {
                     more.put((q.u32(), *j));
                 }
+                k = k.up();
             }
         }
         discard(std::mem::replace(&mut queue, more));
@@ -169,9 +180,10 @@ pub fn blend(a: &Mesh, b: &Mesh, op: u8, r: Real, size: Real) -> Result<BoxMesh,
         // The rest of b may be large.
         let (p, q) = (lo.add(V3::splat(h)), hi.sub(V3::splat(h)));
         let mut l = Vec::new();
-        for i in 0..4 {
-            calm();
+        let mut i = 0;
+        while i < 4 {
             l.put((if i == 1 || i == 2 { q.x } else { p.x }, if i > 1 { q.y } else { p.y }));
+            i = i.up();
         }
         let tool = extrude2d(&l, p.z, q.z);
         discard(l);
@@ -204,12 +216,13 @@ pub fn blend(a: &Mesh, b: &Mesh, op: u8, r: Real, size: Real) -> Result<BoxMesh,
         *votes.at_mut(i) = if d < rl(0.0) { 3 } else { 0 };
         *dist.at_mut(i) = fmax(d.abs(), rl(1e-9));
         if d.abs() < rl(1.3) {
-            let s = place(i, dims, step);
+            let s = place(i, step);
             let c = slope.at_mut(i);
             *c = [fa.slope(i, s), fb.slope(i, s), V3::zero()];
-            for _ in 0..2 {
-                calm();
+            let mut j = 0;
+            while j < 2 {
                 c[2] = c[2].add(way_out(op, k, x, y, c, c[2]));
+                j = j.up();
             }
         }
     }
@@ -217,7 +230,7 @@ pub fn blend(a: &Mesh, b: &Mesh, op: u8, r: Real, size: Real) -> Result<BoxMesh,
     let mut out = surface_net(dims, step, &votes, &dist, rl(0.01));
     for v in out.verts.iter_mut() {
         let c = sample(*v, step) as usize;
-        let from = place(c, dims, step);
+        let from = place(c, step);
         let (mut p, mut pull) = (*v, rl(0.8));
         for i in 0..96usize {
             calm();

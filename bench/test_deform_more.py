@@ -144,5 +144,10 @@ for s, say in [('box(1,1,1) | deform("shear", angle=89)', "shear"), ('box(1,1,1)
     j = run("p = " + s)
     check(not j["ok"] and say in j["error"], "%s: %s" % (s, j.get("error")))
 
+# What only colours or marks a part leaves its shape as it is, and says so.
+for s, warned in [("vcolor(color=(1,0,0), faces=top)", True), ('tangents(mode="mikk")', True), ('decal_anchor("label", size=(1,1))', True), ('intent("open")', False)]:
+    j = run("p = box(1,1,1) | " + s)
+    check(j["ok"] and j["parts"]["p"]["volume"] == 1 and any("left out" in w for w in j.get("warnings", [])) == warned, "%s: %s" % (s, j))
+
 print("ok" if not bad else "%d failed" % bad)
 sys.exit(1 if bad else 0)
