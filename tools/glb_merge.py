@@ -15,6 +15,7 @@ for each part, so a file with many copies can grow.
 usage: glb_merge.py IN.glb OUT.glb
 """
 import argparse
+from collections import Counter
 import math
 import struct
 import sys
@@ -26,12 +27,14 @@ from glb_uv import node_matrix, placed, read_glb, write_glb
 def alone(doc):
     """The nodes whose mesh can go into another one: {node: its primitive}."""
     nodes = doc.get('nodes', [])
+    # Stripping a shared root of its mesh would also remove it from the other scenes.
+    roots = Counter(i for scene in doc.get('scenes', []) for i in scene.get('nodes', []))
     moved = {c['target'].get('node') for a in doc.get('animations', []) for c in a['channels']}
     bones = {j for s in doc.get('skins', []) for j in s['joints']}
     uses = [n.get('mesh') for n in nodes]
     out = {}
     for i, node in enumerate(nodes):
-        if 'mesh' not in node or i in moved | bones or node.keys() & {'skin', 'children', 'weights'} or uses.count(node['mesh']) > 1:
+        if 'mesh' not in node or roots[i] > 1 or i in moved | bones or node.keys() & {'skin', 'children', 'weights'} or uses.count(node['mesh']) > 1:
             continue
         mesh, m = doc['meshes'][node['mesh']], node_matrix(node)
         prim = mesh['primitives'][0]

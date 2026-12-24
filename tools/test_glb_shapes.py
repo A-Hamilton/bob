@@ -103,6 +103,17 @@ def shown(doc, binary, mesh, weights):
 
 
 class Shapes(unittest.TestCase):
+    def test_same_mesh_name_with_different_shapes(self):
+        def pair(a, b):
+            return glb([('panel', sheet(a)[0]), ('panel', sheet(b)[0])])
+
+        doc, binary = pair(flat, flat)
+        result = add_shapes(doc, binary, [('bend', *pair(tilt, flat)), ('raise', *pair(flat, slope))])
+        self.assertEqual(result, {'panel': ['bend', 'raise']})
+        self.assertEqual([m['extras']['targetNames'] for m in doc['meshes']], [['bend'], ['raise']])
+        for i, place in enumerate((tilt, slope)):
+            self.near(shown(doc, binary, i, [1])[0], [place(x, y) for x, y, _ in sheet(flat)[0]])
+
     def near(self, got, want, tol=1e-5):
         self.assertEqual(len(got), len(want))
         self.assertLess(max(math.dist(a, b) for a, b in zip(got, want)), tol)
@@ -184,7 +195,7 @@ class Shapes(unittest.TestCase):
         rest = [shown(doc, binary, i, []) for i in range(2)]
         before = uvs()
         self.assertNotEqual(before[0], before[1])
-        add_shapes(doc, binary, [('bend', *bent)])
+        self.assertEqual(add_shapes(doc, binary, [('bend', *bent)]), {'panel': ['bend']})
         self.assertEqual(uvs(), before)
         for i in range(2):
             self.assertEqual(shown(doc, binary, i, []), rest[i])
