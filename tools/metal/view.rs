@@ -546,7 +546,7 @@ fn status(text: &str, error: bool) {
 }
 
 fn load(path: &Path, o: &Opts) -> Result<(Interp, String), Fail> {
-    let src = read_script(&path.to_string_lossy())?;
+    let src = read_script(&path.to_string_lossy(), &[String::new(), String::new()])?;
     let mut it = Interp::new();
     eval_loaded(&mut it, &src, o, Real(0.0), 1, 30)?;
     prepare_frame(&mut it, &src, o, Real(0.0), 1, 30, false)?;
