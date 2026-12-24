@@ -71,10 +71,31 @@ def test_frame_collision(d):
               "batch: first result survives, failed job writes nothing and next still succeeds")
 
 
+def test_partial_sequence(d):
+    # Frame one cannot be written. Frame zero still belongs to this job
+    # when its name comes up again after the output index has grown.
+    out = tempfile.mkdtemp(dir=d)
+    os.mkdir(os.path.join(out, "spin_0001.png"))
+    paths = []
+    for name in ["spin"] + [f"part_{i}" for i in range(33)] + ["spin_0000", "tail"]:
+        path = os.path.join(d, name + ".pipe")
+        with open(path, "w") as f:
+            width, frames = (32, 2) if name == "spin" else (16, 1)
+            f.write(f"render(size=({width},16),spp=1,frames={frames})\np=box(1)\n")
+        paths.append(path)
+    code, lines, _ = bob("eval", "--out-dir", out, "--ext", "png", *paths)
+    rows = list(map(json.loads, lines.splitlines()))
+    check(code == 1 and [r["ok"] for r in rows] == [False] + [True] * 33 + [False, True]
+          and "spin_0000.png" in rows[-2].get("error", ""), "batch: keep files from a partial sequence")
+    with open(os.path.join(out, "spin_0000.png"), "rb") as f:
+        check(struct.unpack(">I", f.read(20)[16:20])[0] == 32, "batch: first frame survives a later failure")
+
+
 def main():
     d = tempfile.mkdtemp(prefix="bob_batch_test_")
     try:
         test_frame_collision(d)
+        test_partial_sequence(d)
         # Every case (passing and failing) and example, in one batch and one by one.
         files = sorted(glob.glob(os.path.join("bench", "cases", "*.pipe"))) + sorted(glob.glob(os.path.join("examples", "*.pipe")))
         for sub in ("b", "v", "x"):  # --out-dir writes into a folder that exists
