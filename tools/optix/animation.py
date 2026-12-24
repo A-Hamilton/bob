@@ -58,11 +58,14 @@ def _y4m(stream, rgb, fps, first):
     stream.write(b"FRAME\n")
     # Bob's full-range BT.601 integer coefficients. Downsample chroma before
     # rounding, extending the last row or column for odd frame dimensions.
+    # Keep strips near 64K pixels without splitting a 2x2 chroma block.
+    rows = 2 * max(1, 32768 // max(1, w))
     for plane, weights in enumerate(((77, 150, 29), (-43, -85, 128), (128, -107, -21))):
-        for start in range(0, h, 128):
-            a = rgb[start : start + 128] @ np.array(weights, np.int32)
+        for start in range(0, h, rows):
+            a = rgb[start : start + rows] @ np.array(weights, np.int32)
             if plane:
-                a = np.pad(a, ((0, len(a) % 2), (0, w % 2)), mode="edge")
+                if len(a) % 2 or w % 2:
+                    a = np.pad(a, ((0, len(a) % 2), (0, w % 2)), mode="edge")
                 a = a[::2, ::2] + a[1::2, ::2] + a[::2, 1::2] + a[1::2, 1::2]
                 a = np.minimum(255, 128 + (a + 512) // 1024)
             else:

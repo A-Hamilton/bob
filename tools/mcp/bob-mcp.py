@@ -242,7 +242,7 @@ def bob_path(p, cwd, mode, nt=None):
     """
     nt = WINDOWS if nt is None else nt
     pm = __import__("ntpath") if nt else __import__("posixpath")
-    full = pm.normpath(pm.join(cwd, p))
+    full = pm.normpath(pm.join(cwd, pm.expanduser(p)))
     try:
         rel = pm.relpath(full, cwd)
     except ValueError:  # another drive on Windows
@@ -678,6 +678,7 @@ def tool_batch(args, job):
             raise ToolError("ext is glb, stl, obj, 3mf or png")
     if out_dir:
         arg, full = bob_path(out_dir, cwd, mode)
+        out_dir = full
         try:
             os.makedirs(full, exist_ok=True)
         except OSError as e:
@@ -698,7 +699,7 @@ def tool_batch(args, job):
         code, out, err = run_bob(argv, cwd, None, timeout_for(max(120, 30 * n)), job)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    lines, good = [], 0
+    lines, good, frames = [], 0, False
     only = list(scripts)[0] if len(scripts) == 1 else None
     for line in out.splitlines():
         try:
@@ -709,6 +710,7 @@ def tool_batch(args, job):
         name = os.path.splitext(os.path.basename(named))[0] if named else (only or "")
         if sets:  # bob runs each script's variants in order: name_0, name_1, ...
             name = "%s_%d" % (name, len(lines) % len(sets))
+        frames = frames or len(rep.get("written") or []) > len(exts)  # one PNG per frame
         for key in ("elapsed_ms", "written", "set"):
             rep.pop(key, None)
         if isinstance(rep.get("parts"), dict):
@@ -719,6 +721,8 @@ def tool_batch(args, job):
     if exts:
         where = os.path.normpath(os.path.join(cwd, out_dir)) if out_dir else cwd
         head += "; files: " + os.path.join(where, "<name>." + "|".join(exts))
+        if frames:
+            head += " (frames: <name>_0000.png, ...)"
     body = [head] + ([err.strip()] if err.strip() else []) + [json.dumps(x, separators=(",", ":")) for x in lines]
     return [text("\n".join(body))], good < n
 
@@ -746,14 +750,14 @@ def tool_eval(args, job):
     lines = [l for l in out.splitlines() if not l.startswith(("OK [", "wrote "))]
     msg, failed = "\n".join([l for l in [err.strip()] + lines if l]) or "(no output, exit code %d)" % code, code != 0
     if outs and not failed:
-        msg += "\nwrote: " + ", ".join(os.path.normpath(os.path.join(cwd, o)) for o in outs)
+        msg += "\nwrote: " + ", ".join(os.path.normpath(os.path.join(cwd, os.path.expanduser(o))) for o in outs)
     return [text(msg)], failed
 
 
 def render_paths(cwd, out, written, path=os.path):
     """Bob writes every frame next to out. Keep the host directory, since Bob may
     report a WSL path like /mnt/d/renders/a_0000.png, and take just the filenames."""
-    target = path.normpath(path.join(cwd, out))
+    target = path.normpath(path.join(cwd, path.expanduser(out)))
     parent = path.dirname(target)
     return [path.join(parent, path.basename(w)) for w in written] or [target]
 

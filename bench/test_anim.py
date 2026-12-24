@@ -386,6 +386,19 @@ camera((0,-4,0), (0,0,0), fov=40)
         self.assertEqual(len(w), 2)
         return [list(f[24 * 96:25 * 96]) for f in w]
 
+    def test_one_picture_while_the_shutter_is_open(self):
+        # What changes then stays as at its start: the size, the clear background, whether it snows.
+        with TemporaryDirectory() as d:
+            for now, still in (("size=(16,12) if t < 0.05 else (12,16)", "size=(16,12)"), ("transparent=t < 0.05", "transparent=true")):
+                pictures = []
+                for how in (now, still):
+                    run("p = box(1)\nrender(size=(16,12), spp=4, shutter=1, fps=10)\nrender(%s)\n" % how, "--render", Path(d) / "a.png")
+                    pictures.append((Path(d) / "a.png").read_bytes())
+                self.assertEqual(*pictures)
+            for when in ("t < 0.05", "t > 0.05"):
+                for what in ("snow", "rain"):
+                    run(f"p = box(1)\ns = {what}() if {when} else 0\nrender(size=(16,12), spp=8, shutter=1, fps=10)\n", "--render", Path(d) / "a.png")
+
     def test_edges_of_what_moves_are_soft(self):
         soft = lambda row: sum(min(row) + 25 < v < max(row) - 25 for v in row)
         for tex in ("", "yes"):

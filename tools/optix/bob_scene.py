@@ -415,7 +415,7 @@ def _geometry(raw, scene, rounds, warnings):
         ):
             raise ValueError("Unexpected Bob GLB accessor layout")
         if indices:
-            return np.frombuffer(payload, "<u2" if short else "<u4", count, offset).astype(np.uint32)
+            return np.frombuffer(payload, "<u2" if short else "<u4", count, offset)
         return np.frombuffer(payload, "<f4", count * 3, offset).reshape(-1, 3)
 
     verts, normals, ids = [], [], []
@@ -451,7 +451,9 @@ def _geometry(raw, scene, rounds, warnings):
             if idx.size % 3 or prim.get("mode", 4) != 4:
                 raise ValueError("Expected Bob GLB triangles")
             for attr, arrays in [("POSITION", verts), ("NORMAL", normals)]:
-                xyz = array(prim["attributes"][attr])[idx]
+                source = array(prim["attributes"][attr])
+                # Keep the indexing error for a reference into an empty accessor.
+                xyz = source.take(idx, axis=0) if source.size else source[idx]
                 if matrix is not None:
                     if attr == "POSITION":
                         xyz[:] = xyz @ matrix[:3, :3].T + matrix[:3, 3]
@@ -474,9 +476,9 @@ def _geometry(raw, scene, rounds, warnings):
             "No triangles to render. Assign a solid to a name without a leading underscore."
         )
     scene.update(
-        vertices=np.concatenate(verts),
-        normals=np.concatenate(normals),
-        ids=np.concatenate(ids),
+        vertices=verts[0] if len(verts) == 1 else np.concatenate(verts),
+        normals=normals[0] if len(normals) == 1 else np.concatenate(normals),
+        ids=ids[0] if len(ids) == 1 else np.concatenate(ids),
         materials=mats,
         mesh_names=mesh_names,
     )

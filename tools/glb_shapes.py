@@ -28,26 +28,36 @@ import math
 import struct
 import sys
 
-from glb_uv import FLOAT, read_glb, write_glb
+from glb_uv import FLOAT, packed_numbers, read_glb, write_glb
 
 SIZES = {5120: ('b', 1), 5121: ('B', 1), 5122: ('h', 2), 5123: ('H', 2), 5125: ('I', 4), FLOAT: ('f', 4)}
 PARTS = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}
 
 
-def items(doc, binary, index):
-    """An accessor's items: [bytes]."""
+def _layout(doc, index):
     acc = doc['accessors'][index]
     if 'sparse' in acc or 'bufferView' not in acc:
         raise ValueError(f'accessor {index}: expected plain data')
     size = SIZES[acc['componentType']][1] * PARTS[acc['type']]
     view = doc['bufferViews'][acc['bufferView']]
     start, step = view.get('byteOffset', 0) + acc.get('byteOffset', 0), view.get('byteStride', size)
+    return start, step, size
+
+
+def items(doc, binary, index):
+    """An accessor's items: [bytes]."""
+    acc = doc['accessors'][index]
+    start, step, size = _layout(doc, index)
     return [bytes(binary[start + i * step:start + i * step + size]) for i in range(acc['count'])]
 
 
 def numbers(doc, binary, index):
     acc = doc['accessors'][index]
     form = f"<{PARTS[acc['type']]}{SIZES[acc['componentType']][0]}"
+    start, step, _ = _layout(doc, index)
+    packed = packed_numbers(binary, form, start, step, acc['count'])
+    if packed is not None:
+        return packed
     return [struct.unpack(form, raw) for raw in items(doc, binary, index)]
 
 
@@ -98,6 +108,17 @@ def partners(base, version):
     the triangles beside it put them is turned by one corner."""
     if len(base) != len(version):
         return None
+    # Straight through if every occurrence of a point still agrees. This is
+    # the first choice of follow() and needs no triangle neighbourhoods.
+    if len(base) % 3 == 0:
+        direct = {}
+        for p, q in zip(base, version):
+            if direct.setdefault(p, q) != q:
+                break
+        else:
+            return list(range(len(base)))
+        del direct
+
     around, count = {}, len(base) // 3
     for c, p in enumerate(base):
         around.setdefault(p, []).append(c // 3)

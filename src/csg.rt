@@ -732,6 +732,54 @@ pub fn pierced(m: &Mesh) -> bool {
     hit
 }
 
+/// The outside of a closed surface that passes through itself: its faces are cut where they cross,
+/// and only the pieces stay that have the solid behind them and none in front. What the surface
+/// runs around inside out, as where two offset walls have passed each other, is not solid.
+#[inline(never)]
+pub fn untangle(m: &Mesh) -> BoxMesh {
+    let (lo, hi) = m.bbox();
+    // The tolerances of local_polys.
+    let size = fmax(hi.sub(lo).len(), rl(1e-12));
+    let eps = 1e-9 * size;
+    let seps = EPS * fmin(rl(1.0), size);
+    // Faces that the offset left warped have no one plane to be cut in, but their triangles do.
+    let t = tri_copy(m);
+    let (mut ps, _, boxes) = both(&t, &Mesh::new());
+    let mut grid = Grid::new(boxes.clone());
+    let ray = RayGrid::new(&t, lo, hi);
+    discard(t);
+    let mut out: Vec<Poly> = Vec::new();
+    let mut near: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < ps.len() {
+        let p = &ps.at(i).0;
+        let b = *boxes.at(i);
+        grid.query(b.0, b.1, eps, &mut near);
+        let mut crossing: Vec<&Poly> = Vec::new();
+        for j in &near {
+            let j = *j as usize;
+            if j != i && may_cross(p, &b, &ps.at(j).0, boxes.at(j), eps) {
+                crossing.put(&ps.at(j).0);
+            }
+        }
+        for f in split_local(p.clone(), &crossing, eps, seps) {
+            let c = centroid(&f);
+            let d = f.n.mul(eps * 10.0);
+            if ray.wound(c.sub(d)) && !ray.wound(c.add(d)) {
+                out.put(f);
+            }
+        }
+        discard(crossing);
+        i = i.up();
+    }
+    discard(near);
+    discard(ray);
+    discard(grid);
+    discard(boxes);
+    let out = merge_fragments(out, &mut ps, true);
+    from_polys(out, &m.mat, m.smooth, rl(0.0), Vec::new())
+}
+
 /// Splits the polygons of `m` into those near the other solid (candidates
 /// for exact clipping) and those whole inside or outside it.
 /// Returns (all polys, candidate flags, inside flags).
@@ -902,17 +950,21 @@ pub fn boolean_in(mut a: BoxMesh, b: &Mesh, op: Op) -> BoxMesh {
     o
 }
 
-/// boolean_near; new faces that do not close up are tried again with the tool moved by 1e-5,
-/// then 1e-4 and 1e-3 of its size, which breaks near coincidences.
+/// boolean_near; new faces that do not close up are tried again with `sides`, where the tool ends
+/// flush with faces of `a`. Only then is the tool moved, by 1e-5, then 1e-4 and 1e-3 of its size,
+/// which breaks near coincidences: a tool with a flush end can leave a lid that thin on its hole.
 #[inline(never)]
 fn near_or_moved(a: &mut Mesh, b: &Mesh, op: Op) -> Result<(), bool> {
     let (lo, hi) = b.bbox();
     let e = hi.sub(lo).len();
-    let mut r = boolean_near(a, b, &[b], op, false);
+    let mut r = boolean_near(a, b, &[b], op, false, false);
+    if r == Err(true) {
+        r = boolean_near(a, b, &[b], op, false, true);
+    }
     let mut s = 1e-5 * e;
     while r == Err(true) && s < 2e-3 * e {
         let t = b.transformed(&Mat::translate(vf(0.31, 0.57, 0.76).mul(s)));
-        r = boolean_near(a, &t, &[&t], op, false);
+        r = boolean_near(a, &t, &[&t], op, false, false);
         discard(t);
         s *= 10.0;
     }
@@ -923,9 +975,9 @@ fn near_or_moved(a: &mut Mesh, b: &Mesh, op: Op) -> Result<(), bool> {
 /// boolean of those faces and the ones that touch them replaces them. Err(false) if that does
 /// not apply; Err(true), with the same faces in `a`, if the new ones do not close up with the rest.
 /// With `same`, `a` can be of any size and b is up to 8 `tools`, each away from the others;
-/// Err(false) then if that would split `a` or open or close a tunnel.
+/// Err(false) then if that would split `a` or open or close a tunnel. `sides` is as in face_region.
 #[inline(never)]
-pub fn boolean_near(a: &mut Mesh, b: &Mesh, tools: &[&Mesh], op: Op, same: bool) -> Result<(), bool> {
+pub fn boolean_near(a: &mut Mesh, b: &Mesh, tools: &[&Mesh], op: Op, same: bool, sides: bool) -> Result<(), bool> {
     let nv = a.verts.len();
     if (!same && a.faces.len() < 4096) || b.faces.is_empty() || op == Op::Intersect {
         return Err(false);
@@ -935,7 +987,7 @@ pub fn boolean_near(a: &mut Mesh, b: &Mesh, tools: &[&Mesh], op: Op, same: bool)
     let mut outer = filled(nv, false);
     let (mut p, ray) = near_split(a, tools, (blo, bhi), 1e-6 * scale, ahi.sub(alo).max(V3::splat(rl(1e-9))).len(), &mut outer, same).ok_or(false)?;
     p.verts = std::mem::take(&mut a.verts);
-    let polys = local_polys(&p, b, op, &ray, scale, false, same);
+    let polys = local_polys(&p, b, op, &ray, scale, false, sides);
     a.verts = std::mem::take(&mut p.verts);
     discard(ray);
     // The corners of p on faces that stay go first in r, so that the weld keeps them in
@@ -1276,7 +1328,7 @@ fn boolean_try(a: &Mesh, b: &Mesh, op: Op, retry: bool) -> BoxMesh {
         // Before moving the tool, try joining cut endpoints at the scale
         // of the parts. The usual tolerance can erase a short cap segment
         // on a tiny extrusion while the wall keeps its matching edge.
-        let mut local = boolean_regions(a, b, op, true);
+        let mut local = boolean_regions(a, b, op, true, false);
         if is_watertight(&local) {
             split_nonmanifold(&mut local);
             discard(r);
@@ -1310,6 +1362,13 @@ fn boolean_checked(a: &Mesh, b: &Mesh, op: Op) -> (BoxMesh, bool) {
     if c || !(is_watertight(a) && is_watertight(b)) {
         return (local, c);
     }
+    // Where faces of both lie in one plane, as at the flush end of a tool.
+    let r = boolean_regions(a, b, op, false, true);
+    if is_watertight(&r) {
+        discard(local);
+        return (r, true);
+    }
+    discard(r);
     // Long polygons that cross at grazing angles can leave cracks that their
     // triangles don't.
     if has_polygons(a) || has_polygons(b) {
@@ -1551,7 +1610,8 @@ fn merge_group(g: &Vec<Poly>, general: bool) -> Option<Vec<Vec<V3>>> {
         m.faces.put(f);
     }
     let (lo, hi) = m.bbox();
-    let eps = 1e-9 * fmax(rl(1.0), hi.sub(lo).len());
+    // Scale with the group, not a metre: a 1e-9 weld puts a 1e-9 sliver on its threshold (fuzz seed 35543).
+    let eps = 1e-9 * fmax(rl(1e-12), hi.sub(lo).len());
     weld(&mut m, eps);
     fix_tjunctions(&mut m, eps);
     let loops = boundary_loops(&m)?;
@@ -3022,11 +3082,23 @@ impl RayGrid {
     }
 
     pub fn inside(&self, p0: V3) -> bool {
+        let (o, i) = self.hits(p0);
+        o.plus(i) % 2 == 1
+    }
+
+    /// Whether more of the surface goes around p0 the right way than inside out.
+    fn wound(&self, p0: V3) -> bool {
+        let (o, i) = self.hits(p0);
+        o > i
+    }
+
+    /// How many triangles the ray from p0 leaves the solid through, and how many it enters through.
+    fn hits(&self, p0: V3) -> (usize, usize) {
         // Symbolic-ish perturbation keeps the ray off edges and vertices.
         let p = v3(p0.x, p0.y + self.off.0, p0.z + self.off.1);
         let y = cell_of(p.y, self.lo.y, self.cy, self.n.0);
         let z = cell_of(p.z, self.lo.z, self.cz, self.n.1);
-        let mut cnt = 0;
+        let (mut leaves, mut enters) = (0usize, 0usize);
         let cell = z.times(self.n.0).plus(y);
         let mut k = (*self.start.at(cell));
         let end = (*self.start.at(cell.plus(1)));
@@ -3053,10 +3125,14 @@ impl RayGrid {
             }
             let x = a.x - (n.y * (p.y - a.y) + n.z * (p.z - a.z)) / n.x;
             if x > p.x {
-                cnt = cnt.plus(1);
+                if n.x > rl(0.0) {
+                    leaves = leaves.plus(1);
+                } else {
+                    enters = enters.plus(1);
+                }
             }
         }
-        cnt % 2 == 1
+        (leaves, enters)
     }
 }
 
@@ -3272,15 +3348,15 @@ pub fn boolean_once(a: &Mesh, b: &Mesh, op: Op) -> BoxMesh {
 
 /// Exact local boolean.
 fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> BoxMesh {
-    boolean_regions(a, b, op, false)
+    boolean_regions(a, b, op, false, false)
 }
 
-fn boolean_regions(a: &Mesh, b: &Mesh, op: Op, relative: bool) -> BoxMesh {
+fn boolean_regions(a: &Mesh, b: &Mesh, op: Op, relative: bool, sides: bool) -> BoxMesh {
     let (alo, ahi) = a.bbox();
     let (blo, bhi) = b.bbox();
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
     let rays = RayGrid::new(a, blo, bhi);
-    let polys = local_polys(a, b, op, &rays, scale, relative, false);
+    let polys = local_polys(a, b, op, &rays, scale, relative, sides);
     discard(rays);
     let mut r = from_polys(polys, &a.mat, a.smooth, rl(0.0), Vec::new());
     r.pivot = a.pivot.clone();

@@ -44,11 +44,10 @@ def read_glb(path):
     off, doc, binary = 12, None, b''
     while off < length:
         size, kind = struct.unpack_from('<II', data, off)
-        chunk = data[off + 8:off + 8 + size]
         if kind == JSON_CHUNK:
-            doc = json.loads(chunk)
+            doc = json.loads(data[off + 8:off + 8 + size])
         elif kind == BIN_CHUNK:
-            binary = chunk
+            binary = memoryview(data)[off + 8:off + 8 + size]
         off += 8 + size
     if doc is None:
         raise ValueError(f'{path}: no JSON chunk')
@@ -58,13 +57,29 @@ def read_glb(path):
 def write_glb(path, doc, binary):
     js = json.dumps(doc, separators=(',', ':')).encode()
     js += b' ' * (-len(js) % 4)
-    binary = bytes(binary) + b'\0' * (-len(binary) % 4)
-    total = 12 + 8 + len(js) + (8 + len(binary) if binary else 0)
+    padding = b'\0' * (-len(binary) % 4)
+    if not isinstance(binary, (bytes, bytearray)):
+        binary = bytes(binary)
+    size = len(binary) + len(padding)
+    total = 12 + 8 + len(js) + (8 + size if size else 0)
     out = struct.pack('<III', GLB_MAGIC, 2, total) + struct.pack('<II', len(js), JSON_CHUNK) + js
-    if binary:
-        out += struct.pack('<II', len(binary), BIN_CHUNK) + binary
+    if size:
+        out += struct.pack('<II', size, BIN_CHUNK)
     with open(path, 'wb') as f:
         f.write(out)
+        if size:
+            f.write(binary)
+            f.write(padding)
+
+
+def packed_numbers(binary, form, start, stride, count):
+    """Decode a complete, tightly packed accessor, or leave it to the per-item reader."""
+    if not isinstance(binary, (bytes, bytearray)) or not all(isinstance(x, int) for x in (start, stride, count)):
+        return None
+    end = start + count * stride
+    if stride != struct.calcsize(form) or not 0 <= start <= end <= len(binary):
+        return None
+    return list(struct.iter_unpack(form, memoryview(binary)[start:end]))
 
 
 def read_vec3(doc, binary, index):
@@ -74,7 +89,11 @@ def read_vec3(doc, binary, index):
     view = doc['bufferViews'][acc['bufferView']]
     start = view.get('byteOffset', 0) + acc.get('byteOffset', 0)
     stride = view.get('byteStride', 12)
-    return [struct.unpack_from('<3f', binary, start + i * stride) for i in range(acc['count'])]
+    count = acc['count']
+    packed = packed_numbers(binary, '<3f', start, stride, count)
+    if packed is not None:
+        return packed
+    return [struct.unpack_from('<3f', binary, start + i * stride) for i in range(count)]
 
 
 def bob_axes(v):
@@ -158,10 +177,11 @@ def add_uvs(doc, binary, scale=1.0, double_sided=False):
     done = 0
     for index, spots in enumerate(places(doc)):
         mesh = doc['meshes'][index]
-        wanting = [prim for prim in mesh.get('primitives', [])
-                   if 'TEXCOORD_0' not in prim.get('attributes', {}) and {'POSITION', 'NORMAL'} <= prim.get('attributes', {}).keys()]
-        if not wanting:
+        at = [i for i, prim in enumerate(mesh.get('primitives', []))
+              if 'TEXCOORD_0' not in prim.get('attributes', {}) and {'POSITION', 'NORMAL'} <= prim.get('attributes', {}).keys()]
+        if not at:
             continue
+        wanting = [mesh['primitives'][i] for i in at]
         data = [(read_vec3(doc, binary, p['attributes']['POSITION']), read_vec3(doc, binary, p['attributes']['NORMAL'])) for p in wanting]
         made = {}
         for m, nodes in spots:
@@ -172,7 +192,6 @@ def add_uvs(doc, binary, scale=1.0, double_sided=False):
             made.setdefault(tuple(packed), []).extend(nodes)
         for k, (packed, nodes) in enumerate(made.items()):
             own = [dict(prim, attributes=dict(prim['attributes'])) for prim in mesh['primitives']] if k else None
-            at = [i for i, prim in enumerate(mesh['primitives']) if any(prim is w for w in wanting)]
             for i, raw in zip(at, packed):
                 binary.extend(b'\0' * (-len(binary) % 4))
                 uvs = list(struct.iter_unpack('<2f', raw))
