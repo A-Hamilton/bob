@@ -2554,83 +2554,103 @@ pub fn align(m: &Mesh, axis: usize, mode: usize, val: Real) -> BoxMesh {
 #[inline(never)]
 pub fn section(m: &Mesh, z: Real) -> (Real, usize) {
     let (vs, ts) = m.tri_mesh();
-    let mut segs: Vec<(V3, V3)> = Vec::new();
+    let mut pts: Vec<V3> = Vec::new();
+    let mut keys: Vec<u64> = Vec::new();
+    let mut flat = Vec::new();
+    let mut flat_seg = Vec::new();
     for t in ts {
-        let p = [(*vs.at((*t.at(0)) as usize)), (*vs.at((*t.at(1)) as usize)), (*vs.at((*t.at(2)) as usize))];
-        let mut pts: Vec<V3> = Vec::new();
+        // Order the crossings by winding: down starts the segment, up ends it.
+        // An endpoint belongs to a mesh edge, or to the vertex itself at z.
+        let mut ends = [(V3::zero(), 0u32, 0u32); 2];
         let mut i = 0;
         while i < 3 {
-            let a = p[i];
-            let b = p[(i + 1) % 3];
-            // A corner on the plane counts as above it, so every triangle is cut at two edges or none.
-            if (a.z >= z) != (b.z >= z) {
-                let (lo, hi) = if a.z < z { (a, b) } else { (b, a) };
-                pts.put(if hi.z <= z { hi } else { lo.lerp(hi, (z - lo.z) / (hi.z - lo.z)) });
+            let a = t[i];
+            let b = t[(i + 1) % 3];
+            let up = (*vs.at(a as usize)).z < z;
+            if up != ((*vs.at(b as usize)).z < z) {
+                let (low, high) = if up { (a, b) } else { (b, a) };
+                let lo = *vs.at(low as usize);
+                let hi = *vs.at(high as usize);
+                ends[if up { 1 } else { 0 }] = if hi.z == z {
+                    (hi, high, high)
+                } else {
+                    (lo.lerp(hi, (z - lo.z) / (hi.z - lo.z)), low, high)
+                };
             }
             i = i.up();
         }
-        // Both cuts meet where a triangle only touches the plane with one corner.
-        if pts.len() == 2 && pts[0].to(pts[1]) > rl(0.0) {
-            let n = p[1].sub(p[0]).cross(p[2].sub(p[0]));
-            let d = pts[1].sub(pts[0]);
-            if d.cross(vf(0.0, 0.0, 1.0)).dot(n) >= rl(0.0) {
-                segs.put((pts[0], pts[1]));
-            } else {
-                segs.put((pts[1], pts[0]));
-            }
+        let [(a, u, v), (b, x, y)] = ends;
+        // No cut, or both hits are the same corner.
+        if u == x && v == y { continue; }
+        if u == v && x == y {
+            flat.put(if u < x { pkey(u, x) } else { pkey(x, u) });
+            flat_seg.put(pts.len().over(2));
         }
-        discard(pts);
+        pts.put(a);
+        pts.put(b);
+        keys.put(pkey(u, v));
+        keys.put(pkey(x, y));
     }
     discard(vs);
-    // Signed area via the divergence theorem on the cut: sum of segment
-    // cross products, oriented by the triangle's normal.
-    let mut area = rl(0.0);
-    for (a, b) in &segs {
-        calm();
-        area += a.x * b.y - b.x * a.y;
-    }
-    // Loops: count connected components of segment endpoints.
-    let mut parent: Vec<usize> = Vec::new();
-    let mut i = 0;
-    while i < segs.len() {
-        parent.put(i);
-        i = i.up();
-    }
-    let mut i = 0;
-    while i < segs.len() {
-        let mut j = i + 1;
-        while j < segs.len() {
-            let a = segs[i];
-            let b = segs[j];
-            if a.0.to(b.0) < rl(1e-7) || a.0.to(b.1) < rl(1e-7) || a.1.to(b.0) < rl(1e-7) || a.1.to(b.1) < rl(1e-7) {
-                let ri = root(&mut parent, i);
-                let rj = root(&mut parent, j);
-                if ri != rj {
-                    (*parent.at_mut(ri)) = rj;
+    // A ridge with both incident triangles below z appears in both directions.
+    // Cancel it before joining the contours, even if it connects two loops.
+    let n = pts.len().over(2);
+    let mut skip = filled(n, false);
+    let mut previous = None;
+    for b in sort_order(&flat) {
+        if let Some(a) = previous {
+            if *flat.at(a) == *flat.at(b) {
+                let (j, k) = (*flat_seg.at(a), *flat_seg.at(b));
+                if *keys.at(j.times(2)) != *keys.at(k.times(2)) {
+                    *skip.at_mut(j) = true;
+                    *skip.at_mut(k) = true;
                 }
             }
-            j = j.up();
         }
-        i = i.up();
+        previous = Some(b);
     }
+    discard(flat);
+    discard(flat_seg);
+    // Union segments that share an endpoint. Sorting the keys avoids an
+    // all-pairs distance test and keeps arbitrarily close contours separate.
+    let mut parent = iota(n);
+    let order = sort_order(&keys);
+    let mut prev = None;
+    for j in order {
+        let k = j.over(2);
+        if *skip.at(k) { continue; }
+        let key = *keys.at(j);
+        if let Some((last, p)) = prev {
+            if key == last {
+                let a = find(&mut parent, p);
+                let b = find(&mut parent, k);
+                *parent.at_mut(a) = b;
+            }
+        }
+        prev = Some((key, k));
+    }
+    discard(keys);
+    // Take the signed area about a point on each contour. World coordinates
+    // can be many orders of magnitude larger than the cross-section.
+    let mut area = rl(0.0);
     let mut loops = 0;
     let mut i = 0;
-    while i < segs.len() {
-        if root(&mut parent, i) == i {
-            loops = loops.up();
+    while i < parent.len() {
+        let j = i.times(2);
+        if !*skip.at(i) {
+            let r = find(&mut parent, i);
+            if r == i { loops = loops.up(); }
+            let p = *pts.at(r.times(2));
+            let a = (*pts.at(j)).sub(p);
+            let b = (*pts.at(j.plus(1))).sub(p);
+            area += a.x * b.y - a.y * b.x;
         }
         i = i.up();
     }
-    discard(segs);
+    discard(pts);
+    discard(skip);
     discard(parent);
     ((area * 0.5).abs(), loops)
-}
-
-fn root(p: &mut Vec<usize>, mut x: usize) -> usize {
-    while (*p.at(x)) != x {
-        x = (*p.at(x));
-    }
-    x
 }
 
 /// Rasterize the oriented triangles along one grid axis. Accumulate crossings

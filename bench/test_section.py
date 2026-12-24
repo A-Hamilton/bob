@@ -49,6 +49,23 @@ class Section(unittest.TestCase):
     def test_one_corner_touches(self):
         self.assertEqual(self.cut("cone(0.5, 0, 1)", 0.5, 2.0), [(0.0, 0), (0.0, 0)])
 
+    def test_ridge_only_touches(self):
+        # The two sloping faces cut the same edge in opposite directions.
+        self.assertEqual(self.cut("cyl(1, 1, axis=x)", 1, 0), [(0.0, 0), (2.0, 1)])
+        self.assertEqual(self.cut("torus(1, 0.3)", 0.3), [(0.0, 0)])
+        # Removing the retraced edge must not remove a real loop at the same height.
+        both = "join(box(1), [cyl(1,1,axis=x,at=(4,0,-.5))])"
+        self.assertEqual(self.cut(both, .5), [(1.0, 1)])
+
+    def test_small_gap(self):
+        both = "join(box(1), [box(1,at=(1.00000005,0,0))])"
+        self.assertEqual(self.cut(both, 0, .5), [(2.0, 2), (2.0, 2)])
+
+    def test_distant_contours(self):
+        box = "box(1,at=(1e8,1e8,0))"
+        self.assertEqual(self.cut(box, 0, .5), [(1.0, 1), (1.0, 1)])
+        self.assertEqual(self.cut(f"join(box(1), [{box}])", 0, .5), [(2.0, 2), (2.0, 2)])
+
     def test_between_corners_as_before(self):
         self.assertEqual(self.cut("box(1)", 0.25), [(1.0, 1)])
         self.assertEqual(self.cut("torus(1, 0.3)", 0.1)[0][1], 2)
