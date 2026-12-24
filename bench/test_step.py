@@ -63,8 +63,9 @@ def shell_volume(s, shell):
         _, bounds, plane, same = s[face][1]
         assert same == ".T."
         _, at, normal, along = s[s[plane][1][1]][1]
-        at, normal, along = s.point(at), s.point(normal), s.point(along)
-        assert abs(dot(normal, along)) < 1e-6 and abs(dot(normal, normal) - 1) < 1e-6
+        at, normal = s.point(at), s.point(normal)
+        assert along == "$" and abs(dot(normal, normal) - 1) < 1e-6
+        bounds = sorted(bounds, key=lambda b: s[b][0], reverse=True)
         assert [s[b][0] for b in bounds] == ["FACE_OUTER_BOUND"] + ["FACE_BOUND"] * (len(bounds) - 1)
         for k, b in enumerate(bounds):
             ps, last = [], None

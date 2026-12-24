@@ -93,11 +93,6 @@ fn kind(path: &str, list: &str) -> usize {
     if i == 0 { usize::MAX } else { which(&lower(path.span(i, b.len())), list) }
 }
 
-/// The error of a file that can't be read.
-fn read_failed(path: &str, e: &std::io::Error) -> Fail {
-    io_failed("reading ", path, e)
-}
-
 /// `reading PATH: ERROR` or `writing PATH: ERROR`.
 #[inline(never)]
 fn io_failed(what: &str, path: &str, e: &std::io::Error) -> Fail {
@@ -292,7 +287,7 @@ fn read_script(path: &str, units: &[String; 2]) -> Result<String, Fail> {
         std::io::stdin().read_to_string(&mut s).map_err(|e| words!("reading stdin: ", e))?;
         Ok(s)
     } else {
-        std::fs::read_to_string(path).map_err(|e| read_failed(path, &e))
+        std::fs::read_to_string(path).map_err(|e| io_failed("reading ", path, &e))
     }
 }
 
@@ -552,7 +547,7 @@ fn load_images(sc: &mut Scene) -> Result<(), Fail> {
     let small = sc.uv_maps();
     for (i, f) in sc.tex.iter().enumerate() {
         if !f.is_empty() {
-            let d = std::fs::read(f).map_err(|e| words!(t!("can't read the picture "), f, w!(": "), &e))?;
+            let d = read_bytes("can't read the picture ", f)?;
             let png = d.starts_with(b"\x89PNG");
             let color = |m: &Material| m.ti[0] as usize == i.up();
             let got = if png { decode_png(&d, sc.parts.iter().any(|p| color(&p.1.mat)) || color(&sc.render.ground_mat)) } else { decode_hdr(&d) };
@@ -1245,124 +1240,103 @@ fn base(path: &str) -> &str {
     path.split('/').last().unwrap_or("")
 }
 
+/// The bytes of the file at `path`.
+#[unconfined]
+#[inline(never)]
+fn read_bytes(what: &str, path: &str) -> Result<Vec<u8>, Fail> {
+    std::fs::read(path).map_err(|e| io_failed(what, path, &e))
+}
+
 /// Reads the files that a glTF names, which are to be beside it, and its parts.
 #[unconfined]
-fn load_gltf(path: &str, data: &Vec<u8>, got: &mut read::Got) -> Result<(), Fail> {
+#[inline(never)]
+fn load_gltf(data: &Vec<u8>, f: &mut read::Loaded) {
     let (text, bin) = read::gltf_text(data);
     let j = read::Json::new(text);
-    let mut files = read::buffers(&j);
-    let e = read::needs(&j);
-    let mut r = if e.is_empty() { Ok(()) } else { Err(words!(path, t!(": it needs the glTF extension "), e, t!(", which Bob does not read"))) };
+    let mut files = read::buffers(&j, &mut f.why);
     for (name, d) in files.iter_mut() {
-        if !name.is_empty() && r.is_ok() {
-            let p = cat!(path.span(0, path.len().minus(base(path).len())), name);
-            r = if name.starts_with('/') || has(name, "..") {
-                Err(words!(path, t!(": its data is not beside it, but in "), name))
-            } else {
-                std::fs::read(&p).map(|b| *d = b).map_err(|e| read_failed(&p, &e))
-            };
-            discard(p);
+        if name.is_empty() {
+            continue;
         }
+        if name.starts_with('/') || has(name, "..") {
+            put!(f.why, t!(": its data is not beside it, but in "), name);
+            break;
+        }
+        let p = cat!(f.path.span(0, f.path.len().minus(base(&f.path).len())), name);
+        match read_bytes("reading ", &p) {
+            Ok(b) => *d = b,
+            Err(e) => put!(f.why, w!(": "), *e),
+        }
+        discard(p);
     }
-    if r.is_ok() {
-        read::gltf(&j, &files, bin, got);
+    put!(f.unit, 'm');
+    if f.why.is_empty() {
+        read::gltf(&j, &files, bin, f);
     }
     discard(files);
-    r
 }
 
 /// Reads the mesh file at `path`.
 #[unconfined]
-fn load_file(path: &str) -> Result<read::Loaded, Fail> {
-    let k = kind(path, READS);
+#[inline(never)]
+fn load_file(path: String) -> Result<read::Loaded, Fail> {
+    let k = kind(&path, READS);
     if k > 99 {
         return Err(words!(t!("unsupported mesh format: "), path));
     }
-    let data = std::fs::read(path).map_err(|e| read_failed(path, &e))?;
-    let mut got = read::Got::new(data.len());
-    let mut all = Mesh::new();
-    let mut r = Ok(());
+    let data = read_bytes("reading ", &path)?;
+    let mut f = read::Loaded { path, parts: Vec::new(), unit: String::new(), bad: false, why: String::new(), left: data.len().times(32).plus(1 << 27) };
+    let mut m = Mesh::new();
     match k {
-        0 | 1 => r = load_mesh(path, &data, k == 0).map(|m| all = m),
-        2 | 3 => read::ply(&data, &mut got),
-        4 => read::mf3(&data, &mut got),
-        _ => {
-            put!(got.unit, 'm');
-            r = load_gltf(path, &data, &mut got);
-        }
+        0 | 1 => load_mesh(&data, k == 0, &mut f, &mut m),
+        2 | 3 => read::ply(&data, &mut f, &mut m),
+        4 => read::mf3(&data, &mut f),
+        _ => load_gltf(&data, &mut f),
     }
-    discard(data);
-    if (got.bad || k > 1 && got.parts.is_empty()) && r.is_ok() {
-        r = Err(words!(path, t!(": the file is empty, broken or cut short")));
-    }
-    for (_, m) in got.parts.iter_mut() {
-        if r.is_ok() {
-            r = finish(path, m, rl(0.0));
-        }
-        // A mesh with wrong indices cannot be added.
-        if r.is_ok() {
-            if all.faces.is_empty() {
-                all.mat = m.mat.clone();
-            }
-            all.append(m);
-        }
-    }
-    r?;
     // A file of one mesh has it by the name of the file.
-    let b = base(path);
-    let b = b.span(0, b.len().minus(b.bytes().rev().position(|c| c == b'.').map_or(0, |n| n.up())));
     if k < 4 {
-        got.parts.clear();
-        got.parts.put((st(b), all.dup()));
+        let b = base(&f.path);
+        let b = b.span(0, b.len().minus(b.bytes().rev().position(|c| c == b'.').map_or(0, |n| n.up())));
+        f.bad = f.bad || k > 1 && m.faces.is_empty();
+        f.parts.put((st(b), m));
     }
-    Ok(read::Loaded { path: st(path), all, parts: got.parts, unit: got.unit })
+    if (f.bad || f.parts.is_empty()) && f.why.is_empty() {
+        put!(f.why, t!(": the file is empty, broken or cut short"));
+    }
+    for (_, m) in f.parts.iter_mut() {
+        calm();
+        if k > 1 {
+            finish(m, rl(0.0), &mut f.why);
+        }
+    }
+    if f.why.is_empty() { Ok(f) } else { Err(words!(f.path, f.why)) }
 }
 
-/// Looks over a mesh that was read and joins its corners that are in one place.
+/// Looks over a mesh that was read and joins its corners that are in one place. Adds to `why` what is
+/// wrong with it.
 #[inline(never)]
-fn finish(path: &str, m: &mut Mesh, least: Real) -> Result<(), Fail> {
+fn finish(m: &mut Mesh, least: Real, why: &mut String) {
     let n = m.verts.len();
-    let bad = if m.verts.iter().any(|v| !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite())) {
-        ": vertex coordinates must be finite numbers"
+    if m.verts.iter().any(|v| !v.len2().is_finite()) {
+        put!(*why, t!(": vertex coordinates must be finite numbers"));
     } else if m.faces.iter().any(|f| f.iter().any(|&i| i as usize >= n)) {
-        ": a face refers to a missing vertex"
-    } else {
-        ""
-    };
-    if !bad.is_empty() {
-        return Err(words!(path, bad));
+        put!(*why, t!(": a face refers to a missing vertex"));
     }
-    let (lo, hi) = m.bbox();
-    weld(m, 1e-6 * fmax(least, hi.sub(lo).len()));
-    Ok(())
+    if why.is_empty() {
+        let (lo, hi) = m.bbox();
+        weld(m, 1e-6 * fmax(least, hi.sub(lo).len()));
+    }
 }
 
 /// Reads an STL or OBJ file.
-fn load_mesh(path: &str, data: &Vec<u8>, stl: bool) -> Result<BoxMesh, Fail> {
-    let mut m = Mesh::new();
+#[inline(never)]
+fn load_mesh(data: &Vec<u8>, stl: bool, f: &mut read::Loaded, m: &mut Mesh) {
+    let why = &mut f.why;
     let mut cut = false;
     // Its UVs, as `More::uv` has them.
     let (mut on, mut vt, mut has): (Vec<V3>, Vec<V3>, bool) = (Vec::new(), Vec::new(), false);
     if stl && (data.len() >= 84 && !data.starts_with(b"solid") || (data.len() >= 84 && 84 + 50 * read_u32(data, 80) as usize == data.len())) {
-        let claimed = read_u32(data, 80) as usize;
-        let n = claimed.min((data.len() - 84) / 50);
-        cut = n < claimed;
-        let mut i = 0;
-        while i < n {
-            let base = 84 + i * 50 + 12;
-            let mut f = Vec::new();
-            let mut k = 0;
-            while k < 3 {
-                let o = base + k * 12;
-                let x = wide_f32(read_u32(data, o));
-                let y = wide_f32(read_u32(data, o + 4));
-                let z = wide_f32(read_u32(data, o + 8));
-                f.put(m.add_vert(v3(rl(x), rl(y), rl(z))));
-                k = k.up();
-            }
-            m.faces.put(f);
-            i = i.up();
-        }
+        cut = !read::stl(data, m);
     } else {
         let mut known = String::new();
         let text = match std::str::from_utf8(data) {
@@ -1409,16 +1383,15 @@ fn load_mesh(path: &str, data: &Vec<u8>, stl: bool) -> Result<BoxMesh, Fail> {
     }
     discard(vt);
     if cut {
-        return Err(words!(path, ": the STL file is cut short"));
+        put!(*why, ": the STL file is cut short");
     }
-    finish(path, &mut m, rl(1.0))?;
-    if has {
+    finish(m, rl(1.0), why);
+    if has && why.is_empty() {
         m.mat.set(None, on);
         // On its triangles, however its faces are cut into them.
         m.hold();
         m.drape(None);
     }
-    Ok(m)
 }
 
 /// Evaluates the script, reading mesh files it asks for into `it.assets` and rerunning until
@@ -1434,13 +1407,8 @@ fn eval_loaded(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usi
         for item in wanted {
             let (path, line) = item;
             if !it.assets.iter().any(|f| f.path == path) {
-                match load_file(&path) {
-                    Ok(f) => {
-                        it.assets.put(f);
-                        added = true;
-                    }
-                    Err(e) => return Err(words!(w!("line "), line, w!(": "), e)),
-                }
+                it.assets.put(load_file(path).map_err(|e| words!(w!("line "), line, w!(": "), e))?);
+                added = true;
             }
         }
         if !added {
@@ -1541,19 +1509,17 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
 /// `bob inspect`: checks of each part of a mesh file, exact ones with `json`.
 #[unconfined]
 fn inspect(path: &str, json: bool) -> Result<(), Fail> {
-    let f = load_file(path)?;
-    let (mut a, mut b) = (String::new(), String::new());
+    let f = load_file(st(path))?;
     let one = f.parts.len() == 1 && kind(path, READS) < 4;
+    let (mut out, mut sep) = (String::new(), if json { t!("{\"ok\":true,\"parts\":{").text() } else { String::new() });
     for (name, m) in &f.parts {
-        let (j, t) = part_json(if one { path } else { name }, m, json, true);
-        put!(a, Sep, j);
-        put!(b, t, '\n');
+        let (j, t) = part_json(if ask(one) { path } else { name }, m, json, true);
+        put!(out, sep, if ask(json) { &j } else { &t });
+        sep.clear();
+        put!(sep, if ask(json) { ',' } else { '\n' });
     }
-    if json {
-        say_s(words!(t!("{\"ok\":true,\"parts\":{"), a, w!("}}\n")));
-    } else {
-        say(&b);
-    }
+    put!(out, if json { "}}\n" } else { "\n" });
+    say(&out);
     Ok(())
 }
 

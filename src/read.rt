@@ -1,12 +1,13 @@
 // Readers of mesh files beside OBJ and STL: GLB and glTF, 3MF, PLY and OFF. They get the bytes of a file
 // that may be broken or made to do harm: every number in it is looked at before it is used, and what
-// a small file can ask for is limited. What is missing reads as nothing or 0, and `Got::bad` says it.
+// a small file can ask for is limited. What is missing reads as nothing or 0, and `Loaded::bad` says it.
 
 use crate::at::cold::{At, AtMut};
 use crate::conv::{Shift, Strict, ToF64, ToU32};
 use crate::lang::{hex, lin};
 use crate::math::*;
 use crate::mesh::*;
+use crate::rig::Quat;
 use crate::num::parse_f64;
 use crate::text::{find as find_text, has, is, parse_usize, st, which, Fail};
 use crate::uv::{byte, inflate};
@@ -14,33 +15,39 @@ use crate::uv::{byte, inflate};
 /// The parts of a file with their names.
 pub type Parts = Vec<(String, BoxMesh)>;
 
-/// A file that load() read: all of it as one mesh, and its parts.
+/// A file that load() read.
 #[derive(Drop)]
 pub struct Loaded {
     pub path: String,
-    pub all: BoxMesh,
     pub parts: Parts,
     /// The unit of its numbers, "" if it does not say.
     pub unit: String,
-}
-
-/// What is read of a file.
-#[derive(Drop)]
-pub struct Got {
-    pub parts: Parts,
-    pub unit: String,
     /// Whether the file is broken or cut short.
     pub bad: bool,
+    /// What is wrong with it, if there is more to say.
+    pub why: String,
     /// How much may still be made of it: a small file can name a mesh again and again.
-    left: usize,
+    pub left: usize,
 }
 
 /// Nothing: an index that is missing.
 const NO: usize = usize::MAX;
 
-impl Got {
-    pub fn new(size: usize) -> Got {
-        Got { parts: Vec::new(), unit: String::new(), bad: false, left: size.times(32).plus(1 << 27) }
+impl Loaded {
+    /// The mesh of the parts of that name, or of all without one.
+    #[inline(never)]
+    pub fn mesh(&self, part: &str) -> BoxMesh {
+        let mut out = Mesh::new();
+        for (name, m) in &self.parts {
+            if ask(part.is_empty() || is(name, part)) {
+                if out.faces.is_empty() {
+                    out = m.dup();
+                } else {
+                    out.append(m);
+                }
+            }
+        }
+        out
     }
 
     /// Whether `n` more steps are few enough. The file is bad if not, or if it was.
@@ -185,12 +192,6 @@ impl<'a> Json<'a> {
         out
     }
 
-    /// The items of the list `key` of the whole.
-    #[inline(never)]
-    fn list(&self, key: &str) -> Vec<usize> {
-        self.items(self.get(0, key), NO)
-    }
-
     /// The value of `key` in object `o`, or `NO`. No object of a glTF file has many keys.
     #[inline(never)]
     fn get(&self, o: usize, key: &str) -> usize {
@@ -239,6 +240,7 @@ impl<'a> Json<'a> {
         let s = self.text(self.get(o, key));
         let mut i = 0;
         while let Some(c) = s.get(i..).and_then(|s| s.chars().next()) {
+            calm();
             i = i.plus(c.len_utf8());
             if c != '\\' {
                 put!(out, c);
@@ -250,8 +252,9 @@ impl<'a> Json<'a> {
             if c == 117 {
                 n = 0;
                 for k in i..i.plus(4) {
+                    calm();
                     let d = byte(s.as_bytes(), k);
-                    n = n * 16 + if d > 64 { (d & 7) + 9 } else { d & 15 };
+                    n = (n << 4 | if d > 64 { (d & 7) + 9 } else { d & 15 }) & 0xffff;
                 }
                 i = i.plus(4);
             }
@@ -275,12 +278,19 @@ pub fn gltf_text(b: &[u8]) -> (&str, &[u8]) {
 }
 
 /// The names of the files that a glTF file has its data in, and, where it is in the file itself, that
-/// data: for each buffer one of the two.
+/// data: for each buffer one of the two. Adds to `why` an extension that it needs and Bob does not read.
 #[inline(never)]
-pub fn buffers(j: &Json) -> Vec<(String, Vec<u8>)> {
+pub fn buffers(j: &Json, why: &mut String) -> Vec<(String, Vec<u8>)> {
+    for e in &j.items(j.get(0, "extensionsRequired"), NO) {
+        let e = j.text(*e);
+        if has(e, "_compression") || has(e, "_instancing") {
+            put!(*why, t!(": it needs the glTF extension "), e, t!(", which Bob does not read"));
+            break;
+        }
+    }
     let mut out = Vec::new();
-    for b in j.list("buffers") {
-        let s = j.name(b, "uri");
+    for b in &j.items(j.get(0, "buffers"), NO) {
+        let s = j.name(*b, "uri");
         let d = if s.starts_with("data:") { base64(&s) } else { Vec::new() };
         out.put((if d.is_empty() { s } else { String::new() }, d));
     }
@@ -311,43 +321,53 @@ fn base64(s: &str) -> Vec<u8> {
     out
 }
 
+/// The lists of a glTF file that are read, by their places in `Gltf::lists`.
+const LISTS: &str = "accessors bufferViews nodes meshes materials scenes";
+
 #[derive(Drop)]
 struct Gltf<'a> {
     j: &'a Json<'a>,
     files: &'a Vec<(String, Vec<u8>)>,
     bin: &'a [u8],
-    accessors: &'a Vec<usize>,
-    views: &'a Vec<usize>,
+    lists: Vec<Vec<usize>>,
 }
 
 impl<'a> Gltf<'a> {
-    /// The numbers of accessor `a`, `n` to an item; none if they are not all there.
+    /// Item `i` of list `k`, or `NO`.
     #[inline(never)]
-    fn values(&self, a: usize, n: usize) -> Vec<Real> {
+    fn item(&self, k: usize, i: usize) -> usize {
+        self.lists.at(k).get(i).copied().unwrap_or(NO)
+    }
+
+    /// The numbers of accessor `a`, `n` to an item, or 1; none if they are not all there.
+    #[inline(never)]
+    fn values(&self, a: usize, n: usize) -> Vec<V3> {
         let j = self.j;
         let mut out = Vec::new();
-        let a = self.accessors.get(a).copied().unwrap_or(NO);
-        let v = self.views.get(j.int(a, "bufferView")).copied().unwrap_or(NO);
+        let a = self.item(0, a);
+        let v = self.item(1, j.int(a, "bufferView"));
         let k = j.int(v, "buffer");
         let mut b: &[u8] = self.files.get(k).map_or(&[], |f| &f.1);
         if k == 0 && b.is_empty() {
             b = self.bin;
         }
         let whole = |o: usize, key: &str| j.real(o, key, 0.0).to_usize().min(1 << 40);
-        let (from, t) = (whole(v, "byteOffset").plus(whole(a, "byteOffset")), j.int(a, "componentType").wrapping_sub(5120));
+        let t = j.int(a, "componentType").wrapping_sub(5120);
         let size = *SIZES.at(t & 7);
         let (count, mut step) = (whole(a, "count"), whole(v, "byteStride"));
         if step == 0 {
-            step = size.times(n);
+            step = size.wrapping_mul(n);
         }
-        if t > 6 || count == 0 || count > b.len() || from.plus(count.minus(1).saturating_mul(step)).saturating_add(size.times(n)) > b.len() {
+        let mut i = whole(v, "byteOffset").wrapping_add(whole(a, "byteOffset"));
+        // The highest number of the type may stand for 1.
+        let top = if t < 4 && is(j.text(j.get(a, "normalized")), "true") { *[127.0, 255.0, 32767.0, 65535.0].at(t) } else { 1.0 };
+        if t > 6 || count > b.len() || i.saturating_add(step.saturating_mul(count.saturating_sub(1))).saturating_add(size.wrapping_mul(n)) > b.len() {
             return out;
         }
-        let part = is(j.text(j.get(a, "normalized")), "true");
-        for i in 0..count.times(n) {
-            let x = number(b, from.plus(i.over(n).times(step)).plus(i.modulo(n).times(size)), t, false);
-            // The highest number of the type is 1.
-            out.put(if part && t < 4 { x / *[127.0, 255.0, 32767.0, 65535.0].at(t) } else { x });
+        while out.len() < count {
+            let x = |k: usize| if k < n { number(b, i.wrapping_add(size.wrapping_mul(k)), t, false) / top } else { rl(0.0) };
+            out.put(v3(x(0), x(1), x(2)));
+            i = i.wrapping_add(step);
         }
         out
     }
@@ -359,10 +379,10 @@ impl<'a> Gltf<'a> {
         let p = j.get(k, "pbrMetallicRoughness");
         let e = j.get(k, "extensions");
         m.name = j.name(k, "name");
-        let c = j.nums(p, "baseColorFactor", [1.0; 4]);
-        (m.color, m.alpha) = (v3(c[0], c[1], c[2]), c[3]);
-        let c = j.nums(k, "emissiveFactor", [0.0; 4]);
-        m.emissive = v3(c[0], c[1], c[2]);
+        let [r, g, b, a] = j.nums(p, "baseColorFactor", [1.0; 4]);
+        (m.color, m.alpha) = (v3(r, g, b), a);
+        let [r, g, b, _] = j.nums(k, "emissiveFactor", [0.0; 4]);
+        m.emissive = v3(r, g, b);
         m.metallic = j.real(p, "metallicFactor", 1.0);
         m.roughness = j.real(p, "roughnessFactor", 1.0);
         m.emission_strength = j.real(j.get(e, "KHR_materials_emissive_strength"), "emissiveStrength", 1.0);
@@ -375,116 +395,110 @@ impl<'a> Gltf<'a> {
     #[inline(never)]
     fn primitive(&self, p: usize, at: &Mat, m: &mut Mesh) -> bool {
         let j = self.j;
-        let xs = self.values(j.int(j.get(p, "attributes"), "POSITION"), 3);
-        for i in 0..xs.len() / 3 {
-            let k = i.times(3);
-            let q = at.point(v3(*xs.at(k), *xs.at(k.plus(1)), *xs.at(k.plus(2))));
+        for p in &self.values(j.int(j.get(p, "attributes"), "POSITION"), 3) {
+            let q = at.point(*p);
             m.verts.put(v3(q.x, -q.z, q.y));
         }
         let k = j.int(p, "indices");
         let mut ids = Vec::new();
         for x in &self.values(k, 1) {
-            ids.put(index(*x));
+            ids.put(index(x.x));
         }
         if k == NO {
             ids = iota32(m.verts.len().u32());
         }
         // Triangles one by one, or in a strip or a fan; no points and lines.
         let mode = j.int(p, "mode");
-        let step = if mode == 5 || mode == 6 { 1 } else { 3 };
         let flip = at.det() < rl(0.0);
-        let mut i = 0;
-        while i.plus(2) < ids.len() && mode > 3 {
-            let (a, b, c) = (*ids.at(if mode == 6 { 0 } else { i }), *ids.at(i.plus(1)), *ids.at(i.plus(2)));
-            if flip != (mode == 5 && i % 2 == 1) { m.tri(a, c, b) } else { m.tri(a, b, c) }
-            i = i.plus(step);
+        let mut i = 2;
+        while i < ids.len() && mode > 3 {
+            let (a, b, c) = (*ids.at(if ask(mode == 6) { 0 } else { i.wrapping_sub(2) }), *ids.at(i.wrapping_sub(1)), *ids.at(i));
+            if flip != (mode == 5 && i & 1 == 1) { m.tri(a, c, b) } else { m.tri(a, b, c) }
+            i = i.wrapping_add(if mode == 5 || mode == 6 { 1 } else { 3 });
         }
-        let ok = !xs.is_empty() && !ids.is_empty();
-        discard(xs);
+        let ok = !m.verts.is_empty() && !ids.is_empty();
         discard(ids);
         ok
     }
-}
 
-/// The parts of a glTF file, Z up: one for each mesh that a node of its scene shows, by the name of the
-/// node, or for each material on it. `files` has the data of the buffers, `bin` that of a GLB.
-pub fn gltf(j: &Json, files: &Vec<(String, Vec<u8>)>, bin: &[u8], got: &mut Got) {
-    let (accessors, views, nodes, meshes, looks) = (j.list("accessors"), j.list("bufferViews"), j.list("nodes"), j.list("meshes"), j.list("materials"));
-    got.bad = j.bad;
-    let g = Gltf { j, files, bin, accessors: &accessors, views: &views };
-    let scenes = j.list("scenes");
-    // The nodes to go through, each with where its parent puts it: those of the scene, then all under
-    // them. A node that comes twice is in a circle, or in two places.
-    let mut todo = vec![(scenes.get(j.real(0, "scene", 0.0).to_usize()).copied().unwrap_or(NO), Mat::ident())];
-    let mut done = 0;
-    while done < todo.len() && got.go(1 << 10) {
-        let (o, up) = *todo.at(done);
-        let mut at = up;
-        if done > 0 {
-            if o == NO || todo.len() > nodes.len().up() {
-                got.bad = true;
-                break;
-            }
-            let t = j.nums(o, "translation", [0.0; 4]);
-            let [x, y, z, w] = j.nums(o, "rotation", [0.0, 0.0, 0.0, 1.0]);
-            let s = j.nums(o, "scale", [1.0; 4]);
-            let m = [
-                (1.0 - 2.0 * (y * y + z * z)) * s[0], 2.0 * (x * y - z * w) * s[1], 2.0 * (x * z + y * w) * s[2], t[0],
-                2.0 * (x * y + z * w) * s[0], (1.0 - 2.0 * (x * x + z * z)) * s[1], 2.0 * (y * z - x * w) * s[2], t[1],
-                2.0 * (x * z - y * w) * s[0], 2.0 * (y * z + x * w) * s[1], (1.0 - 2.0 * (x * x + y * y)) * s[2], t[2],
-            ];
-            let l = j.items(j.get(o, "matrix"), 16);
-            at = Mat { m };
+    /// Where node `o` is in the one above it.
+    #[inline(never)]
+    fn place(&self, o: usize) -> Mat {
+        let j = self.j;
+        let [x, y, z, _] = j.nums(o, "translation", [0.0; 4]);
+        let mut at = Mat::translate(v3(x, y, z));
+        let [x, y, z, w] = j.nums(o, "rotation", [0.0, 0.0, 0.0, 1.0]);
+        let q = Quat { w, v: v3(x, y, z) };
+        let s = j.nums(o, "scale", [1.0; 4]);
+        let l = j.items(j.get(o, "matrix"), 16);
+        for i in 0..12usize {
+            // By rows here, by columns in the file.
+            let (c, r) = (i & 3, i / 4);
             if l.len() == 16 {
-                for i in 0..12usize {
-                    *at.m.at_mut(i) = j.num(*l.at((i & 3).times(4).plus(i / 4)), 0.0);
-                }
+                *at.m.at_mut(i) = j.num(*l.at(c * 4 + r), 0.0);
+            } else if c < 3 {
+                *at.m.at_mut(i) = q.turn(*AXES.at(c)).axis(r) * *s.at(c);
             }
-            discard(l);
-            at = up.mul(&at);
         }
-        for n in &j.items(j.get(o, if done > 0 { "children" } else { "nodes" }), NO) {
-            todo.put((nodes.get(j.num(*n, -1.0).to_usize()).copied().unwrap_or(NO), at));
-        }
-        done = done.up();
-        let mesh = meshes.get(j.int(o, "mesh")).copied().unwrap_or(NO);
-        let mut name = j.name(o, "name");
-        if name.is_empty() {
-            name = j.name(mesh, "name");
-        }
-        for p in &j.items(j.get(mesh, "primitives"), NO) {
+        discard(l);
+        at
+    }
+
+    /// Adds the parts of mesh `k`, by `name` or its own.
+    #[inline(never)]
+    fn mesh(&self, k: usize, name: String, at: &Mat, got: &mut Loaded) {
+        let j = self.j;
+        let name = if name.is_empty() { j.name(k, "name") } else { name };
+        for p in &j.items(j.get(k, "primitives"), NO) {
             let mut m = Mesh::new();
-            got.bad = got.bad || !g.primitive(*p, &at, &mut m);
+            got.bad = got.bad || !self.primitive(*p, at, &mut m);
             if got.bad {
                 break;
             }
-            if let Some(k) = looks.get(j.int(*p, "material")) {
-                g.material(*k, &mut m.mat);
+            let k = self.item(4, j.int(*p, "material"));
+            if k != NO {
+                self.material(k, &mut m.mat);
             }
             got.add(&name, m);
         }
         discard(name);
     }
-    discard(todo);
-    for l in [scenes, accessors, views, nodes, meshes, looks] {
-        discard(l);
-    }
 }
 
-/// The extension that a glTF file needs and Bob does not read, or "".
+/// The parts of a glTF file, Z up: one for each mesh that a node of its scene shows, by the name of the
+/// node, or for each material on it. `files` has the data of the buffers, `bin` that of a GLB.
 #[inline(never)]
-pub fn needs<'a>(j: &Json<'a>) -> &'a str {
-    let l = j.list("extensionsRequired");
-    let e = l.iter().map(|e| j.text(*e)).find(|e| has(e, "_compression") || has(e, "_instancing"));
-    discard(l);
-    e.unwrap_or("")
+pub fn gltf(j: &Json, files: &Vec<(String, Vec<u8>)>, bin: &[u8], got: &mut Loaded) {
+    let mut g = Gltf { j, files, bin, lists: Vec::new() };
+    for k in LISTS.split(' ') {
+        g.lists.put(j.items(j.get(0, k), NO));
+    }
+    got.bad = j.bad;
+    // The nodes to go through, each with where its parent puts it: those of the scene, then all under
+    // them. A node that comes twice is in a circle, or in two places.
+    let mut todo = vec![(g.item(5, j.real(0, "scene", 0.0).to_usize()), Mat::ident())];
+    let mut done = 0;
+    while done < todo.len() && got.go(1 << 10) {
+        let (o, mut at) = *todo.at(done);
+        if done > 0 {
+            got.bad = o == NO || todo.len() > g.lists.at(2).len().up();
+            at = at.mul(&g.place(o));
+        }
+        for n in &j.items(j.get(o, if done > 0 { "children" } else { "nodes" }), NO) {
+            todo.put((g.item(2, j.num(*n, -1.0).to_usize()), at));
+        }
+        g.mesh(g.item(3, j.int(o, "mesh")), j.name(o, "name"), &at, got);
+        done = done.up();
+    }
+    discard(todo);
+    discard(g);
 }
 
 // ------------------------------------------------------------------ zip and XML
 
 /// The files in a zip archive whose names end in `end`.
 #[inline(never)]
-fn unzip<'a>(b: &'a [u8], end: &str, got: &mut Got) -> Vec<(&'a str, Vec<u8>)> {
+fn unzip<'a>(b: &'a [u8], end: &str, got: &mut Loaded) -> Vec<(&'a str, Vec<u8>)> {
     let mut i = b.len().saturating_sub(22);
     while word(b, i) != 0x0605_4b50 && i > 0 {
         i = i.minus(1);
@@ -493,6 +507,7 @@ fn unzip<'a>(b: &'a [u8], end: &str, got: &mut Got) -> Vec<(&'a str, Vec<u8>)> {
     let mut at = word(b, i.plus(16));
     let mut out = Vec::new();
     for _ in 0..two(i.plus(10)) {
+        calm();
         let (packed, size, long, from) = (word(b, at.plus(20)), word(b, at.plus(24)), two(at.plus(28)), word(b, at.plus(42)));
         let name = b.get(at.plus(46)..at.plus(46).plus(long)).and_then(|n| std::str::from_utf8(n).ok()).unwrap_or("");
         let stored = two(at.plus(10)) == 0;
@@ -537,7 +552,7 @@ impl<'a> Tags<'a> {
             }
             let t = self.s.get(from..end)?;
             let k = t.bytes().position(|c| c <= 32).unwrap_or(t.len());
-            let k = if k == t.len() && k > 1 && t.ends_with("/") { k.minus(1) } else { k };
+            let k = if ask(k == t.len()) && k > 1 && t.ends_with("/") { k.minus(1) } else { k };
             let (name, rest) = (t.get(..k)?, t.get(k..)?);
             let p = name.bytes().position(|c| c == b':').map_or(0, |p| p.up());
             return Some((name.get(p..)?, rest));
@@ -569,6 +584,7 @@ fn plain(s: &str) -> String {
     let mut out = String::new();
     let mut i = 0;
     while let Some(c) = s.get(i..).and_then(|s| s.chars().next()) {
+        calm();
         let end = s.bytes().skip(i).take(6).position(|c| c == b';').map_or(i, |n| i.plus(n));
         let k = which(s.get(i..end).unwrap_or(""), "&amp &lt &gt &quot &apos");
         if k < 5 {
@@ -592,16 +608,6 @@ struct Place<'a> {
     at: Mat,
 }
 
-/// An object of a 3MF: its name, its mesh, and the objects it is made of.
-#[derive(Drop)]
-struct Object<'a> {
-    file: &'a str,
-    id: &'a str,
-    name: &'a str,
-    m: BoxMesh,
-    of: Vec<Place<'a>>,
-}
-
 /// The matrix in a transform attribute.
 #[inline(never)]
 fn matrix(s: &str) -> Mat {
@@ -619,74 +625,109 @@ fn real(s: &str) -> Real {
     rl(parse_f64(s).unwrap_or(f64::NAN))
 }
 
+/// What is read of a 3MF.
+#[derive(Drop)]
+struct Model<'a> {
+    /// The objects: the file each is in, its number and its name; and its mesh.
+    objects: Vec<(&'a str, &'a str, &'a str)>,
+    meshes: Vec<BoxMesh>,
+    /// What objects are made of, and what is on the plate (`NO`): the object, and what goes where.
+    links: Vec<(usize, Place<'a>)>,
+    /// The looks: file, list, name; and their colours.
+    looks: Vec<(&'a str, &'a str, &'a str)>,
+    colors: Vec<V3>,
+}
+
+impl<'a> Model<'a> {
+    /// Reads tag `tag` with the attributes `a` of `file`. `list` is the list of looks that is open.
+    #[inline(never)]
+    fn tag(&mut self, tag: &str, a: &'a str, file: &'a str, list: &mut &'a str, got: &mut Loaded) {
+        let num = |k: &str| real(attr(a, k));
+        let kind = which(tag, "vertex triangle item component object basematerials base model");
+        let path = attr(a, "path").trim_start_matches('/');
+        if kind == 2 || kind == 3 {
+            let of = if kind == 2 { NO } else { self.meshes.len().wrapping_sub(1) };
+            self.links.put((of, Place { file: if path.is_empty() { file } else { path }, id: attr(a, "objectid"), at: matrix(attr(a, "transform")) }));
+        }
+        if kind == 4 {
+            let mut m = Mesh::new();
+            let mut n = index(num("pindex")) as usize;
+            for (k, l) in self.looks.iter().enumerate() {
+                if is(l.0, file) && is(l.1, attr(a, "pid")) {
+                    if n == 0 {
+                        m.mat.name = plain(l.2);
+                        m.mat.color = *self.colors.at(k);
+                    }
+                    n = n.wrapping_sub(1);
+                }
+            }
+            got.go(self.looks.len().times(8));
+            self.objects.put((file, attr(a, "id"), attr(a, "name")));
+            self.meshes.put(m);
+        }
+        if kind == 5 {
+            *list = attr(a, "id");
+        }
+        if kind == 6 {
+            self.looks.put((file, *list, attr(a, "name")));
+            self.colors.put(hex(attr(a, "displaycolor").get(..7).unwrap_or("")).unwrap_or(V3::splat(rl(0.8))));
+        }
+        if kind == 7 {
+            got.unit = st(attr(a, "unit"));
+        }
+        if let Some(m) = self.meshes.last_mut() {
+            if kind == 0 {
+                m.verts.put(v3(num("x"), num("y"), num("z")));
+            }
+            if kind == 1 {
+                m.tri(index(num("v1")), index(num("v2")), index(num("v3")));
+            }
+        }
+    }
+
+    /// Adds to `todo` what object `of` is made of, where `at` puts it, `deep` in others.
+    #[inline(never)]
+    fn open(&self, of: usize, at: &Mat, deep: usize, todo: &mut Vec<(usize, Place<'a>)>) {
+        for (k, p) in self.links.iter().rev() {
+            if *k == of {
+                todo.put((deep, Place { file: p.file, id: p.id, at: at.mul(&p.at) }));
+            }
+        }
+    }
+}
+
 /// The parts of a 3MF, one for each mesh that is on its build plate, in the unit that it gives.
-pub fn mf3(b: &[u8], got: &mut Got) {
+#[inline(never)]
+pub fn mf3(b: &[u8], got: &mut Loaded) {
     let files = unzip(b, ".model", got);
-    let mut all: Vec<Object> = Vec::new();
-    // What is on the plate, and later how deep each is in other objects.
-    let mut todo: Vec<(Place, usize)> = Vec::new();
-    // The colours: file, list, name, colour.
-    let mut looks: Vec<(&str, &str, &str, V3)> = Vec::new();
+    let mut all = Model { objects: Vec::new(), meshes: Vec::new(), links: Vec::new(), looks: Vec::new(), colors: Vec::new() };
     for (file, d) in &files {
-        let file: &str = file;
         let mut t = Tags { s: std::str::from_utf8(d).unwrap_or(""), i: 0 };
         let mut list = "";
-        while let Some((tag, a)) = t.next() {
-            let num = |k: &str| real(attr(a, k));
-            let kind = which(tag, "vertex triangle component item object basematerials base model");
-            if kind == 4 {
-                all.put(Object { file, id: attr(a, "id"), name: attr(a, "name"), m: Mesh::new(), of: Vec::new() });
-                let o = all.last_mut();
-                let n = num("pindex");
-                let id = attr(a, "pid");
-                // One look through the colours for each object, within limits.
-                let l = if got.go(looks.len()) { looks.iter().filter(|l| is(l.0, file) && is(l.1, id)).nth(index(n) as usize) } else { None };
-                if let (Some(o), Some(l)) = (o, l) {
-                    o.m.mat.name = plain(l.2);
-                    o.m.mat.color = l.3;
-                }
-            } else if kind == 5 {
-                list = attr(a, "id");
-            } else if kind == 6 {
-                let c = attr(a, "displaycolor");
-                looks.put((file, list, attr(a, "name"), hex(c.get(..7).unwrap_or("")).unwrap_or(V3::splat(rl(0.8)))));
-            } else if kind == 7 {
-                got.unit = st(attr(a, "unit"));
-            } else if kind == 2 || kind == 3 {
-                let path = attr(a, "path").trim_start_matches('/');
-                let p = Place { file: if path.is_empty() { file } else { path }, id: attr(a, "objectid"), at: matrix(attr(a, "transform")) };
-                match all.last_mut() {
-                    Some(o) if kind == 2 => o.of.put(p),
-                    _ => todo.put((p, 0)),
-                }
-            } else if let Some(o) = all.last_mut() {
-                if kind == 0 {
-                    o.m.verts.put(v3(num("x"), num("y"), num("z")));
-                } else if kind == 1 {
-                    o.m.tri(index(num("v1")), index(num("v2")), index(num("v3")));
-                }
-            }
+        while let Some((tag, a)) = t.next().filter(|_| !got.bad) {
+            all.tag(tag, a, file, &mut list, got);
         }
     }
-    todo.reverse();
-    while let Some((p, deep)) = todo.pop() {
-        let o = all.iter().find(|o| is(o.id, p.id) && is(o.file, p.file));
-        let n = o.map_or(NO, |o| o.of.len().times(64).plus(all.len()));
+    let mut todo = Vec::new();
+    all.open(NO, &Mat::ident(), 0, &mut todo);
+    while let Some((deep, p)) = todo.pop() {
+        let k = all.objects.iter().position(|o| is(o.1, p.id) && is(o.0, p.file)).unwrap_or(NO);
         // An object is not made of itself.
-        if !got.go(if deep > 64 { NO } else { n }) {
+        got.bad = got.bad || k == NO || deep > 64;
+        let n = todo.len();
+        if !got.bad {
+            all.open(k, &p.at, deep.up(), &mut todo);
+        }
+        // What is left to place takes memory.
+        if !got.go(todo.len().minus(n).times(64).plus(all.links.len()).plus(all.objects.len())) {
             break;
         }
-        if let Some(o) = o {
-            for c in o.of.iter().rev() {
-                todo.put((Place { file: c.file, id: c.id, at: p.at.mul(&c.at) }, deep.up()));
-            }
-            let s = plain(o.name);
-            got.add(&s, o.m.transformed(&p.at));
-            discard(s);
-        }
+        let s = plain(all.objects.at(k).2);
+        got.add(&s, all.meshes.at(k).transformed(&p.at));
+        discard(s);
     }
+    discard(todo);
     discard(all);
-    discard(looks);
     discard(files);
 }
 
@@ -756,39 +797,92 @@ impl<'a> Numbers<'a> {
     }
 }
 
+/// The mesh of a binary STL file, or none if it is cut short.
+#[inline(never)]
+pub fn stl(b: &[u8], m: &mut Mesh) -> bool {
+    let n = word(b, 80);
+    let mut r = Numbers { b, i: 84, kind: 1, bad: false };
+    if n > b.len().saturating_sub(84) / 50 {
+        return false;
+    }
+    for _ in 0..n {
+        r.i = r.i.plus(12);
+        let mut f = Vec::new();
+        for _ in 0..3 {
+            let (x, y, z) = (r.next(6), r.next(6), r.next(6));
+            f.put(m.add_vert(v3(x, y, z)));
+        }
+        m.faces.put(f);
+        r.i = r.i.plus(2);
+    }
+    !r.bad
+}
+
+impl<'a> Numbers<'a> {
+    /// Reads one of element `e`, whose kind is 0 for a vertex and 1 for a face, into `m`. Gives the
+    /// colour of a vertex.
+    #[inline(never)]
+    fn row(&mut self, props: &Vec<(usize, usize, usize)>, e: usize, kind: usize, m: &mut Mesh) -> V3 {
+        let mut v = [rl(0.0); 16];
+        for (t, l, name) in props {
+            calm();
+            if name / 16 != e {
+                continue;
+            }
+            let name = name & 15;
+            if *l == NO {
+                let x = self.next(*t);
+                *v.at_mut(name) = if t & 7 == 1 { x / 255.0 } else { x };
+                continue;
+            }
+            let f = self.list(*l, *t);
+            if kind == 1 && f.len() > 2 && name > 5 && name < 8 {
+                m.faces.put(f);
+            }
+        }
+        if kind == 0 {
+            m.verts.put(v3(v[0], v[1], v[2]));
+        }
+        v3(v[3], v[4], v[5])
+    }
+}
+
 /// The one mesh of a PLY file, in the colour of its vertices if they all have the same, or of an OFF
 /// file, whose colours are not read.
-pub fn ply(b: &[u8], got: &mut Got) {
+#[inline(never)]
+pub fn ply(b: &[u8], got: &mut Loaded, m: &mut Mesh) {
     let mut r = Numbers { b, i: 0, kind: 0, bad: false };
-    // Element: 0 vertices, 1 faces or others, how many, and for each property its type, that of its
-    // length if it is a list, and its name.
-    let mut all: Vec<(usize, usize, Vec<(usize, usize, usize)>)> = Vec::new();
+    // The elements: 0 vertices, 1 faces or others, how many, and how many properties. The properties:
+    // the type of each, that of its length if it is a list, and 16 times its element, with its name.
+    let (mut all, mut props) = (Vec::new(), Vec::new());
     let text = r.word().ends_with("OFF");
     if text {
-        for k in 0..3 {
-            let n = r.next(0).to_usize();
-            // An edge is not in the file.
-            all.put((k, if k < 2 { n } else { 0 }, if k == 0 { vec![(7, NO, 0), (7, NO, 1), (7, NO, 2)] } else { vec![(5, 5, 6)] }));
+        for k in 0..3usize {
+            props.put((7, NO, k));
         }
+        props.put((5, 5, 22));
+        for k in 0..2usize {
+            all.put((k, r.next(0).to_usize(), 1));
+        }
+        // The number of edges.
+        r.next(0);
     }
     while !text && !r.bad {
         match which(r.word(), "comment obj_info format element property end_header") {
             0 | 1 => r.line(),
             2 => r.kind = which(r.word(), "ascii binary_little_endian binary_big_endian"),
-            3 => {
-                let k = which(r.word(), "vertex face");
-                all.put((k, parse_usize(r.word()).unwrap_or(NO), Vec::new()));
-            }
+            3 => all.put((which(r.word(), "vertex face"), parse_usize(r.word()).unwrap_or(NO), 0)),
             4 => {
                 let (mut t, mut l) = (which(r.word(), TYPES), NO);
                 if t == 16 {
                     l = which(r.word(), TYPES).min(16);
                     t = which(r.word(), TYPES);
                 }
-                r.bad = t > 15 || l == 16;
-                let name = which(r.word(), "x y z red green blue vertex_indices vertex_index");
+                r.bad = t > 15 || l == 16 || props.len() > 999;
+                let name = which(r.word(), "x y z red green blue vertex_indices vertex_index").min(8);
                 if let Some(e) = all.last_mut() {
-                    e.2.put((t, l, name));
+                    e.2 = 1;
+                    props.put((t, l, all.len().minus(1).times(16).plus(name)));
                 }
             }
             5 => break,
@@ -801,33 +895,17 @@ pub fn ply(b: &[u8], got: &mut Got) {
         r.line();
         r.i = r.i.up();
     }
-    let mut m = Mesh::new();
     // The colour, and whether it is that of all.
-    let (mut look, mut same) = (V3::zero(), false);
-    for (e, n, props) in &all {
+    let (mut look, mut same) = (V3::zero(), props.iter().any(|p| p.2 & 15 == 3));
+    for (e, (kind, n, some)) in all.iter().enumerate() {
         let mut k = 0;
-        while k < *n && !r.bad && !props.is_empty() {
-            let mut v = [rl(0.0); 6];
-            for (t, l, name) in props {
-                if *l == NO {
-                    let x = r.next(*t);
-                    if let Some(v) = v.get_mut(*name) {
-                        *v = if *t == 1 || *t == 9 { x / 255.0 } else { x };
-                    }
-                } else {
-                    let f = r.list(*l, *t);
-                    if *e == 1 && f.len() > 2 && *name > 5 && *name < 8 {
-                        m.faces.put(f);
-                    }
-                }
-            }
-            if *e == 0 {
-                m.verts.put(v3(v[0], v[1], v[2]));
-                let c = v3(v[3], v[4], v[5]);
-                same = if k == 0 { props.iter().any(|p| p.2 == 3) } else { same && c == look };
+        while k < *n && !r.bad && *some > 0 {
+            let c = r.row(&props, e, *kind, m);
+            if *kind == 0 {
+                same = same && (k == 0 || c == look);
                 look = c;
             }
-            if text {
+            if ask(text) {
                 r.line();
             }
             k = k.up();
@@ -837,6 +915,6 @@ pub fn ply(b: &[u8], got: &mut Got) {
         m.mat.color = lin(look);
     }
     discard(all);
-    got.bad = got.bad || r.bad;
-    got.add("", m);
+    discard(props);
+    got.bad = r.bad;
 }
