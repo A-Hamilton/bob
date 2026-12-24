@@ -52,6 +52,16 @@ class EmptyRender(unittest.TestCase):
                 self.assertEqual(r.returncode, 0)
                 self.assertTrue(json.loads(r.stdout)["ok"])
 
+    def test_what_a_picture_of_nothing_would_show(self):
+        # The rays of --visibility had no tree to go through, which was a crash in 1.2.1.
+        for source, parts in (("_helper = box(1)\n", []), ("a = box(1,1,1) - box(3,3,3)\n", ["a"])):
+            for ground in ("", "ground()\n"):
+                r = self.run_bob("eval", "--json", "--visibility", "--size", "64x48", "-", source=ground + source)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                got = json.loads(r.stdout)["visibility"]
+                self.assertEqual((got["width"], got["height"], list(got["parts"])), (64, 48, parts))
+                self.assertTrue(all(p["visible_pixels"] == 0 for p in got["parts"].values()))
+
     def test_the_other_scripts_and_values_of_a_batch_go_on(self):
         (self.dir / "a.pipe").write_text(SMALL % "")
         (self.dir / "b.pipe").write_text(SMALL % "" + "b = box(1)\n")
