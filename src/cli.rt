@@ -150,14 +150,6 @@ fn say_error(tag: &str, e: &str) {
     }
 }
 
-/// A repeated video output would append each frame after the first twice.
-#[inline(never)]
-fn output_once(list: &mut Vec<String>, name: String) {
-    if !list.iter().any(|s| is(s, &name)) {
-        list.put(name);
-    }
-}
-
 fn usage() -> String {
     // The two command lines that start the cli section.
     let cli = spec_text("cli");
@@ -193,9 +185,9 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
             "--out" | "-o" => {
                 let v = next(i)?;
                 if ends_with_ci(&v, ".png") || ends_with_ci(&v, ".gif") || ends_with_ci(&v, ".y4m") {
-                    output_once(&mut o.renders, v);
+                    once(&mut o.renders, v);
                 } else {
-                    output_once(&mut o.outs, v);
+                    o.outs.put(v);
                 }
                 i = i.plus(1);
             }
@@ -211,14 +203,11 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
                         if crate::text::among(v.as_str().span(k, v.len()), "jpg jpeg webp exr hdr tif tiff bmp avif mp4 mov webm mkv avi JPG MP4") {
                             return Err(cat!(t!("--render writes .png, .gif or .y4m (for a video: ffmpeg -i f.y4m f.mp4), not "), v));
                         }
-                        output_once(&mut o.renders, v);
+                        once(&mut o.renders, v);
                     }
                     "--set" => o.sets.put(v),
                     "--variant" => o.variants.put(v),
-                    "--ext" => {
-                        let start = (v.as_bytes().first() == Some(&b'.')) as usize;
-                        output_once(&mut o.exts, st(v.as_str().span(start, v.len())));
-                    }
+                    "--ext" => once(&mut o.exts, st(v.as_str().span((v.as_bytes().first() == Some(&b'.')) as usize, v.len()))),
                     "--format" => {
                         if !w!("glb").is(&v) && !w!("stl").is(&v) && !w!("obj").is(&v) && !w!("3mf").is(&v) {
                             return Err(cat!(t!("--format expects glb, stl, obj or 3mf, not '"), v, w!("'")));
@@ -506,6 +495,7 @@ pub fn set_var(prog: &mut Vec<Stmt>, s: &str) -> Result<(), String> {
 }
 
 /// `out.png` as `out_0007.png` for frame 7.
+#[inline(never)]
 fn numbered(path: &str, k: usize) -> String {
     let i = match path.rfind('.') {
         Some(i) if !path.span(i, path.len()).contains('/') => i,
@@ -927,66 +917,47 @@ fn left_out(sc: &mut Scene, chosen: &Vec<usize>) {
     }
 }
 
-#[derive(Drop)]
-struct BatchPaths {
-    files: Vec<String>,
-    buckets: Vec<Vec<usize>>,
+/// A number for the path of a file, the same for two of them once in 10^19.
+#[inline(never)]
+fn path_key(path: &str) -> u64 {
+    path.as_bytes().iter().fold(5381, |h: u64, b| (h ^ *b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29))
 }
 
-/// A bucket for the path. Names in the same bucket are compared in full.
+/// Stops a script with too many frames, and one that would write a file that has its key in `past`:
+/// a frame can have the name of another script's picture.
 #[inline(never)]
-fn path_bucket(path: &str, slots: usize) -> usize {
-    let mut h = 0u64;
-    for b in path.as_bytes() {
-        h = (h ^ (*b as u64)).wrapping_mul(0x100_0000_01b3);
+fn allowed(o: &Opts, n: usize, fps: usize, past: &Vec<u64>) -> Result<(), String> {
+    if n < 1 || n > 10000 || fps < 1 || fps > 1000 {
+        return Err(t!("frames must be 1 to 10000 and fps 1 to 1000").text());
     }
-    (h as usize).modulo(slots)
-}
-
-/// Grow with the files actually written, including frames and variants.
-#[inline(never)]
-fn remember(prior: &mut BatchPaths, path: String) {
-    let n = prior.files.len();
-    prior.files.put(path);
-    let mut i = n;
-    if n == prior.buckets.len() {
-        let slots = n.times(2).max(16);
-        prior.buckets.clear();
-        while prior.buckets.len() < slots {
-            prior.buckets.put(Vec::new());
+    let m = o.outs.len();
+    let (mut i, mut k) = (0, 0);
+    while i < m.plus(o.renders.len()) {
+        let path = if i < m { o.outs.at(i) } else { o.renders.at(i.minus(m)) };
+        let many = n > 1 && ends_with_ci(path, ".png");
+        let f = if many { numbered(path, k) } else { st(path) };
+        if past.contains(&path_key(&f)) {
+            return Err(cat!(t!("batch already wrote "), f));
         }
-        i = 0;
-    }
-    while i < prior.files.len() {
-        let slot = path_bucket(prior.files.at(i), prior.buckets.len());
-        prior.buckets.at_mut(slot).put(i);
-        i = i.up();
-    }
-}
-
-#[inline(never)]
-fn check_path(prior: &BatchPaths, path: &str) -> Result<(), String> {
-    for i in prior.buckets.at(path_bucket(path, prior.buckets.len())) {
-        if is(prior.files.at(*i), path) {
-            return Err(cat!(t!("batch already wrote "), path));
+        k = k.up();
+        if !many || k == n {
+            (i, k) = (i.up(), 0);
         }
     }
     Ok(())
 }
 
 /// Runs the script `src` read from `o.script`. `tag` goes first in its JSON line (a batch names the
-/// script there).
+/// script there). `past` has the keys of the files that the batch has written.
 #[unconfined]
 #[inline(never)]
-fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str, prior: &mut BatchPaths) -> Result<(), String> {
+fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str, past: &mut Vec<u64>) -> Result<(), String> {
     let mut it = Interp::new();
     let (mut chosen, mut written) = (Vec::new(), Vec::new());
-    let r = eval_with(&mut it, &mut chosen, &mut written, o, src, tag, prior);
-    // Keep even the files written before a later frame failed.
-    if !tag.is_empty() {
-        while let Some(path) = written.pop() {
-            remember(prior, path);
-        }
+    let r = eval_with(&mut it, &mut chosen, &mut written, o, src, tag, past);
+    // Also those of a film that stopped halfway.
+    for f in &written {
+        past.put(path_key(f));
     }
     // Here, and not at each of the places where that returns.
     discard(it);
@@ -996,7 +967,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str, prior: &mut Batch
 }
 
 #[unconfined]
-fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec<String>, o: &Opts, src: &Result<String, String>, tag: &str, prior: &BatchPaths) -> Result<(), String> {
+fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec<String>, o: &Opts, src: &Result<String, String>, tag: &str, past: &Vec<u64>) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let src = src.as_ref().map_err(|e| st(e))?;
     let fps0 = if o.fps > 0 { o.fps } else { 30 };
@@ -1017,22 +988,7 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
     if o.frames == 0 && !sc.clips.is_empty() {
         n = sc.clips.iter().map(|c| c.frames(rl(fps.f64())).to_usize()).sum();
     }
-    if n < 1 || n > 10000 || fps < 1 || fps > 1000 {
-        return Err(t!("frames must be 1 to 10000 and fps 1 to 1000").text());
-    }
-    // Check all files before writing any output of this job, even the
-    // meshes that come before its frames. Use write_frame's numbering.
-    if !prior.files.is_empty() {
-        for path in o.outs.iter().chain(o.renders.iter()) {
-            if n > 1 && ends_with_ci(path, ".png") {
-                for k in 0..n {
-                    check_path(prior, &numbered(path, k))?;
-                }
-            } else {
-                check_path(prior, path)?;
-            }
-        }
-    }
+    allowed(o, n, fps, past)?;
     // Which parts to export.
     // The parts bound to a skeleton go out together, body, eyes and clothes, in place of the last part.
     let bound = sc.parts.iter().any(|p| p.1.mat.bind().is_some() && sc.shown(&p.0));
@@ -1412,7 +1368,7 @@ fn run_all(o: &mut Opts) -> Result<(), String> {
     if scripts.is_empty() {
         scripts.put(w!("-").text());
     }
-    let mut prior = BatchPaths { files: Vec::new(), buckets: Vec::new() };
+    let mut past = Vec::new();
     let nset = o.sets.len();
     let mut r = Ok(());
     for s in &scripts {
@@ -1453,7 +1409,7 @@ fn run_all(o: &mut Opts) -> Result<(), String> {
                 }
             }
             o.script = st(s);
-            if let Err(e) = cmd_eval(o, &src, &tag, &mut prior) {
+            if let Err(e) = cmd_eval(o, &src, &tag, &mut past) {
                 r = Err(if batch {
                     say_error(&tag, &e);
                     String::new()
@@ -1465,7 +1421,7 @@ fn run_all(o: &mut Opts) -> Result<(), String> {
             k += 1;
         }
     }
-    discard(prior);
+    discard(past);
     discard(vs);
     discard(scripts);
     discard(exts);
