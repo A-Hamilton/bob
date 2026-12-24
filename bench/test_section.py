@@ -46,6 +46,16 @@ class Section(unittest.TestCase):
         # The cut runs just below the plane.
         self.assertEqual(self.cut("box(1)", 0.5, 0.0, -0.5), [(1.0, 1), (1.0, 1), (0.0, 0)])
 
+    def test_flat_face_after_cuts(self):
+        # The cuts leave corners on the top that are on it but for rounding.
+        for turn in (0, 21, 49):
+            with self.subTest(turn=turn):
+                on, below = self.cut(
+                    f"box(6,6,1) | cut(cyl(0.5,3,segs=6,at=(1.5,1,0),rot=(0,0,{turn})))"
+                    f" | cut(torus(1.5,0.12,segs=10,rings=6,at=(0.5,3,0),rot=(90,0,{turn})))", 0.5, 0.4999999)
+                self.assertAlmostEqual(on[0], below[0], places=3)
+                self.assertGreater(on[0], 35)
+
     def test_one_corner_touches(self):
         self.assertEqual(self.cut("cone(0.5, 0, 1)", 0.5, 2.0), [(0.0, 0), (0.0, 0)])
 
