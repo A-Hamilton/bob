@@ -1,3 +1,4 @@
+use crate::text::Fail;
 use super::{prepare_frame, render_frame, render_image, write_frame, Interp, Opts, Scene};
 use std::mem;
 use std::sync::mpsc::sync_channel;
@@ -10,7 +11,7 @@ pub(super) fn run(
     n: usize,
     fps: usize,
     written: &mut Vec<String>,
-) -> Result<String, String> {
+) -> Result<String, Fail> {
     if o.renders.is_empty() {
         return Ok(String::new());
     }
@@ -31,7 +32,7 @@ pub(super) fn run(
         let mut held = it.held;
         let mut next = mem::replace(it, Interp::new());
         let last = &mut it.scene;
-        let renderer = scope.spawn(move || -> Result<(), String> {
+        let renderer = scope.spawn(move || -> Result<(), Fail> {
             for scene in scenes {
                 *last = scene?;
                 let image = render_image(last, o, &mut Vec::new(), 0, true, &mut held)?;
@@ -41,7 +42,7 @@ pub(super) fn run(
             }
             Ok(())
         });
-        let writer = scope.spawn(move || -> Result<String, String> {
+        let writer = scope.spawn(move || -> Result<String, Fail> {
             let mut stats = String::new();
             for (k, image) in images.into_iter().enumerate() {
                 stats = write_frame(image, o, k, n, fps, written)?;

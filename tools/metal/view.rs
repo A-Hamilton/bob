@@ -10,6 +10,7 @@
 use super::{eval_loaded, parse_opts, prepare_frame, read_script, render_image, Interp, Opts};
 use crate::math::{vf, V3};
 use crate::real::Real;
+use crate::text::Fail;
 use std::ffi::{c_char, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -544,7 +545,7 @@ fn status(text: &str, error: bool) {
     unsafe { view_status(c.as_ptr(), error as i32) };
 }
 
-fn load(path: &Path, o: &Opts) -> Result<(Interp, String), String> {
+fn load(path: &Path, o: &Opts) -> Result<(Interp, String), Fail> {
     let src = read_script(&path.to_string_lossy())?;
     let mut it = Interp::new();
     eval_loaded(&mut it, &src, o, Real(0.0), 1, 30)?;
@@ -558,7 +559,7 @@ const FRAME_MS: f64 = 33.0;
 const PASS_MS: f64 = 80.0;
 
 /// One Bob render from the orbit camera; gives the 8-bit RGB image.
-fn render_view(it: &mut Interp, o: &Opts, orb: Orbit, ground: Option<f64>, w: usize, h: usize, spp: usize, seed: u64) -> Result<crate::render::Image, String> {
+fn render_view(it: &mut Interp, o: &Opts, orb: Orbit, ground: Option<f64>, w: usize, h: usize, spp: usize, seed: u64) -> Result<crate::render::Image, Fail> {
     let sc = &mut it.scene;
     let p = orb.pos();
     sc.camera.set = true;
@@ -742,9 +743,9 @@ fn render_loop(path: PathBuf, o: Opts) {
 }
 
 /// `bob-metal view model.pipe`
-pub(super) fn run(args: &Vec<String>) -> Result<(), String> {
+pub(super) fn run(args: &Vec<String>) -> Result<(), Fail> {
     if args.len() < 3 {
-        return Err("view needs a script: bob-metal view model.pipe".to_owned());
+        return Err(crate::text::fail("view needs a script: bob-metal view model.pipe".to_owned()));
     }
     let path = std::fs::canonicalize(&args[2]).map_err(|e| format!("{}: {e}", args[2]))?;
     // Textures and meshes are read relative to the script.

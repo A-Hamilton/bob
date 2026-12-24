@@ -2,14 +2,13 @@
 // and PNG.
 
 use crate::anim::Moved;
-use crate::csg::uf_find;
 use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
 use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
 use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::rig::{self, Rig};
-use crate::text::{is, lower, st, Piece, Quoted, Sep};
+use crate::text::{fail, Fail, is, lower, st, Piece, Quoted, Sep};
 
 /// Render-ready triangle soup with crease-aware vertex normals.
 #[derive(Drop)]
@@ -48,7 +47,7 @@ fn bends(ts: &Vec<[u32; 3]>, n: &Vec<V3>, start: &Vec<usize>, inc: &Vec<usize>, 
             if y > x && (u[0] == b || u[1] == b || u[2] == b) {
                 let c = n.at(x).dot(*n.at(y));
                 if c > LEVEL {
-                    let (p, q) = (uf_find(&mut root, x), uf_find(&mut root, y));
+                    let (p, q) = (find(&mut root, x), find(&mut root, y));
                     *root.at_mut(p.max(q)) = p.min(q);
                 } else if c >= cos_t {
                     bent.put(x);
@@ -64,7 +63,7 @@ fn bends(ts: &Vec<[u32; 3]>, n: &Vec<V3>, start: &Vec<usize>, inc: &Vec<usize>, 
     let mut out = filled(nt, 0usize);
     let mut i = 0;
     while i < bent.len() {
-        let r = uf_find(&mut root, *bent.at(i));
+        let r = find(&mut root, *bent.at(i));
         let m = *n.at(*bent.at(i ^ 1));
         let f = first.at_mut(r);
         if f.len2() <= rl(0.0) {
@@ -77,7 +76,7 @@ fn bends(ts: &Vec<[u32; 3]>, n: &Vec<V3>, start: &Vec<usize>, inc: &Vec<usize>, 
     discard(first);
     let mut i = 0;
     while i < nt {
-        *out.at_mut(i) = *out.at(uf_find(&mut root, i));
+        *out.at_mut(i) = *out.at(find(&mut root, i));
         i = i.plus(1);
     }
     out
@@ -175,7 +174,7 @@ pub fn shade(m: &Mesh) -> Box<Shaded> {
                 let flat = (*farea.at(fa)) <= rl(1e-300) || (*farea.at(fb)) <= rl(1e-300);
                 let c = (*fnorm.at(fa)).dot((*fnorm.at(fb)));
                 if flat || c >= cos_t && (c > LEVEL || bend.is_empty() || bend.at(fa).plus(*bend.at(fb)) > 0) {
-                    let (ra, rb) = (uf_find(&mut root, a), uf_find(&mut root, b.minus(1)));
+                    let (ra, rb) = (find(&mut root, a), find(&mut root, b.minus(1)));
                     (*root.at_mut(ra.max(rb))) = ra.min(rb);
                 }
             }
@@ -189,7 +188,7 @@ pub fn shade(m: &Mesh) -> Box<Shaded> {
             let p = (*vs.at(v));
             let e1 = (*vs.at((*t.at(c.plus(1).modulo(3))) as usize)).sub(p);
             let e2 = (*vs.at((*t.at(c.plus(2).modulo(3))) as usize)).sub(p);
-            let r = uf_find(&mut root, a);
+            let r = find(&mut root, a);
             (*sum.at_mut(r)) = (*sum.at(r)).add((*fnorm.at(f)).mul((*farea.at(f)) * e1.cross(e2).len().atan2(e1.dot(e2))));
             a = a.plus(1);
         }
@@ -198,7 +197,7 @@ pub fn shade(m: &Mesh) -> Box<Shaded> {
             let f = (*inc.at(s0.plus(a)));
             let t = (*ts.at(f));
             let c = if t[0] as usize == v { 0 } else if t[1] as usize == v { 1 } else { 2 };
-            (*out.nrm.at_mut(f.times(3).plus(c))) = (*sum.at(uf_find(&mut root, a))).norm_in();
+            (*out.nrm.at_mut(f.times(3).plus(c))) = (*sum.at(find(&mut root, a))).norm_in();
             a = a.plus(1);
         }
         v = v.plus(1);
@@ -450,9 +449,9 @@ fn put_length(s: &mut String, key: &str, x: Real) {
 /// Core 3MF: each part is an object with its name and base colour, in millimetres, Z up. Copies made
 /// by inst are parts of their own, already in place. Coordinates are rounded to a nanometre.
 #[inline(never)]
-pub fn mf3(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, String> {
+pub fn mf3(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, Fail> {
     if parts.is_empty() {
-        return Err(t!("3MF: no parts to write").text());
+        return Err(t!("3MF: no parts to write").fail());
     }
     let mm = unit_mm(unit);
     let mut s = t!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources><basematerials id=\"1\">").text();
@@ -469,7 +468,7 @@ pub fn mf3(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, String> {
     for (i, (name, m)) in parts.iter().enumerate() {
         let r = report(m);
         if !r.watertight && r.tris > 0 {
-            return Err(cat!(w!("3MF: part '"), name, t!("' is not watertight ("), r.boundary_edges, w!(" open and "), r.nonmanifold_edges, t!(" non-manifold edges)")));
+            return Err(fail(cat!(w!("3MF: part '"), name, t!("' is not watertight ("), r.boundary_edges, w!(" open and "), r.nonmanifold_edges, t!(" non-manifold edges)"))));
         }
         let (mut vs, ts) = m.tri_mesh();
         put!(s, w!("<object id=\""), i.plus(2), w!("\" name=\""), Xml(name), t!("\" pid=\"1\" pindex=\""), i, t!("\"><mesh><vertices>"));
@@ -486,7 +485,7 @@ pub fn mf3(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, String> {
         let v = tri_volume(&vs, &ts);
         discard(vs);
         if !v.is_finite() || v <= rl(0.0) {
-            return Err(cat!(w!("3MF: part '"), name, t!("' is empty, flat or inside out")));
+            return Err(fail(cat!(w!("3MF: part '"), name, t!("' is empty, flat or inside out"))));
         }
         put!(s, t!("</vertices><triangles>"));
         for t in &ts {
@@ -501,7 +500,7 @@ pub fn mf3(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, String> {
     }
     put!(s, "</build></model>");
     if s.len() > 1 << 30 {
-        return Err(t!("3MF: the model is too large").text());
+        return Err(t!("3MF: the model is too large").fail());
     }
     Ok(zip([
         ("[Content_Types].xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>"),

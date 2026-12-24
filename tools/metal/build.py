@@ -27,15 +27,15 @@ def prepare(work):
     (work / "render").symlink_to(HERE, target_is_directory=True)
     # Without --gpu, what Metal can't do is rendered on the CPU (auto.rs).
     cli = (work / "cli.rs").read_text(encoding="utf-8")
-    cli, n = re.subn(r'(?:    if o\.metal && [^\n]+\{\n        return Err\(st\("Metal does not support[^\n]+\n    \}\n)+',
+    cli, n = re.subn(r'(?:    if o\.metal && [^\n]+\{\n        return Err\(fail\(st\("Metal does not support[^\n]+\n    \}\n)+',
                      "    if o.metal {\n        auto::check(sc)?;\n    }\n", cli)
     edits = [("mod frames;\n", "mod auto;\nmod frames;\n"),
              ("render::device()?));", 'render::device().map_or_else(|e| e, |d| d + " (ray tracing)")));'),
              ('metal  {} (ray tracing)', 'metal  {}'),
              ('"--gpu" => o.metal = true,', '"--gpu" => o.metal = auto::ask(),'),
              ('"metal" | "gpu" => true,', '"metal" | "gpu" => auto::ask(),'),
-             ("    render::render(sc, &all, o.metal, &|| rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held)\n",
-              "    let mut on = |metal| render::render(sc, &all, metal, &|| rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held);\n"
+             ("    render::render(sc, &all, o.metal, &|| rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held).map_err(fail)\n",
+              "    let mut on = |metal| render::render(sc, &all, metal, &|| rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held).map_err(fail);\n"
               "    let metal = o.metal && auto::metal(sc);\n"
               "    match on(metal) {\n        Err(e) if metal && auto::instead(&e) => on(false),\n        image => image,\n    }\n")]
     for old, new in edits:
