@@ -127,8 +127,9 @@ bob-gpu devices                             # the cards that it can use
 bob-gpu render --out house.png house.pipe
 ```
 
-Its check has passed on NVIDIA RTX 2050, 4070 and 4090 laptop cards, on Windows 11 and in WSL. It has not run on an
-AMD card yet, so that part is experimental: `bob-gpu check` [tries yours](tools/gpu/README.md#try-your-card) and
+Its check has passed on NVIDIA RTX 2050, 4070 and 4090 laptop cards, on Windows 11 and in WSL. A user
+reported that it passed on one AMD card too, a Radeon 880M on Linux. AMD on Windows and all other kinds of AMD card
+have not run yet, so AMD stays experimental: `bob-gpu check` [tries yours](tools/gpu/README.md#try-your-card) and
 writes one file to send.
 
 To download the binary by hand, take it from the
@@ -212,7 +213,7 @@ More scenes are in [examples/](examples).
   sets the image size, up to 8192x4096 pixels in all.
   `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
   backdrop, while the sky still lights the model. There are GPU builds: [bob-gpu](tools/gpu/README.md), a
-  separate download for NVIDIA cards on Linux and Windows, and for AMD cards (experimental, not yet run on one). Also experimental: [Metal](tools/metal/README.md) for Apple Silicon and
+  separate download for NVIDIA cards on Linux and Windows, and for AMD cards (experimental, so far run on one, on Linux). Also experimental: [Metal](tools/metal/README.md) for Apple Silicon and
   [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on Windows.
 - **Animation:** anything can move, with keyframes, paths and motion blur; Bob writes PNG frames, a
   looping GIF, a Y4M video or an animated GLB

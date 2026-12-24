@@ -201,6 +201,10 @@ pub(super) fn render(
     if n > u32::MAX as usize / 3 || ctx.edges.len() > u32::MAX as usize {
         return Err("Metal triangle or edge index exceeds 32 bits".to_owned());
     }
+    // The number of UVs of a part tells where they are, in single precision.
+    if ctx.mats.iter().any(|m| m.tscale < super::rl(-16_777_216.0)) {
+        return Err("Metal supports up to 5.5 million triangles in a part with pictures on by UVs; use --cpu".to_owned());
+    }
     let mut vertices = Vec::with_capacity(n * 3);
     for t in &bvh.tris {
         for p in [t.p0, t.p0.add(t.e1), t.p0.add(t.e2)] {

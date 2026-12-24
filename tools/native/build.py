@@ -89,8 +89,8 @@ def windows(work):
     """Folders of Windows end in a backslash as well, and patterns such as *.pipe are left to the program."""
     edit(work / "cli.rs",
          ("b'/' => (lo, hi)", "b'/' | b'\\\\' => (lo, hi)"),
-         (".contains('/')", ".contains(['/', '\\\\'])"),
-         ("std::env::args().collect()", "crate::host::args()"))
+         ("b'.' | b'/')", "b'.' | b'/' | b'\\\\')"),
+         ("for a in std::env::args() {", "for a in crate::host::args() {"))
 
 
 def mingw(sysroot, target):

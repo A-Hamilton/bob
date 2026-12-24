@@ -301,7 +301,7 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
         if (!shader_source || !buffers || !settings || !rgba || !timings)
             return fail(err, @"Invalid Metal bridge arguments");
         memset(timings, 0, sizeof(*timings));
-        if (!buffers[0].bytes || buffers[0].length < 16 * 16)
+        if (!buffers[0].bytes || buffers[0].length < 17 * 16)
             return fail(err, @"Missing Metal scene configuration");
         // Config.frame and Config.counts follow five float4s in Shared.metal.
         uint32_t layout[8];
@@ -313,6 +313,8 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
         if (buffers[1].length < triangles * 48 || buffers[2].length < triangles * 48 ||
             buffers[5].length < (NSUInteger)layout[5] * 112 || buffers[6].length < (NSUInteger)layout[6] * 16)
             return fail(err, @"Incomplete Metal triangle, light or emitter data");
+        if (buffers[3].length % 16 || buffers[4].length % 224 || buffers[7].length % 16 || buffers[8].length % 16)
+            return fail(err, @"Unaligned Metal edge, material or texture buffer length");
 
         BobPipelines *p = pipelines(shader_source, err);
         if (!p) return 1;
@@ -327,7 +329,7 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
                 // Camera, materials and lights do not enter the build. Equal sizes are not
                 // enough: compare the bytes to catch moved or reordered vertices.
                 @synchronized (p) {
-                    if (p->geometry && p->vertices.length == blob.length && blob.length == triangles * 48 &&
+                    if (p->geometry && p->vertices.length == blob.length && blob.length > 0 && blob.length == triangles * 48 &&
                         memcmp(p->vertices.contents, blob.bytes, blob.length) == 0) {
                         f.input[i] = p->vertices;
                         f.scene = p->geometry;
@@ -342,7 +344,7 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
                 f.input[i] = [device newBufferWithBytes:blob.bytes length:blob.length options:MTLResourceStorageModeShared];
             } else {
                 // A zero-area triangle builds a legal empty acceleration structure.
-                static const uint8_t zeros[192] = {};
+                static const uint8_t zeros[272] = {};
                 f.input[i] = [device newBufferWithBytes:zeros length:sizeof(zeros) options:MTLResourceStorageModeShared];
             }
             if (!f.input[i]) return fail(err, [NSString stringWithFormat:@"Cannot allocate Metal buffer %d", i]);

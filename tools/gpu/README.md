@@ -54,7 +54,7 @@ Without a card of your own, open [colab.ipynb](colab.ipynb) in Google Colab and 
 
 ## What has run where
 
-"Experimental" goes for a kind of card when `bob-gpu check` has passed on one of them. What has passed and what is missing:
+"Experimental" goes for a kind of card when `bob-gpu check` has passed on one of them. AMD as a whole keeps it until more kinds have run. What has passed and what is missing:
 
 | Card | What is known | What is missing |
 |---|---|---|
@@ -67,15 +67,18 @@ Without a card of your own, open [colab.ipynb](colab.ipynb) in Google Colab and 
 | NVIDIA RTX 50, and everything else from Maxwell (2014) on | the same code, compiled by the driver. Not tried | `check` |
 | AMD RX 9000 (RDNA 4) | only compiled | a first run |
 | AMD RX 7000 (RDNA 3) | only compiled. [Another HIP renderer for Bob](https://github.com/Bndrwe/bob/pull/104) ran on an RX 7900 XTX in WSL | a first run |
-| AMD Radeon 800M and Ryzen AI (RDNA 3.5) | only compiled | a first run |
+| AMD Radeon 880M (RDNA 3.5, gfx1150), Ubuntu, HIP 7.1 | [`check` passed](https://github.com/Bndrwe/bob/issues/112#issuecomment-8022042466) as reported by users, version 1.2.1: 16 comparisons with the CPU's pictures and 3 repeats | |
+| The other AMD Radeon 800M and Ryzen AI (RDNA 3.5) | only compiled | a first run |
 | AMD RX 6000 (RDNA 2) | only compiled. [Another HIP renderer for Bob](https://github.com/Bndrwe/bob/pull/127) ran on an RX 6900 XT in Windows, and this one makes its calls the same way | a first run |
 | AMD RX 5000 (RDNA 1), Vega, Instinct MI25 to MI300 | only compiled. ROCm does not support all of them itself | a first run |
 | AMD on Windows | the program runs under Wine with the stand-in below, and its pictures have the same bytes as on Linux | a first run with a real driver |
 | AMD in WSL | not tried | a first run |
 
-**This code has not run on an AMD card yet.** What is known without one: there is code for 30 kinds from Vega (gfx900)
-to RDNA 4 (gfx1201), and it asks for nothing that is missing; the calls are those in the headers of HIP 5.0 to 7; and
-they work with the stand-in. The Instinct MI350 is not among them: the compiler used does not know it.
+**This code has run on one AMD card, a Radeon 880M on Linux.** Users reported it; we have not seen the card ourselves.
+AMD on Windows and all other kinds of AMD card have not run yet, so AMD is still experimental. What is known without a
+card: there is code for 30 kinds from Vega (gfx900) to RDNA 4 (gfx1201), and it asks for nothing that is missing; the
+calls are those in the headers of HIP 5.0 to 7; and they work with the stand-in. The Instinct MI350 is not among them:
+the compiler used does not know it.
 
 The trees and much of the way to walk them come from Benjamin Hornung's renderer
 ([#104](https://github.com/Bndrwe/bob/pull/104)).

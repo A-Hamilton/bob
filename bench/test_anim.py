@@ -387,9 +387,9 @@ camera((0,-4,0), (0,0,0), fov=40)
         return [list(f[24 * 96:25 * 96]) for f in w]
 
     def test_one_picture_while_the_shutter_is_open(self):
-        # What changes then stays as at its start: the size, the clear background, whether it snows.
+        # What changes then stays as at its start: the size, the samples, the clear background, whether it snows.
         with TemporaryDirectory() as d:
-            for now, still in (("size=(16,12) if t < 0.05 else (12,16)", "size=(16,12)"), ("transparent=t < 0.05", "transparent=true")):
+            for now, still in (("size=(16,12) if t < 0.05 else (12,16)", "size=(16,12)"), ("transparent=t < 0.05", "transparent=true"), ("spp=4 if t < 0.05 else 12", "spp=4")):
                 pictures = []
                 for how in (now, still):
                     run("p = box(1)\nrender(size=(16,12), spp=4, shutter=1, fps=10)\nrender(%s)\n" % how, "--render", Path(d) / "a.png")

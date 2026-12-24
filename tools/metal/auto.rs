@@ -16,11 +16,7 @@ pub(super) fn ask() -> bool {
 
 /// What the scene has that the shaders don't know.
 fn lacks(sc: &Scene) -> Option<&'static str> {
-    Some(if sc.has_coat_map() {
-        "clearcoat_tex"
-    } else if sc.uv_maps() {
-        "pictures on by UVs"
-    } else if sc.furry() {
+    Some(if sc.furry() {
         "fur"
     } else if sc.air.fps > rl(0.0) {
         "snow, rain, lit fog and wind"
