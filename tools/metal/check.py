@@ -5,6 +5,7 @@ import json
 import math
 import re
 import runpy
+import shutil
 import subprocess
 import tempfile
 import time
@@ -165,8 +166,7 @@ FIELD_EXEMPT = {
 }
 # Fields Metal does not handle yet. Each pending entry is reported and does not fail.
 FIELD_PENDING = {
-    "Material.ti": "clearcoat_tex= and normal_tex= stop with an error that says to use --cpu",
-    "Material.more": "pictures on by UVs and fur (Ctx.hair) stop with an error that says to use --cpu; bones are only exported, and where bind() and rot() took the part reaches Metal as Material.rest",
+    "Material.more": "fur (Ctx.hair) stops with an error that says to use --cpu; UVs go via ctx.edges and negative tscale, bones are only exported, and where bind() and rot() took the part reaches Metal as Material.rest",
 }
 
 
@@ -317,11 +317,15 @@ def main():
         water = tmp / "water.pipe"
         water.write_text(WATER)
         compare(water, "64x64", 16)
+        # Pictures by UVs, a normal map and a mask of the coat: the scene and the files of ../gpu.
+        shutil.copytree("tools/gpu/scenes", tmp / "scenes")
+        (tmp / "scenes/waves.hdr").write_bytes(runpy.run_path("tools/gpu/build.py")["waves"]())
+        compare(tmp / "scenes/flag.pipe", "480x270", 64)
         render("examples/animation.pipe", "gpu", "137x83", 4, frames=3)
         frames = sorted(tmp.glob("gpu*.png"))
         check(frames == [tmp / f"gpu_{i:04d}.png" for i in range(3)], "wrong frame names")
         check(len({rgb(f, "137x83") for f in frames}) == 3, "animation did not move")
-        print("PASS #34 topology, Metal repeat, transparent shadows, sun under water, animation")
+        print("PASS #34 topology, Metal repeat, transparent shadows, sun under water, UVs, animation")
 
         if args.all:
             # Wide cutout faces can self-intersect if the ray restarts at a rounded hit.
@@ -363,7 +367,7 @@ render(size=(96,64), spp=4, frames=4, fps=12)
             for path, source, error, count in [
                 ("bad.png", "k = missing() if frame == 2 else frame\n" + script, "frame 2:", 2),
                 ("missing/out.png", "k = missing() if frame == 1 else frame\n" + script, "writing", 0),
-                ("limit.png", "render(bloom=1, frames=4, size=(8,16385))\n", "Metal bloom", 0),
+                ("limit.png", "p = box(1)\nrender(bloom=1, frames=4, size=(8,16385))\n", "Metal bloom", 0),
             ]:
                 failed = subprocess.run([binary, "render", "--gpu", "--out", tmp / path, "-"],
                                         input=source, text=True, capture_output=True, timeout=30)
@@ -375,12 +379,12 @@ render(size=(96,64), spp=4, frames=4, fps=12)
             # Very tall images can pass the area check despite an unbounded blur radius.
             bad = tmp / "invalid.png"
             proc = subprocess.run([binary, "render", "--size", "8x16385", "--out", bad, "-"],
-                                  input="render(bloom=0.1)\n", text=True, capture_output=True, timeout=30)
+                                  input="p = box(1)\nrender(bloom=0.1)\n", text=True, capture_output=True, timeout=30)
             check(proc.returncode == 1 and "Metal bloom" in proc.stderr and not bad.exists(),
                   "oversized bloom should report an error")
-            # No triangles, multiple accumulation batches, and a partial final tile.
+            # Nothing in view, multiple accumulation batches, and a partial final tile.
             sky = tmp / "sky.pipe"
-            sky.write_text('world(color=(0.2,0.3,0.6))\nrender(ground=false)\n')
+            sky.write_text('p = box(1, at=(0,-9,0))\nworld(color=(0.2,0.3,0.6))\ncamera((0,0,0), (0,9,0))\nrender(ground=false)\n')
             compare(sky, "93x55", 257)
             compare(Path("examples/camera_lens.pipe"), "4121x31", 4)
             report = json.loads(Path("bench/results/blender.json").read_text())

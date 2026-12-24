@@ -2042,12 +2042,21 @@ pub fn shell(m0: &Mesh, t: Real, open_top: bool) -> Option<BoxMesh> {
         discard(split);
         return None;
     }
+    // Below this height the wall has to be whole.
+    let mut below = rl(1e300);
     if open_top {
         let mut i = 0;
         while i < m.verts.len() {
-            // Top vertices off a flat top face (a peak) still go straight up.
-            if ((*m.verts.at(i)).z - hi.z).abs() < tol && (*inner.verts.at(i)).z < hi.z + 0.5 * t {
+            let z = (*m.verts.at(i)).z;
+            // The faces that open can slope by 0.0448, see offset_raw.
+            if hi.z - z < 0.045 * hi.to(lo) {
+                below = fmin(below, z - tol);
+            }
+            // Top vertices off a flat top face (a peak) still go straight up, out through
+            // the faces beside them.
+            if (z - hi.z).abs() < tol && (*inner.verts.at(i)).z < hi.z + 0.5 * t {
                 (*inner.verts.at_mut(i)).z = hi.z + t + 0.1 * hi.to(lo);
+                below = rl(-1e300);
             }
             i = i.up();
         }
@@ -2062,9 +2071,97 @@ pub fn shell(m0: &Mesh, t: Real, open_top: bool) -> Option<BoxMesh> {
         discard(std::mem::replace(&mut inner, clean));
     }
     let out = boolean(m, &inner, Op::Subtract);
+    let thin = no_wall(m, &inner, &out, below, 1e-6 * hi.to(lo));
     discard(inner);
     discard(split);
+    if thin {
+        discard(out);
+        return None;
+    }
     Some(out)
+}
+
+/// Whether the wall between `m` and the inner surface is gone somewhere in `out`, the one less the
+/// other. Where it shrinks to a point or an edge, the boolean gives each side its own copy of the
+/// corners, but whoever reads the file joins them again. Where the inside comes out, the two cross
+/// in corners that neither has, but that lie on both (within `eps`). Not so the corners that some
+/// booleans add in the middle of a face.
+#[inline(never)]
+fn no_wall(m: &Mesh, inner: &Mesh, out: &Mesh, below: Real, eps: Real) -> bool {
+    let mut cap = 64;
+    // Room for all: `out` can be the smallest.
+    while cap / 2 < m.verts.len().plus(inner.verts.len()).plus(out.verts.len()) {
+        calm();
+        cap = cap.times(2);
+    }
+    let mut set = filled(cap, 0);
+    let mut new = Vec::new();
+    let touching = visit(&mut set, m, 1, rl(-1e300), &mut new);
+    visit(&mut set, inner, 2, rl(-1e300), &mut new);
+    let twice = visit(&mut set, out, 3, below, &mut new);
+    discard(set);
+    only_on(&mut new, m, eps);
+    only_on(&mut new, inner, eps);
+    let crossed = !new.is_empty();
+    discard(new);
+    crossed || twice > touching
+}
+
+/// Takes the points away that are not within `eps` of the surface of `m`.
+#[inline(never)]
+fn only_on(ps: &mut Vec<V3>, m: &Mesh, eps: Real) {
+    if ps.is_empty() {
+        return;
+    }
+    let ts = crate::csg::tri_list(m);
+    let mut n = 0;
+    let mut i = 0;
+    while i < ps.len() {
+        let p = *ps.at(i);
+        i = i.up();
+        for t in &ts {
+            calm();
+            if crate::lang::point_tri_dist(p, t.0, t.1, t.2) < eps {
+                *ps.at_mut(n) = p;
+                n = n.up();
+                break;
+            }
+        }
+    }
+    ps.truncate(n);
+    discard(ts);
+}
+
+/// Puts the places of the corners of `m` in a hashed set, with `who` in the lowest bits, and those
+/// not there yet and under `below` in `new`. Returns how many `who` had put there before. The
+/// boolean copies places bit by bit.
+#[inline(never)]
+fn visit(set: &mut Vec<u64>, m: &Mesh, who: u64, below: Real, new: &mut Vec<V3>) -> usize {
+    let mut twice = 0usize;
+    for p in &m.verts {
+        let mut h = 0u64;
+        for c in [p.x, p.y, p.z] {
+            h = (h ^ (c + 0.0).get().to_bits()).wrapping_mul(0x9E3779B97F4A7C15);
+            h ^= h >> 32;
+        }
+        h = h & !3 | who;
+        let mut i = h as usize >> 8;
+        let mut old;
+        loop {
+            i = i.modulo(set.len());
+            old = *set.at(i);
+            if old == 0 || (old ^ h) < 4 {
+                break;
+            }
+            i = i.plus(1);
+        }
+        *set.at_mut(i) = h;
+        if old == 0 && p.z < below {
+            new.put(*p);
+        }
+        twice = twice.plus((old == h) as usize);
+    }
+    twice
 }
 
 /// Catmull-Clark subdivision on a closed polygon mesh. Edges whose faces meet at more than

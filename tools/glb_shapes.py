@@ -24,6 +24,7 @@ leave a hair between the lips of a shut mouth.
 usage: glb_shapes.py BASE.glb OUT.glb NAME=VERSION.glb [NAME=VERSION.glb ...]
 """
 import argparse
+from collections import Counter
 import math
 import struct
 import sys
@@ -170,6 +171,18 @@ def add_shapes(doc, binary, versions, least=1e-6):
     for name, other, _ in versions:
         if [m.get('name', f'mesh {i}') for i, m in enumerate(other.get('meshes', []))] != names:
             raise ValueError(f'{name}: not the same parts as the first model')
+    # glb_uv can give instances separate UVs but shared geometry. Splitting a vertex
+    # for a shape must not change the indices or attributes of the next instance.
+    uses = Counter(i for mesh in meshes for prim in mesh['primitives']
+                   for i in (*prim['attributes'].values(), prim.get('indices')))
+
+    def private(index):
+        if uses[index] == 1:
+            return index
+        uses[index] -= 1
+        doc['accessors'].append(doc['accessors'][index].copy())
+        return len(doc['accessors']) - 1
+
     out = {}
     for k, mesh in enumerate(meshes):
         prim = one_part(mesh, names[k])
@@ -195,6 +208,8 @@ def add_shapes(doc, binary, versions, least=1e-6):
                 new[key] = len(first)
                 first.append(c)
             order.append(new[key])
+        prim['attributes'] = {key: private(i) for key, i in prim['attributes'].items()}
+        prim['indices'] = private(prim['indices'])
         for index in prim['attributes'].values():
             acc, old = doc['accessors'][index], items(doc, binary, index)
             acc.update(bufferView=append(doc, binary, b''.join(old[idx[c]] for c in first)), count=len(first))

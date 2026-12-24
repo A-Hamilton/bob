@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 from glb_shapes import add_shapes, items, main, numbers, partners
-from glb_uv import read_glb, write_glb
+from glb_uv import add_uvs, read_glb, write_glb
 
 CHECK = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'bench', 'check_glb.py')
 N = 6
@@ -161,6 +161,35 @@ class Shapes(unittest.TestCase):
         add_shapes(doc, binary, [('tilt', *glb([('face', sheet(tilt)[0])], sharp=True))])
         self.assertGreater(doc['accessors'][prim['attributes']['POSITION']]['count'], count)
         self.assertEqual(colours(), before)
+
+    def test_shapes_after_uvs_on_instances(self):
+        def pair(place):
+            doc, binary = glb([('panel', sheet(place, 1)[0])], sharp=True)
+            doc['nodes'].append({'mesh': 0, 'translation': [10, 0, 0]})
+            doc['scenes'][0]['nodes'].append(1)
+            self.assertEqual(add_uvs(doc, binary), 2)
+            return doc, binary
+
+        doc, binary = pair(flat)
+        bent = pair(lambda x, y: (x, y, 0.5 * x * (1 - y)))
+
+        def uvs():
+            result = []
+            for mesh in doc['meshes']:
+                prim = mesh['primitives'][0]
+                uv = numbers(doc, binary, prim['attributes']['TEXCOORD_0'])
+                result.append([uv[i] for i, in numbers(doc, binary, prim['indices'])])
+            return result
+
+        rest = [shown(doc, binary, i, []) for i in range(2)]
+        before = uvs()
+        self.assertNotEqual(before[0], before[1])
+        add_shapes(doc, binary, [('bend', *bent)])
+        self.assertEqual(uvs(), before)
+        for i in range(2):
+            self.assertEqual(shown(doc, binary, i, []), rest[i])
+            for got, want in zip(shown(doc, binary, i, [1]), shown(*bent, i, [])):
+                self.near(got, want)
 
     def test_refusals(self):
         def error(*versions):

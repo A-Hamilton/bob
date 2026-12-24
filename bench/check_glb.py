@@ -85,7 +85,9 @@ def check(path):
         errs.append('expected at most 1 buffer, found %d' % len(bufs))
     elif bufs:
         b0_len = bufs[0].get('byteLength') if isinstance(bufs[0], dict) else None
-        if not _is_int(b0_len) or b0_len < 0 or b0_len > blen:
+        if not _is_int(b0_len) or b0_len < 1:
+            errs.append('buffer 0 byteLength must be a positive integer')
+        elif b0_len > blen:
             errs.append('buffer 0 byteLength %s > BIN chunk %d' % (b0_len, blen))
     b0_len = bufs[0].get('byteLength') if bufs and isinstance(bufs[0], dict) else 0
     buf_len = b0_len if _is_int(b0_len) and b0_len >= 0 else 0

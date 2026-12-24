@@ -207,7 +207,7 @@ def prepare(work, windows):
           "    } else {\n        Bvh::build(tris, attrs, true)\n    };"))
     edit(work / "cli.rs",
          ("    let nset = o.sets.len();\n    let mut r = Ok(());\n",
-          "    if o.metal && exts.iter().any(|e| e == \"png\") {\n        if let Some(r) = render::halves(&scripts, vs.len()) {\n            return r.map_err(fail);\n        }\n    }\n"
+          "    if o.metal && exts.iter().any(|e| e == \"png\") {\n        if let Some(r) = render::halves(&scripts, vs.len(), &exts) {\n            return r.map_err(fail);\n        }\n    }\n"
           "    let nset = o.sets.len();\n    let mut r = Ok(());\n"),
          ("Opts { metal: true,", "Opts { metal: render::wanted(),"),
          ('                    "metal" | "gpu" => true,\n                    "cpu" => false,\n                    _ => return Err(fail(st("--device expects metal or cpu"))),',
@@ -217,9 +217,7 @@ def prepare(work, windows):
           "render and eval accept --gpu (the default when there is a card), --device N or --cpu"),
          ('            say(&format!("metal  {} (ray tracing)\\n", render::device()?));', "            say(&render::devices());"),
          ('        _ if is(&args[1], "devices") => {', '        _ if is(&args[1], "check") => crate::check::run(&args[2..], VERSION, PROJECT_URL).map_err(fail),\n        _ if is(&args[1], "devices") => {'),
-         ('    if o.metal && sc.has_coat_map() {\n        return Err(fail(st("Metal does not support clearcoat_tex; use --cpu")));\n    }\n'
-          '    if o.metal && sc.uv_maps() {\n        return Err(fail(st("Metal does not support pictures on by UVs; use --cpu")));\n    }\n'
-          '    if o.metal && sc.furry() {\n        return Err(fail(st("Metal does not support fur; use --cpu")));\n    }\n'
+         ('    if o.metal && sc.furry() {\n        return Err(fail(st("Metal does not support fur; use --cpu")));\n    }\n'
           '    if o.metal && sc.air.fps > rl(0.0) {\n        return Err(fail(st("Metal does not support snow, rain, lit fog and wind; use --cpu")));\n    }\n', ""))
     edit(work / "main.rs", ("mod anim;", "mod anim;\nmod check;\nmod process;"))
     edit(work / "export.rs", ("fn crc_table()", "pub fn crc_table()"), ("fn crc(", "pub fn crc("))
