@@ -84,6 +84,26 @@ class TextureTests(unittest.TestCase):
         h, w = int(head.group(1)), int(head.group(2))
         return w, h, data[head.end():]
 
+    def test_main_applies_photo_orientation(self):
+        # Compare with the same decoded JPEG physically turned before conversion.
+        im = Image.new("RGB", (32, 16), "blue")
+        im.paste("red", (0, 0, 16, 8))
+        with tempfile.TemporaryDirectory() as d:
+            src, out = os.path.join(d, "in.jpg"), os.path.join(d, "out.hdr")
+            for orientation, op in [(6, Image.Transpose.ROTATE_270), (2, Image.Transpose.FLIP_LEFT_RIGHT)]:
+                with self.subTest(orientation=orientation):
+                    exif = im.getexif()
+                    exif[274] = orientation
+                    im.save(src, exif=exif)
+                    with Image.open(src) as photo:
+                        expected = photo.transpose(op)
+                    expected.info.clear()
+                    main([src, out, "--max", "16"])
+                    with open(out, "rb") as f:
+                        data = f.read()
+                    w, h, body = self.convert(expected, "--max", "16")
+                    self.assertTrue(data.endswith(b"-Y %d +X %d\n" % (h, w) + body))
+
     def test_main_writes_readable_scanlines(self):
         w, h, body = self.convert(Image.new("RGB", (100, 50), (200, 100, 50)))
         self.assertEqual((w, h), (100, 50))
