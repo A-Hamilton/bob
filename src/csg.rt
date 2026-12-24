@@ -52,7 +52,7 @@ impl Poly {
     }
     #[inline(never)]
     fn flip(&mut self) {
-        self.v.reverse();
+        back(&mut self.v);
         self.n = self.n.neg();
         self.w = -self.w;
     }
@@ -2302,26 +2302,28 @@ pub fn split_nonmanifold(m: &mut Mesh) {
 /// split_nonmanifold, but the places of the corners it drops stay in the list; gives whether any do.
 #[inline(never)]
 fn split_kept(m: &mut Mesh) -> bool {
+    let (lo, hi) = m.bbox();
+    let eps = 1e-7 * hi.sub(lo).len();
     let mut orig: Option<BoxMesh> = None;
-    split_fans(m, true, &mut orig);
+    while !split_fans(m, true, eps, &mut orig) {}
     // Pairing faces by the solid between them can disagree with how the fans
     // at the edge's ends connect; keep whichever split leaves fewer open edges.
     if let Some(mut o) = orig {
-        split_fans(&mut o, false, &mut None);
+        split_fans(&mut o, false, eps, &mut None);
         if open_edges(&o) < open_edges(m) {
             std::mem::swap(m, &mut o);
         }
         discard(o);
     }
-    let (lo, hi) = m.bbox();
-    drop_flat(m, 1e-7 * hi.sub(lo).len())
+    drop_flat(m, eps)
 }
 
 /// Gives each fan of faces around a vertex its own copy of the vertex. With
 /// `radial`, faces around a non-manifold edge are first paired by the solid
 /// between them (see pair_radial), and `orig` keeps the mesh as it was.
-/// Returns whether there was such an edge.
-fn split_fans(m: &mut Mesh, radial: bool, orig: &mut Option<BoxMesh>) -> bool {
+/// False if it only closed such edges that were hardly any longer than the weld distance, where the
+/// angles of the faces say nothing: it is to be called again then.
+fn split_fans(m: &mut Mesh, radial: bool, eps: Real, orig: &mut Option<BoxMesh>) -> bool {
     // Corners in face order. Corner c sits at vertex cv[c]; its directed edge
     // runs to the vertex of the next corner of its face, cnext[c].
     let mut cv: Vec<u32> = Vec::new();
@@ -2358,6 +2360,7 @@ fn split_fans(m: &mut Mesh, radial: bool, orig: &mut Option<BoxMesh>) -> bool {
     let mut dcount: Vec<usize> = filled(nc, 0);
     let mut joins: Vec<(usize, usize)> = Vec::new();
     let mut nonman = false;
+    let mut short: Vec<u64> = Vec::new();
     let mut i = 0;
     while i < nc {
         let key = (*keys.at((*ord.at(i))));
@@ -2401,7 +2404,8 @@ fn split_fans(m: &mut Mesh, radial: bool, orig: &mut Option<BoxMesh>) -> bool {
                 discard(corners);
                 discard(keys);
                 discard(parent);
-                return false;
+                discard(short);
+                return true;
             }
             let mut j = i;
             while j < e {
@@ -2416,12 +2420,44 @@ fn split_fans(m: &mut Mesh, radial: bool, orig: &mut Option<BoxMesh>) -> bool {
                 joins.put((cb, (*cnext.at(cf))));
             } else {
                 nonman = true;
+                if radial && next_to(m, (key >> 32) as u32, (key & 0xffff_ffff) as u32, eps * eps * 64.0) {
+                    short.put(key);
+                }
             }
         }
         i = e;
     }
     discard(keys);
     discard(ord);
+    if !short.is_empty() {
+        discard(cv);
+        discard(cnext);
+        discard(corners);
+        discard(parent);
+        discard(joins);
+        discard(dcount);
+        for k in &short {
+            let (a, b) = ((*k >> 32) as u32, (*k & 0xffff_ffff) as u32);
+            for f in m.faces.iter_mut() {
+                calm();
+                let mut last = *f.at(f.len().minus(1));
+                if last == b { last = a; }
+                let mut n = 0;
+                let mut j = 0;
+                while j < f.len() {
+                    let v = if *f.at(j) == b { a } else { *f.at(j) };
+                    *f.at_mut(n) = v;
+                    n = if v == last { n } else { n.up() };
+                    last = v;
+                    j = j.up();
+                }
+                f.truncate(n);
+            }
+            drop_small(m);
+        }
+        discard(short);
+        return false;
+    }
     if nonman && radial {
         *orig = Some(m.dup());
         pair_radial(m, &dcount, &corners, &mut parent);
@@ -2485,7 +2521,7 @@ fn split_fans(m: &mut Mesh, radial: bool, orig: &mut Option<BoxMesh>) -> bool {
     discard(need);
     discard(lead);
     discard(copy);
-    nonman
+    true
 }
 
 /// Around each non-manifold edge, pairs every face that runs a->b with the
@@ -2634,8 +2670,8 @@ fn cleanup_at(m: &mut Mesh, diag: Real) {
     fix_tjunctions(m, eps);
 }
 
-/// Takes the corners out of `m` that are none: on the line between their neighbours, to 2 eps, or a
-/// spike no longer than 8 eps, with only the two faces on each side of it. Both of those could cut one off as an ear, and four
+/// Takes the corners out of `m` that are none: on the line between their neighbours, to 2 eps, or no
+/// farther than 8 eps from one of these, with only the two faces on each side of it. Both of those could cut one off as an ear, and four
 /// triangles would then meet in one edge. Their vertices stay, unused; gives whether there are any.
 #[inline(never)]
 fn drop_flat(m: &mut Mesh, eps: Real) -> bool {
@@ -2643,6 +2679,8 @@ fn drop_flat(m: &mut Mesh, eps: Real) -> bool {
     // Then the other face, in place of the corner before, which that face has after.
     let mut seen: Vec<[u32; 4]> = filled(m.verts.len(), [0; 4]);
     let mut two: Vec<u32> = Vec::new();
+    // The faces that go through a corner twice.
+    let mut again: Vec<u32> = Vec::new();
     let mut fi = 0u32;
     for f in &m.faces {
         let mut j = 0;
@@ -2650,18 +2688,22 @@ fn drop_flat(m: &mut Mesh, eps: Real) -> bool {
             let v = *f.at(j);
             let (a, c) = (around(f, j.plus(f.len()).minus(1)), around(f, j.up()));
             let s = seen.at_mut(v as usize);
+            if s[0] != 0 && s[if s[0] == 2 { 2 } else { 1 }] == fi {
+                again.put(fi);
+            }
             if s[0] == 0 {
                 *s = [1, fi, a, c];
             } else if s[0] == 1 && a == s[3] && c == s[2] && a != c {
                 *s = [2, s[1], fi, c];
                 two.put(v);
             } else {
-                s[0] = 3;
+                *s = [3, fi, 0, 0];
             }
             j = j.up();
         }
         fi = fi.plus(1);
     }
+    let near = eps * eps * 64.0;
     let mut some = false;
     for v in &two {
         calm();
@@ -2676,11 +2718,8 @@ fn drop_flat(m: &mut Mesh, eps: Real) -> bool {
             i = i.up();
         }
         let at = |v: u32| *m.verts.at(v as usize);
-        let a = at(around(p, i.plus(p.len()).minus(1)));
-        let (d, e) = (at(around(p, i.up())).sub(a), at(*v).sub(a));
-        // Past an end of the line, the side to that neighbour runs back along the other one.
-        let past = !(e.dot(d) > rl(0.0) && e.dot(d) < d.len2());
-        if if past { fmin(e.len2(), e.sub(d).len2()) <= eps * eps * 64.0 } else { e.cross(d).len2() <= eps * eps * 4.0 * d.len2() } {
+        let (a, c) = (around(p, i.plus(p.len()).minus(1)), around(p, i.up()));
+        if crate::flat::along(at(a), at(c), at(*v), eps * 2.0) >= rl(0.0) || next_to(m, a, *v, near) || next_to(m, c, *v, near) {
             let mut k = 1;
             while k < 3 {
                 let f = m.faces.at_mut(*s.at(k) as usize);
@@ -2700,14 +2739,56 @@ fn drop_flat(m: &mut Mesh, eps: Real) -> bool {
     }
     discard(seen);
     discard(two);
+    // A small loop of a face, that starts and ends in one corner, is a face of its own.
+    for i in &again {
+        let f = std::mem::take(m.faces.at_mut(*i as usize));
+        // From the end of a longer side on, which is in no such loop.
+        let mut k = 1;
+        while k < f.len() && next_to(m, *f.at(k.minus(1)), *f.at(k), near) {
+            k = k.up();
+        }
+        let mut g: Vec<u32> = Vec::new();
+        let mut j = 0;
+        while j < f.len() {
+            let v = around(&f, k.plus(j));
+            j = j.up();
+            // Back to where it was here last, if all since then is near.
+            let mut i = g.len();
+            while i > 0 && next_to(m, *g.at(i.minus(1)), v, near) {
+                i = i.minus(1);
+                if *g.at(i) == v {
+                    m.faces.put(g.span(i, g.len()).to_vec());
+                    g.truncate(i);
+                    some = true;
+                    break;
+                }
+            }
+            g.put(v);
+        }
+        discard(f);
+        *m.faces.at_mut(*i as usize) = g;
+    }
+    discard(again);
     if some {
         // Without triangles that lay on the other face.
-        for f in std::mem::take(&mut m.faces) {
-            calm();
-            if f.len() < 3 { discard(f) } else { m.faces.put(f) }
-        }
+        drop_small(m);
     }
     some
+}
+
+/// Takes the faces away that have fewer than three corners left.
+#[inline(never)]
+fn drop_small(m: &mut Mesh) {
+    for f in std::mem::take(&mut m.faces) {
+        calm();
+        if f.len() < 3 { discard(f) } else { m.faces.put(f) }
+    }
+}
+
+/// Whether the square of the way from vertex a to b is at most `near`.
+#[inline(never)]
+fn next_to(m: &Mesh, a: u32, b: u32, near: Real) -> bool {
+    m.verts.at(a as usize).sub(*m.verts.at(b as usize)).len2() <= near
 }
 
 /// The corner i of face f, counted on from the last to the first.
