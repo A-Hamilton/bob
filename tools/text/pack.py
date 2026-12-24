@@ -31,7 +31,7 @@ def module(all_texts, data):
     return f'''// Made by tools/text/pack.py from lines.txt, anim.txt, spec.txt and files.txt. Change those, not this.
 
 /// Where each text starts, the lines, the motions, the language and the file patterns, and where the last one ends.
-pub const STARTS: [usize; {len(starts)}] = {starts};
+pub const STARTS: [u16; {len(starts)}] = {starts};
 
 /// All, as deflate (RFC 1951) data after two bytes.
 pub const DATA: &[u8] = b"\\0\\0{lit}";

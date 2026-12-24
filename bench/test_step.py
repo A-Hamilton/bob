@@ -167,7 +167,7 @@ class StepExport(unittest.TestCase):
         with TemporaryDirectory() as folder:
             mesh = Path(folder) / "open.obj"
             mesh.write_text("v 0 0 0\nv 0 1 0\nv 1 0 0\nf 1 2 3\n")
-            run = subprocess.run([BOB, "eval", "--out", Path(folder) / "x.stp", "-"], input=f'p = load("{mesh.as_posix()}")', text=True,
+            run = subprocess.run([BOB, "eval", "--out", Path(folder) / "x.stp", "-"], input=f'a = box(1,1,1); p = load("{mesh.as_posix()}")', text=True,
                                  capture_output=True, timeout=10)
         self.assertEqual(run.returncode, 1)
         self.assertIn("STEP: part 'p' is not watertight", run.stderr)

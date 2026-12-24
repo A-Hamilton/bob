@@ -1,9 +1,9 @@
 // The file formats beside GLB, OBJ, STL and 3MF. What is fixed of each is a pattern in files.txt, which
 // `fill` goes through; the solids of a STEP file are made here.
 
-use crate::at::cold::{At, AtMut};
+use crate::at::cold::{At, AtMut, StrSpan};
 use crate::conv::{Shift, Strict, ToF64};
-use crate::export::{mean_color, part_pivot, put_channel, shade, solid, unit_mm, weld, yup, zip, Xml};
+use crate::export::{mean_color, part_pivot, put_channel, put_hex, shade, solid, unit_mm, weld, yup, zip, Shaded, Xml};
 use crate::math::*;
 use crate::mesh::*;
 use crate::packed::{DATA, STARTS};
@@ -27,12 +27,18 @@ const STYLED: usize = 22;
 const MF3: usize = 23;
 const PLY: usize = 24;
 
-/// A part as the patterns see it.
-#[derive(Clone, Copy)]
-struct Shape<'a> {
-    name: &'a str,
-    m: &'a Mesh,
-}
+// The lists in `Fill::known`. For each side of the triangles, 3 to one: the side that runs back along it, or
+// `usize::MAX`; the group in one plane that it is in, `ns` has their normals; and the number of the edge
+// that runs back along it, or `usize::MAX` once it is in an outline.
+const TWIN: usize = 0;
+const FLAT: usize = 1;
+const EDGES: usize = 6;
+// For each vertex: its piece, as `find` has it; its number in the file; and how many outlines leave it.
+const PIECE: usize = 2;
+const MADE: usize = 4;
+const LEAVE: usize = 5;
+// For each group: a side of it.
+const FIRST: usize = 3;
 
 /// What a pattern is filled with.
 #[derive(Drop)]
@@ -40,7 +46,7 @@ struct Fill<'a> {
     /// All the packed texts.
     texts: Vec<u8>,
     out: String,
-    parts: Vec<Shape<'a>>,
+    parts: &'a Vec<(&'a str, &'a Mesh)>,
     /// The part, and the vector whose numbers come next.
     part: usize,
     at: V3,
@@ -56,24 +62,13 @@ struct Fill<'a> {
     along: V3,
     /// The mesh of the part that `load` read last, each vertex with its normal if they are asked for,
     /// and how many vertices there were in the parts before it, if its triangles count from there.
-    vs: Vec<V3>,
-    ns: Vec<V3>,
-    ts: Vec<u32>,
+    sh: Box<Shaded>,
     from: usize,
-    /// For each side of the triangles, 3 to one, the side that runs back along it, or `usize::MAX`, and
-    /// the group in one plane that it is in. `ns` has the normals of the groups.
-    twin: Vec<usize>,
-    of: Vec<usize>,
-    /// For each vertex its piece, as `find` has it, its number in a STEP file and how many outlines leave
-    /// it; for each side the number of the edge that runs back along it, or `usize::MAX` once it is in an
-    /// outline; a side of each group; lists of entities, and boxes.
-    piece: Vec<usize>,
-    made: Vec<usize>,
-    leave: Vec<usize>,
-    edges: Vec<usize>,
-    first: Vec<usize>,
+    /// What is known of the mesh: lists of `wide` numbers each, as `TWIN` and so on say.
+    known: Vec<usize>,
+    wide: usize,
+    /// Lists of entities.
     lots: Vec<Vec<usize>>,
-    boxes: Vec<V3>,
     /// Vertices and triangles in all.
     all: [usize; 2],
     /// Whether this is the first round of a loop.
@@ -85,7 +80,6 @@ struct Fill<'a> {
     mid: V3,
     /// What a number is rounded to, as in `Dot`.
     fine: Real,
-    bad: Result<(), Fail>,
 }
 
 /// A text in quotes for STEP: letters outside ASCII are written by their numbers.
@@ -101,8 +95,8 @@ impl<'a> Piece for Step<'a> {
                 put!(*out, if c == '\'' { "'" } else if c == '\\' { "\\" } else { "" }, c);
             } else {
                 put!(*out, w!("\\X4\\"));
-                for k in 1..9u32 {
-                    put!(*out, (*b"0123456789ABCDEF".at((c as usize).rsh(32u32.minus(k.times(4))) & 15)) as char);
+                for k in 0..4u32 {
+                    put_hex(out, (c as usize).rsh(24u32.minus(k.times(8))));
                 }
                 put!(*out, w!("\\X0\\"));
             }
@@ -120,7 +114,7 @@ impl Piece for Dot {
     fn put_to(self, out: &mut String) {
         let at = out.len();
         put!(*out, (self.0 * self.1).round() / self.1 + 0.0);
-        if self.2 && !out.as_bytes().iter().skip(at).any(|b| *b == b'.') {
+        if self.2 && crate::text::find(out, ".", at).is_none() {
             put!(*out, '.');
         }
     }
@@ -128,26 +122,15 @@ impl Piece for Dot {
 
 impl<'a> Fill<'a> {
     #[inline(never)]
-    fn new(parts: &Vec<(&'a str, &'a Mesh)>) -> Fill<'a> {
-        let mut all = Vec::new();
-        for (name, m) in parts {
-            all.put(Shape { name, m });
-        }
+    fn new(parts: &'a Vec<(&'a str, &'a Mesh)>) -> Box<Fill<'a>> {
         let end = STARTS.len().minus(1);
-        Fill { texts: inflate(DATA, *STARTS.at(end)), out: String::new(), parts: all, part: 0, at: V3::zero(), lists: [String::new(), String::new()], base: 0, ids: [0; 3], list: Vec::new(), word: "", along: V3::zero(), vs: Vec::new(), ns: Vec::new(), ts: Vec::new(), from: 0, twin: Vec::new(), of: Vec::new(), piece: Vec::new(), made: Vec::new(), leave: Vec::new(), edges: Vec::new(), first: Vec::new(), lots: Vec::new(), boxes: Vec::new(), all: [0; 2], start: true, kind: 0, size: rl(1.0), mid: V3::zero(), fine: rl(1e9), bad: Ok(()) }
+        Box::new(Fill { texts: inflate(DATA, *STARTS.at(end) as usize), out: String::new(), parts, part: 0, at: V3::zero(), lists: [String::new(), String::new()], base: 0, ids: [0; 3], list: Vec::new(), word: "", along: V3::zero(), sh: Box::new(Shaded { pos: Vec::new(), nrm: Vec::new(), idx: Vec::new(), uv: Vec::new() }), from: 0, known: Vec::new(), wide: 0, lots: Vec::new(), all: [0; 2], start: true, kind: 0, size: rl(1.0), mid: V3::zero(), fine: rl(1e9) })
     }
 
     /// Adds pattern `k`.
     #[inline(never)]
     fn add(&mut self, k: usize) {
-        self.fill(*STARTS.at(k), *STARTS.at(k.up()));
-    }
-
-    /// What pattern `k` makes.
-    #[inline(never)]
-    fn text(&mut self, k: usize) -> String {
-        self.add(k);
-        std::mem::take(&mut self.out)
+        self.fill(*STARTS.at(k) as usize, *STARTS.at(k.up()) as usize);
     }
 
     /// Goes through the pattern from byte `i` of the texts to `end`, or to the end of the loop there.
@@ -155,101 +138,106 @@ impl<'a> Fill<'a> {
     fn fill(&mut self, i: usize, end: usize) -> usize {
         let mut i = i;
         while i < end {
-            calm();
             let c = *self.texts.at(i);
             i = i.up();
-            if c != b'~' {
+            if c == b'~' {
+                let c = *self.texts.at(i);
+                i = i.up();
+                if c == b')' {
+                    return i;
+                }
+                i = if let b'p' | b'v' | b'n' | b't' = c { self.rounds(c, i, end) } else { self.one(c, i) };
+            } else {
                 put!(self.out, c as char);
-                continue;
             }
-            let c = *self.texts.at(i);
-            i = i.up();
-            if c == b')' {
-                return i;
+            calm();
+        }
+        i
+    }
+
+    /// Adds what letter `c` of a pattern stands for. The digits after some letters are at `i`; returns the
+    /// place after them.
+    #[inline(always)]
+    fn one(&mut self, c: u8, i: usize) -> usize {
+        let mut i = i;
+        let Some((name, m)) = self.parts.get(self.part).copied() else { return i };
+        let mt: &Material = &m.mat;
+        let see = v3(mt.metallic, mt.roughness, mt.alpha * (1.0 - 0.8 * mt.transmission));
+        match c {
+            b';' => put!(self.out, '\n'),
+            // Between the names and the files of a zip archive.
+            b'f' => put!(self.out, '\u{1}'),
+            b'x' | b'y' | b'z' => self.number(self.at.axis((c & 3) as usize)),
+            b'i' => put!(self.out, self.part),
+            b'j' => put!(self.out, self.part.up()),
+            b'J' => put!(self.out, self.part.plus(2)),
+            b'm' => put!(self.out, Xml(&mt.name)),
+            b'H' => {
+                let c = mean_color(mt);
+                for x in [c.x, c.y, c.z] {
+                    put_channel(&mut self.out, x);
+                }
             }
-            if let b'p' | b'v' | b'n' | b't' = c {
-                i = self.rounds(c, i, end);
-                continue;
+            b'V' => put!(self.out, *self.all.at(0)),
+            b'T' => put!(self.out, *self.all.at(1)),
+            b'W' => put!(self.out, self.all.at(0).times(3)),
+            // The triangles of all parts count on.
+            b'0' => {
+                self.sh.pos.clear();
+                self.from = 0;
             }
-            let Some(p) = self.parts.get(self.part).copied() else { continue };
-            let mt: &Material = &p.m.mat;
-            let see = v3(mt.metallic, mt.roughness, mt.alpha * (1.0 - 0.8 * mt.transmission));
-            match c {
-                b';' => put!(self.out, '\n'),
-                b'x' => self.number(self.at.x),
-                b'y' => self.number(self.at.y),
-                b'z' => self.number(self.at.z),
-                b'i' => put!(self.out, self.part),
-                b'j' => put!(self.out, self.part.up()),
-                b'J' => put!(self.out, self.part.plus(2)),
-                b'm' => put!(self.out, Xml(&mt.name)),
-                b'H' => {
-                    let c = mean_color(mt);
-                    for x in [c.x, c.y, c.z] {
-                        put_channel(&mut self.out, x);
-                    }
+            b'l' | b'u' => {
+                let (lo, hi) = extent(&self.sh.pos);
+                let (a, b) = (self.place(lo), self.place(hi));
+                self.at = if c == b'l' { a.min(b) } else { a.max(b) };
+            }
+            b'q' => put!(self.out, self.word),
+            b'a' | b'b' | b'c' => put!(self.out, *self.ids.at((c & 31).minus(1) as usize)),
+            b'&' => {
+                for (i, k) in self.list.iter().enumerate() {
+                    put!(self.out, if i > 0 { ",#" } else { "#" }, *k);
                 }
-                b'V' => put!(self.out, *self.all.at(0)),
-                b'T' => put!(self.out, *self.all.at(1)),
-                b'W' => put!(self.out, self.all.at(0).times(3)),
-                // The triangles of all parts count on.
-                b'0' => {
-                    self.vs.clear();
-                    self.from = 0;
-                }
-                b'l' | b'u' => {
-                    let (lo, hi) = extent(&self.vs);
-                    let (a, b) = (self.place(lo), self.place(hi));
-                    self.at = if c == b'l' { a.min(b) } else { a.max(b) };
-                }
-                b'q' => put!(self.out, self.word),
-                b'a' | b'b' | b'c' => put!(self.out, *self.ids.at((c & 31).minus(1) as usize)),
-                b'&' => {
-                    for (i, k) in self.list.iter().enumerate() {
-                        put!(self.out, if i > 0 { ",#" } else { "#" }, *k);
-                    }
-                    self.list.clear();
-                }
-                b'=' => {
-                    self.base = self.base.up();
-                    put!(self.out, '#', self.base, '=');
-                }
-                b'-' => {
-                    put!(self.out, '#', self.base.minus((*self.texts.at(i) & 15) as usize));
+                self.list.clear();
+            }
+            b'=' => {
+                self.base = self.base.up();
+                put!(self.out, '#', self.base, '=');
+            }
+            b'-' => {
+                put!(self.out, '#', self.base.minus((*self.texts.at(i) & 15) as usize));
+                i = i.up();
+            }
+            b',' if self.start => {}
+            b',' => put!(self.out, ','),
+            b'C' => self.at = srgb3(mean_color(mt)),
+            b'D' => {
+                let c = srgb3(mean_color(mt)).mul(rl(255.0));
+                self.at = v3(c.x.round(), c.y.round(), c.z.round());
+            }
+            b'L' => self.at = mean_color(mt),
+            b'E' => self.at = mt.emissive.mul(mt.emission_strength),
+            b'M' => self.at = see,
+            b'U' => self.at = V3::splat(rl(1.0)).sub(see),
+            b'P' => self.at = yup(self.mid).mul(self.size),
+            b'S' => put!(self.out, Step(name)),
+            b'N' => put!(self.out, Xml(name)),
+            b'Q' => put!(self.out, Quoted(name, true)),
+            b'I' => {
+                let s = self.ident(name);
+                put!(self.out, s);
+            }
+            b'h' => self.load(name, m),
+            b'A' => put!(self.out, &self.lists[0]),
+            b'B' => put!(self.out, &self.lists[1]),
+            b'#' => {
+                let mut n = 0usize;
+                while let Some(d) = self.texts.get(i).filter(|d| d.is_ascii_digit()) {
+                    n = n.times(10).plus((*d & 15) as usize);
                     i = i.up();
                 }
-                b',' if self.start => {}
-                b',' => put!(self.out, ','),
-                b'C' => self.at = srgb3(mean_color(mt)),
-                b'D' => {
-                    let c = srgb3(mean_color(mt)).mul(rl(255.0));
-                    self.at = v3(c.x.round(), c.y.round(), c.z.round());
-                }
-                b'L' => self.at = mean_color(mt),
-                b'E' => self.at = mt.emissive.mul(mt.emission_strength),
-                b'M' => self.at = see,
-                b'U' => self.at = V3::splat(rl(1.0)).sub(see),
-                b'P' => self.at = yup(self.mid).mul(self.size),
-                b'S' => put!(self.out, Step(p.name)),
-                b'N' => put!(self.out, Xml(p.name)),
-                b'Q' => put!(self.out, Quoted(p.name, true)),
-                b'I' => {
-                    let s = self.ident(p.name);
-                    put!(self.out, s);
-                }
-                b'h' => self.load(p),
-                b'A' => put!(self.out, &self.lists[0]),
-                b'B' => put!(self.out, &self.lists[1]),
-                b'#' => {
-                    let mut n = 0usize;
-                    while let Some(d) = self.texts.get(i).filter(|d| d.is_ascii_digit()) {
-                        n = n.times(10).plus((*d & 15) as usize);
-                        i = i.up();
-                    }
-                    put!(self.out, '#', self.base.plus(n));
-                }
-                _ => {}
+                put!(self.out, '#', self.base.plus(n));
             }
+            _ => {}
         }
         i
     }
@@ -266,10 +254,10 @@ impl<'a> Fill<'a> {
         self.fine = rl(if what == b'n' { 1e4 } else if self.kind == 2 { 1e6 } else { 1e9 });
         match what {
             b'p' => self.part = k,
-            b'v' => self.at = self.place(*self.vs.at(k)),
-            b'n' => self.at = yup(*self.ns.at(k)),
+            b'v' => self.at = self.place(*self.sh.pos.at(k)),
+            b'n' => self.at = yup(*self.sh.nrm.at(k)),
             _ => {
-                let f = |i: usize| rl((*self.ts.at(k.times(3).plus(i)) as usize).plus(self.from).f64());
+                let f = |i: usize| rl((*self.sh.idx.at(k.times(3).plus(i)) as usize).plus(self.from).f64());
                 self.at = v3(f(0), f(1), f(2));
             }
         }
@@ -281,9 +269,9 @@ impl<'a> Fill<'a> {
     fn rounds(&mut self, what: u8, i: usize, end: usize) -> usize {
         let n = match what {
             b'p' => self.parts.len(),
-            b'v' => self.vs.len(),
-            b'n' => self.ns.len(),
-            _ => self.ts.len() / 3,
+            b'v' => self.sh.pos.len(),
+            b'n' => self.sh.nrm.len(),
+            _ => self.sh.idx.len() / 3,
         };
         for k in 0..n {
             self.next(what, k);
@@ -313,25 +301,25 @@ impl<'a> Fill<'a> {
 
     /// Reads the mesh of a part.
     #[inline(never)]
-    fn load(&mut self, p: Shape) {
-        self.from = self.from.plus(self.vs.len());
-        if self.kind == 1 {
-            self.mid = part_pivot(p.m, 0);
-            let sh = weld(&shade(p.m), &mut Vec::new());
-            (self.vs, self.ns, self.ts) = (sh.pos, sh.nrm, sh.idx);
+    fn load(&mut self, name: &str, m: &Mesh) {
+        self.from = self.from.plus(self.sh.pos.len());
+        self.mid = part_pivot(m, 0);
+        self.sh = if self.kind == 1 {
+            weld(&shade(m), &mut Vec::new())
         } else {
-            if self.kind == 2 && self.bad.is_ok() {
-                self.bad = solid(self.word, p.name, p.m);
+            let (pos, ts) = m.tri_mesh();
+            let mut idx = Vec::new();
+            for k in ts.as_flattened() {
+                idx.put(*k);
             }
-            let (vs, ts) = p.m.tri_mesh();
-            (self.vs, self.ts) = (vs, ts.as_flattened().to_vec());
-        }
-        let n = self.ts.len() / 3;
+            Box::new(Shaded { pos, nrm: Vec::new(), idx, uv: Vec::new() })
+        };
+        let n = self.sh.idx.len() / 3;
         if self.kind == 0 {
-            self.all = [self.from.plus(self.vs.len()), self.all.at(1).plus(n)];
+            self.all = [self.from.plus(self.sh.pos.len()), self.all.at(1).plus(n)];
         } else {
             self.from = 0;
-            self.all = [self.vs.len(), n];
+            self.all = [self.sh.pos.len(), n];
         }
     }
 
@@ -339,16 +327,16 @@ impl<'a> Fill<'a> {
     #[inline(never)]
     fn ident(&self, name: &str) -> String {
         let mut s = String::new();
-        for c in name.chars() {
+        for c in name.bytes() {
             calm();
             if s.is_empty() && !c.is_ascii_alphabetic() {
-                put!(s, "p");
+                put!(s, 'p');
             }
-            put!(s, if c.is_ascii_alphanumeric() { c } else { '_' });
+            put!(s, if c.is_ascii_alphanumeric() { c as char } else { '_' });
         }
         if !is(&s, name) {
             put!(s, '_', self.part);
-            while self.parts.iter().any(|p| is(p.name, &s)) {
+            while self.parts.iter().any(|p| is(p.0, &s)) {
                 put!(s, '_');
             }
         }
@@ -357,7 +345,6 @@ impl<'a> Fill<'a> {
 }
 
 /// A colour of linear light as sRGB, to four places.
-#[inline(never)]
 fn srgb3(c: V3) -> V3 {
     v3(srgb4(c.x), srgb4(c.y), srgb4(c.z))
 }
@@ -389,55 +376,66 @@ fn lower(a: &mut V3, b: V3) {
 
 /// The triangles of the mesh by their sides: side `s` is of triangle `s / 3`.
 impl<'a> Fill<'a> {
+    /// Number `s` of list `k`, or `usize::MAX` for that of nothing.
+    #[inline(never)]
+    fn of(&self, k: usize, s: usize) -> usize {
+        if s == usize::MAX { s } else { *self.known.at(k.times(self.wide).plus(s)) }
+    }
+
+    #[inline(never)]
+    fn set(&mut self, k: usize, s: usize, to: usize) {
+        *self.known.at_mut(k.times(self.wide).plus(s)) = to;
+    }
+
     /// Finds which triangles lie in one plane, and for each side the one that runs back along it.
     #[inline(never)]
     fn flats(&mut self) {
         let mut keys = Vec::new();
-        for s in 0..self.ts.len() {
-            let (a, b) = (*self.ts.at(s), *self.ts.at(after(s)));
+        for s in 0..self.sh.idx.len() {
+            let (a, b) = (*self.sh.idx.at(s), *self.sh.idx.at(after(s)));
             keys.put(pkey(a.min(b), a.max(b)));
         }
-        self.twin = filled(keys.len(), usize::MAX);
-        self.of = filled(keys.len(), usize::MAX);
+        self.wide = keys.len().max(self.sh.pos.len());
+        self.known = filled(self.wide.times(7), usize::MAX);
         let ord = sort_order(&keys);
         for i in 1..ord.len() {
             calm();
             let (a, b) = (*ord.at(i.minus(1)), *ord.at(i));
             let k = keys.at(a);
             let more = |i: usize| ord.get(i).is_some_and(|s| keys.at(*s) == k);
-            if keys.at(b) == k && self.ts.at(a) != self.ts.at(b) && !more(i.up()) && !more(i.wrapping_sub(2)) {
-                *self.twin.at_mut(a) = b;
-                *self.twin.at_mut(b) = a;
+            if keys.at(b) == k && self.sh.idx.at(a) != self.sh.idx.at(b) && !more(i.up()) && !more(i.wrapping_sub(2)) {
+                self.set(TWIN, a, b);
+                self.set(TWIN, b, a);
             }
         }
         discard(ord);
         keys.clear();
         // The largest triangle that is left says where the next plane is.
-        for t in 0..self.ts.len() / 3 {
+        for t in 0..self.sh.idx.len() / 3 {
             keys.put(!fkey(self.across(t.times(3)).len2()));
         }
-        let (lo, hi) = extent(&self.vs);
+        let (lo, hi) = extent(&self.sh.pos);
         let tol = hi.sub(lo).len() * 2e-8;
-        self.ns.clear();
+        self.sh.nrm.clear();
         for t in &sort_order(&keys) {
             let s = t.times(3);
             self.along = self.across(s).norm();
             self.at = self.corner(s);
             self.list.put(s);
-            let g = self.ns.len();
+            let g = self.sh.nrm.len();
             while let Some(s) = self.list.pop() {
                 if self.level(s, tol) {
                     let mut s = s;
                     for _ in 0..3 {
-                        *self.of.at_mut(s) = g;
-                        let b = *self.twin.at(s);
+                        self.set(FLAT, s, g);
+                        let b = self.of(TWIN, s);
                         if b != usize::MAX {
                             self.list.put(b);
                         }
                         s = after(s);
                     }
-                    if self.ns.len() == g {
-                        self.ns.put(self.along);
+                    if self.sh.nrm.len() == g {
+                        self.sh.nrm.put(self.along);
                     }
                 }
             }
@@ -447,22 +445,21 @@ impl<'a> Fill<'a> {
 
     /// Whether the triangle of side `s` has no group and lies in the plane through `at` across `along`,
     /// with the side in it, by `tol`.
-    #[inline(never)]
     fn level(&self, s: usize, tol: Real) -> bool {
         let a = self.across(s);
         let wide = a.len() > tol * self.way(s).len();
-        *self.of.at(s) == usize::MAX && self.corner(after(after(s))).sub(self.at).dot(self.along).abs() <= tol && !(wide && a.dot(self.along) <= rl(0.0))
+        self.of(FLAT, s) == usize::MAX && self.corner(after(after(s))).sub(self.at).dot(self.along).abs() <= tol && !(wide && a.dot(self.along) <= rl(0.0))
     }
 
     /// The vertex that side `s` starts from.
     #[inline(never)]
     fn start(&self, s: usize) -> usize {
-        *self.ts.at(s) as usize
+        *self.sh.idx.at(s) as usize
     }
 
     #[inline(never)]
     fn corner(&self, s: usize) -> V3 {
-        *self.vs.at(self.start(s))
+        *self.sh.pos.at(self.start(s))
     }
 
     /// The way along side `s`.
@@ -480,7 +477,7 @@ impl<'a> Fill<'a> {
     /// Whether side `s` is on the outline of its group.
     #[inline(never)]
     fn rim(&self, s: usize) -> bool {
-        self.of.get(*self.twin.at(s)) != self.of.get(s)
+        self.of(FLAT, self.of(TWIN, s)) != self.of(FLAT, s)
     }
 }
 
@@ -499,11 +496,12 @@ impl<'a> Fill<'a> {
     /// point is one less.
     #[inline(never)]
     fn vertex(&mut self, v: usize) -> usize {
-        if *self.made.at(v) == 0 {
-            self.at = *self.vs.at(v);
-            *self.made.at_mut(v) = self.put(VERTEX, 0);
+        if self.of(MADE, v) == 0 {
+            self.at = *self.sh.pos.at(v);
+            let k = self.put(VERTEX, 0);
+            self.set(MADE, v, k);
         }
-        *self.made.at(v)
+        self.of(MADE, v)
     }
 
     /// Makes list `k` of `lots`, which is empty then, the one for the next entity.
@@ -517,7 +515,7 @@ impl<'a> Fill<'a> {
     fn on(&self, s: usize) -> usize {
         let mut s = after(s);
         while !self.rim(s) {
-            s = after(*self.twin.at(s));
+            s = after(self.of(TWIN, s));
         }
         s
     }
@@ -527,7 +525,7 @@ impl<'a> Fill<'a> {
     #[inline(never)]
     fn bends(&self, s: usize, t: usize) -> bool {
         let (a, b) = (self.way(s), self.way(t));
-        *self.leave.at(self.start(t)) != 2 || a.dot(b) <= rl(0.0) || a.cross(b).len() > 1e-6 * a.len() * b.len()
+        self.of(LEAVE, self.start(t)) != 2 || a.dot(b) <= rl(0.0) || a.cross(b).len() > 1e-6 * a.len() * b.len()
     }
 
     /// Adds the edge that goes from side `s` to the vertex that side `t` starts from.
@@ -543,13 +541,13 @@ impl<'a> Fill<'a> {
     /// Adds the outline of a group that goes round from side `from`, where it bends, to `lots`.
     #[inline(never)]
     fn outline(&mut self, from: usize) {
-        let g = *self.of.at(from);
+        let g = self.of(FLAT, from);
         let (mut s, mut sum) = (from, V3::zero());
         loop {
-            let mut e = *self.edges.at(s);
+            let mut e = self.of(EDGES, s);
             let first = s;
             loop {
-                *self.edges.at_mut(s) = usize::MAX;
+                self.set(EDGES, s, usize::MAX);
                 sum = sum.add(self.corner(s).cross(self.way(s)));
                 let t = self.on(s);
                 let last = s;
@@ -559,7 +557,7 @@ impl<'a> Fill<'a> {
                     if e == 0 {
                         e = self.edge(first, t);
                         // For the side that comes back along it.
-                        *self.edges.at_mut(*self.twin.at(last)) = e;
+                        self.set(EDGES, self.of(TWIN, last), e);
                         self.word = "T";
                     }
                     break;
@@ -571,8 +569,8 @@ impl<'a> Fill<'a> {
                 break;
             }
         }
-        *self.first.at_mut(g) = from;
-        self.word = if sum.dot(*self.ns.at(g)) > rl(0.0) { "OUTER_" } else { "" };
+        self.set(FIRST, g, from);
+        self.word = if sum.dot(*self.sh.nrm.at(g)) > rl(0.0) { "OUTER_" } else { "" };
         let k = self.put(LOOP, 0);
         self.lots.at_mut(g).put(k);
     }
@@ -581,18 +579,17 @@ impl<'a> Fill<'a> {
     /// after all groups.
     #[inline(never)]
     fn faces(&mut self) {
-        let (n, m) = (self.vs.len(), self.ts.len());
-        self.made = filled(n, 0);
-        self.leave = filled(n, 0);
-        self.edges = filled(m, 0);
+        let (n, m) = (self.sh.pos.len(), self.sh.idx.len());
+        for k in MADE.times(self.wide)..self.known.len() {
+            *self.known.at_mut(k) = 0;
+        }
         for s in 0..m {
             if self.rim(s) {
-                let n = self.leave.at_mut(self.start(s));
-                *n = n.up();
+                let v = self.start(s);
+                self.set(LEAVE, v, self.of(LEAVE, v).up());
             }
         }
-        let g = self.ns.len();
-        self.first = filled(g, 0);
+        let g = self.sh.nrm.len();
         self.lots = Vec::new();
         while self.lots.len() < g.plus(n) {
             self.lots.put(Vec::new());
@@ -600,20 +597,20 @@ impl<'a> Fill<'a> {
         for s in 0..m {
             if self.rim(s) {
                 let t = self.on(s);
-                if *self.edges.at(t) != usize::MAX && self.bends(s, t) {
+                if self.of(EDGES, t) != usize::MAX && self.bends(s, t) {
                     self.outline(t);
                 }
             }
         }
         for i in 0..g {
-            let s = *self.first.at(i);
-            self.at = *self.ns.at(i);
+            let s = self.of(FIRST, i);
+            self.at = *self.sh.nrm.at(i);
             let v = self.start(s);
             let k = self.vertex(v).minus(1);
             self.open(i);
             let k = self.put(PLANE, k);
             let k = self.put(FACE, k);
-            let r = find(&mut self.piece, v);
+            let r = self.of(PIECE, v);
             self.lots.at_mut(g.plus(r)).put(k);
         }
     }
@@ -622,14 +619,13 @@ impl<'a> Fill<'a> {
     /// signs.
     #[inline(never)]
     fn widen(&mut self, r: usize, p: V3) {
-        lower(self.boxes.at_mut(r), p);
-        lower(self.boxes.at_mut(r.up()), p.neg());
+        lower(self.sh.nrm.at_mut(r), p);
+        lower(self.sh.nrm.at_mut(r.up()), p.neg());
     }
 
     /// Whether the box of the piece at `r` is in that at `o`.
-    #[inline(never)]
     fn holds(&self, o: usize, r: usize) -> bool {
-        under(*self.boxes.at(o), *self.boxes.at(r)) && under(*self.boxes.at(o.up()), *self.boxes.at(r.up()))
+        under(*self.sh.nrm.at(o), *self.sh.nrm.at(r)) && under(*self.sh.nrm.at(o.up()), *self.sh.nrm.at(r.up()))
     }
 
     /// Adds a solid for each piece of the mesh, one inside out as a hollow of the smallest around it, and
@@ -638,15 +634,20 @@ impl<'a> Fill<'a> {
     fn solids(&mut self) {
         // The look was the last entity.
         let style = self.base;
-        self.piece = shells_of(&self.ts, self.vs.len());
+        let mut piece = shells_of(&self.sh.idx, self.sh.pos.len());
+        for v in 0..piece.len() {
+            let r = find(&mut piece, v);
+            self.set(PIECE, v, r);
+        }
+        discard(piece);
         self.faces();
-        let g = self.ns.len();
-        // The box of each piece, and six times its volume.
-        self.boxes = filled(self.vs.len().times(2), V3::splat(rl(1e300)));
-        let mut size = filled(self.vs.len(), rl(0.0));
-        for s in 0..self.ts.len() {
+        let g = self.sh.nrm.len();
+        // The box of each piece, for which the normals are not needed any more, and six times its volume.
+        self.sh.nrm = filled(self.sh.pos.len().times(2), V3::splat(rl(1e300)));
+        let mut size = filled(self.sh.pos.len(), rl(0.0));
+        for s in 0..self.sh.idx.len() {
             let v = self.start(s);
-            let r = find(&mut self.piece, v);
+            let r = self.of(PIECE, v);
             let p = self.corner(s);
             self.widen(r.times(2), p);
             if s % 3 == 0 {
@@ -657,7 +658,8 @@ impl<'a> Fill<'a> {
         for r in 0..size.len() {
             self.open(g.plus(r));
             if !self.list.is_empty() {
-                *self.made.at_mut(r) = self.put(SHELL, 0);
+                let k = self.put(SHELL, 0);
+                self.set(MADE, r, k);
                 roots.put(r);
             }
         }
@@ -673,7 +675,7 @@ impl<'a> Fill<'a> {
                 }
             }
             if to != usize::MAX {
-                let k = self.put(HOLLOW, *self.made.at(*r));
+                let k = self.put(HOLLOW, self.of(MADE, *r));
                 self.lots.at_mut(g.plus(to)).put(k);
                 *size.at_mut(*r) = rl(0.0);
             }
@@ -683,7 +685,7 @@ impl<'a> Fill<'a> {
         for r in &roots {
             if *size.at(*r) != rl(0.0) {
                 self.open(g.plus(*r));
-                let k = self.put(if self.list.is_empty() { SOLID } else { VOIDS }, *self.made.at(*r));
+                let k = self.put(if self.list.is_empty() { SOLID } else { VOIDS }, self.of(MADE, *r));
                 put!(self.lists[0], ",#", k);
                 self.ids[1] = style;
                 let k = self.put(STYLED, 0);
@@ -696,7 +698,6 @@ impl<'a> Fill<'a> {
 
     /// STEP (ISO 10303-21, AP214) in millimetres, Z up: a solid of plane faces for each piece of a part,
     /// with the name and the colour of the part. Several parts are an assembly.
-    #[inline(never)]
     fn step(&mut self) {
         self.add(STEP);
         self.base = 20;
@@ -706,13 +707,11 @@ impl<'a> Fill<'a> {
         }
         for i in 0..self.parts.len() {
             self.part = i;
-            self.load(*self.parts.at(i));
-            if self.bad.is_err() {
-                break;
-            }
+            let (name, m) = *self.parts.at(i);
+            self.load(name, m);
             self.add(STEP + 1);
             self.base = self.base.plus(7);
-            for p in &mut self.vs {
+            for p in &mut self.sh.pos {
                 calm();
                 *p = p.mul(self.size);
             }
@@ -723,6 +722,7 @@ impl<'a> Fill<'a> {
                 self.add(STEP + 4);
             }
             self.base = self.base.plus(13);
+            calm();
         }
         put!(self.out, t!("ENDSEC;\nEND-ISO-10303-21;\n"));
     }
@@ -734,32 +734,44 @@ pub fn write(to: usize, parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8
     if to == 3 && parts.is_empty() {
         return Err(t!("3MF: no parts to write").fail());
     }
+    let mut why = String::new();
+    let kind = match to {
+        3 => "3MF",
+        4 | 5 => "STEP",
+        8 => "AMF",
+        _ => "",
+    };
+    if !kind.is_empty() {
+        for (name, m) in parts {
+            if why.is_empty() {
+                solid(kind, name, m, &mut why);
+            }
+        }
+    }
+    if !why.is_empty() {
+        return Err(Box::new(why));
+    }
     let mut f = Fill::new(parts);
     // PLY and OFF have the numbers as they are, 3MF, STEP and AMF millimetres, the others metres.
     let mm = unit_mm(unit);
-    (f.kind, f.size, f.word) = match to {
-        3 => (2, mm, "3MF"),
-        4 | 5 => (2, mm, "STEP"),
-        6 | 7 => (0, rl(1.0), ""),
-        8 => (2, mm, "AMF"),
-        _ => (1, mm / 1000.0, ""),
-    };
-    match to {
-        3 => f.add(MF3),
-        4 | 5 => f.step(),
-        _ => f.add(PLY.plus(to.min(12).minus(6))),
+    if !kind.is_empty() {
+        (f.kind, f.size) = (2, mm);
+    } else if to > 7 {
+        (f.kind, f.size) = (1, mm / 1000.0);
+    }
+    if to == 13 {
+        put!(f.out, "model.usda\u{1}");
+    }
+    if to == 4 || to == 5 {
+        f.step();
+    } else {
+        f.add(if to == 3 { MF3 } else { PLY.plus(to.min(12).minus(6)) });
     }
     let out = std::mem::take(&mut f.out);
-    let mut bad = std::mem::replace(&mut f.bad, Ok(()));
+    discard(f);
     if out.len() > 1 << 30 {
-        bad = Err(t!("the model is too large for this format").fail());
+        return Err(t!("the model is too large for this format").fail());
     }
     // 3MF and USDZ are zip archives.
-    let out = match to {
-        3 => zip(&[("[Content_Types].xml", &f.text(3)), ("_rels/.rels", &f.text(4)), ("3D/3dmodel.model", &out)], true),
-        13 => zip(&[("model.usda", &out)], false),
-        _ => out.into_bytes(),
-    };
-    discard(f);
-    bad.map(|_| out)
+    Ok(if to == 3 || to == 13 { zip(&out, to == 3) } else { out.into_bytes() })
 }

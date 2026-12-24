@@ -437,37 +437,52 @@ pub fn unit_mm(unit: &str) -> Real {
 /// A linear colour channel as two sRGB hex digits.
 #[inline(never)]
 pub fn put_channel(s: &mut String, x: Real) {
-    let v = (clamp(crate::render::srgb(x), rl(0.0), rl(1.0)) * 255.0).round().to_usize();
+    put_hex(s, (clamp(crate::render::srgb(x), rl(0.0), rl(1.0)) * 255.0).round().to_usize());
+}
+
+/// The last byte of `v` as two hex digits.
+#[inline(never)]
+pub fn put_hex(s: &mut String, v: usize) {
     put!(*s, (*b"0123456789ABCDEF".at(v / 16 & 15)) as char, (*b"0123456789ABCDEF".at(v & 15)) as char);
 }
 
-/// Whether a part may go into a file of `kind`, which takes closed solids only.
+/// Adds to `why` what keeps a part out of a file of `kind`, which takes closed solids only.
 #[inline(never)]
-pub fn solid(kind: &str, name: &str, m: &Mesh) -> Result<(), Fail> {
+pub fn solid(kind: &str, name: &str, m: &Mesh, why: &mut String) {
     let r = report(m);
-    if !r.watertight && r.tris > 0 {
-        return Err(words!(kind, w!(": part '"), name, t!("' is not watertight ("), r.boundary_edges, w!(" open and "), r.nonmanifold_edges, t!(" non-manifold edges)")));
-    }
     let (mut vs, ts) = m.tri_mesh();
     // Near the origin the volume keeps its digits.
     let o = vs.first().map_or(V3::zero(), |p| *p);
     for p in &mut vs {
+        calm();
         *p = p.sub(o);
     }
     let v = tri_volume(&vs, &ts);
-    if !v.is_finite() || v <= rl(0.0) {
-        return Err(words!(kind, w!(": part '"), name, t!("' is empty, flat or inside out")));
+    let leaks = !r.watertight && r.tris > 0;
+    if leaks || !v.is_finite() || v <= rl(0.0) {
+        put!(*why, kind, w!(": part '"), name);
+        if leaks {
+            put!(*why, t!("' is not watertight ("), r.boundary_edges, w!(" open and "), r.nonmanifold_edges, t!(" non-manifold edges)"));
+        } else {
+            put!(*why, t!("' is empty, flat or inside out"));
+        }
     }
-    Ok(())
 }
 
 
-/// A zip archive of three deflated files, dated 1980-01-01 so equal models give equal bytes.
-pub fn zip(files: &[(&str, &str)], small: bool) -> Vec<u8> {
+/// A zip archive of files, deflated if `small`, dated 1980-01-01 so equal models give equal bytes. `files`
+/// has the name and the text of each, all with a `\u{1}` between them.
+#[inline(never)]
+pub fn zip(files: &str, small: bool) -> Vec<u8> {
     let (mut out, mut dir) = (Vec::new(), Vec::new());
     let table = crc_table();
-    for (name, text) in files.iter() {
-        let data = text.as_bytes();
+    let (mut n, mut i) = (0u32, 0);
+    while i < files.len() {
+        let cut = |i: usize| crate::text::find(files, "\u{1}", i).unwrap_or(files.len());
+        let (a, b) = (cut(i), cut(cut(i).plus(1)));
+        let (name, data) = (files.span(i, a), files.span(a.plus(1), b).as_bytes());
+        n = n.up();
+        i = b.plus(1);
         // Data that is not packed starts at a multiple of 64 bytes, as USDZ wants it.
         let pad = if small { 0 } else { 98usize.minus(out.len().plus(name.len()) & 63) & 63 | 64 };
         let packed = if small { deflate(data) } else { Vec::new() };
@@ -501,7 +516,7 @@ pub fn zip(files: &[(&str, &str)], small: bool) -> Vec<u8> {
     let at = out.len().u32();
     add(&mut out, &dir);
     add(&mut out, b"PK\x05\x06\0\0\0\0");
-    push_u32(&mut out, files.len().times(65537).u32());
+    push_u32(&mut out, n.times(65537));
     push_u32(&mut out, dir.len().u32());
     discard(dir);
     push_u32(&mut out, at);
@@ -1511,9 +1526,13 @@ fn lit(w: &mut BitWriter, v: u32) {
 }
 
 pub const LBASE: [u32; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
-pub const LEXT: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 pub const DBASE: [u32; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
-pub const DEXT: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
+/// How many more bits a length (`per` 4) or a distance (`per` 2) with code `i` has.
+#[inline(never)]
+pub fn extra(i: usize, per: usize) -> usize {
+    if per > 2 && i > 27 { 0 } else { (i.min(29) / per.max(2)).max(1).minus(1) }
+}
 
 #[inline(never)]
 pub fn deflate(data: &[u8]) -> Vec<u8> {
@@ -1557,16 +1576,18 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
                 li += 1;
             }
             lit(&mut w, 257.plus(li.u32()));
-            if (*LEXT.at(li)) > 0 {
-                w.put(best_len.u32().minus((*LBASE.at(li))), (*LEXT.at(li)));
+            let bits = extra(li, 4).u32();
+            if bits > 0 {
+                w.put(best_len.u32().minus((*LBASE.at(li))), bits);
             }
             let mut di = 0;
             while di < 29 && DBASE[di + 1] <= best_d.u32() {
                 di += 1;
             }
             w.put_rev(di.u32(), 5);
-            if (*DEXT.at(di)) > 0 {
-                w.put(best_d.u32().minus((*DBASE.at(di))), (*DEXT.at(di)));
+            let bits = extra(di, 2).u32();
+            if bits > 0 {
+                w.put(best_d.u32().minus((*DBASE.at(di))), bits);
             }
             // Index the skipped positions.
             let mut k = i + 1;
@@ -1698,12 +1719,12 @@ pub fn y4m(w: usize, h: usize, fps: usize, px: &Vec<u8>, head: bool) -> Vec<u8> 
     out
 }
 
-const BAYER: [usize; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
 /// The colour-cube index of pixel `i` of a picture `w` wide, ordered-dithered.
 #[inline(never)]
 fn cube(px: &Vec<u8>, w: usize, i: usize) -> usize {
-    let b = (*BAYER.at((i.over(w) & 3) * 4 + (i.modulo(w) & 3))).min(15) * 510 + 255;
+    let b = (*BAYER.at((i.over(w) & 3) * 4 + (i.modulo(w) & 3)) & 15) as usize * 510 + 255;
     let q = |j: usize, l: usize| ((*px.at(i.times(3).plus(j))) as usize).times(l.times(32)).plus(b) / 8160;
     q(0, 5).times(42).plus(q(1, 6).times(6)).plus(q(2, 5)).min(255)
 }

@@ -585,6 +585,7 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
                 k += 1;
             }
         }
+        calm();
     }
     i = i.plus(1);
     let (w, h) = (nums[1], nums[0]);
@@ -1186,13 +1187,9 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
     Ok(())
 }
 
-/// The little-endian word at `i`, or 0 where the bytes run out.
 #[inline(never)]
-fn read_u32(b: &[u8], i: usize) -> u32 {
-    if i >= b.len() || b.len() - i < 4 {
-        return 0;
-    }
-    (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
+fn first_word(line: &str) -> &str {
+    line.split_whitespace().next().unwrap_or("")
 }
 
 /// The first three numbers among the words of a line of a mesh file after the first, 0 for those it
@@ -1249,7 +1246,6 @@ fn read_bytes(what: &str, path: &str) -> Result<Vec<u8>, Fail> {
 
 /// Reads the files that a glTF names, which are to be beside it, and its parts.
 #[unconfined]
-#[inline(never)]
 fn load_gltf(data: &Vec<u8>, f: &mut read::Loaded) {
     let (text, bin) = read::gltf_text(data);
     let j = read::Json::new(text);
@@ -1258,7 +1254,7 @@ fn load_gltf(data: &Vec<u8>, f: &mut read::Loaded) {
         if name.is_empty() {
             continue;
         }
-        if name.starts_with('/') || has(name, "..") {
+        if name.starts_with("/") || has(name, "..") {
             put!(f.why, t!(": its data is not beside it, but in "), name);
             break;
         }
@@ -1285,13 +1281,14 @@ fn load_file(path: String) -> Result<read::Loaded, Fail> {
         return Err(words!(t!("unsupported mesh format: "), path));
     }
     let data = read_bytes("reading ", &path)?;
-    let mut f = read::Loaded { path, parts: Vec::new(), unit: String::new(), bad: false, why: String::new(), left: data.len().times(32).plus(1 << 27) };
+    let mut all = read::Loaded { path, parts: Vec::new(), unit: String::new(), bad: false, why: String::new(), left: data.len().times(32).plus(1 << 27) };
+    let f: &mut read::Loaded = &mut all;
     let mut m = Mesh::new();
     match k {
-        0 | 1 => load_mesh(&data, k == 0, &mut f, &mut m),
-        2 | 3 => read::ply(&data, &mut f, &mut m),
-        4 => read::mf3(&data, &mut f),
-        _ => load_gltf(&data, &mut f),
+        0 | 1 => load_mesh(&data, k == 0, f, &mut m),
+        2 | 3 => read::ply(&data, f, &mut m),
+        4 => read::mf3(&data, f),
+        _ => load_gltf(&data, f),
     }
     // A file of one mesh has it by the name of the file.
     if k < 4 {
@@ -1309,7 +1306,7 @@ fn load_file(path: String) -> Result<read::Loaded, Fail> {
             finish(m, rl(0.0), &mut f.why);
         }
     }
-    if f.why.is_empty() { Ok(f) } else { Err(words!(f.path, f.why)) }
+    if f.why.is_empty() { Ok(all) } else { Err(words!(f.path, f.why)) }
 }
 
 /// Looks over a mesh that was read and joins its corners that are in one place. Adds to `why` what is
@@ -1335,7 +1332,7 @@ fn load_mesh(data: &Vec<u8>, stl: bool, f: &mut read::Loaded, m: &mut Mesh) {
     let mut cut = false;
     // Its UVs, as `More::uv` has them.
     let (mut on, mut vt, mut has): (Vec<V3>, Vec<V3>, bool) = (Vec::new(), Vec::new(), false);
-    if stl && (data.len() >= 84 && !data.starts_with(b"solid") || (data.len() >= 84 && 84 + 50 * read_u32(data, 80) as usize == data.len())) {
+    if stl && data.len() >= 84 && (!data.starts_with(b"solid") || read::word(data, 80).saturating_mul(50).saturating_add(84) == data.len()) {
         cut = !read::stl(data, m);
     } else {
         let mut known = String::new();
@@ -1349,10 +1346,16 @@ fn load_mesh(data: &Vec<u8>, stl: bool, f: &mut read::Loaded, m: &mut Mesh) {
                 known.as_str()
             }
         };
-        let mut f = Vec::new();
-        for line in text.lines() {
-            let w = line.split_whitespace().next().unwrap_or("");
-            if if stl { w.starts_with("vertex") } else { w!("v").is(w) } {
+        let (mut f, mut i) = (Vec::new(), 0);
+        while i < text.len() {
+            let end = find(text, "\n", i).unwrap_or(text.len());
+            let line = text.span(i, end);
+            i = end.up();
+            let w = which(first_word(line), "v f vt vertex endloop");
+            if stl != (w > 2) || w > 4 {
+                continue;
+            }
+            if w == 0 || w == 3 {
                 let (p, n) = line_point(line);
                 if n == 3 || (n > 3 && !stl) {
                     let i = m.add_vert(p);
@@ -1360,9 +1363,9 @@ fn load_mesh(data: &Vec<u8>, stl: bool, f: &mut read::Loaded, m: &mut Mesh) {
                         f.put(i);
                     }
                 }
-            } else if stl && w.starts_with("endloop") {
+            } else if w == 4 {
                 m.faces.put(std::mem::take(&mut f));
-            } else if !stl && w!("f").is(w) {
+            } else if w == 1 {
                 let f = line_face(line, m.verts.len(), 0);
                 if f.len() >= 3 {
                     if !vt.is_empty() {
@@ -1374,7 +1377,7 @@ fn load_mesh(data: &Vec<u8>, stl: bool, f: &mut read::Loaded, m: &mut Mesh) {
                 } else {
                     discard(f);
                 }
-            } else if !stl && w!("vt").is(w) {
+            } else {
                 let p = line_point(line).0;
                 vt.put(if p.len2() < rl(1e18) { v3(p.x, p.y, rl(1.0)) } else { V3::zero() });
             }
