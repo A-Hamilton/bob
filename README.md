@@ -121,7 +121,7 @@ and needs only the card's driver, or on Linux with an AMD card ROCm's HIP librar
 ([Windows](tools/gpu/README.md)):
 
 ```sh
-curl -fL --create-dirs -o ~/.local/bin/bob-gpu https://github.com/bndrwe/bob/releases/download/v1.2.2/bob-gpu-linux-x86_64
+curl -fL --create-dirs -o ~/.local/bin/bob-gpu https://github.com/bndrwe/bob/releases/download/v1.3/bob-gpu-linux-x86_64
 chmod +x ~/.local/bin/bob-gpu
 bob-gpu devices                             # the cards that it can use
 bob-gpu render --out house.png house.pipe
@@ -136,7 +136,7 @@ For FBX files with rigs, clips and blend shapes there is `bob-fbx`, a program of
 ([Windows and macOS](docs/FBX.md)):
 
 ```sh
-curl -fL --create-dirs -o ~/.local/bin/bob-fbx https://github.com/bndrwe/bob/releases/download/v1.2.2/bob-fbx-linux-x86_64
+curl -fL --create-dirs -o ~/.local/bin/bob-fbx https://github.com/bndrwe/bob/releases/download/v1.3/bob-fbx-linux-x86_64
 chmod +x ~/.local/bin/bob-fbx
 bob-fbx eval --scene --out scene.fbx scene.pipe
 ```
@@ -190,7 +190,8 @@ More scenes are in [examples/](examples).
   thickened sheets and spline and Bezier curves (with `resample` for even spacing) for organic parts, bend, twist, taper, curve and
   lattice deforms, instanced copies and 3D text. `join()` merges meshes without a boolean (fast for
   trees and foliage), and `group("arm/hand", [...], pivot=(x,y,z))` names a hierarchy with joint
-  origins, so a character's arm turns at the shoulder in Blender or three.js. OBJ and STL meshes load with `load()`. Union,
+  origins, so a character's arm turns at the shoulder in Blender or three.js. Files from other tools load with `load()`
+  ([formats](#compatibility)). Union,
   cut and intersect with exact local booleans and a BSP
   fallback; a cut that touches a few faces of a large part redoes only those faces, and
   `cut([parts])` or `cut(part, at=[points])` subtracts overlapping tools correctly. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
@@ -206,6 +207,12 @@ More scenes are in [examples/](examples).
   and photo textures, HDR or PNG: colour, roughness, normal and bump maps on a loaded OBJ by its own
   UVs, through cuts, joins and poses and into the GLB, or boxed onto any mesh with none
   (`tools/totex.py` converts photos).
+- **Sketches and blends:** flat shapes with rounded corners, holes and offsets (`rect2d`, `circle2d`, `fillet2d`,
+  `cut2d` and more) to extrude or sweep, and `smooth_add`, `smooth_cut` and `smooth_intersect` for shapes that flow
+  into each other ([sketch_hinge.pipe](examples/sketch_hinge.pipe)).
+- **Checks in the script:** `assert clearance(lid, box) >= 0.2` stops with a message when parts do not fit; also
+  `connected`, `grounded`, `swing_clear`, `slide_clear` and sizes, volumes and sections.
+- **UVs:** `unwrap()` lays a part flat for picture textures; the GLB carries the UVs.
 - **Fur and grass:** `part | fur(length=, density=, curl=)` grows strands when the picture is made: coats, grass,
   carpet or plush. They follow poses and bend in the `wind()`. GLB, STL and OBJ files leave the strands out.
 - **Weather:** `snow()`, `rain()` (it wets what faces up, with puddles) and `fog()` in real sizes and speeds,
@@ -251,9 +258,9 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 ## Using Bob's files in other tools
 
 - **Blender, three.js, Unity, Unreal, Godot:** use GLB. It carries meshes, PBR materials, lights
-  and the camera. In Blender: File > Import > glTF. The GLB has no UVs (Bob boxes textures on in
-  world space); for an engine that needs them, `python3 tools/glb_uv.py in.glb out.glb` adds them
-  with the same box projection.
+  and the camera. In Blender: File > Import > glTF. The GLB has UVs for parts
+  with `unwrap()`. Bob boxes other textures on in world space; for an engine that needs UVs there too,
+  `python3 tools/glb_uv.py in.glb out.glb` adds them with the same box projection.
   `python3 tools/glb_shapes.py` makes blendshapes (morph targets), such as a blink or a smile, from
   versions of one model ([how](docs/FAQ.md)).
   `python3 tools/glb_merge.py in.glb out.glb` joins the parts of one material into one mesh, for

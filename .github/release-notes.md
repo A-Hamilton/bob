@@ -1,18 +1,19 @@
-Bob 1.2.2
+Bob 1.3
 
-- **Faster pictures:** rendering takes about 5% less time on average, up to 13% less in scenes with many parts, such as buildings.
-- **Faster characters:** walking characters build in 20% less time, game characters in 12% less.
-- **Smaller:** 8 KB less, now 1,138,745 bytes on Linux.
-- **Cuts that end flush with a surface** go all the way through on parts of 4,096 faces and more. Before, some holes could keep a thin lid.
-- **Bevels** have the right width on corners that are not square, `section` cuts through corners cleanly, and `shell` trims walls that would pass through themselves.
-- **Clear errors in place of crashes:** a script that makes nothing to render, and films whose size or snow changes from frame to frame.
-- **Batches keep every file:** two scripts that would write the same picture give an error and no longer overwrite each other.
-- **Parts with a face in the same plane:** the part added later shows, always. Some pictures look a little different because of this.
-- **bob-gpu:** people ran the check of 1.2.1 on RTX 2050, 4070 and 4090 laptop cards, on Windows 11 and in WSL, and it passed on all of them. Users report that it also passed on a first AMD card, a Radeon 880M on Linux. AMD stays experimental: Windows and all other kinds of AMD card have not run yet. `bob-gpu check` tests yours and writes one file to send.
-- **Mac graphics cards:** Metal draws picture textures as well. Experimental, like all of Metal.
-- **Shells** whose wall has no room anywhere stay solid and say so. Before, a few came out with a tiny hole.
-- **New tool:** `tools/glb_merge.py` joins the parts of one material, for fewer draw calls in games.
+- **Sketches:** draw flat shapes, round their corners, cut and join them, then extrude: `extrude2d(rect2d(60,40) | fillet2d(6) | cut2d(circle2d(5)), 0, 5)`.
+- **Smooth blends:** `smooth_add`, `smooth_cut` and `smooth_intersect` let shapes flow into each other.
+- **UVs:** `unwrap()` lays a part out flat for picture textures, and the GLB carries the UVs.
+- **More files:** Bob now also writes STEP, USDZ, USDA, PLY, OFF, AMF, DAE, X3D and VRML, and reads GLB, glTF, 3MF, PLY and OFF.
+- **Drawings:** `--draw part.svg` makes a front, right and top view with hidden lines and sizes.
+- **Convert:** `bob convert part.glb part.step --from mm` goes from one format to another.
+- **FBX:** `bob-fbx`, a separate download, writes skeletons, clips and shapes to FBX ([how](https://github.com/bndrwe/bob/blob/main/docs/FBX.md)).
+- **Checks inside a script:** `assert clearance(a, b) >= 0.2` stops with a message when a part does not fit. Also `connected`, `grounded`, `swing_clear`, `slide_clear` and more.
+- **More tools:** `scatter` puts things on a surface, `repair` closes loaded meshes, `deform` can shear and add noise, `sweep` has round caps.
+- **Faster:** @FAST@
+- **Fixes:** cuts that end flush with a surface go all the way through on big parts, bevels keep their width on corners that are not square, shells no longer pass through themselves, and mistakes that used to crash now give a clear error.
+- **Changed:** `subsurf(crease=true)` now keeps edges sharper than 20 degrees (before: 55), and of two parts with a face in the same plane the one added later shows. `clearance()` gives the right distance for bars that cross.
+- **Graphics cards:** people report that the check passed on RTX 2050, 4070 and 4090 laptop cards and on a first AMD card, a Radeon 880M on Linux. AMD, and Metal on the Mac, stay experimental: `bob-gpu check` tests yours.
 
-Thanks to everyone who sent fixes and reports: Adam Hamilton, EagleEye-0101, flawnull, kozhini, passeth, reneleonhardt, SalmanDEmad, ShuaixinHuang, Simon Driescher, sivasaiboggu and YichengQiao.
+Thanks to everyone who sent code, ideas and reports: Adam Hamilton, EagleEye-0101, flawnull, kozhini, mattiaburati, passeth, reneleonhardt, SalmanDEmad, ShuaixinHuang, Simon Driescher, sivasaiboggu and YichengQiao.
 
-The proved program for 64-bit Linux is `bob-linux-x86_64`. Install: see the [README](https://github.com/bndrwe/bob#readme).
+The proved program for 64-bit Linux is `bob-linux-x86_64` (@BYTES@ bytes). Install: see the [README](https://github.com/bndrwe/bob#readme).
