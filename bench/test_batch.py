@@ -71,6 +71,25 @@ def test_frame_collision(d):
               "batch: first result survives, failed job writes nothing and next still succeeds")
 
 
+def test_repeated_output(d):
+    # Each frame after the first is appended. Asking twice must not lengthen the movie.
+    path = os.path.join(d, "turn.pipe")
+    with open(path, "w") as f:
+        f.write("render(size=(16,16),spp=1,frames=3)\np=box(1) | move(t,0,0)\n")
+    movie = os.path.join(d, "turn.y4m")
+    code, _, _ = bob("eval", "--out", movie, path)
+    with open(movie, "rb") as f:
+        expected = f.read()
+    check(code == 0 and expected.count(b"FRAME\n") == 3, "batch: three-frame reference")
+    for args in [("--out-dir", d, "--ext", "y4m", "--ext", ".y4m"),
+                 ("--out", movie, "--render", movie)]:
+        os.remove(movie)
+        code, line, _ = bob("eval", "--json", *args, path)
+        with open(movie, "rb") as f:
+            check(code == 0 and f.read() == expected and len(json.loads(line)["written"]) == 1,
+                  "batch: repeated " + args[2] + " writes the movie once")
+
+
 def test_partial_sequence(d):
     # Frame one cannot be written. Frame zero still belongs to this job
     # when its name comes up again after the output index has grown.
@@ -96,8 +115,10 @@ def main():
     try:
         test_frame_collision(d)
         test_partial_sequence(d)
+        test_repeated_output(d)
         # Every case (passing and failing) and example, in one batch and one by one.
-        files = sorted(glob.glob(os.path.join("bench", "cases", "*.pipe"))) + sorted(glob.glob(os.path.join("examples", "*.pipe")))
+        files = sorted(glob.glob(os.path.join("bench", "cases", "*.pipe"), root_dir=ROOT))
+        files += sorted(glob.glob(os.path.join("examples", "*.pipe"), root_dir=ROOT))
         for sub in ("b", "v", "x"):  # --out-dir writes into a folder that exists
             os.mkdir(os.path.join(d, sub))
         code, out, _ = bob("eval", "--scene", "--out-dir", os.path.join(d, "b"), *files)
