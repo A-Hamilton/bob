@@ -100,6 +100,13 @@ class CheckGlbTest(unittest.TestCase):
         errs, _ = self.check_bytes(glb(doc))
         self.assertTrue(any('byteLength' in e for e in errs))
 
+    def test_zero_length_buffer_is_rejected(self):
+        doc = {'asset': {'version': '2.0'}, 'buffers': [{'byteLength': 0}]}
+        for data in (None, b''):
+            with self.subTest(binary=data):
+                errs, _ = self.check_bytes(glb(doc, data))
+                self.assertTrue(any('byteLength' in e for e in errs))
+
     def test_bad_json_is_reported(self):
         jb = b'{not json'
         jb += b' ' * (-len(jb) % 4)
