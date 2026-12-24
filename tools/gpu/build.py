@@ -77,8 +77,16 @@ def amd(arch, out, *flags):
 
 
 def packed(data):
-    """The size, then zlib data: `unpacked` in bridge.rs."""
-    return struct.pack("<I", len(data)) + zlib.compress(data, 9)
+    """The size, then zlib data: `unpacked` in bridge.rs. zopfli, if it is there, makes that some 4 % smaller."""
+    small = zlib.compress(data, 9)
+    if shutil.which("zopfli"):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(data)
+            f.flush()
+            small = subprocess.run(["zopfli", "--zlib", "--i5", "-c", f.name], stdout=subprocess.PIPE, check=True).stdout
+        if zlib.decompress(small) != data:
+            raise ValueError("zopfli's data does not unpack to what it was")
+    return struct.pack("<I", len(data)) + small
 
 
 def difference(code, near):
@@ -129,10 +137,11 @@ def kernels(work, jobs):
             waits += [pool.submit(amd, a, work / f"{name}.{a}.o", *flags) for a in map(next, map(iter, kinds))]
         for w in waits:
             w.result()
-    for name in SETS:
-        bundle([(k, (work / f"{name}.{next(iter(k))}.o").read_bytes()) for k in kinds], work / f"{name}.amd")
-    for path in work.glob("*.ptx"):
-        path.write_bytes(packed(path.read_bytes()))
+    with ThreadPoolExecutor(jobs) as pool:
+        waits = [pool.submit(bundle, [(k, (work / f"{name}.{next(iter(k))}.o").read_bytes()) for k in kinds], work / f"{name}.amd") for name in SETS]
+        waits += [pool.submit(lambda path: path.write_bytes(packed(path.read_bytes())), path) for path in work.glob("*.ptx")]
+        for w in waits:
+            w.result()
 
 
 def edit(path, *changes):
