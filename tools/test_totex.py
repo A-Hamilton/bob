@@ -72,6 +72,26 @@ class TextureTests(unittest.TestCase):
         im.putdata([0.0, 1.0])
         self.assertEqual(list(rgb8(im).getdata()), [(0, 0, 0), (255, 255, 255)])
 
+    def test_signed_tiff_keeps_positive_heights_and_clamps_negative_ones(self):
+        for heights, expected in (
+            ([-1, 0, 32768, 65535], [0, 0, 128, 255]),
+            ([-1, 0, 50000, 100000], [0, 0, 127, 255]),
+            ([-5, -4, -3, -2], [0, 0, 0, 0]),
+        ):
+            with self.subTest(heights=heights), tempfile.TemporaryDirectory() as d:
+                # Compare the emitted Radiance texture with an equivalent 8-bit map.
+                outputs = []
+                for mode, samples in (("I", heights), ("L", expected)):
+                    src = os.path.join(d, mode + ".tiff")
+                    out = os.path.join(d, mode + ".hdr")
+                    im = Image.new(mode, (8, 2))
+                    im.putdata(samples * 4)
+                    im.save(src)
+                    main([src, out, "--linear"])
+                    with open(out, "rb") as f:
+                        outputs.append(f.read())
+                self.assertEqual(*outputs)
+
     def convert(self, im, *args):
         with tempfile.TemporaryDirectory() as d:
             src, out = os.path.join(d, "in.png"), os.path.join(d, "out.hdr")
