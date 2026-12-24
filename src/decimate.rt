@@ -3,7 +3,7 @@
 
 use crate::at::cold::{At, AtMut};
 use crate::conv::{Strict, ToF64, ToU32};
-use crate::csg::{boxes_overlap, cell_of, drop_unused, enters};
+use crate::csg::{boxes_overlap, cell_of, drop_unused, enters, tri_box};
 use crate::math::*;
 use crate::mesh::*;
 use crate::real::{rl, Real};
@@ -57,6 +57,9 @@ struct Work {
     /// The boxes of the triangles, and the triangles whose box met each of `n` x `n` x `n` cells
     /// since the last index().
     boxes: Vec<(V3, V3)>,
+    /// For each triangle the last search of the cells that met it, of those counted in `turn`.
+    seen: Vec<u32>,
+    turn: u32,
     cells: Vec<Vec<u32>>,
     n: usize,
     lo: V3,
@@ -81,6 +84,9 @@ struct Lists {
     fan: Vec<u32>,
     ring: Vec<u32>,
     near: Vec<u32>,
+    /// Where the corners and the triangles of the fan go, those with their boxes.
+    at: Vec<V3>,
+    to: Vec<((V3, V3, V3), (V3, V3))>,
     /// The edges of a pass and the keys of their costs.
     es: Vec<u64>,
     ks: Vec<u64>,
@@ -156,17 +162,22 @@ impl Work {
     #[inline(never)]
     fn cells(&mut self, b: (V3, V3), i: u32, out: &mut Vec<u32>) {
         let ((x0, y0, z0), (x1, y1, z1)) = (self.cell(b.0), self.cell(b.1));
+        self.turn = self.turn.wrapping_add(1);
         let mut z = z0;
         while z <= z1 {
             let mut y = y0;
             while y <= y1 {
                 let mut x = x0;
                 while x <= x1 {
-                    let c = self.cells.at_mut((z.times(self.n).plus(y)).times(self.n).plus(x));
+                    let c = (z.times(self.n).plus(y)).times(self.n).plus(x);
                     if i != NONE {
-                        c.put(i);
+                        self.cells.at_mut(c).put(i);
                     } else {
-                        for j in c.iter() {
+                        for j in self.cells.at(c) {
+                            // Most are in several cells: each is looked at once.
+                            let s = self.seen.at_mut(*j as usize);
+                            if *s == self.turn { continue; }
+                            *s = self.turn;
                             let (lo, hi) = *self.boxes.at(*j as usize);
                             if boxes_overlap(b.0, b.1, lo, hi, rl(0.0)) { out.put(*j); }
                         }
@@ -177,7 +188,6 @@ impl Work {
             }
             z = z.up();
         }
-        if i == NONE { sort_dedup_u32(out); }
     }
 
     /// The unit normal of triangle i once u and v are at p, or zero if it is
@@ -231,7 +241,17 @@ impl Work {
             if !(has(&t, u) && has(&t, v)) && a.len2() > rl(0.0) && a.dot(self.normal(*i, u, v, p)) < rl(0.25) { return false; }
         }
         let mut b = (p, p);
-        for w in &s.ring { grow(&mut b, self.moved(*w, u, v, p)); }
+        s.at.clear();
+        for w in &s.ring {
+            let q = self.moved(*w, u, v, p);
+            s.at.put(q);
+            grow(&mut b, q);
+        }
+        s.to.clear();
+        for i in &s.fan {
+            let t = self.at(*i, u, v, p);
+            s.to.put((t, tri_box(t.0, t.1, t.2)));
+        }
         s.near.clear();
         self.cells(b, NONE, &mut s.near);
         let eps = self.size * 1e-9;
@@ -240,16 +260,16 @@ impl Work {
             // Most have all of the ring on one side.
             let n = r.1.sub(r.0).cross(r.2.sub(r.0));
             let (mut lo, mut hi) = (rl(0.0), rl(0.0));
-            for w in &s.ring {
-                let d = n.dot(self.moved(*w, u, v, p).sub(r.0));
+            for q in &s.at {
+                let d = n.dot(q.sub(r.0));
                 lo = lo.min(d);
                 hi = hi.max(d);
             }
             let far = eps * n.len();
             if lo < -far && hi > far {
-                for i in &s.fan {
-                    let t = self.at(*i, u, v, p);
-                    if enters(&r, &t, eps) || enters(&t, &r, eps) { return false; }
+                let (l, h) = tri_box(r.0, r.1, r.2);
+                for (t, (a, b)) in &s.to {
+                    if boxes_overlap(l, h, *a, *b, rl(0.0)) && (enters(&r, t, eps) || enters(t, &r, eps)) { return false; }
                 }
             }
         }
@@ -363,7 +383,7 @@ impl Work {
     /// Goes over the edges from the cheapest until at most `goal` triangles are left. After
     /// the first part of them it sorts them again, as long as that helps. True if it is stuck.
     fn run(&mut self, goal: usize) -> bool {
-        let mut s = Lists { fan: Vec::new(), ring: Vec::new(), near: Vec::new(), es: Vec::new(), ks: Vec::new() };
+        let mut s = Lists { fan: Vec::new(), ring: Vec::new(), near: Vec::new(), at: Vec::new(), to: Vec::new(), es: Vec::new(), ks: Vec::new() };
         self.index();
         let mut i = 0;
         while i < self.ps.len() {
@@ -422,7 +442,7 @@ pub fn decimate(m: &mut Mesh, ratio: Real, faces: Real, from: &mut Vec<u32>) -> 
     let goal = if faces.is_nan() { (fmax(ratio, rl(0.05)) * ts.len().f64()).round() } else { faces };
     let goal = fmax(goal, rl(4.0)).to_usize();
     let qs = blank(ps.len());
-    let mut g = Box::new(Work { from: iota32(ps.len().u32()), ps, qs, fans: Vec::new(), ts, boxes: Vec::new(), cells: Vec::new(), n: 1, lo, ext: hi.sub(lo).max(V3::splat(rl(1e-9))), size, lim: size * size * if keep { 1e-5 } else { 1e-4 }, keep, far: false });
+    let mut g = Box::new(Work { from: iota32(ps.len().u32()), ps, qs, fans: Vec::new(), seen: filled32(ts.len(), 0), ts, boxes: Vec::new(), turn: 0, cells: Vec::new(), n: 1, lo, ext: hi.sub(lo).max(V3::splat(rl(1e-9))), size, lim: size * size * if keep { 1e-5 } else { 1e-4 }, keep, far: false });
     let n = g.ts.len();
     let mut stuck = n > goal && g.run(goal);
     let mut lost = false;

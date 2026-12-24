@@ -549,7 +549,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
         discard(holes);
         discard(r);
     }
-    let ray = RayGrid::new(m, lo, hi);
+    let mut ray = RayGrid::new(m, lo, hi);
     let n = es.len();
     // A concave edge has solid just beside it on face 1's outside; like Sculta, it is
     // filled in rather than cut.
@@ -596,7 +596,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
     }
     // Chains of linked edges, from an end without a link or around a loop, as codes
     // 2k + forward: edge k run from pa to pb or back.
-    let mut cutters: Vec<(BoxMesh, bool, V3, Real)> = Vec::new();
+    let mut cutters: Vec<(BoxMesh, bool, (V3, V3), Real)> = Vec::new();
     let mut done: Vec<bool> = filled(n, false);
     let mut s = 0;
     while s < n {
@@ -624,7 +624,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
         // overlap, but not where the edge runs into more solid there, as at a mirror seam
         // (a concave edge meets the end and the solid goes on past it): going on would
         // carve a slot into that solid. end = the edge's end as 2k + (0 for pa, 1 for pb).
-        let runs = |end: usize| {
+        let mut runs = |end: usize| {
             let (_, _, n1, n2) = (*es.at(end / 2));
             let p = end_of(&es, end);
             let d = p.sub(end_of(&es, end ^ 1)).norm();
@@ -633,10 +633,10 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
         };
         let run = (runs((*ch.at(0)) ^ 1), runs((*ch.at(ch.len().minus(1)))));
         if let Some(c) = chain_cutter(&es, &ws, &ch, closed, segs, fill, run) {
-            // With a ball holding the cutter, not its box: which cutters share a batch
-            // below must not change when the part is turned. A chain's is around the mean
-            // of its points.
-            let (mut o, mut r) = (pa.add(pb).mul(rl(0.5)), pb.to(pa) * 0.5 + fmax(w1, w2) * 3.0);
+            // With a line and how far from it the cutter reaches, not its box: which cutters
+            // share a batch below must not change when the part is turned. A chain's is just
+            // the mean of its points.
+            let (mut o, mut e, mut r) = (pa, pb, fmax(w1, w2) * 3.0);
             if ch.len() > 1 {
                 o = V3::splat(rl(0.0));
                 for p in &c.verts {
@@ -647,8 +647,9 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
                     calm();
                     r = fmax(r, p.to(o) + pad);
                 }
+                e = o;
             }
-            cutters.put((c, fill, o, r));
+            cutters.put((c, fill, (o, e), r));
         }
         discard(ch);
         s = s.plus(1);
@@ -683,7 +684,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
                 i -= 1;
                 if (*cutters.at(i)).1 == pass {
                     let (c, r) = ((*cutters.at(i)).2, (*cutters.at(i)).3);
-                    match work.iter_mut().skip(first).find(|b| !b.iter().any(|j| near(c, (*cutters.at(*j)).2, r + (*cutters.at(*j)).3 + pad))) {
+                    match work.iter_mut().skip(first).find(|b| !b.iter().any(|j| lines_near(c, (*cutters.at(*j)).2, r + (*cutters.at(*j)).3 + pad))) {
                         Some(b) => b.put(i),
                         None => work.put(vec![i]),
                     }
@@ -758,6 +759,20 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
     }
     discard(cutters);
     out
+}
+
+/// Whether the lines a to b and p to q are less than s apart.
+#[inline(never)]
+fn lines_near((a, b): (V3, V3), (p, q): (V3, V3), s: Real) -> bool {
+    let (u, v, w) = (b.sub(a), q.sub(p), a.sub(p));
+    let (uu, vv, uv) = (u.len2(), v.len2(), u.dot(v));
+    let part = |x: Real, y: Real| if y > rl(0.0) { clamp(x / y, rl(0.0), rl(1.0)) } else { rl(0.0) };
+    // The point of the first line that is nearest to the other's whole length, the point of that
+    // nearest to it, and again: the last two are the nearest.
+    let i = part(uv * w.dot(v) - vv * w.dot(u), uu * vv - uv * uv);
+    let j = part(w.add(u.mul(i)).dot(v), vv);
+    let i = part(v.mul(j).sub(w).dot(u), uu);
+    w.add(u.mul(i)).sub(v.mul(j)).len() < s
 }
 
 /// Whether a and b are at most s apart.
@@ -2392,6 +2407,63 @@ fn deform_grid(m: &Mesh, tv: &Vec<V3>, ts: &Vec<[u32; 3]>, n: usize, tol: Real) 
     o
 }
 
+/// Where the edge from p up to q is at height h along axis ax, or q if it ends below: the same for
+/// both of its triangles.
+#[inline(never)]
+fn up_to(p: V3, q: V3, ax: usize, h: Real) -> V3 {
+    if h < q.axis(ax) { put(p.lerp(q, (h - p.axis(ax)) / (q.axis(ax) - p.axis(ax))), ax, h) } else { q }
+}
+
+/// Cuts the triangles of `m` at `k` equal steps along axis `ax` from l0 on, over `len`, and welds
+/// the shared vertices. For what moves each level along the axis as one flat piece that does not
+/// turn against the next: no cuts across are needed then.
+#[inline(never)]
+fn deform_levels(m: &Mesh, tv: &Vec<V3>, ts: &Vec<[u32; 3]>, (ax, l0, len, k): (usize, Real, Real, Real), tol: Real) -> BoxMesh {
+    let mut o = m.dup();
+    o.verts = Vec::new();
+    o.faces = Vec::new();
+    for t in ts {
+        // The corners from the lowest to the highest, and whether that turns the triangle over.
+        let mut t = *t;
+        let z = |i: u32| tv.at(i as usize).axis(ax);
+        let mut back = false;
+        for i in [0, 1, 0] {
+            calm();
+            if z(t[i]) > z(t[i + 1]) {
+                t.swap(i, i + 1);
+                back = !back;
+            }
+        }
+        let (a, b, c) = (*tv.at(t[0] as usize), *tv.at(t[1] as usize), *tv.at(t[2] as usize));
+        // One side goes along b, the other straight to c.
+        let (mut p, mut q) = (a, a);
+        let mut past = false;
+        let mut i = rl(1.0);
+        while p != c && i <= k {
+            calm();
+            let h = if i == k { rl(f64::INFINITY) } else { l0 + len * (i / k) };
+            i = i + rl(1.0);
+            if h <= a.axis(ax) { continue; }
+            let turn = !past && b.axis(ax) <= h;
+            past = past || turn;
+            let r = if past { up_to(b, c, ax, h) } else { up_to(a, b, ax, h) };
+            let s = up_to(a, c, ax, h);
+            let ring = [q, if turn { b } else { q }, r, s];
+            for w in ring.windows(2) {
+                calm();
+                let (x, y) = if back { (w[1], w[0]) } else { (w[0], w[1]) };
+                if p != x && x != y && y != p {
+                    add_tri(&mut o, p, x, y);
+                }
+            }
+            p = s;
+            q = r;
+        }
+    }
+    weld(&mut o, tol);
+    o
+}
+
 /// Sculta's deform: mode `md` 0 bend, 1 twist or 2 taper along axis `ax` by `ang` degrees or
 /// factor `k`, or 4 lattice the part's box into the 8 corners in `c8`, in (x, y, z) bit order. The
 /// part is first triangulated and each triangle cut into n x n (n up to 16: up to four halvings,
@@ -2423,7 +2495,8 @@ pub fn deform(m: &Mesh, md: usize, ax: usize, ang: Real, k: Real, steps: usize, 
         n = n.times(2);
         longest = longest * rl(0.5);
     }
-    let mut o = deform_grid(m, &tv, &ts, n, rl(1e-9) * (lo.len() + hi.len() + rl(1.0)));
+    let tol = rl(1e-9) * (lo.len() + hi.len() + rl(1.0));
+    let mut o = if n > 1 && (md == 0 || md == 2) { deform_levels(m, &tv, &ts, (ax, l0, len, (len / longest * if md == 2 { 1.0 } else { 2.0 }).ceil()), tol) } else { deform_grid(m, &tv, &ts, n, tol) };
     let c = lo.lerp(hi, rl(0.5));
     let span = fmax(len, rl(1e-6));
     let g = deg(ang);
@@ -2503,7 +2576,8 @@ pub fn deform_curve(m: &Mesh, path: &Vec<V3>, ax: usize, steps: usize) -> Result
         n = n.times(2);
         longest = longest * rl(0.5);
     }
-    let mut o = deform_grid(m, &tv, &ts, n, rl(1e-9) * (sz.len() + rl(1.0)));
+    let tol = rl(1e-9) * (sz.len() + rl(1.0));
+    let mut o = if n > 1 { deform_levels(m, &tv, &ts, (ax, l0, len, (rl(2.0) * len / longest).ceil()), tol) } else { deform_grid(m, &tv, &ts, n, tol) };
     discard(tv);
     discard(ts);
     let mut cum: Vec<Real> = room(np);

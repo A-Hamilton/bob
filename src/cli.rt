@@ -315,10 +315,9 @@ impl Piece for G {
             y = y * 10.0;
             d += 1;
         }
-        match parse_f64(&cat!(Fixed(x, d))) {
-            Some(v) => rl(v).put_to(out),
-            None => x.put_to(out),
-        }
+        // Without the zeros at its end.
+        let s = cat!(Fixed(x, d));
+        out.push_str(if d > 0 { s.trim_end_matches('0').trim_end_matches('.') } else { &s });
     }
 }
 
@@ -331,12 +330,11 @@ fn jv(p: V3, full: bool) -> String {
 /// A part's checks as JSON and as a text line. Compact JSON leaves out what is plain
 /// (vertex and triangle counts, area, the default material, one component, genus 0, zero leak
 /// counts); `full` keeps every field, exact.
-fn part_json(name: &str, m: &Mesh, full: bool, file: bool) -> (String, String) {
-    let mut r = report(m);
+fn part_json(name: &str, m: &Mesh, r: &Report, full: bool, file: bool) -> (String, String) {
     // A script warns of an empty part itself.
-    r.watertight = r.watertight && !(file && m.faces.is_empty());
+    let tight = r.watertight && !(file && m.faces.is_empty());
     let (lo, hi) = m.bbox();
-    let mut json = cat!(Quoted(name, true), w!(":{\"faces\":"), r.faces, ",\"watertight\":", r.watertight);
+    let mut json = cat!(Quoted(name, true), w!(":{\"faces\":"), r.faces, ",\"watertight\":", tight);
     if full || r.shells != 1 {
         put!(json, ",\"components\":", r.shells);
     }
@@ -350,14 +348,14 @@ fn part_json(name: &str, m: &Mesh, full: bool, file: bool) -> (String, String) {
     if full || !w!("default").is(&m.mat.name) {
         put!(json, w!(",\"material\":"), Quoted(&m.mat.name, true));
     }
-    if full || !r.watertight {
+    if full || !tight {
         put!(json, t!(",\"boundary_edges\":"), r.boundary_edges, t!(",\"non_manifold_edges\":"), r.nonmanifold_edges);
     }
-    if !r.watertight {
+    if !tight {
         put!(json, w!(",\"open_at\":"), jv(r.open_at, full));
     }
     put!(json, '}');
-    let text = cat!(w!("- "), name, w!(": V="), r.verts, w!(" F="), r.faces, w!(" WT="), if r.watertight { "ok" } else { "NO" }, w!(" NM="), r.nonmanifold_edges, w!(" B="), r.boundary_edges, w!(" g="), r.genus, w!(" vol="), G(r.volume, false), w!(" bbox=["), Fixed(lo.x, 2), ',', Fixed(lo.y, 2), ',', Fixed(lo.z, 2), w!("]..["), Fixed(hi.x, 2), ',', Fixed(hi.y, 2), ',', Fixed(hi.z, 2), ']');
+    let text = cat!(w!("- "), name, w!(": V="), r.verts, w!(" F="), r.faces, w!(" WT="), if tight { "ok" } else { "NO" }, w!(" NM="), r.nonmanifold_edges, w!(" B="), r.boundary_edges, w!(" g="), r.genus, w!(" vol="), G(r.volume, false), w!(" bbox=["), Fixed(lo.x, 2), ',', Fixed(lo.y, 2), ',', Fixed(lo.z, 2), w!("]..["), Fixed(hi.x, 2), ',', Fixed(hi.y, 2), ',', Fixed(hi.z, 2), ']');
     (json, text)
 }
 
@@ -373,8 +371,7 @@ struct Line {
 }
 
 #[inline(never)]
-fn line_of(name: &str, m: &Mesh) -> Line {
-    let r = report(m);
+fn line_of(name: &str, m: &Mesh, r: &Report) -> Line {
     let (lo, hi) = m.bbox();
     let mut checks = cat!(w!(": F="), r.faces, w!(" WT="), if r.watertight { "ok" } else { "NO" });
     if r.shells != 1 {
@@ -830,17 +827,16 @@ fn film(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize, fps
             }
             let now = if k == 0 { &scene } else { &it.scene };
             for (i, t) in takes.iter_mut().enumerate() {
-                let part = now.part(&t.name);
                 if !t.rest.verts.is_empty() {
-                    let p = match part.and_then(|m| m.mat.bind()) {
+                    let p = match now.part(&t.name).and_then(|m| m.mat.bind()) {
                         Some(b) if k == 0 || crate::rig::alike(&b.rig, t.poses.at(0)) => &b.rig,
                         _ => t.poses.at(k.minus(1)),
                     }.clone();
                     t.poses.put(p);
                     t.key = crate::rig::key(t.poses.at(k), t.key, true);
-                } else if t.path.len() == k {
+                } else if t.path.len() == k && (named || last > 0) {
                     let m = match chosen.get(i) {
-                        Some(j) => part.and_then(|now| crate::anim::motion(&scene.parts.at(*j).1.verts, &now.verts)),
+                        Some(j) => now.part(&t.name).and_then(|now| crate::anim::motion(&scene.parts.at(*j).1.verts, &now.verts)),
                         None => Some(export::seen(&now.camera)),
                     };
                     match m {
@@ -1052,14 +1048,27 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
     }
     let mut pj = String::new();
     let mut lines: Vec<Line> = Vec::new();
+    // The checks of each part; what a copy of it elsewhere shows of them is the same.
+    let (mut known, mut reports): (Vec<&Mesh>, Vec<Report>) = (Vec::new(), Vec::new());
     for (n, m) in &sc.parts {
         if o.quiet {
             // Only what went wrong while building and writing.
-        } else if o.json {
+            continue;
+        }
+        let i = match twin(&known, m) {
+            Some(i) if !o.full => i,
+            _ => {
+                known.put(m);
+                reports.put(report(m));
+                known.len().minus(1)
+            }
+        };
+        let r = reports.at(i);
+        if o.json {
             put!(pj, Sep);
-            put!(pj, part_json(n, m, o.full, false).0);
+            put!(pj, part_json(n, m, r, o.full, false).0);
         } else {
-            lines.put(line_of(n, m));
+            lines.put(line_of(n, m, r));
         }
     }
     let t1 = std::time::Instant::now();
@@ -1454,7 +1463,7 @@ fn inspect_json(args: &Vec<String>) -> Result<(), Fail> {
         if !is_stl(path) && !is_obj(path) {
             Err(t!("inspect --json accepts only STL or OBJ files").fail())
         } else {
-            load_mesh(path).map(|m| part_json(path, &m, true, true).0)
+            load_mesh(path).map(|m| part_json(path, &m, &report(&m), true, true).0)
         }
     };
     match report {
@@ -1507,7 +1516,7 @@ fn real_main(args: &Vec<String>) -> Result<(), Fail> {
                 return Err(t!("inspect needs a file").fail());
             }
             let m = load_mesh(&args[2])?;
-            let (_, t) = part_json(&args[2], &m, false, true);
+            let (_, t) = part_json(&args[2], &m, &report(&m), false, true);
             say_line(&t);
             discard(t);
             Ok(())

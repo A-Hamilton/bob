@@ -1112,48 +1112,37 @@ impl Scene {
     }
 
     #[inline(never)]
+    fn place(&self, name: &str) -> Option<usize> {
+        self.parts.iter().position(|p| same(&p.0, name))
+    }
+
     pub fn part(&self, name: &str) -> Option<&Mesh> {
-        for (n, m) in &self.parts {
-            if same(n, name) {
-                return Some(m);
-            }
-        }
-        None
+        self.place(name).map(|i| &*self.parts.at(i).1)
     }
 
     #[inline(never)]
     fn set_part(&mut self, name: &str, m: BoxMesh, placement: Option<Box<GlbPlacement>>) {
         self.used.retain(|u| !is(u, name));
-        let mut i = 0;
-        while i < self.parts.len() {
-            if is(&self.parts[i].0, name) {
-                discard(std::mem::replace(&mut self.parts[i].1, m));
-                if let Some(g) = &mut self.glb_instances {
-                    *g.placements.at_mut(i) = placement;
-                }
-                self.last = st(name);
-                return;
+        self.last = st(name);
+        if let Some(i) = self.place(name) {
+            discard(std::mem::replace(&mut self.parts.at_mut(i).1, m));
+            if let Some(g) = &mut self.glb_instances {
+                *g.placements.at_mut(i) = placement;
             }
-            i += 1;
+            return;
         }
         self.parts.put((st(name), m));
         if let Some(g) = &mut self.glb_instances {
             g.placements.put(placement);
         }
-        self.last = st(name);
     }
 
     pub fn del_part(&mut self, name: &str) {
-        let mut i = 0;
-        while i < self.parts.len() {
-            if is(&self.parts[i].0, name) {
-                discard(self.parts.remove(i));
-                if let Some(g) = &mut self.glb_instances {
-                    g.placements.remove(i);
-                }
-                return;
+        if let Some(i) = self.place(name) {
+            discard(self.parts.remove(i));
+            if let Some(g) = &mut self.glb_instances {
+                g.placements.remove(i);
             }
-            i += 1;
         }
     }
 }
@@ -1222,6 +1211,11 @@ pub struct Interp {
     /// read for it, and where the script makes them.
     kept: Vec<(String, BoxMesh)>,
     kept_at: Vec<u64>,
+    /// The cuts and adds not yet done to the part that the first argument of a call gave, or that a
+    /// variable holds, and the name of that one; whether the next call can leave its own there.
+    owed: Vec<Step>,
+    named: String,
+    more: bool,
     /// Set by what may differ from frame to frame (the time, and variables made with it, `moved`) and
     /// by what does more than give a value: an expression that ends without it can be kept.
     timed: bool,
@@ -1251,6 +1245,25 @@ struct Args<'a> {
 /// Bare words that are values when no variable has the name, as in Sculta: selectors, axes,
 /// alignments and booleans.
 const WORDS: &str = " vertical horizontal top_rim bottom_rim outer_rim rim rims convex sharp seam cut_rim boundary all top bottom front back left right sides side x y z min center mid max true True false False ";
+
+/// The names of the cuts and adds.
+const STEPS: &str = " cut add union subtract difference ";
+
+/// Whether `e` has to do with the variable `n`.
+#[inline(never)]
+fn reads(e: &Expr, n: &str) -> bool {
+    match e {
+        Expr::Num(_) => false,
+        Expr::Str(s) => has(s, n),
+        Expr::Name(s) => is(s, n),
+        Expr::List(xs) => xs.iter().any(|x| reads(x, n)),
+        Expr::Comp(a, _, b, c) => reads(a, n) || reads(b, n) || c.iter().any(|x| reads(x, n)),
+        Expr::Flat(a) | Expr::Neg(a) | Expr::Not(a) => reads(a, n),
+        Expr::Bin(_, a, b, _) | Expr::Index(a, b) => reads(a, n) || reads(b, n),
+        Expr::Call(it, _, _) => it.1.iter().any(|x| reads(x, n)) || it.2.iter().any(|x| reads(&x.2, n)),
+        Expr::Cond(a, b, c) => reads(a, n) || reads(b, n) || reads(c, n),
+    }
+}
 
 /// The unit names Sculta takes, in any case.
 const UNITS: &str = " m meter meters metre metres mm millimeter millimeters millimetre millimetres cm centimeter centimeters centimetre centimetres um micron microns micrometer micrometers micrometre micrometres in inch inches ft foot feet ";
@@ -1933,7 +1946,7 @@ fn op_name(op: u8) -> &'static str {
 fn sym_op(s: &str, lo: u8, hi: u8) -> Option<u8> {
     let mut k = lo;
     while k <= hi {
-        if is(op_name(k), s) {
+        if same(op_name(k), s) {
             return Some(k);
         }
         k = k.plus(1);
@@ -1984,7 +1997,7 @@ pub fn once(warn: &mut Vec<String>, w: String) {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), defs: [1, 1], texts: Vec::new(), moving: false, swings: Vec::new(), pick: 0, clip: 0, again: 0, asked: None, push: V3::zero(), inst: false, keep: false, kept: Vec::new(), kept_at: Vec::new(), timed: false, moved: String::new(), read: String::new() }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), defs: [1, 1], texts: Vec::new(), moving: false, swings: Vec::new(), pick: 0, clip: 0, again: 0, asked: None, push: V3::zero(), inst: false, keep: false, kept: Vec::new(), kept_at: Vec::new(), owed: Vec::new(), named: String::new(), more: false, timed: false, moved: String::new(), read: String::new() }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -2049,8 +2062,16 @@ impl Interp {
     /// Adds a warning about the statement being run, once.
     #[inline(never)]
     fn note(&mut self, w: Words) {
-        once(&mut self.scene.warn, cat!(Line(self.line), w!(": "), w));
+        let warn = &mut self.scene.warn;
+        once(warn, cat!(Line(self.line), w!(": "), w));
         discard(w);
+        // One about a step that waited goes before those about later lines.
+        let line = |s: &String| s.bytes().skip(5).take_while(|b| b.is_ascii_digit()).fold(0usize, |n, b| n.times(10).plus((b & 15) as usize));
+        let mut i = warn.len().minus(1);
+        while i > 0 && line(warn.at(i.minus(1))) > line(warn.at(i)) {
+            warn.swap(i.minus(1), i);
+            i = i.minus(1);
+        }
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -2070,7 +2091,7 @@ impl Interp {
         while i > 0 {
             calm();
             i -= 1;
-            if is(&(*self.vars.at(i)).0, name) {
+            if same(&(*self.vars.at(i)).0, name) {
                 (*self.vars.at_mut(i)).1 = v;
                 return;
             }
@@ -2183,8 +2204,12 @@ impl Interp {
 
     /// Runs a parsed script (see `parse`).
     pub fn run(&mut self, prog: &Vec<Stmt>) -> Result<(), Fail> {
-        for st in prog {
-            calm();
+        // The variable whose cuts and adds wait for more of them, and those.
+        let mut late: (&str, Vec<Step>) = ("", Vec::new());
+        let mut i = 0;
+        while i < prog.len() {
+            let st = prog.at(i);
+            i = i.up();
             match st {
                 Stmt::Def(f) => {
                     self.renew();
@@ -2196,6 +2221,12 @@ impl Interp {
                     self.inst = false;
                     self.timed = false;
                     self.done.put((crate::text::st(name), e.clone()));
+                    if is(name, late.0) {
+                        std::mem::swap(&mut self.owed, &mut late.1);
+                        late.0 = "";
+                        self.named = crate::text::st(name);
+                    }
+                    self.more = self.waits(name, e, prog, i);
                     let v = self.stmt_value(e, line, true)?;
                     let v = match v {
                         Value::List(_) if is_meshes(&v) && !name.starts_with('_') => mesh_val(to_mesh(&v).unwrap()),
@@ -2209,17 +2240,17 @@ impl Interp {
                         if mm.smooth == rl(0.0) {
                             mm.smooth = self.scene.default_smooth;
                         }
-                        if !name.starts_with('_') {
-                            // A part left in pieces by an add that missed: say where.
-                            if let Some(c) = self.loose {
-                                let n = shells(&mm);
-                                if n > 1 {
-                                    self.note(words!(name, w!(" is "), n, t!(" separate pieces: what was added near ("), Fixed(c.x, 3), w!(", "), Fixed(c.y, 3), w!(", "), Fixed(c.z, 3), t!(") does not touch the rest")));
-                                }
-                            }
-                            self.scene.set_part(name, mm.dup(), None);
+                        if !self.owed.is_empty() {
+                            late.0 = name;
+                            std::mem::swap(&mut self.owed, &mut late.1);
                         }
-                        self.loose = None;
+                        if !name.starts_with('_') {
+                            // Shown as it is until the rest is done, only to hold its place.
+                            if late.0.is_empty() || !is(name, late.0) || self.scene.part(name).is_none() {
+                                self.scene.set_part(name, mm.dup(), None);
+                            }
+                        }
+                        self.pieces(name, &mm);
                         self.set_var(name, mesh_val(mm));
                     } else {
                         self.set_var(name, v);
@@ -2245,6 +2276,99 @@ impl Interp {
             }
         }
         Ok(())
+    }
+
+    /// Notes a part left in pieces by an add that missed, and where that was.
+    #[inline(never)]
+    fn pieces(&mut self, name: &str, m: &Mesh) {
+        if let Some(c) = self.loose.take() {
+            let n = shells(m);
+            if n > 1 && !name.starts_with('_') {
+                self.note(words!(name, w!(" is "), n, t!(" separate pieces: what was added near ("), Fixed(c.x, 3), w!(", "), Fixed(c.y, 3), w!(", "), Fixed(c.z, 3), t!(") does not touch the rest")));
+            }
+        }
+    }
+
+    /// The arguments of `e` if it is a cut or an add.
+    #[inline(never)]
+    fn step_of<'a>(&self, e: &'a Expr) -> Option<&'a (String, Vec<Expr>, Vec<Kwarg>)> {
+        match e {
+            Expr::Call(it, _, _) if !self.keep && among(&it.0, STEPS) && !self.funcs.iter().any(|f| is(&f.name, &it.0)) => Some(&**it),
+            _ => None,
+        }
+    }
+
+    /// Whether the cut or add `e`, which gives `name`, can wait: the next statement from the i-th on
+    /// that has anything to do with that part is only one more cut from it or add to it.
+    #[inline(never)]
+    fn waits(&self, name: &str, e: &Expr, prog: &Vec<Stmt>, mut i: usize) -> bool {
+        if self.step_of(e).is_none() || self.funcs.iter().any(|f| reads(&f.body, name)) {
+            return false;
+        }
+        while let Some(Stmt::Assign(n, e, _)) = prog.get(i) {
+            i = i.up();
+            if is(n, name) {
+                let mut e: &Expr = e;
+                let mut some = false;
+                while let Some((_, args, kw)) = self.step_of(e) {
+                    if args.is_empty() || args.iter().skip(1).any(|x| reads(x, name)) || kw.iter().any(|x| reads(&x.2, name)) {
+                        return false;
+                    }
+                    e = args.at(0);
+                    some = true;
+                }
+                return some && matches!(e, Expr::Name(n) if is(n, name));
+            }
+            if reads(e, name) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Does what is owed to the part `m`.
+    #[inline(never)]
+    fn settle(&mut self, mut m: BoxMesh) -> BoxMesh {
+        let steps = std::mem::take(&mut self.owed);
+        if let Some(r) = at_once(&m, &steps) {
+            discard(steps);
+            discard(m);
+            return r;
+        }
+        let line = self.line;
+        for (op, mut ts, at) in steps {
+            if at != self.line {
+                let name = std::mem::take(&mut self.named);
+                self.pieces(&name, &m);
+                self.named = name;
+                self.line = at;
+            }
+            // One tool at a time is quicker only where boolean_near takes it.
+            if op == Op::Union || m.faces.len() < 4096 {
+                ts = vec![union_all(ts)];
+            }
+            let nb = if op == Op::Union { shells(&m) } else { 0 };
+            for t in &ts {
+                m = boolean_in(m, t, op);
+                // A one-piece tool that missed the part is a common slip: say which and where. A
+                // tool in several pieces (at= a list) is a scatter, left alone. A later add that
+                // joins pieces clears it.
+                if op == Op::Union {
+                    let n = shells(&m);
+                    if n > nb && shells(t) == 1 {
+                        let (lo, hi) = t.bbox();
+                        self.loose = Some(lo.lerp(hi, rl(0.5)));
+                        self.timed = true;
+                    } else if n < nb {
+                        self.loose = None;
+                        self.timed = true;
+                    }
+                }
+            }
+            discard(ts);
+        }
+        self.line = line;
+        m
     }
 
     fn eval(&mut self, e: &Expr) -> Result<Value, Fail> {
@@ -2425,7 +2549,17 @@ impl Interp {
             Expr::Call(it, at, what) => {
                 let (name, args, kwargs) = &**it;
                 let mark = self.scene.used.len();
-                let pos = self.all(args)?;
+                let more = std::mem::replace(&mut self.more, false);
+                self.more = self.step_of(e).is_some() && args.first().map_or(false, |x| self.step_of(x).is_some());
+                let mut pos = room(args.len());
+                let mut owed = Vec::new();
+                for x in args {
+                    pos.put(self.eval(x)?);
+                    // What the first one leaves to do waits for the others.
+                    if pos.len() == 1 {
+                        std::mem::swap(&mut self.owed, &mut owed);
+                    }
+                }
                 let mut kw = room(kwargs.len());
                 for (k, alias, v) in kwargs {
                     kw.put((k.as_str(), *alias, self.eval(v)?));
@@ -2438,7 +2572,10 @@ impl Interp {
                     kw.put(("_n", false, text_val(st(n.trim_start_matches('_')))));
                 }
                 let mut a = Args { pos, kw, fname: name, asked: Cell::new(String::new()), used: Cell::new(0), npos: Cell::new(0), twice: Cell::new(String::new()), bad: Cell::new(None) };
+                self.more = more;
+                self.owed = owed;
                 let r = self.call(name, &mut a, what).and_then(|v| a.unknown().map(|_| v));
+                self.more = false;
                 if let Err(e) = r {
                     if self.err_at.is_none() {
                         self.err_at = Some(*at);
@@ -3083,59 +3220,51 @@ impl Interp {
         if let Some(m) = self.part_op(name, a)? {
             return Ok(mesh_val(m));
         }
+        let more = std::mem::replace(&mut self.more, false);
         let k = which(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor photo snow rain fog wind");
         // All but the booleans and join() may change more than a part.
         self.timed = self.timed || k > 5 && k != 12;
         match k {
             /* add union */ 0 | 1 => {
                 if a.pos.len() == 1 && a.kw(w!("at")).is_none() {
-                    return Ok(mesh_val(a.mesh(0, w!("parts"))?));
+                    let m = a.mesh(0, w!("parts"))?;
+                    return Ok(mesh_val(self.settle(m)));
                 }
                 let base = a.base(w!("base"))?;
-                let tool = self.tool(&a)?;
-                let nb = shells(&base);
-                let r = boolean_in(base, &tool, Op::Union);
+                let ts = self.tools(&a)?;
                 // A part has one material: say when the tool's is dropped.
-                let (tm, rm) = (&tool.mat.name, &r.mat.name);
-                if !w!("default").is(tm) && !is(tm, rm) {
-                    self.note(words!(w!("add: mat \""), tm, t!("\" lost, the union keeps \""), rm, '"'));
+                if let Some(t) = ts.first() {
+                    let (tm, rm) = (&t.mat.name, &base.mat.name);
+                    if !w!("default").is(tm) && !is(tm, rm) {
+                        self.note(words!(w!("add: mat \""), tm, t!("\" lost, the union keeps \""), rm, '"'));
+                    }
                 }
-                // A one-piece tool that missed the part is a common slip: say which and where. A
-                // tool in several pieces (at= a list) is a scatter, left alone. A later add that
-                // joins pieces clears it.
-                let n = shells(&r);
-                if n > nb && shells(&tool) == 1 {
-                    let (lo, hi) = tool.bbox();
-                    self.loose = Some(lo.lerp(hi, rl(0.5)));
-                    self.timed = true;
-                } else if n < nb {
-                    self.loose = None;
-                    self.timed = true;
-                }
-                discard(tool);
-                Ok(mesh_val(r))
+                self.owed.put((Op::Union, ts, self.line));
+                Ok(mesh_val(if more { base } else { self.settle(base) }))
             }
             /* cut subtract difference */ 2 | 3 | 4 => {
-                let mut base = a.base(w!("base"))?;
-                let (bl, bh) = base.bbox();
+                let base = a.base(w!("base"))?;
+                let (mut bl, mut bh) = base.bbox();
+                for (op, us, _) in &self.owed {
+                    for u in us {
+                        if *op == Op::Union {
+                            let (l, h) = u.bbox();
+                            bl = bl.min(l);
+                            bh = bh.max(h);
+                        }
+                    }
+                }
                 let mut hit = base.verts.is_empty();
-                let mut ts = self.tools(&a)?;
+                let ts = self.tools(&a)?;
                 for t in &ts {
                     let (tl, th) = t.bbox();
                     hit = hit || boxes_overlap(bl, bh, tl, th, rl(0.0));
                 }
-                // One tool at a time is quicker only where boolean_near takes it.
-                if base.faces.len() < 4096 {
-                    ts = vec![union_all(ts)];
-                }
-                for t in &ts {
-                    base = boolean_in(base, t, Op::Subtract);
-                }
-                discard(ts);
+                self.owed.put((Op::Subtract, ts, self.line));
                 if !hit {
                     self.note(words!(t!("cut misses the part")));
                 }
-                Ok(mesh_val(base))
+                Ok(mesh_val(if more { base } else { self.settle(base) }))
             }
             /* intersect */ 5 => {
                 let base = a.base(w!("base"))?;
@@ -4401,7 +4530,7 @@ fn twice(m: &Mesh) -> bool {
 #[inline(never)]
 fn any_inside(p: &Mesh, q: &Mesh) -> bool {
     let (lo, hi) = q.bbox();
-    let g = RayGrid::new(q, lo, hi);
+    let mut g = RayGrid::new(q, lo, hi);
     p.verts.iter().any(|v| boxes_overlap(*v, *v, lo, hi, rl(0.0)) && g.inside(*v))
 }
 
