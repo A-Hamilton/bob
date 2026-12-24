@@ -37,14 +37,14 @@ mod walk {
         for (i, t) in ts.iter().enumerate() {
             let p = v(t[0]);
             tris.push(Tri { p0: p, e1: v(t[1]).sub(p), e2: v(t[2]).sub(p) });
-            attrs.push(TriAttr { n0: V3::zero(), n1: V3::zero(), n2: V3::zero(), mat: 0, edge: i as u32 });
+            attrs.push(TriAttr { n0: V3::zero(), n1: V3::zero(), n2: V3::zero(), mat: (i % 3) as u32, edge: i as u32 });
         }
         Bvh::build(tris, attrs, false)
     }
 
     /// What is nearest by trying every triangle, with the rule for those equally far off, and how many the ray meets.
     fn all(b: &Bvh, o: V3, d: V3, tmax: Real) -> (Option<(f64, u32)>, i32) {
-        let (mut best, mut near, mut met) = (None, (u64::MAX, u32::MAX), 0);
+        let (mut best, mut near, mut met) = (None, (u64::MAX, u32::MAX, u32::MAX), 0);
         for q in b.quads.iter() {
             let mut at = [f64x4::splat(0.0); 3];
             let bits = meet(q, o, d, tmax, &mut at);
@@ -58,8 +58,9 @@ mod walk {
                 let far = (rl(tt) * if t.e1.cross(t.e2).dot(d) < rl(0.0) { 1.0 - 1e-9 } else { 1.0 + 1e-9 }).get().to_bits() >> 19;
                 let n = b.attrs[k].edge;
                 met += 1;
-                if (far, n) < near {
-                    near = (far, n);
+                // Of those equally far off, the last part, and of its triangles the first.
+                if (far, u32::MAX - b.attrs[k].mat, n) < near {
+                    near = (far, u32::MAX - b.attrs[k].mat, n);
                     best = Some((tt, n));
                 }
             }
@@ -85,7 +86,7 @@ mod walk {
         let mut st: Stack = [(0, 0.0); STACK];
         let mut half = Material::default_mat();
         half.alpha = rl(0.5);
-        let mats = vec![half];
+        let mats = vec![half.clone(), half.clone(), half];
         let mut met = 0;
         for i in 0..rays {
             // Where it goes to: a corner, an edge, inside a triangle, or anywhere.
@@ -135,9 +136,9 @@ mod walk {
             assert_eq!(got, want, "{name}: ray {i} from {from:?} along {:?} to {tmax:?}", [d.x.get(), d.y.get(), d.z.get()]);
             // Shadows: any opaque triangle stops the light, and each that lets half through halves it.
             let mut tr = V3::splat(rl(1.0));
-            let dark = b.traverse(o, d, tmax, Some((&vec![true], &mats)), &mut tr, &mut st).is_some();
+            let dark = b.traverse(o, d, tmax, Some((&vec![true; 3], &mats)), &mut tr, &mut st).is_some();
             assert_eq!(dark, count > 0, "{name}: shadow ray {i} from {from:?}");
-            let dark = b.traverse(o, d, tmax, Some((&vec![false], &mats)), &mut tr, &mut st).is_some();
+            let dark = b.traverse(o, d, tmax, Some((&vec![false; 3], &mats)), &mut tr, &mut st).is_some();
             assert_eq!((dark, if dark { 0.0 } else { tr.x.get() }), (count > 9, if count > 9 { 0.0 } else { 0.5f64.powi(count) }), "{name}: half shadow of ray {i} from {from:?}");
             met += want.is_some() as usize;
         }
