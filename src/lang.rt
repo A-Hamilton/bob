@@ -8,6 +8,7 @@ use crate::csg::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::anim::{self, Path, Spring, Swing, Tip};
+use crate::flat;
 use crate::ops;
 use crate::rig::{self, Rig};
 use std::sync::Arc;
@@ -1256,10 +1257,10 @@ const WORDS: &str = " vertical horizontal top_rim bottom_rim outer_rim rim rims 
 const UNITS: &str = " m meter meters metre metres mm millimeter millimeters millimetre millimetres cm centimeter centimeters centimetre centimetres um micron microns micrometer micrometers micrometre micrometres in inch inches ft foot feet ";
 
 /// Sculta's other names for keywords, as " alias:name " pairs.
-const ALIASES: &str = " thickness:thick width:thick radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u z:teeth n:teeth m:module pa:pressure_angle bore_r:bore r_min:r_minor r_in:r_minor r0:r_minor r:r_minor r_maj:r_major r_out:r_major r1:r_major p:pitch n:turns p:part tag:name amount:amt r:r0 r:ro rough:roughness target:look position:at pos:at energy:power intensity:power deg:degree pts:points ";
+const ALIASES: &str = " thickness:thick width:thick radius:r segments:segs sides:segs rotate:rot center:at at:center height:h len:h length:h width:w r:w radius:w x:sx w:sx width:sx y:sy d:sy depth:sy z:sz h:sz height:sz thickness:t wall:t count:n major:R minor:r points:pts points:path pts:path points:profile pts:profile r_out:ro outer:ro r_in:ri inner:ri r_bot:r0 r_bottom:r0 r_top:r1 subdivisions:subdiv level:subdiv levels:subdiv level:levels n:levels m:metallic r:roughness emissive_strength:emission_strength opacity:alpha a:alpha grid:rows points:rows pts:rows closed:wrap_u z:teeth n:teeth m:module pa:pressure_angle bore_r:bore r_min:r_minor r_in:r_minor r0:r_minor r:r_minor r_maj:r_major r_out:r_major r1:r_major p:pitch n:turns p:part tag:name amount:amt r:r0 r:ro rough:roughness target:look position:at pos:at energy:power intensity:power deg:degree pts:points len:length l:length w:width sides:n profile:points delta:d dist:d distance:d other:b ";
 
 /// The round shapes, which take a diameter, d= or diameter=, in place of r= (or r0=, ro=).
-const ROUND: &str = " cyl cylinder cone sphere uvsphere icosphere pipe tube_cyl polygon ngon tube arc_tube ";
+const ROUND: &str = " cyl cylinder cone sphere uvsphere icosphere pipe tube_cyl polygon ngon tube arc_tube circle2d regpoly2d ";
 
 /// Halves a number, or each one of a list.
 #[inline(never)]
@@ -2589,6 +2590,9 @@ impl Interp {
             return Ok(mesh_val(place(m, &a)?));
         }
         if let Some(v) = self.rig_op(name, a)? {
+            return Ok(v);
+        }
+        if let Some(v) = sketch(name, a)? {
             return Ok(v);
         }
         // Operations on meshes (first argument).
@@ -4935,6 +4939,119 @@ fn math_fn(k: usize, name: &str, a: &Args) -> Result<Option<Value>, Fail> {
     Ok(Some(Value::Num(r)))
 }
 
+/// The loops of a sketch: a list of points, or a list of loops or sketches.
+#[inline(never)]
+fn loops_of(v: &Value) -> Option<flat::Loops> {
+    let mut out = Vec::new();
+    if add_loops(v, &mut out) && !out.is_empty() { Some(out) } else { None }
+}
+
+fn add_loops(v: &Value, out: &mut flat::Loops) -> bool {
+    match to_pts2(v) {
+        Some(l) => out.put(l),
+        None => return !items(v).is_empty() && items(v).iter().all(|x| add_loops(x, out)),
+    }
+    true
+}
+
+/// The 2D sketches: a loop of points counter-clockwise, or a list of loops when there are several. An
+/// unknown name gives None.
+#[inline(never)]
+fn sketch(name: &str, a: &Args) -> Result<Option<Value>, Fail> {
+    let k = which(name, "rect2d circle2d ellipse2d slot2d regpoly2d fillet2d chamfer2d offset2d union2d cut2d intersect2d");
+    let segs = |i: usize, dflt: f64, lo: f64| count_of(a, i, w!("segs"), rl(dflt), lo, 256.0);
+    // What must be above 0.
+    let mut least = rl(1.0);
+    let mut ls = Vec::new();
+    if k < 5 {
+        // The shape is this loop, made x and y times as large, turned and moved.
+        let (mut x, mut y, mut turn) = (rl(1.0), rl(1.0), rl(0.0));
+        let mut l = match k {
+            /* rect2d */ 0 => {
+                let (w, h, r) = (a.req(0, w!("width")), a.req(1, w!("h")), a.num(3, w!("r"), rl(0.0)));
+                least = fmin(w, h);
+                let (x, y, n) = (w * 0.5, h * 0.5, segs(4, 8.0, 2.0)?);
+                let l = vec![(-x, -y), (x, -y), (x, y), (-x, y)];
+                if r > rl(0.0) && least > rl(0.0) { ops::round_outline(&l, rl(0.0), n, r).map_or(l, |o| o.0) } else { l }
+            }
+            /* slot2d */ 3 => {
+                let (l, w) = (a.req(0, w!("length")), a.req(1, w!("width")));
+                let n = segs(3, 16.0, 4.0)?;
+                least = if l < w { rl(0.0) } else { w };
+                if l == w { circle(w * 0.5, n.times(2).max(24)) } else {
+                    let mut o = Vec::new();
+                    for i in 0..n.up().times(2) {
+                        let right = i <= n;
+                        let t = PI * ((if right { i } else { i.minus(1) }).f64() / n.f64() - 0.5);
+                        let x = (l - w) * 0.5;
+                        o.put((w * 0.5 * t.cos() + if right { x } else { -x }, w * 0.5 * t.sin()));
+                    }
+                    o
+                }
+            }
+            /* regpoly2d */ 4 => {
+                least = a.req(1, w!("r"));
+                turn = deg(a.num(3, w!("rot"), rl(0.0)));
+                let n = a.num(0, w!("n"), rl(6.0));
+                if n != n.round() || n < rl(3.0) || n > rl(256.0) {
+                    return Err(words!(a.fname, t!(": n must be a whole number from 3 to 256")));
+                }
+                circle(least, n.to_usize())
+            }
+            /* circle2d ellipse2d */ _ => {
+                x = a.req(0, if k == 1 { w!("r") } else { w!("rx") });
+                y = if k == 1 { x } else { a.req(1, w!("ry")) };
+                least = fmin(x, y);
+                circle(rl(1.0), segs(k.plus(1), 32.0, if k == 1 { 3.0 } else { 6.0 })?)
+            }
+        };
+        let at = a.vec3(if k == 1 { 1 } else { 2 }, w!("at"), V3::zero());
+        for p in l.iter_mut() {
+            let (u, v) = (p.0 * x, p.1 * y);
+            *p = (u * turn.cos() - v * turn.sin() + at.x, u * turn.sin() + v * turn.cos() + at.y);
+        }
+        ls.put(l);
+    } else if k < 11 {
+        let part = |i: usize, name: Word| a.get(i, name).and_then(loops_of).ok_or_else(|| words!(a.fname, w!(": '"), name, t!("' must be a sketch: a loop [(x, y), ...] or a list of loops")));
+        if k > 7 {
+            ls = flat::region(&part(0, w!("a"))?, &part(1, w!("b"))?, k.minus(8) as u8);
+        } else {
+            let from = part(0, w!("points"))?;
+            let d = a.req(1, if k == 5 { w!("r") } else { w!("d") });
+            if k == 7 {
+                let round = a.choice(2, w!("join"), 0, "miter round");
+                ls = flat::offset(&from, d, round.times(segs(3, 6.0, 2.0)?));
+            } else {
+                least = d + 1e-300;
+                let n = if k == 5 { segs(2, 6.0, 2.0)? } else { 1 };
+                for l in from {
+                    let (w, r) = if k == 5 { (rl(0.0), d) } else { (d, rl(0.0)) };
+                    if let Some(o) = ops::round_outline(&flat::tidy(l), w, n, r) {
+                        ls.put(o.0);
+                    }
+                }
+            }
+        }
+        if ls.is_empty() {
+            return Err(words!(a.fname, t!(": nothing is left, or the outline crosses itself")));
+        }
+    } else {
+        return Ok(None);
+    }
+    if !(least > rl(0.0) && least.is_finite()) {
+        return Err(words!(a.fname, if k == 3 { t!(": the width must be above 0 and the length no less") } else { t!(": sizes must be above 0") }));
+    }
+    let mut out = Vec::new();
+    for l in &ls {
+        let mut o = Vec::new();
+        for p in l {
+            o.put(list_val(vec![Value::Num(p.0), Value::Num(p.1)]));
+        }
+        out.put(list_val(o));
+    }
+    Ok(if out.len() == 1 { out.pop() } else { Some(list_val(out)) })
+}
+
 /// A whole-number count argument (segments, copies, levels). Like Sculta, values outside
 /// `lo..=hi` are clamped rather than rejected, so `segs=2` or `segs=1e9` still build.
 fn count_of(a: &Args, i: usize, name: Word, dflt: Real, lo: f64, hi: f64) -> Result<usize, Fail> {
@@ -5039,7 +5156,7 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, BoxMesh)>, missing:
             revolve(&rev_profile(&prof, strict, warn, line)?, segs, rl(0.0))
         }
         /* extrude2d prism */ 13 | 14 => {
-            let pts = match a.get(0, w!("pts")).and_then(to_pts2) { Some(x) => x, None => return Err(t!("extrude2d: points must be [(x, y), ...]").fail()) };
+            let all = match a.get(0, w!("pts")).and_then(loops_of) { Some(x) => x, None => return Err(t!("extrude2d: points must be [(x, y), ...]").fail()) };
             let (mut z0, mut z1, h) = (a.num(1, w!("z0"), rl(0.0)), a.num(2, w!("z1"), rl(1.0)), a.num(99, w!("h"), rl(0.0)));
             if h != rl(0.0) {
                 z1 = z0 + h;
@@ -5050,17 +5167,24 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<(String, BoxMesh)>, missing:
             if z0 == z1 {
                 return Err(t!("extrude2d: z0 and z1 must differ").fail());
             }
-            no_crossing("extrude2d", "outline", &pts, strict, warn, line)?;
-            let mut m = extrude2d(&pts, z0, z1);
-            if let Some(Value::List(holes)) = a.kw(w!("holes")) {
-                for h in holes.iter() {
-                    let hp = match to_pts2(h) { Some(x) => x, None => return Err(t!("extrude2d: bad hole").fail()) };
-                    no_crossing("extrude2d", "hole", &hp, strict, warn, line)?;
+            let holes = match a.kw(w!("holes")).map_or(Some(Vec::new()), loops_of) { Some(x) => x, None => return Err(t!("extrude2d: bad hole").fail()) };
+            let [pts] = all.as_slice() else {
+                // The loops of a sketch: one in another is a hole, and one in that is solid again.
+                let mut r = flat::region(&all, &Vec::new(), flat::NESTED);
+                if !holes.is_empty() {
+                    r = flat::region(&r, &holes, flat::CUT);
+                }
+                return match flat::extrude(&r, z0, z1) { Some(m) if !r.is_empty() => Ok(Some(m)), _ => Err(t!("extrude2d: nothing is inside these loops").fail()) };
+            };
+            no_crossing("extrude2d", "outline", pts, strict, warn, line)?;
+            let mut m = extrude2d(pts, z0, z1);
+            {
+                for hp in &holes {
+                    no_crossing("extrude2d", "hole", hp, strict, warn, line)?;
                     let d = (z1 - z0).abs();
-                    let hm = extrude2d(&hp, fmin(z0, z1) - d, fmax(z0, z1) + d);
+                    let hm = extrude2d(hp, fmin(z0, z1) - d, fmax(z0, z1) + d);
                     m = boolean(&m, &hm, Op::Subtract);
                     discard(hm);
-                    discard(hp);
                 }
             }
             m
