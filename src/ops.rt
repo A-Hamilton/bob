@@ -549,7 +549,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
         discard(holes);
         discard(r);
     }
-    let ray = RayGrid::new(m, lo, hi);
+    let mut ray = RayGrid::new(m, lo, hi);
     let n = es.len();
     // A concave edge has solid just beside it on face 1's outside; like Sculta, it is
     // filled in rather than cut.
@@ -624,7 +624,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
         // overlap, but not where the edge runs into more solid there, as at a mirror seam
         // (a concave edge meets the end and the solid goes on past it): going on would
         // carve a slot into that solid. end = the edge's end as 2k + (0 for pa, 1 for pb).
-        let runs = |end: usize| {
+        let mut runs = |end: usize| {
             let (_, _, n1, n2) = (*es.at(end / 2));
             let p = end_of(&es, end);
             let d = p.sub(end_of(&es, end ^ 1)).norm();
@@ -2295,6 +2295,64 @@ fn deform_grid(m: &Mesh, tv: &Vec<V3>, ts: &Vec<[u32; 3]>, n: usize, tol: Real) 
     o
 }
 
+/// Cuts the triangles of `m` at `k` equal steps along axis `ax` from l0 on, over `len`, and welds
+/// the shared vertices. For what moves each level along the axis as one flat piece: no cuts
+/// across are needed then, but each piece may be a `fan` around its middle (its levels turn
+/// against each other).
+#[inline(never)]
+fn deform_levels(m: &Mesh, tv: &Vec<V3>, ts: &Vec<[u32; 3]>, (ax, l0, len, k): (usize, Real, Real, Real), fan: bool, tol: Real) -> BoxMesh {
+    let mut o = m.dup();
+    o.verts = Vec::new();
+    o.faces = Vec::new();
+    // Where the edge from p up to q is at height h: the same for both of its triangles.
+    let at = |p: V3, q: V3, h: Real| if h < q.axis(ax) { put(p.lerp(q, (h - p.axis(ax)) / (q.axis(ax) - p.axis(ax))), ax, h) } else { q };
+    for t in ts {
+        // The corners from the lowest to the highest, and whether that turns the triangle over.
+        let (mut a, mut b, mut c) = (*tv.at(t[0] as usize), *tv.at(t[1] as usize), *tv.at(t[2] as usize));
+        let mut back = false;
+        for _ in 0..2 {
+            if a.axis(ax) > b.axis(ax) {
+                std::mem::swap(&mut a, &mut b);
+                back = !back;
+            }
+            if b.axis(ax) > c.axis(ax) {
+                std::mem::swap(&mut b, &mut c);
+                back = !back;
+            }
+        }
+        let mut add = |p: V3, q: V3, r: V3| {
+            if p != q && q != r && r != p {
+                if back { add_tri(&mut o, p, r, q); } else { add_tri(&mut o, p, q, r); }
+            }
+        };
+        // One side goes along b, the other straight to c.
+        let (mut p, mut q) = (a, a);
+        let mut past = false;
+        let mut i = rl(1.0);
+        while p != c && i <= k {
+            let h = if i == k { rl(f64::INFINITY) } else { l0 + len * (i / k) };
+            i = i + rl(1.0);
+            if h <= a.axis(ax) { continue; }
+            let turn = !past && b.axis(ax) <= h;
+            past = past || turn;
+            let r = if past { at(b, c, h) } else { at(a, b, h) };
+            let s = at(a, c, h);
+            // A fan around the middle, or around p.
+            let mid = if fan && p != q && r != s { p.lerp(q, rl(0.5)).lerp(r.lerp(s, rl(0.5)), rl(0.5)) } else { p };
+            let via = if turn { b } else { q };
+            add(mid, p, q);
+            add(mid, q, via);
+            add(mid, via, r);
+            add(mid, r, s);
+            add(mid, s, p);
+            p = s;
+            q = r;
+        }
+    }
+    weld(&mut o, tol);
+    o
+}
+
 /// Sculta's deform: mode `md` 0 bend, 1 twist or 2 taper along axis `ax` by `ang` degrees or
 /// factor `k`, or 4 lattice the part's box into the 8 corners in `c8`, in (x, y, z) bit order. The
 /// part is first triangulated and each triangle cut into n x n (n up to 16: up to four halvings,
@@ -2326,7 +2384,8 @@ pub fn deform(m: &Mesh, md: usize, ax: usize, ang: Real, k: Real, steps: usize, 
         n = n.times(2);
         longest = longest * rl(0.5);
     }
-    let mut o = deform_grid(m, &tv, &ts, n, rl(1e-9) * (lo.len() + hi.len() + rl(1.0)));
+    let tol = rl(1e-9) * (lo.len() + hi.len() + rl(1.0));
+    let mut o = if n > 1 && md < 3 { deform_levels(m, &tv, &ts, (ax, l0, len, (len / longest * if md == 2 { 1.0 } else { 2.0 }).ceil()), md == 1, tol) } else { deform_grid(m, &tv, &ts, n, tol) };
     let c = lo.lerp(hi, rl(0.5));
     let span = fmax(len, rl(1e-6));
     let g = deg(ang);
@@ -2406,7 +2465,8 @@ pub fn deform_curve(m: &Mesh, path: &Vec<V3>, ax: usize, steps: usize) -> Result
         n = n.times(2);
         longest = longest * rl(0.5);
     }
-    let mut o = deform_grid(m, &tv, &ts, n, rl(1e-9) * (sz.len() + rl(1.0)));
+    let tol = rl(1e-9) * (sz.len() + rl(1.0));
+    let mut o = if n > 1 { deform_levels(m, &tv, &ts, (ax, l0, len, (rl(2.0) * len / longest).ceil()), false, tol) } else { deform_grid(m, &tv, &ts, n, tol) };
     discard(tv);
     discard(ts);
     let mut cum: Vec<Real> = room(np);
