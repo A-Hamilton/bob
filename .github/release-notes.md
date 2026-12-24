@@ -1,8 +1,16 @@
-Bob 1.2.1
+Bob 1.2.2
 
-- **Native programs for Windows and macOS** (new, experimental): `bob.exe` needs no WSL, and Macs need no Docker. The installers take them when they are part of this release and go back to WSL or Docker when they are not.
-- **bob-gpu on Windows too** (experimental): one program of about 8 MB for NVIDIA and AMD cards. When a card runs out of memory or fails, the processor finishes the picture. It has not run on an AMD card yet: `bob-gpu check` tests yours and writes one file to send.
-- **Fixed:** a letter such as é outside strings and comments, a byte order mark at the start of a script, and material names with such letters no longer crash Bob.
-- **Fixed:** an unknown command is named in the error.
+- **Faster pictures:** rendering takes about 5% less time on average, up to 13% less in scenes with many parts, such as buildings.
+- **Faster characters:** walking characters build in 20% less time, game characters in 12% less.
+- **Smaller:** 12 KB less, now 1,134,649 bytes on Linux.
+- **Cuts that end flush with a surface** go all the way through on parts of 4,096 faces and more. Before, some holes could keep a thin lid.
+- **Bevels** have the right width on corners that are not square, `section` cuts through corners cleanly, and `shell` trims walls that would pass through themselves.
+- **Clear errors in place of crashes:** a script that makes nothing to render, and films whose size or snow changes from frame to frame.
+- **Batches keep every file:** two scripts that would write the same picture give an error and no longer overwrite each other.
+- **Parts with a face in the same plane:** the part added later shows, always. Some pictures look a little different because of this.
+- **bob-gpu on NVIDIA:** people ran the check of 1.2.1 on RTX 2050, 4070 and 4090 laptop cards, on Windows 11 and in WSL, and it passed on all of them. AMD has not run on a card yet: `bob-gpu check` tests yours and writes one file to send.
+- **New tool:** `tools/glb_merge.py` joins the parts of one material, for fewer draw calls in games.
+
+Thanks to everyone who sent fixes and reports: Adam Hamilton, EagleEye-0101, flawnull, reneleonhardt, SalmanDEmad, Simon Driescher, sivasaiboggu and YichengQiao.
 
 The proved program for 64-bit Linux is `bob-linux-x86_64`. Install: see the [README](https://github.com/bndrwe/bob#readme).

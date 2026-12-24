@@ -1,4 +1,4 @@
-# Bob on NVIDIA and AMD cards (experimental)
+# Bob on NVIDIA and AMD cards (AMD: experimental)
 
 `bob-gpu` is one program that traces Bob's pictures on the graphics card, for 64-bit Windows and for Linux, WSL
 included. It is a download of its own: the normal Bob does not change and does not grow. The machine needs the
@@ -6,8 +6,8 @@ driver of the card and nothing else, but on Linux with an AMD card also ROCm's H
 Linux has to be glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9 and what came after.
 
 ```sh
-curl -LO https://github.com/Bndrwe/bob/releases/download/v1.2.1/bob-gpu-linux-x86_64
-curl -LO https://github.com/Bndrwe/bob/releases/download/v1.2.1/SHA256SUMS-gpu
+curl -LO https://github.com/Bndrwe/bob/releases/download/v1.2.2/bob-gpu-linux-x86_64
+curl -LO https://github.com/Bndrwe/bob/releases/download/v1.2.2/SHA256SUMS-gpu
 sha256sum -c --ignore-missing SHA256SUMS-gpu
 mkdir -p ~/.local/bin && install -m 755 bob-gpu-linux-x86_64 ~/.local/bin/bob-gpu
 ```
@@ -15,7 +15,7 @@ mkdir -p ~/.local/bin && install -m 755 bob-gpu-linux-x86_64 ~/.local/bin/bob-gp
 On Windows, in PowerShell:
 
 ```powershell
-curl.exe -Lo bob-gpu.exe https://github.com/Bndrwe/bob/releases/download/v1.2.1/bob-gpu-windows-x86_64.exe
+curl.exe -Lo bob-gpu.exe https://github.com/Bndrwe/bob/releases/download/v1.2.2/bob-gpu-windows-x86_64.exe
 .\bob-gpu.exe devices
 ```
 
@@ -54,21 +54,24 @@ Without a card of your own, open [colab.ipynb](colab.ipynb) in Google Colab and 
 
 ## What has run where
 
-"Experimental" goes for a kind of card when `bob-gpu check` has passed on one of them. That is what is missing:
+"Experimental" goes for a kind of card when `bob-gpu check` has passed on one of them. What has passed and what is missing:
 
 | Card | What is known | What is missing |
 |---|---|---|
 | NVIDIA A10 (Ampere), Linux | version 1.2 rendered 13 of the scenes at 1920x1080 as the CPU does, 47 to 82 dB | `check` with this version |
 | NVIDIA T4 (Turing), Linux | an earlier state ran and was checked, without fur and weather | `check` |
 | NVIDIA H100 (Hopper), Linux | rendered films; the pictures were not compared one by one | `check` |
-| NVIDIA RTX 40 and 50, and everything else from Maxwell (2014) on | the same code, compiled by the driver. Not tried | `check` |
+| NVIDIA RTX 4090 Laptop (Ada), Windows 11 and WSL | [`check` passed on both](https://github.com/Bndrwe/bob/issues/184), version 1.2.1 | |
+| NVIDIA RTX 4070 Laptop (Ada), WSL | [`check` passed](https://github.com/Bndrwe/bob/issues/181), version 1.2.1 | |
+| NVIDIA RTX 2050 Laptop (Ampere), WSL | [`check` passed](https://github.com/Bndrwe/bob/issues/190), version 1.2.1 | |
+| NVIDIA RTX 50, and everything else from Maxwell (2014) on | the same code, compiled by the driver. Not tried | `check` |
 | AMD RX 9000 (RDNA 4) | only compiled | a first run |
 | AMD RX 7000 (RDNA 3) | only compiled. [Another HIP renderer for Bob](https://github.com/Bndrwe/bob/pull/104) ran on an RX 7900 XTX in WSL | a first run |
 | AMD Radeon 800M and Ryzen AI (RDNA 3.5) | only compiled | a first run |
 | AMD RX 6000 (RDNA 2) | only compiled. [Another HIP renderer for Bob](https://github.com/Bndrwe/bob/pull/127) ran on an RX 6900 XT in Windows, and this one makes its calls the same way | a first run |
 | AMD RX 5000 (RDNA 1), Vega, Instinct MI25 to MI300 | only compiled. ROCm does not support all of them itself | a first run |
-| Windows, both makers | the program runs under Wine with the stand-in below, and its pictures have the same bytes as on Linux | a first run with a real driver |
-| WSL | not tried | a first run |
+| AMD on Windows | the program runs under Wine with the stand-in below, and its pictures have the same bytes as on Linux | a first run with a real driver |
+| AMD in WSL | not tried | a first run |
 
 **This code has not run on an AMD card yet.** What is known without one: there is code for 30 kinds from Vega (gfx900)
 to RDNA 4 (gfx1201), and it asks for nothing that is missing; the calls are those in the headers of HIP 5.0 to 7; and

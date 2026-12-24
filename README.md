@@ -116,19 +116,20 @@ there is none that runs, the installers go back to the Linux file, in WSL on Win
 also save `skills/bob/SKILL.md` as a Claude Code skill; for other agents, put it wherever the agent reads its
 instructions.
 
-To render on a graphics card, add `bob-gpu` (experimental). It is a program of its own next to `bob`
+To render on a graphics card, add `bob-gpu`. It is a program of its own next to `bob`
 and needs only the card's driver, or on Linux with an AMD card ROCm's HIP library. For Linux
 ([Windows](tools/gpu/README.md)):
 
 ```sh
-curl -fL --create-dirs -o ~/.local/bin/bob-gpu https://github.com/bndrwe/bob/releases/download/v1.2.1/bob-gpu-linux-x86_64
+curl -fL --create-dirs -o ~/.local/bin/bob-gpu https://github.com/bndrwe/bob/releases/download/v1.2.2/bob-gpu-linux-x86_64
 chmod +x ~/.local/bin/bob-gpu
 bob-gpu devices                             # the cards that it can use
 bob-gpu render --out house.png house.pipe
 ```
 
-It is checked on an NVIDIA A10 with Linux. On AMD, on Windows and in WSL it has not run on a card yet:
-`bob-gpu check` [tries yours](tools/gpu/README.md#try-your-card) and writes one file to send.
+Its check has passed on NVIDIA RTX 2050, 4070 and 4090 laptop cards, on Windows 11 and in WSL. It has not run on an
+AMD card yet, so that part is experimental: `bob-gpu check` [tries yours](tools/gpu/README.md#try-your-card) and
+writes one file to send.
 
 To download the binary by hand, take it from the
 [latest release](https://github.com/bndrwe/bob/releases/latest). Each new binary on `main` is
@@ -210,8 +211,8 @@ More scenes are in [examples/](examples).
   mapping. `--size 1920x1080` or `render(size=(3840,2160))`
   sets the image size, up to 8192x4096 pixels in all.
   `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
-  backdrop, while the sky still lights the model. There are experimental GPU builds: [bob-gpu](tools/gpu/README.md), a
-  separate download for NVIDIA and AMD cards on Linux and Windows (not yet run on an AMD card or on Windows with a card), [Metal](tools/metal/README.md) for Apple Silicon and
+  backdrop, while the sky still lights the model. There are GPU builds: [bob-gpu](tools/gpu/README.md), a
+  separate download for NVIDIA cards on Linux and Windows, and for AMD cards (experimental, not yet run on one). Also experimental: [Metal](tools/metal/README.md) for Apple Silicon and
   [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on Windows.
 - **Animation:** anything can move, with keyframes, paths and motion blur; Bob writes PNG frames, a
   looping GIF, a Y4M video or an animated GLB
@@ -317,8 +318,8 @@ Prerequisites are in [bench/README.md](bench/README.md).
 - **Runs on:** 64-bit Linux, Windows and macOS 13 or later, on Intel and AMD processors from about 2013 on
   (AVX2) and on Apple Silicon. The programs for Windows and macOS are built and tested on GitHub's machines and
   experimental until people have used them ([details](tools/native/README.md)).
-- **Renders on:** the CPU, on every core. Experimental GPU builds: [NVIDIA and AMD on Linux and Windows](tools/gpu/README.md)
-  (a separate download, `bob-gpu`),
+- **Renders on:** the CPU, on every core. Or a graphics card, with [`bob-gpu`](tools/gpu/README.md), a separate download: NVIDIA on Linux and
+  Windows, AMD experimental. Experimental builds:
   [Metal on Apple Silicon](tools/metal/README.md) and [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
 - **Imports:** OBJ and STL, with `load("file.obj")` (`yup=true` turns Y-up files).
 - **Exports:** GLB, OBJ, STL and 3MF.
