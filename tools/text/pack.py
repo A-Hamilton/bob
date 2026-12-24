@@ -26,12 +26,12 @@ def deflate(data):
 
 
 def module(all_texts, data):
-    ends = [len("".join(all_texts[:i + 1])) for i in range(len(all_texts))]
+    starts = [len("".join(all_texts[:i])) for i in range(len(all_texts) + 1)]
     lit = "".join("\\x%02x" % b for b in data)
     return f'''// Made by tools/text/pack.py from lines.txt, anim.txt and spec.txt. Change those, not this.
 
-/// Where each text ends: the lines, the motions, the language.
-pub const ENDS: [usize; {len(ends)}] = {ends};
+/// Where each text starts, the lines, the motions and the language, and where the last one ends.
+pub const STARTS: [usize; {len(starts)}] = {starts};
 
 /// All, as deflate (RFC 1951) data after two bytes.
 pub const DATA: &[u8] = b"\\0\\0{lit}";
