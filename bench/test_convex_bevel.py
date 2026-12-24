@@ -36,6 +36,21 @@ class ConvexBevelTests(unittest.TestCase):
         self.check_solid("box(1,1,1) | bevel(all,0.15,segs=1)",
                          (0.5, 0.5, 0.5), 0.883)
 
+    def test_corner_of_an_outline_that_is_not_square(self):
+        # The cut across the corner starts where two chamfers meet on a face, at the full width from
+        # both edges. Sculta has the same volume. Short edges beside the corners used to stop an inset.
+        for turn in ("", " | rot(0,90,0)", " | rot(20,30,40)"):
+            for then in ("", " | inset(all,0.036)"):
+                with self.subTest(turn=turn, then=then):
+                    run = subprocess.run(
+                        [BOB, "eval", "--full", "-"], text=True, capture_output=True,
+                        input=f"piece = extrude2d([(0,0),(4,0),(4,3),(0,2)],0,1){turn} | bevel(all,0.1){then}\n",
+                    )
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    part = json.loads(run.stdout)["parts"]["piece"]
+                    self.assertTrue(part["watertight"])
+                    self.assertAlmostEqual(part["volume"], 9.8544020773, places=8)
+
     def test_clip_only_the_top_rim(self):
         self.check_solid("cyl(1,2,segs=40) | bevel(top_rim,0.8,segs=4)",
                          (1, 1, 1), 5.4924974183)
