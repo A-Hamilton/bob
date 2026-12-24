@@ -201,6 +201,10 @@ pub(super) fn render(
     if n > u32::MAX as usize / 3 || ctx.edges.len() > u32::MAX as usize {
         return Err("Metal triangle or edge index exceeds 32 bits".to_owned());
     }
+    // The number of UVs of a part tells where they are, in single precision.
+    if ctx.mats.iter().any(|m| m.tscale < super::rl(-16_777_216.0)) {
+        return Err("Metal supports up to 5.5 million triangles in a part with pictures on by UVs; use --cpu".to_owned());
+    }
     let mut vertices = Vec::with_capacity(n * 3);
     for t in &bvh.tris {
         for p in [t.p0, t.p0.add(t.e1), t.p0.add(t.e2)] {
@@ -216,35 +220,6 @@ pub(super) fn render(
         .iter()
         .map(|a| [xyz(a.n0, f32::from_bits(a.mat)), xyz(a.n1, f32::from_bits(a.edge)), xyz(a.n2, 0.0)])
         .collect();
-    for a in &bvh.attrs {
-        let m = ctx.mats.get(a.mat as usize).ok_or_else(|| "Metal material index out of range".to_owned())?;
-        if m.tscale < super::rl(0.0) {
-            let off_f = (-m.tscale).to_f32();
-            let off = (-m.tscale).to_usize();
-            if a.edge == u32::MAX || !off_f.is_finite() || off_f < 0.0 || off_f >= 4_294_967_296.0 || off_f as usize != off {
-                return Err("Metal UV offset cannot be represented exactly in single precision; use --cpu".to_owned());
-            }
-            let valid = (a.edge as usize)
-                .checked_mul(3)
-                .and_then(|x| x.checked_add(off))
-                .and_then(|x| x.checked_add(3))
-                .map_or(false, |end| end <= ctx.edges.len());
-            if !valid {
-                return Err("Metal UV record index out of bounds".to_owned());
-            }
-        }
-        if m.rest > 0 {
-            let valid = a.edge != u32::MAX
-                && (a.edge as usize)
-                    .checked_mul(3)
-                    .and_then(|x| x.checked_add(m.rest as usize))
-                    .and_then(|x| x.checked_add(3))
-                    .map_or(false, |end| end <= ctx.edges.len());
-            if !valid {
-                return Err("Metal rest record index out of bounds".to_owned());
-            }
-        }
-    }
     let edges: Vec<_> = ctx.edges.iter().map(|&v| xyz(v, 0.0)).collect();
     let materials: Vec<_> = ctx.mats.iter().zip(ctx.tex).map(|(m, &t)| material(m, t)).collect();
     let lights: Vec<_> = ctx.lights.iter().map(light).collect();
@@ -260,26 +235,12 @@ pub(super) fn render(
     for (i, img) in ctx.imgs.iter().enumerate() {
         let start = pixels.len();
         let env = i + 1 == ctx.imgs.len() && !ctx.env.img.is_empty();
-        let iw = u32::try_from(img.w).map_err(|_| "Metal texture size exceeds 32 bits".to_owned())?;
-        let ih = u32::try_from(img.h).map_err(|_| "Metal texture size exceeds 32 bits".to_owned())?;
-        let base_px = img.w.checked_mul(img.h).ok_or_else(|| "Metal texture size overflows".to_owned())?;
-        if iw == 0 || ih == 0 {
-            return Err("Metal texture has zero dimension".to_owned());
-        }
         // Pictures on by UVs have smaller copies behind them, and so has the sky then, which needs none.
-        let px = if env {
-            img.px.get(..ctx.env.cdf.len()).ok_or_else(|| "Metal HDRI CDF exceeds image data".to_owned())?
-        } else {
-            if img.px.len() < base_px {
-                return Err("Metal texture data is shorter than its dimensions".to_owned());
-            }
-            &img.px[..]
-        };
-        let plen = u32::try_from(px.len()).map_err(|_| "Metal texture index exceeds 32 bits".to_owned())?;
-        if start.checked_add(px.len()).map_or(true, |end| end > u32::MAX as usize) {
+        let px = if env { &img.px[..ctx.env.cdf.len()] } else { &img.px[..] };
+        if start.saturating_add(px.len()) > u32::MAX as usize {
             return Err("Metal texture index exceeds 32 bits".to_owned());
         }
-        let info = [iw, ih, start as u32, plen];
+        let info = [img.w as u32, img.h as u32, start as u32, px.len() as u32];
         images.push(info);
         if env {
             hdri = info;
