@@ -138,7 +138,7 @@ pub struct Json<'a> {
 }
 
 /// The keys of glTF that are read. The first six are those of `Gltf::lists`.
-const KEYS: &str = "accessors bufferViews nodes meshes materials scenes extensionsRequired buffers uri bufferView buffer componentType count byteStride byteOffset normalized pbrMetallicRoughness extensions name baseColorFactor emissiveFactor metallicFactor roughnessFactor emissiveStrength transmissionFactor ior clearcoatFactor POSITION indices mode translation rotation scale matrix primitives material scene mesh KHR_materials_emissive_strength KHR_materials_transmission KHR_materials_ior KHR_materials_clearcoat attributes children";
+const KEYS: &str = "accessors bufferViews nodes meshes materials scenes extensionsRequired buffers uri bufferView buffer componentType count byteStride byteOffset normalized pbrMetallicRoughness extensions name baseColorFactor emissiveFactor metallicFactor roughnessFactor emissiveStrength transmissionFactor ior clearcoatFactor POSITION indices mode translation rotation scale matrix primitives material scene mesh attributes children";
 
 /// The place of `w` in `KEYS`, found when Bob is built.
 const fn key(w: &str) -> usize {
@@ -149,7 +149,7 @@ const fn key(w: &str) -> usize {
             if k == w.len() {
                 return n;
             }
-            (n, k) = (n + 1, 0);
+            (n, k) = (n.wrapping_add(1), 0);
         } else {
             k = if k < w.len() && l[i] == w[k] { k + 1 } else { w.len() + 1 };
         }
@@ -260,14 +260,12 @@ impl<'a> Json<'a> {
         if x < rl(0.0) { NO } else { x.to_usize() }
     }
 
-    /// The first four numbers in the list under `key`, or those of `or`.
+    /// The first three numbers in the list under `key` and the fourth, `or` where there is none.
     #[inline(never)]
-    fn nums(&self, o: usize, key: usize, or: [f64; 4]) -> [Real; 4] {
+    fn nums(&self, o: usize, key: usize, or: f64) -> (V3, Real) {
         let l = self.items(self.get(o, key), 4);
-        let mut out = [rl(0.0); 4];
-        for i in 0..4usize {
-            *out.at_mut(i) = self.num(l.get(i).copied().unwrap_or(NO), *or.at(i));
-        }
+        let x = |i: usize| self.num(l.get(i).copied().unwrap_or(NO), or);
+        let out = (v3(x(0), x(1), x(2)), x(3));
         discard(l);
         out
     }
@@ -322,7 +320,7 @@ pub fn gltf_text(b: &[u8]) -> (&str, &[u8]) {
 pub fn buffers(j: &Json, why: &mut String) -> Vec<(String, Vec<u8>)> {
     for e in &j.list(0, k!("extensionsRequired")) {
         let e = j.text(*e);
-        if has(e, "_compression") || has(e, "_instancing") {
+        if w!("_compression").within(e) || w!("_instancing").within(e) {
             put!(*why, t!(": it needs the glTF extension "), e, t!(", which Bob does not read"));
             break;
         }
@@ -397,7 +395,7 @@ impl<'a> Gltf<'a> {
         }
         let mut i = whole(v, k!("byteOffset")).wrapping_add(whole(a, k!("byteOffset")));
         // The highest number of the type may stand for 1.
-        let top = if t < 4 && is(j.text(j.get(a, k!("normalized"))), "true") { *[127.0, 255.0, 32767.0, 65535.0].at(t) } else { 1.0 };
+        let top = if t < 4 && w!("true").is(j.text(j.get(a, k!("normalized")))) { (if size == 1 { 255usize } else { 65535 }).rsh(1u32.minus((t & 1).u32())).f64() } else { 1.0 };
         if t > 6 || count > b.len() || i.saturating_add(step.saturating_mul(count.saturating_sub(1))).saturating_add(size.wrapping_mul(n)) > b.len() {
             return out;
         }
@@ -416,16 +414,18 @@ impl<'a> Gltf<'a> {
         let p = j.get(k, k!("pbrMetallicRoughness"));
         let e = j.get(k, k!("extensions"));
         m.name = j.name(k, k!("name"));
-        let [r, g, b, a] = j.nums(p, k!("baseColorFactor"), [1.0; 4]);
-        (m.color, m.alpha) = (v3(r, g, b), a);
-        let [r, g, b, _] = j.nums(k, k!("emissiveFactor"), [0.0; 4]);
-        m.emissive = v3(r, g, b);
+        (m.color, m.alpha) = j.nums(p, k!("baseColorFactor"), 1.0);
+        m.emissive = j.nums(k, k!("emissiveFactor"), 0.0).0;
         m.metallic = j.real(p, k!("metallicFactor"), 1.0);
         m.roughness = j.real(p, k!("roughnessFactor"), 1.0);
-        m.emission_strength = j.real(j.get(e, k!("KHR_materials_emissive_strength")), k!("emissiveStrength"), 1.0);
-        m.transmission = j.real(j.get(e, k!("KHR_materials_transmission")), k!("transmissionFactor"), 0.0);
-        m.ior = j.real(j.get(e, k!("KHR_materials_ior")), k!("ior"), 1.5);
-        m.clearcoat = j.real(j.get(e, k!("KHR_materials_clearcoat")), k!("clearcoatFactor"), 0.0);
+        // Each extension has its own names.
+        let l = j.items(e, 64);
+        let more = |key: usize, or: f64| l.iter().fold(rl(or), |x, e| j.real(*e, key, x.get()));
+        m.emission_strength = more(k!("emissiveStrength"), 1.0);
+        m.transmission = more(k!("transmissionFactor"), 0.0);
+        m.ior = more(k!("ior"), 1.5);
+        m.clearcoat = more(k!("clearcoatFactor"), 0.0);
+        discard(l);
     }
 
     /// Adds one part of a mesh to `m`, where `at` puts it. Returns whether it is all there.
@@ -461,11 +461,11 @@ impl<'a> Gltf<'a> {
     /// Where node `o` is in the one above it.
     fn place(&self, o: usize) -> Mat {
         let j = self.j;
-        let [x, y, z, _] = j.nums(o, k!("translation"), [0.0; 4]);
-        let mut at = Mat::translate(v3(x, y, z));
-        let [x, y, z, w] = j.nums(o, k!("rotation"), [0.0, 0.0, 0.0, 1.0]);
-        let q = Quat { w, v: v3(x, y, z) };
-        let s = j.nums(o, k!("scale"), [1.0; 4]);
+        let mut at = Mat::translate(j.nums(o, k!("translation"), 0.0).0);
+        // Without numbers it turns nothing.
+        let (v, w) = j.nums(o, k!("rotation"), 0.0);
+        let q = Quat { w, v };
+        let s = j.nums(o, k!("scale"), 1.0).0;
         let l = j.list(o, k!("matrix"));
         for i in 0..12usize {
             // By rows here, by columns in the file.
@@ -473,7 +473,7 @@ impl<'a> Gltf<'a> {
             if l.len() == 16 {
                 *at.m.at_mut(i) = j.num(*l.at(c * 4 + r), 0.0);
             } else if c < 3 {
-                *at.m.at_mut(i) = q.turn(*AXES.at(c)).axis(r) * *s.at(c);
+                *at.m.at_mut(i) = q.turn(*AXES.at(c)).axis(r) * s.axis(c);
             }
         }
         discard(l);
