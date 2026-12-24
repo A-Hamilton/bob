@@ -256,6 +256,46 @@ class Unwrap(unittest.TestCase):
             return sorted(tuple(sorted(tuple(round(c, 9) for c in m.pos[i]) for i in tri)) for tri in m.tris)
         self.assertEqual(triangles("cyl(0.5, 1)"), triangles("cyl(0.5, 1) | unwrap()"))
 
+    def test_islands_are_disks(self):
+        # Every UV island is a disk: one face, V - E + F = 1, and one border loop.
+        for expr in ("torus(0.5, 0.2) | unwrap()", "cyl(0.5, 1) | unwrap()", "sphere(1) | unwrap()"):
+            m = self.mesh(expr)
+            charts, edge_tris = m.charts()
+            for group in charts:
+                verts, edges = set(), set()
+                for ti in group:
+                    tri = m.tris[ti]
+                    for k in range(3):
+                        verts.add(tri[k])
+                        a, b = tri[k], tri[(k + 1) % 3]
+                        edges.add((min(a, b), max(a, b)))
+                chi = len(verts) - len(edges) + len(group)
+                self.assertEqual(chi, 1, f"{expr}: an island has V-E+F={chi}, not 1")
+                border = [e for e in edges if len(edge_tris[e]) == 1]
+                self.assertGreater(len(border), 0, f"{expr}: an island has no border")
+                # One loop: every border vertex has exactly two border edges,
+                # and they are all one walk.
+                nbr = {}
+                for (a, b) in border:
+                    nbr.setdefault(a, []).append(b)
+                    nbr.setdefault(b, []).append(a)
+                for v, ns in nbr.items():
+                    self.assertEqual(len(ns), 2, f"{expr}: border vertex {v} has {len(ns)} border edges")
+                # All one walk: the border graph has one component.
+                seen, comp = set(), 0
+                for start in nbr:
+                    if start in seen:
+                        continue
+                    comp += 1
+                    stack = [start]
+                    while stack:
+                        v = stack.pop()
+                        if v in seen:
+                            continue
+                        seen.add(v)
+                        stack.extend(nbr[v])
+                self.assertEqual(comp, 1, f"{expr}: the border is {comp} loops")
+
     def test_uv_continuity(self):
         # Where two triangles share an edge and a chart, their UVs on it agree.
         m = self.mesh("torus(0.5, 0.2) | unwrap()")
