@@ -191,6 +191,13 @@ class Read(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         part, = json.loads(self.bob("inspect", "--json", self.dir / "c.3mf").stdout)["parts"].values()
         self.assertAlmostEqual(part["volume"], 12 * 25.4 ** 3, places=1)
+        # Through a GLB, which is in metres, and back.
+        for name in ("d.glb", "e.3mf"):
+            run = self.bob("convert", self.dir / {"d.glb": "c.3mf", "e.3mf": "d.glb"}[name], self.dir / name)
+            self.assertEqual(run.returncode, 0, run.stderr)
+        for name, size in (("d.glb", 0.0254), ("e.3mf", 25.4)):
+            part, = json.loads(self.bob("inspect", "--json", self.dir / name).stdout)["parts"].values()
+            self.assertAlmostEqual(part["volume"] / size ** 3, 12, places=3)
         for args, message in (([], "convert needs a file to read"), (["a.glb"], "convert needs a file to read"),
                               ([self.dir / "a.glb", "x.foo"], "unsupported output format")):
             run = self.bob("convert", *args)
