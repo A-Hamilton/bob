@@ -123,6 +123,20 @@ class AnimationTests(unittest.TestCase):
                 self.assertEqual(image.info["duration"], 40)
                 self.assertEqual(image.convert("RGB").getpixel((0, 0)), color)
 
+    def test_gif_delays_keep_time_like_bob(self):
+        path = self.path.with_suffix(".gif")
+        for fps, pattern in ((24, [40] * 5 + [50]), (30, [30, 30, 40]), (60, [20])):
+            with self.subTest(fps=fps):
+                render_animation(
+                    self.path, path, Mock(return_value=solid((0, 0, 0))),
+                    frames=fps, fps=fps, scene_reader=Mock(return_value={"render": {}}),
+                )
+                with Image.open(path) as image:
+                    self.assertEqual(image.n_frames, fps)
+                    for k in range(fps):
+                        image.seek(k)
+                        self.assertEqual(image.info["duration"], pattern[k % len(pattern)])
+
     def test_y4m_odd_edges_and_chroma_averaging(self):
         path = self.path.with_suffix(".y4m")
         pixels, report = solid((0, 0, 0))

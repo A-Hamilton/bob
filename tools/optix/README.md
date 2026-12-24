@@ -67,8 +67,9 @@ version. The `native` field of a GPU job's JSON report identifies the executable
   encoded incrementally. Allow disk space for the complete staged output.
   After encoding, each destination is replaced individually.
 - A one-frame PNG keeps its name. A longer sequence writes `shot_0000.png`,
-  `shot_0001.png` and so on. Looping GIF uses a shared dithered palette and
-  centisecond delays rounded down with a 20 ms minimum. Y4M is full-range
+  `shot_0001.png` and so on. Looping GIF uses a shared dithered palette.
+  Frame times follow Bob's centisecond clock (30, 30, 40 ms at 30 fps),
+  with a 20 ms minimum per frame. Y4M is full-range
   4:2:0 video. GIF and Y4M require constant dimensions.
 - `--json` reports device, geometry, settings, warnings and timings in
   milliseconds. Check `modeling` for the actual operation and `frame_reports`
