@@ -420,6 +420,79 @@ fn to_polys(m: &Mesh) -> Vec<(Poly, usize)> {
     out
 }
 
+/// Mesh `m`, whose triangles are `tris`, cut by the planes that make `n` (rounded up) equal layers of
+/// the box from `lo` on with the size `sz` across x, y and z. Its faces are triangles then. If a face is
+/// warped or too small to have a direction, each triangle is cut into `pieces` x `pieces` instead.
+#[inline(never)]
+pub fn cut_cells(m: &Mesh, tris: &(Vec<V3>, Vec<[u32; 3]>), pieces: usize, lo: V3, sz: V3, n: V3) -> BoxMesh {
+    let eps = rl(1e-9) * (lo.len() + sz.len() + rl(1.0));
+    let mut all = Vec::new();
+    // The triangles of the faces that are not in `all`, and more for each warped face.
+    let mut left = 0;
+    if pieces > 1 {
+        for f in &m.faces {
+            left = left.plus(f.len()).minus(2).plus(warped_quad(m, f));
+        }
+        let mut ps = to_polys(m);
+        while let Some((p, _)) = ps.pop() {
+            left = left.plus(2).minus(p.v.len());
+            all.put(p);
+        }
+    }
+    if all.is_empty() || left != 0 {
+        return crate::ops::deform_grid(m, &tris.0, &tris.1, pieces, eps);
+    }
+    // How many layers there are to a length of 1.
+    let per = v3(n.x.ceil() / sz.x, n.y.ceil() / sz.y, n.z.ceil() / sz.z);
+    let mut a = 0;
+    while a < 3 {
+        let dir = crate::ops::put(V3::zero(), a, rl(1.0));
+        let (from, thick) = (dir.dot(lo), 1.0 / dir.dot(per));
+        let mut done = Vec::new();
+        let mut rest = Vec::new();
+        while let Some(p) = all.pop() {
+            let (low, top) = poly_box(&p);
+            // Only by the planes that go through it.
+            let mut k = ((dir.dot(low) - from) / thick).to_usize_in();
+            rest.put(p);
+            loop {
+                k = k.plus(1);
+                let w = from + thick * k.f64_in();
+                if !(w < dir.dot(top) - eps) {
+                    break;
+                }
+                if let Some(p) = rest.pop() {
+                    cut(&Plane { n: dir, w }, p, &mut rest, &mut done, eps);
+                }
+            }
+            if let Some(p) = rest.pop() {
+                done.put(p);
+            }
+        }
+        pour(done, &mut all);
+        a = a.plus(1);
+    }
+    for p in all.iter_mut() {
+        // Those with four corners are halved one way and the other in turn, like the squares of a chessboard:
+        // what one is too full by after the bend the next is too flat by.
+        let at = middle(&p.v).sub(lo);
+        let sum = ((at.x * per.x).floor() + (at.y * per.y).floor() + (at.z * per.z).floor()) * 0.5;
+        if sum.floor() != sum {
+            let v = p.v.remove(0);
+            p.v.put(v);
+        }
+    }
+    let t = from_polys(all, &m.mat, m.smooth, eps, Vec::new()).tri_mesh();
+    let mut o = m.dup();
+    discard(std::mem::replace(&mut o.verts, t.0));
+    discard(std::mem::take(&mut o.faces));
+    for t in &t.1 {
+        o.tri(*t.at(0), *t.at(1), *t.at(2));
+    }
+    discard(t.1);
+    o
+}
+
 /// Welded at 1e-7 of `d`, or of its own size if `d` is 0. The corners start with `seed`,
 /// which keep their places, as a weld keeps the first of close corners.
 fn from_polys(polys: Vec<Poly>, mat: &Material, smooth: Real, eps: Real, seed: Vec<V3>) -> BoxMesh {
