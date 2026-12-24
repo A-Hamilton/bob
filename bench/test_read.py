@@ -98,7 +98,7 @@ class Read(unittest.TestCase):
             doc["buffers"][0]["uri"] = uri
             parts = self.inspect("a.gltf", json.dumps(doc).encode())
             self.check(parts["caf\u00e9"], (0, -3, 0), (1, 0, 2), 6)
-        for uri, message in (("/dev/zero", "not beside it"), ("../x.bin", "not beside it"), ("gone.bin", "gone.bin")):
+        for uri, message in (("/dev/zero", "not beside it"), ("../x.bin", "not beside it"), ("C:x.bin", "not beside it"), ("a\\\\x.bin", "not beside it"), ("gone.bin", "gone.bin")):
             doc["buffers"][0]["uri"] = uri
             (self.dir / "b.gltf").write_text(json.dumps(doc))
             run = self.bob("inspect", self.dir / "b.gltf")

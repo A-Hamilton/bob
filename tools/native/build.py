@@ -90,6 +90,7 @@ def windows(work):
     edit(work / "cli.rs",
          ("b'/' => (lo, hi)", "b'/' | b'\\\\' => (lo, hi)"),
          ("b'.' | b'/')", "b'.' | b'/' | b'\\\\')"),
+         ("path.split('/').last()", "path.split(['/', '\\\\']).last()"),
          ("for a in std::env::args() {", "for a in crate::host::args() {"))
 
 
