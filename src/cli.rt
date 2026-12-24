@@ -7,7 +7,7 @@ use crate::math::*;
 use crate::mesh::*;
 use crate::num::parse_f64;
 use crate::uv::{self, byte, decode_png, shrink};
-use crate::text::{fail, Fail, Words, find, has, is, parse_i64, parse_usize, st, Fixed, Piece, Quoted, Sep, lower, which};
+use crate::text::{fail, Fail, Words, find, has, is, parse_i64, parse_usize, st, after, ends, nth, starts, word, Fixed, Piece, Quoted, Sep, lower, which};
 use crate::{export, files, read, render};
 use crate::conv::{Strict, ToF64, ToUsize};
 use crate::at::cold::{At, AtMut, StrSpan};
@@ -257,7 +257,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, Fail> {
                 i = i.plus(1);
             }
             _ => {
-                if a.starts_with("--") {
+                if starts(a, "--") {
                     return Err(words!("unknown option ", a));
                 }
                 o.script = st(a);
@@ -333,7 +333,11 @@ impl Piece for G {
         }
         // Without the zeros at its end.
         let s = cat!(Fixed(x, d));
-        out.push_str(if d > 0 { s.trim_end_matches('0').trim_end_matches('.') } else { &s });
+        let mut n = s.len();
+        while d > 0 && n > 0 && *s.as_bytes().at(n.minus(1)) == b'0' {
+            n = n.minus(1);
+        }
+        put!(*out, s.span(0, if n > 0 && *s.as_bytes().at(n.minus(1)) == b'.' { n.minus(1) } else { n }));
     }
 }
 
@@ -537,7 +541,7 @@ fn load_images(sc: &mut Scene) -> Result<(), Fail> {
         return Ok(());
     }
     // Only the optional environment may be empty. Skipping a map shifts every later index.
-    if sc.tex.iter().any(|f| f.trim().is_empty()) {
+    if sc.tex.iter().any(|f| nth(f, 0).is_empty()) {
         return Err(t!("expected a non-empty texture path").fail());
     }
     sc.tex.put(st(&sc.world.hdri));
@@ -1195,18 +1199,15 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
     Ok(())
 }
 
-#[inline(never)]
-fn first_word(line: &str) -> &str {
-    line.split_whitespace().next().unwrap_or("")
-}
-
 /// The first three numbers among the words of a line of a mesh file after the first, 0 for those it
 /// doesn't have, and how many it has.
 #[inline(never)]
 fn line_point(line: &str) -> (V3, usize) {
     let mut xs = [rl(0.0); 3];
-    let mut n = 0;
-    for t in line.split_whitespace().skip(1) {
+    let (mut n, mut i) = (0, 0);
+    let mut t = word(line, &mut i);
+    while !t.is_empty() {
+        t = word(line, &mut i);
         if let Some(v) = parse_f64(t) {
             if n < 3 {
                 xs[n] = rl(v);
@@ -1221,8 +1222,18 @@ fn line_point(line: &str) -> (V3, usize) {
 #[inline(never)]
 fn line_face(line: &str, n: usize, k: usize) -> Vec<u32> {
     let mut f = Vec::new();
-    for tok in line.split_whitespace().skip(1) {
-        if let Some(i) = tok.split('/').nth(k).and_then(parse_i64) {
+    let mut at = 0;
+    let mut tok = word(line, &mut at);
+    while !tok.is_empty() {
+        tok = word(line, &mut at);
+        // What stands before the first `/` or, with `k` 1, after it.
+        let (mut from, mut end) = (0, 0);
+        for n in 0..k.up() {
+            calm();
+            from = if n > 0 { end.up() } else { 0 };
+            end = find(tok, "/", from).unwrap_or(tok.len());
+        }
+        if let Some(i) = tok.get(from..end).and_then(parse_i64) {
             let idx = if i < 0 { i.saturating_add(n.min(u32::MAX as usize) as i64) } else { i - 1 };
             if idx >= 0 && idx <= u32::MAX as i64 {
                 f.put(idx as u32);
@@ -1242,7 +1253,7 @@ pub fn wide_f32(bits: u32) -> f64 {
 /// The file name in `path`.
 #[inline(never)]
 fn base(path: &str) -> &str {
-    path.split('/').last().unwrap_or("")
+    after(path, b'/')
 }
 
 /// The bytes of the file at `path`.
@@ -1262,7 +1273,7 @@ fn load_gltf(data: &Vec<u8>, f: &mut read::Loaded) {
         if name.is_empty() {
             continue;
         }
-        if name.starts_with("/") || has(name, "..") || has(name, "\\") || has(name, ":") {
+        if starts(name, "/") || has(name, "..") || has(name, "\\") || has(name, ":") {
             put!(f.why, t!(": its data is not beside it: "), name);
             break;
         }
@@ -1301,7 +1312,8 @@ fn load_file(path: String) -> Result<read::Loaded, Fail> {
     // A file of one mesh has it by the name of the file.
     if k < 4 {
         let b = base(&f.path);
-        let b = b.span(0, b.len().minus(b.bytes().rev().position(|c| c == b'.').map_or(0, |n| n.up())));
+        let e = after(b, b'.').len();
+        let b = b.span(0, if e < b.len() { b.len().minus(e.up()) } else { e });
         f.bad = f.bad || k > 1 && m.faces.is_empty();
         f.parts.put((st(b), m));
     }
@@ -1359,7 +1371,7 @@ fn load_mesh(data: &Vec<u8>, stl: bool, f: &mut read::Loaded, m: &mut Mesh) {
             let end = find(text, "\n", i).unwrap_or(text.len());
             let line = text.span(i, end);
             i = end.up();
-            let w = which(first_word(line), "v f vt vertex endloop");
+            let w = which(nth(line, 0), "v f vt vertex endloop");
             if stl != (w > 2) || w > 4 {
                 continue;
             }

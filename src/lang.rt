@@ -20,7 +20,7 @@ use crate::num::parse_f64;
 use crate::packed;
 use crate::export::unit_mm;
 use crate::read::Loaded;
-use crate::text::{fail, Fail, Words, among, bool_word, find, has, is, same, lower, pack, st, Fixed, which, Word};
+use crate::text::{fail, Fail, Words, among, bool_word, find, ends, has, is, nth, same, starts, trim, lower, pack, st, Fixed, which, Word};
 
 // ------------------------------------------------------------------ lexer
 
@@ -113,7 +113,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Fail> {
     let b = src.as_bytes();
     let mut out: Vec<Token> = Vec::new();
     // Some editors on Windows put a byte order mark first.
-    let mut i = if src.starts_with("\u{feff}") { 3 } else { 0 };
+    let mut i = if starts(src, "\u{feff}") { 3 } else { 0 };
     let mut line = 1;
     // Where the line starts, for columns.
     let mut ls = i;
@@ -1308,7 +1308,7 @@ fn reads(e: &Expr, n: &str) -> bool {
 /// `u` if it is the name of a unit.
 #[inline(never)]
 fn known_unit(u: String) -> Result<String, Fail> {
-    if !among(lower(u.trim()).as_str(), UNITS) {
+    if !among(lower(trim(&u)).as_str(), UNITS) {
         return Err(words!(t!("units: unknown unit '"), u, t!("' (valid: m, cm, mm, um, in, ft)")));
     }
     Ok(u)
@@ -1426,7 +1426,12 @@ impl Args<'_> {
                 let all = self.asked.take();
                 // Each one once.
                 let mut asked = st(" ");
-                for w in all.split_whitespace() {
+                let mut i = 0;
+                loop {
+                    let w = crate::text::word(&all, &mut i);
+                    if w.is_empty() {
+                        break;
+                    }
                     if !among(w, &asked) {
                         put!(asked, w, ' ');
                     }
@@ -1522,7 +1527,11 @@ impl Args<'_> {
         };
         let mut i = 0;
         let mut all = String::new();
-        for o in ok.split_whitespace() {
+        loop {
+            let o = nth(ok, i);
+            if o.is_empty() {
+                break;
+            }
             if is(o, w) {
                 return i;
             }
@@ -2305,7 +2314,7 @@ impl Interp {
                     self.more = self.waits(name, e, prog, i);
                     let v = self.stmt_value(e, line, true)?;
                     let v = match v {
-                        Value::List(_) if is_meshes(&v) && !name.starts_with("_") => mesh_val(to_mesh(&v).unwrap()),
+                        Value::List(_) if is_meshes(&v) && !starts(name, "_") => mesh_val(to_mesh(&v).unwrap()),
                         other => other,
                     };
                     if is_meshes(&v) {
@@ -2320,7 +2329,7 @@ impl Interp {
                             late.0 = name;
                             std::mem::swap(&mut self.owed, &mut late.1);
                         }
-                        if !name.starts_with('_') {
+                        if !starts(name, "_") {
                             // Shown as it is until the rest is done, only to hold its place.
                             if late.0.is_empty() || !is(name, late.0) || self.scene.part(name).is_none() {
                                 self.scene.set_part(name, mm.dup(), None);
@@ -2359,7 +2368,7 @@ impl Interp {
     fn pieces(&mut self, name: &str, m: &Mesh) {
         if let Some(c) = self.loose.take() {
             let n = shells(m);
-            if n > 1 && !name.starts_with('_') {
+            if n > 1 && !starts(name, "_") {
                 self.note(words!(name, w!(" is "), n, t!(" separate pieces: what was added near ("), Fixed(c.x, 3), w!(", "), Fixed(c.y, 3), w!(", "), Fixed(c.z, 3), t!(") does not touch the rest")));
             }
         }
@@ -2648,7 +2657,7 @@ impl Interp {
                 }
                 if let (true, Some(Expr::Name(n))) = (is(name, "inst") || is(name, "instance"), args.first()) {
                     let mut n = n.as_str();
-                    while n.starts_with("_") {
+                    while starts(n, "_") {
                         n = n.get(1..).unwrap_or("");
                     }
                     kw.put(("_n", false, text_val(st(n))));
@@ -4148,7 +4157,7 @@ fn word(v: &Value) -> &str {
 /// `x_l`, which a bone listed later may replace. A head that is no point is the parent's tail.
 fn grow(r: &mut Rig, x: &[Value], size: Real, other: bool) -> Result<(), Fail> {
     let (n, u) = (x.first().map_or("", word), x.get(3).map_or("", word));
-    if other && !n.ends_with("_l") {
+    if other && !ends(n, "_l") {
         return Ok(());
     }
     let at = |v: Option<&Value>| -> Option<V3> {
@@ -4163,7 +4172,7 @@ fn grow(r: &mut Rig, x: &[Value], size: Real, other: bool) -> Result<(), Fail> {
         _ => r.find(u, other).or_else(|| r.find(u, false)),
     };
     let old = r.find(n, other);
-    if let (Some(up), Some(tail), false) = (up, at(x.get(2)), n.is_empty() || n.contains(' ') || w!("move").is(n) || (old.is_some() && !n.ends_with("_r"))) {
+    if let (Some(up), Some(tail), false) = (up, at(x.get(2)), n.is_empty() || has(n, " ") || w!("move").is(n) || (old.is_some() && !ends(n, "_r"))) {
         if let Some(head) = at(x.get(1)).or_else(|| r.bones.get(up).map(|b| b.tail)) {
             if old.is_none() {
                 put!(r.names, ' ', n.span(0, n.len().minus(other as usize)), if other { "r" } else { "" });
@@ -4541,10 +4550,10 @@ fn preset(m: &mut Material, name: &str) -> bool {
         // three make coloured noise.
         m.sss = rl(1.0);
         m.sss_radius = V3::splat(rl(0.0013));
-    } else if w!("wood").within(&n) || w!("oak").within(&n) || w!("walnut").within(&n) || n.starts_with("pine") {
+    } else if w!("wood").within(&n) || w!("oak").within(&n) || w!("walnut").within(&n) || starts(&n, "pine") {
         m.set_shader_kind(SH_WOOD);
         m.roughness = rl(0.55);
-        m.color = if w!("walnut").within(&n) { vf(0.15, 0.075, 0.038) } else if n.starts_with("pine") { vf(0.62, 0.43, 0.25) } else { vf(0.5, 0.31, 0.16) };
+        m.color = if w!("walnut").within(&n) { vf(0.15, 0.075, 0.038) } else if starts(&n, "pine") { vf(0.62, 0.43, 0.25) } else { vf(0.5, 0.31, 0.16) };
         m.color2 = m.color.mul(rl(0.5));
         m.shader_scale = rl(-6.0);
     } else if w!("marble").within(&n) {
