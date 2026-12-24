@@ -1,0 +1,529 @@
+// The file formats beside GLB, OBJ, STL and 3MF. What is fixed of each is a pattern in files.txt, which
+// `fill` goes through; the solids of a STEP file are made here.
+
+use crate::at::cold::{At, AtMut};
+use crate::conv::{Shift, Strict};
+use crate::export::{mean_color, solid, unit_mm};
+use crate::math::*;
+use crate::mesh::*;
+use crate::packed::{DATA, STARTS};
+use crate::text::{Fail, Piece, Sep};
+use crate::uv::inflate;
+
+// The patterns, by their numbers for `unpacked`.
+const STEP: usize = 7;
+
+
+/// A part as the patterns see it.
+#[derive(Clone, Copy)]
+struct Shape<'a> {
+    name: &'a str,
+    m: &'a Mesh,
+}
+
+/// What a pattern is filled with.
+#[derive(Drop)]
+struct Fill<'a> {
+    /// All the packed texts.
+    texts: Vec<u8>,
+    out: String,
+    parts: Vec<Shape<'a>>,
+    /// The part, and the vector whose numbers come next.
+    part: usize,
+    at: V3,
+    /// Lists made beforehand, and what is added to the numbers of a STEP file.
+    lists: [String; 2],
+    base: usize,
+}
+
+/// A text in quotes for STEP: letters outside ASCII are written by their numbers.
+#[derive(Clone, Copy)]
+struct Step<'a>(&'a str);
+
+impl<'a> Piece for Step<'a> {
+    #[inline(never)]
+    fn put_to(self, out: &mut String) {
+        put!(*out, '\'');
+        for u in self.0.encode_utf16() {
+            if u == 39 || u == 92 {
+                put!(*out, (u & 127) as u8 as char);
+            }
+            if u >= 32 && u < 127 {
+                put!(*out, (u & 127) as u8 as char);
+            } else {
+                put!(*out, "\\X2\\");
+                for k in 1..5u32 {
+                    put!(*out, (*b"0123456789ABCDEF".at((u as usize).rsh(16u32.minus(k.times(4))) & 15)) as char);
+                }
+                put!(*out, "\\X0\\");
+            }
+        }
+        put!(*out, '\'');
+    }
+}
+
+/// A number with a point, as STEP wants it.
+#[derive(Clone, Copy)]
+struct Dot(Real);
+
+impl Piece for Dot {
+    #[inline(never)]
+    fn put_to(self, out: &mut String) {
+        let at = out.len();
+        put!(*out, (self.0 * 1e9).round() / 1e9 + 0.0);
+        if !out.as_bytes().iter().skip(at).any(|b| *b == b'.') {
+            put!(*out, '.');
+        }
+    }
+}
+
+impl<'a> Fill<'a> {
+    #[inline(never)]
+    fn new(parts: &Vec<(&'a str, &'a Mesh)>) -> Fill<'a> {
+        let mut all = Vec::new();
+        for (name, m) in parts {
+            all.put(Shape { name, m });
+        }
+        let end = STARTS.len().minus(1);
+        Fill { texts: inflate(DATA, *STARTS.at(end)), out: String::new(), parts: all, part: 0, at: V3::zero(), lists: [String::new(), String::new()], base: 0 }
+    }
+
+    /// Adds pattern `k`.
+    #[inline(never)]
+    fn add(&mut self, k: usize) {
+        self.fill(*STARTS.at(k), *STARTS.at(k.up()));
+    }
+
+    /// Goes through the pattern from byte `i` of the texts to `end`, or to the end of the loop there.
+    #[inline(never)]
+    fn fill(&mut self, i: usize, end: usize) -> usize {
+        let mut i = i;
+        while i < end {
+            calm();
+            let c = *self.texts.at(i);
+            i = i.up();
+            if c != b'~' {
+                put!(self.out, c as char);
+                continue;
+            }
+            let c = *self.texts.at(i);
+            i = i.up();
+            let p = self.parts.get(self.part);
+            match c {
+                b';' => put!(self.out, '\n'),
+                b'x' => put!(self.out, Dot(self.at.x)),
+                b'y' => put!(self.out, Dot(self.at.y)),
+                b'z' => put!(self.out, Dot(self.at.z)),
+                b'i' => put!(self.out, self.part),
+                b'C' => self.at = p.map_or(V3::zero(), |p| srgb3(mean_color(&p.m.mat))),
+                b'S' => put!(self.out, Step(p.map_or("", |p| p.name))),
+                b'A' => put!(self.out, &self.lists[0]),
+                b'B' => put!(self.out, &self.lists[1]),
+                b'#' => {
+                    let mut n = 0usize;
+                    while let Some(d) = self.texts.get(i).filter(|d| d.is_ascii_digit()) {
+                        n = n.times(10).plus((*d & 15) as usize);
+                        i = i.up();
+                    }
+                    put!(self.out, '#', self.base.plus(n));
+                }
+                _ => return i,
+            }
+        }
+        i
+    }
+}
+
+/// A colour of linear light as sRGB, to four places.
+#[inline(never)]
+fn srgb3(c: V3) -> V3 {
+    let f = |x: Real| (clamp(crate::render::srgb(x), rl(0.0), rl(1.0)) * 1e4).round() / 1e4;
+    v3(f(c.x), f(c.y), f(c.z))
+}
+
+// ------------------------------------------------------------------ flat faces
+
+/// For each side of the triangles, 3 to one, the side that runs back along it, or `usize::MAX`.
+#[inline(never)]
+fn twins(ts: &Vec<[u32; 3]>) -> Vec<usize> {
+    let mut keys = room(ts.len().times(3));
+    for t in ts {
+        for k in 0..3usize {
+            let (a, b) = (*t.at(k), *t.at(k.up().modulo(3)));
+            keys.put(pkey(a.min(b), a.max(b)));
+        }
+    }
+    let ord = sort_order(&keys);
+    let mut out = filled(keys.len(), usize::MAX);
+    let from = |s: usize| *ts.at(s / 3).at(s % 3);
+    let mut i = 0;
+    while i.up() < ord.len() {
+        let mut n = 1;
+        while i.plus(n) < ord.len() && keys.at(*ord.at(i.plus(n))) == keys.at(*ord.at(i)) {
+            n = n.up();
+        }
+        let (a, b) = (*ord.at(i), *ord.at(i.up()));
+        if n == 2 && from(a) != from(b) {
+            *out.at_mut(a) = b;
+            *out.at_mut(b) = a;
+        }
+        i = i.plus(n);
+    }
+    discard(ord);
+    discard(keys);
+    out
+}
+
+/// The side after `s` in its triangle.
+#[inline(never)]
+fn after(s: usize) -> usize {
+    if s % 3 == 2 { s.minus(2) } else { s.up() }
+}
+
+/// A triangle mesh with its triangles in groups that lie in one plane.
+#[derive(Drop)]
+struct Flats {
+    vs: Vec<V3>,
+    ts: Vec<[u32; 3]>,
+    twin: Vec<usize>,
+    /// The group of each triangle, and the normal of each group.
+    of: Vec<usize>,
+    normal: Vec<V3>,
+}
+
+impl Flats {
+    /// `tol`: how far off its plane a corner may be.
+    #[inline(never)]
+    fn new(vs: Vec<V3>, ts: Vec<[u32; 3]>, tol: Real) -> Flats {
+        let twin = twins(&ts);
+        let mut f = Flats { of: filled(ts.len(), usize::MAX), normal: Vec::new(), vs, ts, twin };
+        // The largest triangle that is left says where the next plane is.
+        let mut keys = room(f.ts.len());
+        for t in 0..f.ts.len() {
+            keys.put(!fkey(f.across(t).len2()));
+        }
+        let mut todo = Vec::new();
+        for t in &sort_order(&keys) {
+            if *f.of.at(*t) != usize::MAX {
+                continue;
+            }
+            let (g, n, o) = (f.normal.len(), f.across(*t).norm(), f.corner(t.times(3)));
+            f.normal.put(n);
+            *f.of.at_mut(*t) = g;
+            todo.put(*t);
+            while let Some(t) = todo.pop() {
+                for s in t.times(3)..t.times(3).plus(3) {
+                    let b = *f.twin.at(s);
+                    if b == usize::MAX {
+                        continue;
+                    }
+                    let u = b / 3;
+                    // Its third corner; the other two are in the plane.
+                    let q = f.corner(after(after(b)));
+                    let a = f.across(u);
+                    let wide = a.len() > tol * f.corner(b).sub(f.corner(after(b))).len();
+                    if *f.of.at(u) == usize::MAX && q.sub(o).dot(n).abs() <= tol && !(wide && a.dot(n) <= rl(0.0)) {
+                        *f.of.at_mut(u) = g;
+                        todo.put(u);
+                    }
+                }
+            }
+        }
+        discard(keys);
+        discard(todo);
+        f
+    }
+
+    /// The vertex that side `s` starts from.
+    #[inline(never)]
+    fn start(&self, s: usize) -> usize {
+        *self.ts.at(s / 3).at(s % 3) as usize
+    }
+
+    #[inline(never)]
+    fn corner(&self, s: usize) -> V3 {
+        *self.vs.at(self.start(s))
+    }
+
+    /// The normal of triangle `t`, as long as twice its area.
+    #[inline(never)]
+    fn across(&self, t: usize) -> V3 {
+        let a = self.corner(t.times(3));
+        self.corner(t.times(3).plus(1)).sub(a).cross(self.corner(t.times(3).plus(2)).sub(a))
+    }
+
+    /// Whether side `s` is on the outline of its group.
+    #[inline(never)]
+    fn rim(&self, s: usize) -> bool {
+        let b = *self.twin.at(s);
+        b == usize::MAX || self.of.at(b / 3) != self.of.at(s / 3)
+    }
+
+    /// The outlines of each group as lists of sides, those around it before its holes.
+    #[inline(never)]
+    fn loops(&self) -> Vec<Vec<Vec<usize>>> {
+        let mut out = Vec::new();
+        while out.len() < self.normal.len() {
+            out.put(Vec::new());
+        }
+        let mut done = filled(self.twin.len(), false);
+        for s in 0..done.len() {
+            let (mut l, mut s, mut n) = (Vec::new(), s, V3::zero());
+            while !*done.at(s) && self.rim(s) {
+                *done.at_mut(s) = true;
+                l.put(s);
+                n = n.add(self.corner(s).cross(self.corner(after(s))));
+                // On round the end of the side, through the triangles of the group there.
+                s = after(s);
+                while !self.rim(s) {
+                    s = after(*self.twin.at(s));
+                }
+            }
+            if !l.is_empty() {
+                let g = *self.of.at(s / 3);
+                let all = out.at_mut(g);
+                all.put(l);
+                if n.dot(*self.normal.at(g)) > rl(0.0) {
+                    let k = all.len().minus(1);
+                    all.swap(0, k);
+                }
+            }
+        }
+        discard(done);
+        out
+    }
+
+    /// Which vertices are ends of straight edges between groups: not those inside a group, nor those
+    /// where the outline of two groups goes straight on.
+    #[inline(never)]
+    fn ends(&self) -> Vec<bool> {
+        // How many outlines leave the vertex, and where the first two go.
+        let mut to = filled(self.vs.len(), (0usize, V3::zero(), V3::zero()));
+        for s in 0..self.twin.len() {
+            if self.rim(s) {
+                let v = self.start(s);
+                let d = self.corner(after(s)).sub(*self.vs.at(v));
+                let t = to.at_mut(v);
+                *t = (t.0.up(), if t.0 == 0 { d } else { t.1 }, d);
+            }
+        }
+        let mut out = room(to.len());
+        for (n, a, b) in &to {
+            out.put(*n > 2 || *n > 0 && (a.dot(*b) >= rl(0.0) || a.cross(*b).len() > 1e-6 * a.len() * b.len()));
+        }
+        discard(to);
+        out
+    }
+}
+
+// ------------------------------------------------------------------ STEP
+
+impl<'a> Fill<'a> {
+    /// Adds an entity: each `#` of `t` is followed by the next of `ids`, and `%` stands for the numbers of
+    /// `p`. Gives its number.
+    #[inline(never)]
+    fn put(&mut self, t: &str, ids: &[usize], p: V3) -> usize {
+        self.base = self.base.up();
+        put!(self.out, '#', self.base, '=');
+        let mut k = 0;
+        for c in t.bytes() {
+            if c == b'%' {
+                put!(self.out, Dot(p.x), ',', Dot(p.y), ',', Dot(p.z));
+            } else {
+                put!(self.out, c as char);
+            }
+            if c == b'#' {
+                put!(self.out, *ids.at(k));
+                k = k.up();
+            }
+        }
+        put!(self.out, ";\n");
+        self.base
+    }
+
+    /// Adds an entity with the numbers in `list`, which it empties, between `t` and `end`.
+    #[inline(never)]
+    fn list(&mut self, t: &str, list: &mut Vec<usize>, end: &str) -> usize {
+        self.base = self.base.up();
+        put!(self.out, '#', self.base, '=', t);
+        for (i, k) in list.iter().enumerate() {
+            put!(self.out, if i > 0 { ",#" } else { "#" }, *k);
+        }
+        list.clear();
+        put!(self.out, end, ";\n");
+        self.base
+    }
+
+    /// Adds the point and the vertex `v` of `f`, unless `made` has them. Gives their numbers.
+    #[inline(never)]
+    fn vertex(&mut self, f: &Flats, v: usize, made: &mut Vec<(usize, usize)>) -> (usize, usize) {
+        if made.at(v).0 == 0 {
+            let p = self.put("CARTESIAN_POINT('',(%))", &[], *f.vs.at(v));
+            *made.at_mut(v) = (p, self.put("VERTEX_POINT('',#)", &[p], V3::zero()));
+        }
+        *made.at(v)
+    }
+
+    /// Adds the straight edge between the corners of `f` at the start of the sides `s` and `t`.
+    #[inline(never)]
+    fn edge(&mut self, f: &Flats, s: usize, t: usize, made: &mut Vec<(usize, usize)>) -> usize {
+        let (a, b) = (self.vertex(f, f.start(s), made), self.vertex(f, f.start(t), made));
+        let d = self.put("DIRECTION('',(%))", &[], f.corner(t).sub(f.corner(s)).norm());
+        let d = self.put("VECTOR('',#,1.)", &[d], V3::zero());
+        let d = self.put("LINE('',#,#)", &[a.0, d], V3::zero());
+        self.put("EDGE_CURVE('',#,#,#,.T.)", &[a.1, b.1, d], V3::zero())
+    }
+
+    /// Adds the closed shells of `f`: the number of each, six times its volume, and the box around it.
+    fn shells(&mut self, f: &Flats) -> Vec<(usize, Real, V3, V3)> {
+        let ends = f.ends();
+        // The vertices so far, and the edges by the side that comes back along them.
+        let (mut made, mut edges) = (filled(ends.len(), (0, 0)), filled(f.twin.len(), 0));
+        // The shells: which one a vertex is on, by the root of its piece, and the faces of each.
+        let mut piece = shells_of(f.ts.as_flattened(), ends.len());
+        let mut shell = filled(ends.len(), usize::MAX);
+        let mut faces: Vec<Vec<usize>> = Vec::new();
+        let (mut sides, mut bounds) = (Vec::new(), Vec::new());
+        for (g, loops) in f.loops().iter().enumerate() {
+            let (mut o, mut along, mut root) = (0, V3::zero(), 0);
+            for l in loops {
+                // From one end of an edge to the next.
+                let first = l.iter().position(|s| *ends.at(f.start(*s))).unwrap_or(0);
+                let at = |i: usize| *l.at(first.plus(i).modulo(l.len()));
+                let mut i = 0;
+                while i < l.len() {
+                    let s = at(i);
+                    i = i.up();
+                    while i < l.len() && !*ends.at(f.start(at(i))) {
+                        i = i.up();
+                    }
+                    let mut e = *edges.at(s);
+                    let new = e == 0;
+                    if new {
+                        e = self.edge(f, s, at(i), &mut made);
+                        *edges.at_mut(*f.twin.at(at(i.minus(1)))) = e;
+                    }
+                    sides.put(self.put(if new { "ORIENTED_EDGE('',*,*,#,.T.)" } else { "ORIENTED_EDGE('',*,*,#,.F.)" }, &[e], V3::zero()));
+                    if o == 0 {
+                        o = made.at(f.start(s)).0;
+                        along = f.corner(at(i)).sub(f.corner(s));
+                        let n = *f.normal.at(g);
+                        along = along.sub(n.mul(along.dot(n))).norm();
+                        root = find(&mut piece, f.start(s));
+                    }
+                }
+                let l = self.list("EDGE_LOOP('',(", &mut sides, "))");
+                bounds.put(self.put(if bounds.is_empty() { "FACE_OUTER_BOUND('',#,.T.)" } else { "FACE_BOUND('',#,.T.)" }, &[l], V3::zero()));
+            }
+            let n = self.put("DIRECTION('',(%))", &[], *f.normal.at(g));
+            let x = self.put("DIRECTION('',(%))", &[], along);
+            let k = self.put("AXIS2_PLACEMENT_3D('',#,#,#)", &[o, n, x], V3::zero());
+            let k = self.put("PLANE('',#)", &[k], V3::zero());
+            let k = self.list("ADVANCED_FACE('',(", &mut bounds, &cat!("),#", k, ",.T.)"));
+            if *shell.at(root) == usize::MAX {
+                *shell.at_mut(root) = faces.len();
+                faces.put(Vec::new());
+            }
+            faces.at_mut(*shell.at(root)).put(k);
+        }
+        let mut out = Vec::new();
+        for l in faces.iter_mut() {
+            out.put((self.list("CLOSED_SHELL('',(", l, "))"), rl(0.0), V3::splat(rl(1e300)), V3::splat(rl(-1e300))));
+        }
+        for s in 0..f.twin.len() {
+            let p = f.corner(s);
+            let k = *shell.at(find(&mut piece, f.start(s)));
+            let o = out.at_mut(k);
+            o.2 = o.2.min(p);
+            o.3 = o.3.max(p);
+            if s % 3 == 0 {
+                o.1 += p.dot(f.across(s / 3));
+            }
+        }
+        out
+    }
+
+    /// Adds a solid for each piece of `f`, one inside out as a hollow of the smallest around it, and
+    /// its look. Lists the two in `lists`.
+    #[inline(never)]
+    fn solids(&mut self, f: &Flats, name: &str) {
+        // The look was the last entity.
+        let style = self.base;
+        let shells = self.shells(f);
+        for l in self.lists.iter_mut() {
+            l.clear();
+        }
+        let mut hollows = filled(shells.len(), usize::MAX);
+        for (i, h) in shells.iter().enumerate() {
+            let mut best = rl(1e300);
+            for (k, s) in shells.iter().enumerate() {
+                if h.1 < rl(0.0) && s.1 > rl(0.0) && s.1 < best && s.2.min(h.2) == s.2 && s.3.max(h.3) == s.3 {
+                    best = s.1;
+                    *hollows.at_mut(i) = k;
+                }
+            }
+        }
+        for (i, s) in shells.iter().enumerate() {
+            if *hollows.at(i) != usize::MAX {
+                continue;
+            }
+            let mut l = Vec::new();
+            for (k, h) in shells.iter().enumerate() {
+                if *hollows.at(k) == i {
+                    l.put(self.put("ORIENTED_CLOSED_SHELL('',*,#,.T.)", &[h.0], V3::zero()));
+                }
+            }
+            let more = !l.is_empty();
+            let t = cat!(if more { "BREP_WITH_VOIDS(" } else { "MANIFOLD_SOLID_BREP(" }, Step(name), ",#", s.0, if more { ",(" } else { "" });
+            let k = self.list(&t, &mut l, if more { "))" } else { ")" });
+            discard(t);
+            discard(l);
+            put!(self.lists[0], ",#", k);
+            let k = self.put("STYLED_ITEM('',(#),#)", &[style, k], V3::zero());
+            put!(self.lists[1], Sep, '#', k);
+        }
+        discard(hollows);
+        discard(shells);
+    }
+
+    /// Adds part `i` as a product.
+    #[inline(never)]
+    fn product(&mut self, i: usize, unit: &str) -> Result<(), Fail> {
+        let Shape { name, m } = *self.parts.at(i);
+        let (vs, ts) = solid("STEP", name, m, unit_mm(unit))?;
+        self.part = i;
+        self.add(STEP + 1);
+        self.base = self.base.plus(7);
+        let (lo, hi) = extent(&vs);
+        let f = Flats::new(vs, ts, hi.sub(lo).len() * 2e-7);
+        self.solids(&f, name);
+        discard(f);
+        self.add(STEP + 2);
+        if self.parts.len() > 1 {
+            self.add(STEP + 4);
+        }
+        self.base = self.base.plus(13);
+        Ok(())
+    }
+}
+
+/// STEP (ISO 10303-21, AP214) in millimetres, Z up: a solid of plane faces for each piece of a part,
+/// with the name and the colour of the part. Several parts are an assembly.
+pub fn step(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, Fail> {
+    let mut f = Fill::new(parts);
+    f.add(STEP);
+    f.base = 20;
+    if parts.len() > 1 {
+        f.add(STEP + 3);
+    }
+    let mut r = Ok(());
+    for i in 0..parts.len() {
+        if r.is_ok() {
+            r = f.product(i, unit);
+        }
+    }
+    put!(f.out, t!("ENDSEC;\nEND-ISO-10303-21;\n"));
+    let out = std::mem::take(&mut f.out).into_bytes();
+    discard(f);
+    r.map(|_| out)
+}

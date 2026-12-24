@@ -447,6 +447,28 @@ fn put_length(s: &mut String, key: &str, x: Real) {
     put!(*s, key, (x * 1e6).round() / 1e6 + 0.0, '"');
 }
 
+/// The triangles of a part for a file of `kind` that takes closed solids only, `mm` times as large.
+#[inline(never)]
+pub fn solid(kind: &str, name: &str, m: &Mesh, mm: Real) -> Result<(Vec<V3>, Vec<[u32; 3]>), Fail> {
+    let r = report(m);
+    if !r.watertight && r.tris > 0 {
+        return Err(words!(kind, w!(": part '"), name, t!("' is not watertight ("), r.boundary_edges, w!(" open and "), r.nonmanifold_edges, t!(" non-manifold edges)")));
+    }
+    let (mut vs, ts) = m.tri_mesh();
+    // Near the origin the volume keeps its digits.
+    let (o, mut near) = (vs.first().map_or(V3::zero(), |p| *p), room(vs.len()));
+    for p in &mut vs {
+        near.put(p.sub(o));
+        *p = p.mul(mm);
+    }
+    let v = tri_volume(&near, &ts);
+    discard(near);
+    if !v.is_finite() || v <= rl(0.0) {
+        return Err(words!(kind, w!(": part '"), name, t!("' is empty, flat or inside out")));
+    }
+    Ok((vs, ts))
+}
+
 /// Core 3MF: each part is an object with its name and base colour, in millimetres, Z up. Copies made
 /// by inst are parts of their own, already in place. Coordinates are rounded to a nanometre.
 #[inline(never)]
@@ -467,27 +489,16 @@ pub fn mf3(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, Fail> {
     }
     put!(s, "</basematerials>");
     for (i, (name, m)) in parts.iter().enumerate() {
-        let r = report(m);
-        if !r.watertight && r.tris > 0 {
-            return Err(words!(w!("3MF: part '"), name, t!("' is not watertight ("), r.boundary_edges, w!(" open and "), r.nonmanifold_edges, t!(" non-manifold edges)")));
-        }
-        let (mut vs, ts) = m.tri_mesh();
+        let (vs, ts) = solid("3MF", name, m, mm)?;
         put!(s, w!("<object id=\""), i.plus(2), w!("\" name=\""), Xml(name), t!("\" pid=\"1\" pindex=\""), i, t!("\"><mesh><vertices>"));
-        let o = vs.first().map_or(V3::zero(), |p| *p);
-        for p in &mut vs {
+        for p in &vs {
             put!(s, "<vertex");
-            put_length(&mut s, " x=\"", p.x * mm);
-            put_length(&mut s, " y=\"", p.y * mm);
-            put_length(&mut s, " z=\"", p.z * mm);
+            put_length(&mut s, " x=\"", p.x);
+            put_length(&mut s, " y=\"", p.y);
+            put_length(&mut s, " z=\"", p.z);
             put!(s, "/>");
-            // From here on only the volume is wanted: near the origin it keeps its digits.
-            *p = p.sub(o);
         }
-        let v = tri_volume(&vs, &ts);
         discard(vs);
-        if !v.is_finite() || v <= rl(0.0) {
-            return Err(words!(w!("3MF: part '"), name, t!("' is empty, flat or inside out")));
-        }
         put!(s, t!("</vertices><triangles>"));
         for t in &ts {
             put!(s, "<triangle v1=\"", t[0], "\" v2=\"", t[1], "\" v3=\"", t[2], "\"/>");
@@ -547,7 +558,7 @@ fn zip(files: [(&str, &str); 3]) -> Vec<u8> {
 
 /// The colour of a material where Bob's procedural shaders are unknown: the pattern's mean.
 #[inline(never)]
-fn mean_color(mt: &Material) -> V3 {
+pub fn mean_color(mt: &Material) -> V3 {
     if mt.shader.is_empty() { mt.color } else { mt.color.add(mt.color2).mul(rl(0.5)) }
 }
 
