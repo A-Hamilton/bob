@@ -38,11 +38,31 @@ camera((3,-6,4), look=(0,0,0))
         self.assertEqual([n["mesh"] for n in nodes if "mesh" in n], [0, 0, 1, 1])
         self.assertEqual([n["name"] for n in nodes[:4]], ["part_0", "part_1", "other_0", "other_1"])
         self.assertEqual(len(doc["meshes"]), 2)
-        self.assertEqual(len(doc["accessors"]), 6)
+        # Equal parts have the same normals and triangles, and each its own points, name and material.
+        one, two = (m["primitives"][0] for m in doc["meshes"])
+        self.assertEqual(len(doc["accessors"]), 4)
+        self.assertEqual((one["indices"], one["attributes"]["NORMAL"]), (two["indices"], two["attributes"]["NORMAL"]))
+        self.assertNotEqual(one["attributes"]["POSITION"], two["attributes"]["POSITION"])
+        self.assertEqual((one["material"], two["material"]), (0, 1))
         self.assertEqual([m["name"] for m in doc["materials"]], ["steel", "aluminum"])
         self.assertEqual(nodes[1]["matrix"], [0,0,-2,0, 0,4,0,0, 3,0,0,0, 1,3,-2,1])
         self.assertEqual(doc["scenes"][0]["nodes"], list(range(len(nodes))))
         self.assertIn("camera", nodes[-1])
+
+    def test_only_equal_parts_share(self):
+        doc = self.export("""
+a = cyl(1,2,segs=12)
+b = cyl(1,2,segs=12, at=(5,0,0)) | mat("steel") | pivot((5,0,0))
+turned = cyl(1,2,segs=12) | rot(ry=90)
+larger = cyl(1.001,2,segs=12)
+smooth = cyl(1,2,segs=12, at=(0,5,0)) | smooth(180)
+""")
+        of = {n["name"]: doc["meshes"][n["mesh"]]["primitives"][0] for n in doc["nodes"] if "mesh" in n}
+        used = {k: (p["indices"], p["attributes"]["NORMAL"]) for k, p in of.items()}
+        self.assertEqual(used["a"], used["b"])
+        self.assertEqual(len(set(used.values())), len(used) - 1)
+        self.assertEqual(len({p["attributes"]["POSITION"] for p in of.values()}), len(of))
+        self.assertNotEqual(of["a"]["material"], of["b"]["material"])
 
     def test_deleted_and_replaced_parts(self):
         doc = self.export("""

@@ -29,6 +29,20 @@ def triangles(doc, binary):
     return out
 
 
+def apart(path):
+    """The size of the file if each mesh had numbers of its own: Bob stores equal normals and triangles once."""
+    doc, binary = read_glb(path)
+    size, seen = os.path.getsize(path), set()
+    for mesh in doc['meshes']:
+        for prim in mesh['primitives']:
+            for i in (*prim['attributes'].values(), prim['indices']):
+                if i in seen:
+                    # The numbers, and an accessor and a view in the JSON.
+                    size += doc['bufferViews'][doc['accessors'][i]['bufferView']]['byteLength'] + 120
+                seen.add(i)
+    return size
+
+
 class Merge(unittest.TestCase):
     def run_on(self, text):
         with tempfile.TemporaryDirectory() as d:
@@ -39,7 +53,7 @@ class Merge(unittest.TestCase):
             old, new = read_glb(a), read_glb(b)
             self.assertEqual(triangles(*old), triangles(*new))
             self.assertEqual([n.get('name') for n in old[0]['nodes']], [n.get('name') for n in new[0]['nodes']][:len(old[0]['nodes'])])
-            self.assertLessEqual(os.path.getsize(b), os.path.getsize(a) + 200)
+            self.assertLessEqual(os.path.getsize(b), apart(a) + 200)
             return new[0], sum('mesh' in n for n in old[0]['nodes']), sum('mesh' in n for n in new[0]['nodes'])
 
     def test_one_draw_call_for_each_material(self):
