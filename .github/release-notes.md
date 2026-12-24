@@ -9,11 +9,11 @@ Bob 1.3
 - **FBX:** `bob-fbx`, a separate download, writes skeletons, clips and shapes to FBX ([how](https://github.com/bndrwe/bob/blob/main/docs/FBX.md)).
 - **Checks inside a script:** `assert clearance(a, b) >= 0.2` stops with a message when a part does not fit. Also `connected`, `grounded`, `swing_clear`, `slide_clear` and more.
 - **More tools:** `scatter` puts things on a surface, `repair` closes loaded meshes, `deform` can shear and add noise, `sweep` has round caps.
-- **Faster:** @FAST@
+- **Faster:** cuts and joins one after another build up to 30x faster (a plate with 160 cuts: 0.055 s, before 1.68 s), 400 separate parts 3x faster, rendering takes about 5% less time, and walking characters build in 20% less.
 - **Fixes:** cuts that end flush with a surface go all the way through on big parts, bevels keep their width on corners that are not square, shells no longer pass through themselves, and mistakes that used to crash now give a clear error.
 - **Changed:** `subsurf(crease=true)` now keeps edges sharper than 20 degrees (before: 55), and of two parts with a face in the same plane the one added later shows. `clearance()` gives the right distance for bars that cross.
 - **Graphics cards:** people report that the check passed on RTX 2050, 4070 and 4090 laptop cards and on a first AMD card, a Radeon 880M on Linux. AMD, and Metal on the Mac, stay experimental: `bob-gpu check` tests yours.
 
 Thanks to everyone who sent code, ideas and reports: Adam Hamilton, EagleEye-0101, flawnull, kozhini, mattiaburati, passeth, reneleonhardt, SalmanDEmad, ShuaixinHuang, Simon Driescher, sivasaiboggu and YichengQiao.
 
-The proved program for 64-bit Linux is `bob-linux-x86_64` (@BYTES@ bytes). Install: see the [README](https://github.com/bndrwe/bob#readme).
+The proved program for 64-bit Linux is `bob-linux-x86_64` (1,253,449 bytes). Install: see the [README](https://github.com/bndrwe/bob#readme).

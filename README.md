@@ -5,7 +5,7 @@
 </picture>
 </h1>
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.14 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.25 MB file, no dependencies.
 
 > **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
 > reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
@@ -15,11 +15,10 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88). Setup and capability questions: [FAQ](docs/FAQ.md).
 
-- **Small:** one static binary of 1,138,745 bytes, no dependencies.
-- **Fast:** on Bob's 31-part benchmark set, up to 409x faster than Blender (218x on average) and
-  up to 3.1x faster than Sculta (2.0x on average) ([numbers and limits](#benchmarks)). Many cuts
-  on one big part stay fast: a 384x192 sphere with 268 overlapping crater cuts builds in about 2 s,
-  every part watertight.
+- **Small:** one static binary of 1,253,449 bytes, no dependencies.
+- **Fast:** on Bob's 31-part benchmark set, up to 626x faster than Blender (265x on average) and
+  up to 2.8x faster than Sculta 0.5.0 (2.0x on average) ([numbers and limits](#benchmarks)). Long scripts
+  stay fast: a plate with 160 cuts, one after another, builds in 0.055 s.
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
   scattering, photo textures, depth of field and lens effects. One line, `photo()`, puts the subject
   in a room with window light and a camera lens.
@@ -313,23 +312,31 @@ and set each part's origin to its centre or base.
 mean over 31 parts; the chess pawn is left out because Blender's script for it uses no boolean, so
 it is not the same job. Every engine starts, builds the part and saves a GLB.
 
-| | Bob | Sculta 0.4.8-dev | Blender 4.0.2 |
+| | Bob | Sculta 0.5.0 | Blender 4.0.2 |
 |---|---|---|---|
-| Whole run (start, build, save GLB) | 3.16 ms | 6.28 ms (2.0x slower) | 688 ms (218x slower) |
-| Modeling step only | 1.03 ms | 2.60 ms (2.5x slower) | 31.4 ms (30x slower) |
-| Peak memory | 1.83 MB | 6.18 MB (3.4x more) | 219 MB (120x more) |
-| Cold start | 0.94 ms | 1.81 ms | 452 ms |
-| Program size | 1.14 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
+| Whole run (start, build, save GLB) | 2.36 ms | 4.68 ms (2.0x slower) | 626 ms (265x slower) |
+| Modeling step only | 0.95 ms | 1.77 ms (1.9x slower) | 29.0 ms (31x slower) |
+| Peak memory | 1.86 MB | 7.97 MB (4.3x more) | 222 MB (120x more) |
+| Cold start | 0.85 ms | 1.53 ms | 413 ms |
+| Program size | 1.25 MB | 7.18 MB | 149 MB, plus 466 MB of libraries |
 | Script size (words and symbols) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
-Bob is faster than Sculta on all 31 parts (1.4x to 3.1x) and faster than Blender on every part's
-whole run (79x to 409x). The machine is shared, so single-part ratios carry some noise. These are
+Bob is faster than Sculta on all 31 parts (1.2x to 2.8x) and faster than Blender on every part's
+whole run (83x to 626x). The machine is shared, so single-part ratios carry some noise. These are
 Bob's own test parts, small and quick to build, so Blender's startup time dominates its numbers.
 
-On a 400-point outline Bob bevels in about 0.02 s, a plate with four 64-sided holes and
-`bevel(all)` builds in about 0.05 s with exact rims, and a 384x192 sphere with 268 overlapping
-crater cuts builds in about 2 s, every part watertight. Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
+The same scripts, unchanged, on Bob and on Sculta 0.5.0, from start to saved GLB (geometric mean):
+
+| | Bob is faster by | Faster on |
+|---|---|---|
+| Sculta's own cut tests | 2.3x | 8 of 8 |
+| Sculta's 100 larger models, up to 30 parts each | 1.7x | 90 of 100 |
+| Scripts that grow: cuts, joins, spheres, loops | 2.1x | 17 of 18 |
+
+A 400-point outline bevels in about 0.01 s, a plate with four 64-sided holes and `bevel(all)` builds
+in about 0.03 s with exact rims, and a 384x192 sphere with 268 crater cuts in about 1.1 s.
+Full method and per-part tables: [bench/results/BLENDER.md](bench/results/BLENDER.md).
 Charts: [bench/results/figures/benchmarks.pdf](bench/results/figures/benchmarks.pdf).
 
 To run them: `python3 bench/compare.py` checks and times every part against Sculta,
