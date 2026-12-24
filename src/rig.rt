@@ -414,7 +414,7 @@ pub use heat::{bend, mark, mix, rebind, weights};
 
 mod heat {
     use super::*;
-    use crate::at::{At, AtMut};
+    use crate::at::{At, AtMut, Span};
 
     /// A number that tells `verts` (and `h`) from others.
     #[inline(never)]
@@ -571,19 +571,29 @@ mod heat {
                 last = *i;
             }
         }
-        let face = rig.find("head", false).unwrap_or(ROOT);
+        let segs = segments(rig, rig.find("head", false).unwrap_or(ROOT));
         let flip = if vol < rl(0.0) { rl(-4.0) } else { rl(4.0) };
         let mut i = 0;
         while i < v.len() {
             let r = v.at_mut(i);
             r.p = *m.verts.at(i);
             r.n = r.n.norm().mul(flip);
-            r.owned(rig, face);
+            r.owned(&segs);
             i += 1;
         }
+        discard(segs);
         islands(&mut v, &near, rig.bones.len());
+        // The neighbours of all vertices in one list, each with the heat that goes between the two: with
+        // 1 / distance^2.
+        let (mut from, mut links) = (room(v.len()), Vec::new());
+        for (r, near) in v.iter().zip(near.iter()) {
+            from.put(links.len());
+            for j in near {
+                links.put((*j, 1.0 / (r.p.sub(v.at(*j as usize).p).len2() + 1e-18)));
+            }
+        }
         // Sweeps over the vertices, forth and back, until nothing moves much.
-        let mut heat = filled(rig.bones.len(), rl(0.0));
+        let mut heat = [rl(0.0); 128];
         let mut round = 0;
         while round < 400 {
             calm();
@@ -594,13 +604,14 @@ mod heat {
                 let k = if round % 2 == 0 { i } else { v.len().minus(i).minus(1) };
                 if v.at(k).hot {
                     calm = false;
-                    spread(&mut v, k, near.at(k), &mut heat);
+                    spread(&mut v, k, links.span(*from.at(k), from.get(k.plus(1)).copied().unwrap_or(links.len())), &mut heat);
                 }
             }
             round = if calm { 400 } else { round.plus(1) };
         }
-        discard(heat);
         discard(near);
+        discard(links);
+        discard(from);
         for r in v.iter_mut() {
             // The last hundredth of a share goes, which keeps far bones out without a step.
             r.s.even(rl(0.01));
@@ -626,42 +637,54 @@ mod heat {
             o
         }
 
-        /// Gives the vertex to the bone it is nearest to; `face` is the head.
-        fn owned(&mut self, rig: &Rig, face: usize) {
+        /// Gives the vertex to the bone it is nearest to.
+        fn owned(&mut self, segs: &Vec<(usize, V3, V3, Real)>) {
             let mut best = (0, rl(1e300), rl(1.0));
-            let mut i = 0;
-            let all = rig.bones.len().times(2);
-            while i < all || (i == all && face != ROOT) {
-                let j = if i < all { i / 2 } else { face };
-                let b = rig.get(j);
-                let (mut n, mut a, mut d) = (j, b.head, b.tail.sub(b.head));
-                if i == all {
-                    // An upright head has a jaw in front of the neck.
-                    d = v3(rl(0.0), d.z * -0.7, d.z * -0.3);
-                } else if i % 2 == 1 {
-                    // What joins a bone to a child that starts away from it: a hip, a shoulder.
-                    n = b.up;
-                    if n != ROOT {
-                        let u = rig.get(n);
-                        d = a.sub(nearest(a, u.head, u.tail.sub(u.head)).0);
-                        a = a.sub(d);
-                    }
+            for (n, a, d, l) in segs {
+                let (q, past) = nearest(self.p, *a, *d, *l);
+                let e = q.sub(self.p);
+                // Where two bones meet, the one that points more toward the vertex has it.
+                let cost = e.len() + fmax(self.n.dot(e), rl(0.0)) + past * 0.01;
+                if cost < best.1 {
+                    best = ((*n).min(255) as u8, cost, e.len2());
                 }
-                if n != ROOT && rig.get(n).on && b.on {
-                    let (q, past) = nearest(self.p, a, d);
-                    let e = q.sub(self.p);
-                    // Where two bones meet, the one that points more toward the vertex has it.
-                    let cost = e.len() + fmax(self.n.dot(e), rl(0.0)) + past * 0.01;
-                    if cost < best.1 {
-                        best = (n.min(255) as u8, cost, e.len2());
-                    }
-                }
-                i = i.up();
             }
             self.own = (best.0, best.2);
             self.s.b[0] = best.0;
             self.s.w[0] = rl(1.0);
         }
+    }
+
+    /// What a vertex can be near to: the bone, where it starts, the way to its end and how long that is.
+    /// `face` is the head.
+    #[inline(never)]
+    fn segments(rig: &Rig, face: usize) -> Vec<(usize, V3, V3, Real)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        let all = rig.bones.len().times(2);
+        while i < all || (i == all && face != ROOT) {
+            let j = if i < all { i / 2 } else { face };
+            let b = rig.get(j);
+            let (mut n, mut a, mut d) = (j, b.head, b.tail.sub(b.head));
+            if i == all {
+                // An upright head has a jaw in front of the neck.
+                d = v3(rl(0.0), d.z * -0.7, d.z * -0.3);
+            } else if i % 2 == 1 {
+                // What joins a bone to a child that starts away from it: a hip, a shoulder.
+                n = b.up;
+                if n != ROOT {
+                    let u = rig.get(n);
+                    let k = u.tail.sub(u.head);
+                    d = a.sub(nearest(a, u.head, k, k.len()).0);
+                    a = a.sub(d);
+                }
+            }
+            if n != ROOT && rig.get(n).on && b.on {
+                out.put((n, a, d, d.len()));
+            }
+            i = i.up();
+        }
+        out
     }
 
     /// Turns the squared distance of each vertex to its bone into the heat that it gets from it. In a
@@ -708,26 +731,35 @@ mod heat {
         discard(best);
     }
 
-    /// One step of the heat at vertex `i` with its neighbours `near`, which look again if it changed.
+    /// One step of the heat at vertex `i` with its neighbours `near` (see `weights`), which look again if it changed.
     /// `heat` has a zero for each bone, before and after.
     #[inline(never)]
-    fn spread(v: &mut Vec<Rest>, i: usize, near: &Vec<u32>, heat: &mut Vec<Real>) {
-        let r = *v.at(i);
-        // The heat of each bone that the vertex and its neighbours have.
-        *heat.at_mut(r.own.0 as usize) = r.own.1;
-        for j in near {
-            let o = v.at(*j as usize);
-            // The heat between two vertices goes with 1 / distance^2.
-            let a = 1.0 / (r.p.sub(o.p).len2() + 1e-18);
-            for (b, w) in o.s.b.iter().zip(o.s.some()) {
-                *heat.at_mut(*b as usize) += *w * a;
+    fn spread(v: &mut Vec<Rest>, i: usize, near: &[(u32, Real)], heat: &mut [Real; 128]) {
+        let own = v.at(i).own;
+        // The heat of each bone that the vertex and its neighbours have, and a bit for each of those bones.
+        // The last bit stands for all from 63 on.
+        heat[own.0 as usize % 128] = own.1;
+        let mut some = 1u64 << own.0.min(63);
+        for (j, a) in near {
+            let o = &v.at(*j as usize).s;
+            for z in [0, 1, 2, 3] {
+                let b = o.b[z % 4];
+                heat[b as usize % 128] += o.w[z % 4] * *a;
+                some |= 1u64 << b.min(63);
             }
         }
         let mut s = NONE;
-        for (b, h) in heat.iter_mut().enumerate() {
-            if *h > rl(0.0) {
-                s.take(b.min(255) as u8, *h);
-                *h = rl(0.0);
+        while some != 0 {
+            let mut b = some.trailing_zeros() as usize;
+            some &= some.wrapping_sub(1);
+            let end = if b < 63 { b } else { MOST };
+            while b <= end {
+                let h = heat[b % 128];
+                if h > rl(0.0) {
+                    s.take(b.min(255) as u8, h);
+                    heat[b % 128] = rl(0.0);
+                }
+                b += 1;
             }
         }
         s.even(rl(0.0));
@@ -736,18 +768,19 @@ mod heat {
         r.s = s;
         r.hot = false;
         if moved {
-            for j in near {
+            for (j, _) in near {
                 calm();
                 v.at_mut(*j as usize).hot = true;
             }
         }
     }
 
-    /// The point of the segment from `a` along `d` nearest to `p`, and how far past its ends `p` is.
-    #[inline(never)]
-    fn nearest(p: V3, a: V3, d: V3) -> (V3, Real) {
+    /// The point of the segment from `a` along `d`, which is `l` long, nearest to `p`, and how far past its
+    /// ends `p` is.
+    #[inline(always)]
+    fn nearest(p: V3, a: V3, d: V3, l: Real) -> (V3, Real) {
         let t = p.sub(a).dot(d) / fmax(d.len2(), rl(1e-30));
         let u = clamp(t, rl(0.0), rl(1.0));
-        (a.add(d.mul(u)), ((t - u) * d.len()).abs())
+        (a.add(d.mul(u)), ((t - u) * l).abs())
     }
 }
