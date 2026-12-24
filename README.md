@@ -224,7 +224,8 @@ More scenes are in [examples/](examples).
   [walk_cycle.pipe](examples/walk_cycle.pipe), [game_character.pipe](examples/game_character.pipe)).
 - **Export:** compact GLB with PBR materials, lights and camera (corners that share a position and
   normal share one vertex, 16-bit indices when the mesh fits, and photo-texture paths in the
-  material extras), plus STL and OBJ. A scene with only a camera and lights still exports a valid GLB.
+  material extras), [optional binary FBX](docs/FBX.md) with rigs, animation clips and blend shapes,
+  plus STL and OBJ. A scene with only a camera and lights still exports a valid GLB.
 
 The language follows Sculta-Pipe (Sculta was formerly Forma), and Sculta scripts that use only
 operations and options Bob has run unchanged, colours included.

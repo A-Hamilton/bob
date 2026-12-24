@@ -1,0 +1,346 @@
+// FBX takes, joint transforms and skin clusters. Frames are sampled once by
+// cli::film, just as for GLB. Keep an independent time origin for each stack.
+use crate::anim::Moved;
+use crate::at::{At, AtMut};
+use crate::conv::{Strict, ToF64, ToU32};
+use crate::export::Take;
+use crate::fbx_bin::{File, ticks};
+use crate::lang::Clip;
+use crate::math::*;
+use crate::rig::{self, Quat, Rig};
+
+pub fn position(p: V3) -> Moved {
+    Moved { by: p, q: Quat::one(), s: V3::splat(rl(1.0)) }
+}
+
+// XYZ Euler angles in degrees. At a pole the rotation about X is
+// indistinguishable from a rotation about Z. Keep Z at its previous value.
+fn angles(q: Quat, prev: V3) -> V3 {
+    let x = q.turn(vf(1.0, 0.0, 0.0));
+    let y = q.turn(vf(0.0, 1.0, 0.0));
+    let z = q.turn(vf(0.0, 0.0, 1.0));
+    let c = (x.x * x.x + x.y * x.y).sqrt();
+    let pitch = (-x.z).atan2(c);
+    let r = if c < rl(1e-8) {
+        let yaw = deg(prev.z);
+        v3((-z.y).atan2(y.y) + (if x.z < rl(0.0) { yaw } else { -yaw }), pitch, yaw)
+    } else {
+        v3(y.z.atan2(z.z), pitch, x.y.atan2(x.x))
+    }.mul(180.0 / PI);
+    // Pick the closer of the two equivalent Euler decompositions, unwrapped.
+    let near = |a: Real, b: Real| a + ((b - a) / 360.0).round() * 360.0;
+    let wrap = |v: V3| v3(near(v.x, prev.x), near(v.y, prev.y), near(v.z, prev.z));
+    let a = wrap(r);
+    let b = wrap(v3(r.x + 180.0, 180.0 - r.y, r.z + 180.0));
+    if a.sub(prev).len2() <= b.sub(prev).len2() { a } else { b }
+}
+
+pub fn model(f: &mut File, id: u64, name: &str, kind: &str, parent: u64, home: Moved, cm: Real) {
+    let a = f.object("Model", id, name, kind);
+    f.integer("Version", 232);
+    let p = f.begin("Properties70");
+    f.p_vec("Lcl Translation", "Lcl Translation", home.by.mul(cm));
+    f.p_vec("Lcl Rotation", "Lcl Rotation", angles(home.q, V3::zero()));
+    f.p_vec("Lcl Scaling", "Lcl Scaling", home.s);
+    // Maya needs an explicit default attribute to create a mesh, joint, light or camera.
+    if !crate::text::is(kind, "Null") {
+        f.p_int("DefaultAttributeIndex", "int", 0);
+    }
+    f.p_int("RotationOrder", "enum", 0);
+    f.p_int("RotationActive", "bool", 1);
+    f.p_int("InheritType", "enum", 1);
+    f.end(p);
+    f.text("Culling", "CullingOff");
+    f.end(a);
+    f.link(id, parent, "");
+}
+
+pub fn layers(f: &mut File, spans: &Vec<Clip>, fps: usize) -> Vec<u64> {
+    let mut ids = Vec::new();
+    for span in spans {
+        if span.n < 2 {
+            ids.put(0);
+            continue;
+        }
+        let name = if span.name.is_empty() { "clip" } else { span.name.as_str() };
+        let stack = f.reserve();
+        let a = f.object("AnimationStack", stack, name, "");
+        let p = f.begin("Properties70");
+        let stop = ticks(span.n.minus(1), fps);
+        f.take(name, stop);
+        f.p_time("LocalStart", 0);
+        f.p_time("LocalStop", stop);
+        f.p_time("ReferenceStart", 0);
+        f.p_time("ReferenceStop", stop);
+        f.p_int("BobLoop", "bool", span.loops as u32);
+        f.p_real("BobSpeed", span.speed);
+        f.end(p);
+        f.end(a);
+        let id = f.reserve();
+        let layer = f.object("AnimationLayer", id, name, "");
+        let p = f.begin("Properties70");
+        f.p_real("Weight", rl(100.0));
+        f.end(p);
+        f.end(layer);
+        f.link(id, stack, "");
+        ids.put(id);
+    }
+    ids
+}
+
+pub fn curve_node(f: &mut File, layer: u64, target: u64, prop: &'static str, name: &str, home: V3, scalar: &'static str) -> u64 {
+    let id = f.reserve();
+    let a = f.object("AnimationCurveNode", id, name, "");
+    let p = f.begin("Properties70");
+    for i in 0..if scalar.is_empty() { 3 } else { 1 } {
+        let k = f.property(channel(i, scalar), "Number", "", "A");
+        f.double(home.axis(i));
+        f.leaf(k, 5);
+    }
+    f.end(p);
+    f.end(a);
+    f.link(id, layer, "");
+    f.link(id, target, prop);
+    id
+}
+
+fn channel(i: usize, scalar: &'static str) -> &'static str {
+    if !scalar.is_empty() { scalar } else if i == 0 { "d|X" } else if i == 1 { "d|Y" } else { "d|Z" }
+}
+
+pub fn curve(f: &mut File, node: u64, axis: usize, scalar: &'static str, home: Real, keys: &Vec<(usize, Real)>, fps: usize) {
+    let id = f.reserve();
+    let a = f.object("AnimationCurve", id, "", "");
+    f.number("Default", home);
+    f.integer("KeyVer", 4008);
+    let time = f.array("KeyTime", b'l', keys.len());
+    for (frame, _) in keys {
+        f.raw64(ticks(*frame, fps));
+    }
+    f.leaf(time, 1);
+    let values = f.array("KeyValueFloat", b'f', keys.len());
+    for (_, value) in keys {
+        f.sample(*value);
+    }
+    f.leaf(values, 1);
+    let flags = f.array("KeyAttrFlags", b'i', 1);
+    f.raw32(4); // linear interpolation
+    f.leaf(flags, 1);
+    let data = f.array("KeyAttrDataFloat", b'f', 4);
+    f.raw64(0);
+    f.raw64(0);
+    f.leaf(data, 1);
+    let count = f.array("KeyAttrRefCount", b'i', 1);
+    f.raw32(keys.len().u32());
+    f.leaf(count, 1);
+    f.end(a);
+    f.link(id, node, channel(axis, scalar));
+}
+
+// A scalar carries the exact FBX connection name, e.g. d|FocalLength.
+// Vector curves use the three standard component names.
+fn write_keys(f: &mut File, layer: u64, target: u64, prop: &'static str, short: &str, scalar: &'static str, initial: V3, values: &Vec<V3>, scale: Real, fps: usize) {
+    let node = curve_node(f, layer, target, prop, short, initial.mul(scale), scalar);
+    for axis in 0..if scalar.is_empty() { 3 } else { 1 } {
+        let mut keys = Vec::new();
+        for (i, v) in values.iter().enumerate() {
+            // Only the two endpoints of a constant run are needed.
+            let x = v.axis(axis);
+            if i == 0 || i.up() == values.len() || values.at(i.minus(1)).axis(axis) != x || values.at(i.up()).axis(axis) != x {
+                keys.put((i, x * scale));
+            }
+        }
+        curve(f, node, axis, scalar, initial.axis(axis) * scale, &keys, fps);
+    }
+}
+
+pub fn attribute(f: &mut File, target: u64, prop: &'static str, scalar: &'static str, samples: &Vec<V3>, spans: &Vec<Clip>, layers: &Vec<u64>, fps: usize) {
+    let Some(initial) = samples.first() else { return };
+    for (span, layer) in spans.iter().zip(layers.iter()) {
+        if *layer != 0 {
+            let mut values = room(span.n);
+            for k in 0..span.n {
+                values.put(*samples.at(span.at.plus(k)));
+            }
+            write_keys(f, *layer, target, prop, prop, scalar, *initial, &values, rl(1.0), fps);
+        }
+    }
+}
+
+pub fn animate(f: &mut File, target: u64, home: Moved, samples: &Vec<Moved>, cm: Real, spans: &mut Vec<Clip>, layers: &Vec<u64>, fps: usize, free: bool) {
+    if samples.is_empty() {
+        return;
+    }
+    let base = angles(home.q, V3::zero());
+    // Choose channels across all takes. If a clip leaves a joint still, key
+    // its rest pose there too. Otherwise switching actions in Blender can
+    // leave the last rotation or translation of the preceding action in place.
+    let moves = samples.iter().any(|m| m.by.sub(home.by).len2() > rl(1e-18));
+    let turns = samples.iter().any(|m| m.q.mul(home.q.inv()).v.len2() > rl(1e-24));
+    let scales = samples.iter().any(|m| m.s.sub(home.s).len2() > rl(1e-18));
+    for (span, layer) in spans.iter_mut().zip(layers.iter()) {
+        if *layer == 0 {
+            continue;
+        }
+        for (kind, prop, short, initial, used) in [(0, "Lcl Translation", "T", home.by, moves), (1, "Lcl Rotation", "R", base, turns), (2, "Lcl Scaling", "S", home.s, scales)] {
+            if !used {
+                continue;
+            }
+            let mut values: Vec<V3> = room(span.n);
+            let mut prev = base;
+            for k in 0..span.n {
+                calm();
+                let m = samples.at(span.at.plus(k));
+                prev = if kind == 0 { m.by } else if kind == 1 { angles(m.q, prev) } else { m.s };
+                values.put(prev);
+            }
+            if span.loops && !free {
+                let delta = prev.sub(*values.at(0));
+                let gap = if kind == 1 {
+                    let close = |v: Real| deg(v - (v / 360.0).round() * 360.0).abs();
+                    fmax(close(delta.x), fmax(close(delta.y), close(delta.z)))
+                } else {
+                    delta.len()
+                };
+                span.open = fmax(span.open, gap);
+            }
+            let scale = if kind == 0 { cm } else { rl(1.0) };
+            write_keys(f, *layer, target, prop, short, "", initial, &values, scale, fps);
+        }
+    }
+}
+
+fn joint(rig: &Rig, i: usize, rest: bool) -> Moved {
+    let n = rig.bones.len();
+    let b = rig.get(i.modulo(n));
+    let parent = if b.up == rig::ROOT { V3::zero() } else { rig.get(b.up).head };
+    let mut m = position(b.head.sub(parent));
+    if !rest {
+        m.by = m.by.add(b.mv);
+        m.q = if i < n { b.q } else { b.q.half() };
+    }
+    m
+}
+
+// All the rest axes are world aligned. Half bones are siblings of their
+// full-rotation counterparts and rotate through half the joint angle.
+pub fn skeleton(f: &mut File, t: &Take, cm: Real, spans: &mut Vec<Clip>, layers: &Vec<u64>, fps: usize) -> Vec<u64> {
+    let rig = t.pose(0);
+    let n = rig.bones.len();
+    let root = f.reserve();
+    model(f, root, "skeleton", "Null", 0, position(V3::zero()), cm);
+    let mut ids = vec![root];
+    for i in 0..n.times(2) {
+        let k = i.modulo(n);
+        let bone = rig.get(k);
+        let parent = if bone.up == rig::ROOT { root } else { *ids.at(bone.up.up()) };
+        let id = f.reserve();
+        let name = cat!(rig.alias(k), if i < n { "" } else { "_half" });
+        let home = joint(rig, i, !spans.at(0).name.is_empty());
+        model(f, id, &name, "LimbNode", parent, home, cm);
+        let attr = f.reserve();
+        let a = f.object("NodeAttribute", attr, &name, "LimbNode");
+        f.text("TypeFlags", "Skeleton");
+        let p = f.begin("Properties70");
+        f.p_real("Size", bone.tail.sub(bone.head).len() * cm);
+        f.end(p);
+        f.end(a);
+        f.link(attr, id, "");
+        let mut path = Vec::new();
+        for j in 0..t.poses.len() {
+            path.put(joint(t.pose(j), i, false));
+        }
+        animate(f, id, home, &path, cm, spans, layers, fps, k == rig.base());
+        ids.put(id);
+    }
+    ids
+}
+
+fn matrix(f: &mut File, name: &str, by: V3) {
+    let a = f.array(name, b'd', 16);
+    for i in 0..16 {
+        f.real(if i >= 12 && i < 15 { by.axis(i.minus(12)) } else if i % 5 == 0 { rl(1.0) } else { rl(0.0) });
+    }
+    f.leaf(a, 1);
+}
+
+fn bind_node(f: &mut File, id: u64, by: V3) {
+    let a = f.begin("PoseNode");
+    f.id("Node", id);
+    matrix(f, "Matrix", by);
+    f.end(a);
+}
+
+pub fn skin(f: &mut File, model: u64, geo: u64, t: &Take, ids: &Vec<u64>, cm: Real, fans: &Vec<(u32, Vec<usize>)>) {
+    let Some(bind) = t.rest.mat.bind() else { return };
+    let rig = t.pose(0);
+    let skin = f.reserve();
+    let a = f.object("Deformer", skin, &t.name, "Skin");
+    f.integer("Version", 101);
+    f.number("Link_DeformAcuracy", rl(50.0));
+    f.text("SkinningType", "Linear");
+    f.end(a);
+    f.link(skin, geo, "");
+    let pose = f.reserve();
+    let a = f.object("Pose", pose, &t.name, "BindPose");
+    f.text("Type", "BindPose");
+    f.integer("Version", 100);
+    f.integer("NbPoseNodes", ids.len().up().u32());
+    bind_node(f, model, V3::zero());
+    bind_node(f, *ids.at(0), V3::zero());
+    let mut clusters: Vec<Vec<(u32, Real)>> = Vec::new();
+    for i in 0..ids.len().minus(1) {
+        bind_node(f, *ids.at(i.up()), rig.get(i.modulo(rig.bones.len())).head.mul(cm));
+        clusters.put(Vec::new());
+    }
+    f.end(a);
+    for (i, v) in bind.rest.iter().enumerate() {
+        for (b, w) in v.s.b.iter().zip(v.s.w.iter()) {
+            if *w > rl(0.0) {
+                clusters.at_mut(*b as usize).put((i.u32(), *w));
+            }
+        }
+    }
+    for (idx, ring) in fans {
+        let mut sums = filled(clusters.len(), rl(0.0));
+        for v in ring {
+            let s = &bind.rest.at(*v).s;
+            for (bone, weight) in s.b.iter().zip(s.w.iter()) {
+                if *weight > rl(0.0) {
+                    *sums.at_mut(*bone as usize) += *weight;
+                }
+            }
+        }
+        for (i, value) in sums.iter().enumerate() {
+            if *value > rl(0.0) {
+                clusters.at_mut(i).put((*idx, *value / ring.len().f64()));
+            }
+        }
+    }
+    for (i, weights) in clusters.iter().enumerate() {
+        if weights.is_empty() {
+            continue;
+        }
+        let head = rig.get(i.modulo(rig.bones.len())).head.mul(cm);
+        let id = f.reserve();
+        let a = f.object("Deformer", id, &t.name, "Cluster");
+        f.integer("Version", 100);
+        let indexes = f.array("Indexes", b'i', weights.len());
+        for (v, _) in weights {
+            f.raw32(*v);
+        }
+        f.leaf(indexes, 1);
+        let values = f.array("Weights", b'd', weights.len());
+        for (_, w) in weights {
+            f.real(*w);
+        }
+        f.leaf(values, 1);
+        // FBX stores Transform in link space, TransformLink in world space.
+        matrix(f, "Transform", head.neg());
+        matrix(f, "TransformLink", head);
+        matrix(f, "TransformAssociateModel", V3::zero());
+        f.end(a);
+        f.link(id, skin, "");
+        f.link(*ids.at(i.up()), id, "");
+    }
+}
