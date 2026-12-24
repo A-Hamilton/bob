@@ -331,12 +331,11 @@ fn jv(p: V3, full: bool) -> String {
 /// A part's checks as JSON and as a text line. Compact JSON leaves out what is plain
 /// (vertex and triangle counts, area, the default material, one component, genus 0, zero leak
 /// counts); `full` keeps every field, exact.
-fn part_json(name: &str, m: &Mesh, full: bool, file: bool) -> (String, String) {
-    let mut r = report(m);
+fn part_json(name: &str, m: &Mesh, r: &Report, full: bool, file: bool) -> (String, String) {
     // A script warns of an empty part itself.
-    r.watertight = r.watertight && !(file && m.faces.is_empty());
+    let tight = r.watertight && !(file && m.faces.is_empty());
     let (lo, hi) = m.bbox();
-    let mut json = cat!(Quoted(name, true), w!(":{\"faces\":"), r.faces, ",\"watertight\":", r.watertight);
+    let mut json = cat!(Quoted(name, true), w!(":{\"faces\":"), r.faces, ",\"watertight\":", tight);
     if full || r.shells != 1 {
         put!(json, ",\"components\":", r.shells);
     }
@@ -350,14 +349,14 @@ fn part_json(name: &str, m: &Mesh, full: bool, file: bool) -> (String, String) {
     if full || !w!("default").is(&m.mat.name) {
         put!(json, w!(",\"material\":"), Quoted(&m.mat.name, true));
     }
-    if full || !r.watertight {
+    if full || !tight {
         put!(json, t!(",\"boundary_edges\":"), r.boundary_edges, t!(",\"non_manifold_edges\":"), r.nonmanifold_edges);
     }
-    if !r.watertight {
+    if !tight {
         put!(json, w!(",\"open_at\":"), jv(r.open_at, full));
     }
     put!(json, '}');
-    let text = cat!(w!("- "), name, w!(": V="), r.verts, w!(" F="), r.faces, w!(" WT="), if r.watertight { "ok" } else { "NO" }, w!(" NM="), r.nonmanifold_edges, w!(" B="), r.boundary_edges, w!(" g="), r.genus, w!(" vol="), G(r.volume, false), w!(" bbox=["), Fixed(lo.x, 2), ',', Fixed(lo.y, 2), ',', Fixed(lo.z, 2), w!("]..["), Fixed(hi.x, 2), ',', Fixed(hi.y, 2), ',', Fixed(hi.z, 2), ']');
+    let text = cat!(w!("- "), name, w!(": V="), r.verts, w!(" F="), r.faces, w!(" WT="), if tight { "ok" } else { "NO" }, w!(" NM="), r.nonmanifold_edges, w!(" B="), r.boundary_edges, w!(" g="), r.genus, w!(" vol="), G(r.volume, false), w!(" bbox=["), Fixed(lo.x, 2), ',', Fixed(lo.y, 2), ',', Fixed(lo.z, 2), w!("]..["), Fixed(hi.x, 2), ',', Fixed(hi.y, 2), ',', Fixed(hi.z, 2), ']');
     (json, text)
 }
 
@@ -373,8 +372,7 @@ struct Line {
 }
 
 #[inline(never)]
-fn line_of(name: &str, m: &Mesh) -> Line {
-    let r = report(m);
+fn line_of(name: &str, m: &Mesh, r: &Report) -> Line {
     let (lo, hi) = m.bbox();
     let mut checks = cat!(w!(": F="), r.faces, w!(" WT="), if r.watertight { "ok" } else { "NO" });
     if r.shells != 1 {
@@ -1053,16 +1051,29 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
     }
     let mut pj = String::new();
     let mut lines: Vec<Line> = Vec::new();
+    // The checks of each part; what a copy of it elsewhere shows of them is the same.
+    let mut known: Vec<(&Mesh, Report)> = Vec::new();
     for (n, m) in &sc.parts {
         if o.quiet {
             // Only what went wrong while building and writing.
-        } else if o.json {
+            continue;
+        }
+        let i = match twin(&known, m) {
+            Some(i) if !o.full => i,
+            _ => {
+                known.put((m, report(m)));
+                known.len().minus(1)
+            }
+        };
+        let r = &known.at(i).1;
+        if o.json {
             put!(pj, Sep);
-            put!(pj, part_json(n, m, o.full, false).0);
+            put!(pj, part_json(n, m, r, o.full, false).0);
         } else {
-            lines.put(line_of(n, m));
+            lines.put(line_of(n, m, r));
         }
     }
+    discard(known);
     let t1 = std::time::Instant::now();
     if n > 1 && !o.renders.is_empty() {
         // The box round all the film shows, from a few of its frames.
@@ -1455,7 +1466,7 @@ fn inspect_json(args: &Vec<String>) -> Result<(), Fail> {
         if !is_stl(path) && !is_obj(path) {
             Err(t!("inspect --json accepts only STL or OBJ files").fail())
         } else {
-            load_mesh(path).map(|m| part_json(path, &m, true, true).0)
+            load_mesh(path).map(|m| part_json(path, &m, &report(&m), true, true).0)
         }
     };
     match report {
@@ -1508,7 +1519,7 @@ fn real_main(args: &Vec<String>) -> Result<(), Fail> {
                 return Err(t!("inspect needs a file").fail());
             }
             let m = load_mesh(&args[2])?;
-            let (_, t) = part_json(&args[2], &m, false, true);
+            let (_, t) = part_json(&args[2], &m, &report(&m), false, true);
             say_line(&t);
             discard(t);
             Ok(())

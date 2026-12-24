@@ -759,6 +759,9 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
     };
     let mut emitted: Vec<Option<usize>> = filled(groups.map_or(0, |g| g.groups), None);
     let mut ext_used: Vec<&'static str> = Vec::new();
+    // Each still part without UVs, the vertices that its points in the file are, and the place there of
+    // its normals: a copy of it set down elsewhere has only the points of its own.
+    let mut known: Vec<(&Mesh, (Vec<u32>, usize))> = Vec::new();
     let mut mi = 0;
     // A grouped part's node and mesh have their origin at its group's: (group, node).
     let none: Vec<(String, String, V3)> = Vec::new();
@@ -824,8 +827,10 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
             put!(nodes, w!(",\"mesh\":"), index, '}');
             continue;
         }
-        let sh = shade(m);
-        if sh.idx.is_empty() {
+        let still = take.is_none() && m.mat.uv().is_empty();
+        let as_one = if still { twin(&known, m).filter(|i| known.at(*i).0.smooth == m.smooth) } else { None };
+        let sh = if as_one.is_none() { shade(m) } else { Box::new(Shaded { pos: Vec::new(), nrm: Vec::new(), idx: Vec::new(), uv: Vec::new(), fan: Vec::new() }) };
+        if as_one.is_none() && sh.idx.is_empty() {
             // glTF forbids empty accessors: an empty part is a bare named node.
             put!(nodes, '}');
             continue;
@@ -839,7 +844,28 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
         }
         put!(nodes, '}');
         let mut src = take.map_or(Vec::new(), |t| t.corners());
-        let sh = weld(&sh, &mut src);
+        let soup = sh;
+        let mut sh = weld(&soup, &mut src);
+        let mut from: Vec<u32> = Vec::new();
+        let (mut n_nrm, mut own) = (n_acc.plus(1), true);
+        if let Some(i) = as_one {
+            (n_nrm, own) = (known.at(i).1.1, false);
+            for v in &known.at(i).1.0 {
+                sh.pos.put(canon(*m.verts.at(*v as usize)));
+            }
+        } else if still {
+            // New ones are in the order of their first corners.
+            for (c, v) in sh.idx.iter().zip(soup.idx.iter()) {
+                if *c as usize == from.len() {
+                    from.put(*v);
+                }
+            }
+            // Not one with points that only its triangles have.
+            if !from.iter().any(|v| *v as usize >= m.verts.len()) {
+                known.put((m, (from, n_nrm)));
+            }
+        }
+        discard(soup);
         // min / max as stored: rounding to f32 keeps the order, so round the f64 extremes.
         let f = |v: V3| -> V3 { v3(rl(crate::cli::wide_f32(v.x.to_f32().to_bits())), rl(crate::cli::wide_f32(v.y.to_f32().to_bits())), rl(crate::cli::wide_f32(v.z.to_f32().to_bits()))) };
         let (lo, hi) = (
@@ -869,13 +895,21 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
             bin.put(0);
         }
         put!(views, Sep);
-        put!(views, t!("{\"buffer\":0,\"byteOffset\":"), off_p, ",\"byteLength\":", len_p, t!(",\"target\":34962},{\"buffer\":0,\"byteOffset\":"), off_n, ",\"byteLength\":", len_n, t!(",\"target\":34962},{\"buffer\":0,\"byteOffset\":"), off_i, ",\"byteLength\":", len_i, ",\"target\":34963}");
+        put!(views, t!("{\"buffer\":0,\"byteOffset\":"), off_p, ",\"byteLength\":", len_p);
+        if own {
+            put!(views, t!(",\"target\":34962},{\"buffer\":0,\"byteOffset\":"), off_n, ",\"byteLength\":", len_n, t!(",\"target\":34962},{\"buffer\":0,\"byteOffset\":"), off_i, ",\"byteLength\":", len_i, ",\"target\":34963}");
+        } else {
+            put!(views, ",\"target\":34962}");
+        }
         put!(accessors, Sep);
-        put!(accessors, "{\"bufferView\":", n_view, t!(",\"componentType\":5126,\"count\":"), sh.pos.len(), t!(",\"type\":\"VEC3\",\"min\":["), Jfs(&[lo.x, lo.y, lo.z]), "],\"max\":[", Jfs(&[hi.x, hi.y, hi.z]), t!("]},{\"bufferView\":"), n_view.plus(1), t!(",\"componentType\":5126,\"count\":"), sh.nrm.len(), t!(",\"type\":\"VEC3\"},{\"bufferView\":"), n_view.plus(2), t!(",\"componentType\":"), if short { 5123 } else { 5125 }, ",\"count\":", sh.idx.len(), t!(",\"type\":\"SCALAR\"}"));
+        put!(accessors, "{\"bufferView\":", n_view, t!(",\"componentType\":5126,\"count\":"), sh.pos.len(), t!(",\"type\":\"VEC3\",\"min\":["), Jfs(&[lo.x, lo.y, lo.z]), "],\"max\":[", Jfs(&[hi.x, hi.y, hi.z]), "]}");
+        if own {
+            put!(accessors, t!(",{\"bufferView\":"), n_view.plus(1), t!(",\"componentType\":5126,\"count\":"), sh.nrm.len(), t!(",\"type\":\"VEC3\"},{\"bufferView\":"), n_view.plus(2), t!(",\"componentType\":"), if short { 5123 } else { 5125 }, ",\"count\":", sh.idx.len(), t!(",\"type\":\"SCALAR\"}"));
+        }
         if let Some(t) = take {
             shares(t, src.span(0, sh.pos.len()), &mut bin, &mut views, &mut accessors, n_view.plus(3));
         }
-        let more = if take.is_some() { 5 } else { 3 };
+        let more = if take.is_some() { 5 } else if own { 3 } else { 1 };
         if !sh.uv.is_empty() {
             let at = bin.len();
             push_uvs(&mut bin, &sh.uv);
@@ -953,14 +987,14 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
             mat_keys.put(mat);
         }
         put!(meshes, Sep);
-        put!(meshes, "{\"name\":", Quoted(name, false), t!(",\"primitives\":[{\"attributes\":{\"POSITION\":"), n_acc, ",\"NORMAL\":", n_acc.plus(1));
+        put!(meshes, "{\"name\":", Quoted(name, false), t!(",\"primitives\":[{\"attributes\":{\"POSITION\":"), n_acc, ",\"NORMAL\":", n_nrm);
         if take.is_some() {
             put!(meshes, w!(",\"JOINTS_0\":"), n_acc.plus(3), ",\"WEIGHTS_0\":", n_acc.plus(4));
         }
         if !sh.uv.is_empty() {
             put!(meshes, ",\"TEXCOORD_0\":", n_acc.plus(more));
         }
-        put!(meshes, "},\"indices\":", n_acc.plus(2), ",\"material\":", mat_i, "}]}");
+        put!(meshes, "},\"indices\":", n_nrm.plus(1), ",\"material\":", mat_i, "}]}");
         n_acc = n_acc.plus(more).plus(if sh.uv.is_empty() { 0 } else { 1 });
         n_view = n_acc;
         mi = mi.plus(1);
