@@ -3001,50 +3001,52 @@ pub fn at_once(m: &Mesh, steps: &Vec<Step>) -> Option<BoxMesh> {
     if steps.len() < 2 || !is_watertight(m) {
         return None;
     }
-    let mut rounds: Vec<(Op, Vec<BoxMesh>, Vec<(V3, V3)>)> = Vec::new();
+    // Each tool with the round it is in, and its box; what each round does.
+    let mut tools: Vec<(usize, &Mesh, V3, V3)> = Vec::new();
+    let mut ops: Vec<Op> = Vec::new();
     for (op, ts, _) in steps {
-        if *op == Op::Union && !(m.mat.uv().is_empty() && ts.iter().all(|t| t.mat.uv().is_empty())) {
-            return None;
-        }
         for t in ts {
+            if *op == Op::Union && !(m.mat.uv().is_empty() && t.mat.uv().is_empty()) {
+                return None;
+            }
             let (l, h) = t.bbox();
             // The first round it can join: past any of its own kind, and past others apart from it.
-            let mut to = rounds.len();
-            let mut i = rounds.len();
+            let mut to = ops.len();
+            let mut i = to;
             while i > 0 {
                 i = i.minus(1);
-                let (o, _, boxes) = rounds.at(i);
-                let apart = !boxes.iter().any(|(a, b)| boxes_overlap(l, h, *a, *b, 1e-6 * (1.0 + h.sub(l).len() + b.sub(*a).len())));
-                if *o == *op && apart {
-                    to = i;
-                }
-                if *o != *op && !apart {
+                let apart = !tools.iter().any(|(r, _, a, b)| *r == i && boxes_overlap(l, h, *a, *b, 1e-6 * (1.0 + h.sub(l).len() + b.sub(*a).len())));
+                if *ops.at(i) == *op {
+                    if apart {
+                        to = i;
+                    }
+                } else if !apart {
                     break;
                 }
             }
-            if to == rounds.len() {
-                rounds.put((*op, Vec::new(), Vec::new()));
+            if to == ops.len() {
+                ops.put(*op);
             }
-            let r = rounds.at_mut(to);
-            r.1.put(t.dup());
-            r.2.put((l, h));
+            tools.put((to, t, l, h));
         }
     }
-    if rounds.len() >= steps.len() {
+    if ops.len() >= steps.len() {
         return None;
     }
     let mut r = m.dup();
-    for (op, mut ts, _) in rounds {
-        let n = if op == Op::Union { shells(&r) } else { 0 };
+    for (k, op) in ops.iter().enumerate() {
+        let n = shells(&r);
         let mut closed = false;
         if r.faces.len() < 4096 {
-            let mut all = ts.at(0).dup();
-            for t in ts.iter().skip(1) {
-                all.append(t);
+            let mut all = Mesh::new();
+            for t in &tools {
+                if t.0 == k {
+                    all.append(t.1);
+                }
             }
             // With `sides`: without, a face that a tool ends flush with would be cut by the planes
             // of all the tools.
-            let mut o = boolean_regions(&r, &all, op, false, true, &mut false);
+            let mut o = boolean_regions(&r, &all, *op, false, true, &mut false);
             discard(all);
             split_nonmanifold(&mut o);
             closed = is_watertight(&o);
@@ -3055,13 +3057,14 @@ pub fn at_once(m: &Mesh, steps: &Vec<Step>) -> Option<BoxMesh> {
         }
         // One by one where that does not close, and where boolean_near takes them.
         if !closed {
-            for t in &ts {
-                r = boolean_in(r, t, op);
+            for t in &tools {
+                if t.0 == k {
+                    r = boolean_in(r, t.1, *op);
+                }
             }
             closed = is_watertight(&r);
         }
-        discard(ts);
-        if !closed || op == Op::Union && shells(&r) != n {
+        if !closed || *op == Op::Union && shells(&r) != n {
             return None;
         }
     }
