@@ -87,6 +87,7 @@ class Program(unittest.TestCase):
         flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {}
         p = subprocess.Popen([BOB, "eval", "slow.pipe", "--render", "slow.png"], cwd=self.dir, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, **flags)
+        self.addCleanup(p.kill)  # a render that ignored the signal must not go on
         time.sleep(1.5)
         self.assertIsNone(p.poll(), "still at work")
         start = time.monotonic()
