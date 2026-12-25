@@ -67,6 +67,16 @@ if ! python3 bench/test_deform_more.py; then status=1; fi
 echo "== assert and measuring (bench/test_assert.py)"
 if ! python3 bench/test_assert.py; then status=1; fi
 
+echo "== every other bench/test_*.py"
+# Not here: test_fbx.py needs an FBX build, test_cad_inspect.py the Python module OCP.
+rest() {
+    for t in bench/test_*.py; do
+        case "$t" in *_fbx.py | *_cad_inspect.py) continue ;; esac
+        grep -qF "$t; then" bench/tests.sh || grep -qF "$t |" bench/tests.sh || echo "$t"
+    done
+}
+if ! (rest | xargs -P "$JOBS" -I{} sh -c 'o=$(python3 {} 2>&1) && echo "ok {}" || { echo "$o" | tail -20; echo "FAIL {}"; exit 1; }'); then status=1; fi
+
 echo "== transparent render (RGBA, corner alpha 0, centre alpha 255)"
 tdir=$(mktemp -d)
 printf 'b = box(1, 1, 1)\nrender(size=(64, 36), spp=4, transparent=true)\n' > "$tdir/t.pipe"
