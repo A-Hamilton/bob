@@ -149,7 +149,7 @@ struct Sheet<'a> {
     d: Vec<f32>,
     id: Vec<f32>,
     /// If not empty, only what is behind this is drawn.
-    limit: &'a Vec<f32>,
+    limit: &'a [f32],
     /// y0, y1 and w.
     a: V3,
 }
@@ -299,11 +299,9 @@ pub struct Stage<'a> {
     of: Vec<(usize, usize)>,
     lamps: Vec<RLight>,
     /// Ways all round, then the light of the sky from each, then that of what stands there, times the part of the
-    /// sphere it stands for.
+    /// sphere it stands for; and the ways that `table` has, with as the last lane the part that each stands for.
     dirs: Vec<f32x4>,
-    /// The ways that `table` has, and as the last lane the part of the sphere that each stands for.
-    ways: Vec<f32x4>,
-    /// What the sky looks like out of focus, three times, and what stands about the camera.
+    /// What the sky looks like in small, out of focus, three times, and what stands about the camera.
     table: Vec<f32x4>,
     /// For every GRID-th pixel what `around` gives.
     net: Rows,
@@ -447,9 +445,9 @@ pub enum Job<'a> {
 
 /// The way to a place in piece i of the table, and how much of the sphere that is.
 #[inline(never)]
-fn way(i: usize, x: Real, y: Real) -> (V3, Real) {
+fn way(i: usize, x: Real, y: Real) -> f32x4 {
     let ((z, s), (a, b)) = (round(PI * (y + (i / LONG).f()) / 16.0), round(PI * (x + (i % LONG).f() - 16.0) / 16.0));
-    (v3(s * a, s * b, z), s * PI * PI / 256.0)
+    f32x4::from_array([(s * a).to_f32(), (s * b).to_f32(), z.to_f32(), (s * PI * PI / 256.0).to_f32()])
 }
 
 impl<'a> Stage<'a> {
@@ -465,7 +463,7 @@ impl<'a> Stage<'a> {
     /// pixel: their depths and ids. If `d` isn't empty, only what is before that, and the same for `limit`, what is
     /// behind.
     #[inline(never)]
-    fn sheet(&self, v: &View, (y0, y1): (usize, usize), per: usize, list: &Vec<u32>, kinds: u8, d: Vec<f32>, limit: &Vec<f32>) -> Rows {
+    fn sheet(&self, v: &View, (y0, y1): (usize, usize), per: usize, list: &Vec<u32>, kinds: u8, d: Vec<f32>, limit: &[f32]) -> Rows {
         // Room for whole lanes.
         let w = v.w.wrapping_add(7) / 8 * 8;
         let n = w.wrapping_mul(y1.wrapping_sub(y0)).wrapping_mul(per);
@@ -490,7 +488,9 @@ impl<'a> Stage<'a> {
             }
             s.tri(v, &c, id);
         }
-        vec![s.d, s.id]
+        let mut out = one(s.d);
+        out.put(s.id);
+        out
     }
 
     /// Which things each band of rows has; and `solid` and `bulk`.
@@ -640,7 +640,7 @@ impl<'a> Stage<'a> {
             let k = l.to_usize().wrapping_add(i);
             let w = 1.0 - (l - k.f()).abs();
             if w > rl(0.0) {
-                sum = sum + all(w) * if k > 0 { self.far(d, k.wrapping_sub(1)) } else { four(&if self.c.env.img.is_none() { sky(self.c.world, *d) } else { self.c.env.le(self.c.env.pix(*d)) }) };
+                sum = sum + all(w) * if k > 0 { self.far(d, k) } else { four(&if self.c.env.img.is_none() { sky(self.c.world, *d) } else { self.c.env.le(self.c.env.pix(*d)) }) };
             }
         }
         sum
@@ -736,10 +736,10 @@ impl<'a> Stage<'a> {
             Job::Band(lists, front, pass) => self.band(lists, front, pass, i / 2),
             Job::Paint(of, under) => one(self.paint(i, of, under)),
             Job::Net(of) => one(self.knots(of, i)),
-            Job::Side(sides) => self.sheet(sides.at(i / 2), (0, SIDE), 1, &self.solid, SOLID | 8, Vec::new(), &Vec::new()),
+            Job::Side(sides) => self.sheet(sides.at(i / 2), (0, SIDE), 1, &self.solid, SOLID | 8, Vec::new(), &[]),
             Job::Maps => {
                 let v = self.views.at(i);
-                let mut m = self.sheet(v, (0, v.h), 1, &self.solid, SOLID, Vec::new(), &Vec::new());
+                let mut m = self.sheet(v, (0, v.h), 1, &self.solid, SOLID, Vec::new(), &[]);
                 *m.at_mut(1) = small(m.at(0), v.w);
                 let c = small(m.at(1), v.w / 4);
                 m.put(c);
@@ -752,16 +752,13 @@ impl<'a> Stage<'a> {
     /// Band b of what pass 0 to 2 draws: its depths and ids.
     #[inline(always)]
     fn band(&self, lists: &Vec<Vec<u32>>, front: &Rows, pass: usize, b: usize) -> Rows {
-        let draw = |limit: &Vec<f32>| {
+        let draw = |limit: &[f32]| {
             let old = if pass == 0 { Vec::new() } else { same(front.at(b.wrapping_mul(2))) };
             self.sheet(&self.v, (b.wrapping_mul(BAND), b.wrapping_mul(BAND).wrapping_add(BAND).min(self.v.h)), 4, lists.at(b), if pass == 0 { SOLID | GLOWS | 8 } else { CLEAR }, old, limit)
         };
-        let mut g = vec![Vec::new()];
+        let g = draw(&[]);
         // The farther of two layers is what is behind the nearer.
-        for _ in 0..few(if pass == 1 { 2 } else { 1 }) {
-            g = draw(g.at(0));
-        }
-        g
+        if pass == 1 { draw(g.at(0)) } else { g }
     }
 
     /// Row j of the net for a picture of `of`.
@@ -788,7 +785,7 @@ impl<'a> Stage<'a> {
     #[inline(never)]
     fn spot(&self, sides: &Vec<View>, ids: &Rows, i: usize) -> Vec<f32> {
         let mut row = filled(12, 0.0f32);
-        let w = back(*self.ways.at(i));
+        let w = back(*self.dirs.at(i.wrapping_add(3 * WAYS)));
         for (k, v) in sides.iter().enumerate() {
             let p = v.place(&v.o.add(w));
             if p.z > rl(0.0) && fmin(p.x, p.y) >= rl(0.0) && fmax(p.x, p.y) < rl(16.0) {
@@ -824,7 +821,7 @@ impl<'a> Stage<'a> {
         let dull = smooth_step(rl(0.3), rl(0.6), rough);
         let mut l = get(a, SKY) * all(1.0 / PI);
         if dull < rl(1.0) {
-            l = mix(mix(self.far(r, 3), self.sky(r, rough), open), l, dull);
+            l = mix(mix(self.far(r, 4), self.sky(r, rough), open), l, dull);
         }
         l + self.glow(Some(a), p, ng, r, rough)
     }
@@ -1187,31 +1184,27 @@ impl<'a> Stage<'a> {
     #[inline(never)]
     fn skies(&mut self) {
         let zero = f32x4::splat(0.0);
-        let mut base = Vec::new();
-        for i in 0..TABLE {
-            let mut sum = zero;
-            for k in 0..64 {
-                sum = sum + self.sky(&way(i, rl((k % 8).f()) / 8.0 + 0.0625, rl((k / 8).f()) / 8.0 + 0.0625).0, rl(0.0));
-            }
-            base.put(sum * all(rl(1.0 / 64.0)));
-            let (w, much) = way(i, rl(0.5), rl(0.5));
-            let [x, y, z, _] = four(&w).to_array();
-            self.ways.put(f32x4::from_array([x, y, z, much.to_f32()]));
-        }
         for k in 0..few(3 * WAYS) {
             let z = 1.0 - (rl(k.f()) * 2.0 + 1.0) / 32.0;
             let (x, y) = circle(rl(k.f()) * 0.6180339887 + 0.13, (1.0 - z * z).sqrt());
             self.dirs.put(if k < WAYS { four(&v3(x, y, z)) } else { zero });
         }
-        for i in 0..few(TABLE) {
-            let (w, b) = (self.ways.at(i), base.at(i));
-            self.gather(*w, *b, 1);
+        for i in 0..TABLE {
+            let mut sum = zero;
+            for k in 0..64 {
+                sum = sum + self.sky(&back(way(i, rl((k % 8).f()) / 8.0 + 0.0625, rl((k / 8).f()) / 8.0 + 0.0625)), rl(0.0));
+            }
+            let w = way(i, rl(0.5), rl(0.5));
+            sum = sum * all(rl(1.0 / 64.0));
+            self.table.put(sum);
+            self.dirs.put(w);
+            self.gather(w, sum, 1);
         }
         for i in 0..few(3 * TABLE) {
             let k = (i / TABLE).wrapping_add(1).f() / rl(4.0);
-            let w = *self.ways.at(i % TABLE);
+            let w = *self.dirs.at((i % TABLE).wrapping_add(3 * WAYS));
             let (mut sum, mut all4) = (zero, rl(1e-9));
-            for (q, b) in self.ways.iter().zip(&base) {
+            for (q, b) in self.dirs.iter().skip(3 * WAYS).zip(&self.table) {
                 let h = (1.0 + times(w, *q)) * 0.5 * (k * k * k * k - 1.0) + 1.0;
                 let e = last(*q) / (h * h * h * h);
                 sum = sum + *b * all(e);
@@ -1225,10 +1218,6 @@ impl<'a> Stage<'a> {
                 self.dim += l.power * l.color.max_comp() * 0.003;
             }
         }
-        for d in &self.dirs {
-            self.dim += back(*d).max_comp() * if last(*d) > rl(0.0) { 0.003 } else { 0.0 };
-        }
-        discard(base);
     }
 
     /// Adds light c from w to that of the nearest of `dirs`.
@@ -1371,7 +1360,7 @@ impl<'a> Stage<'a> {
         let rows = par_rows(TABLE, 1, threads, &Work::Draw(self, Job::Box(&sides, &ids)));
         let zero = f32x4::splat(0.0);
         let (mut sum, mut much, mut n) = (zero, zero, rl(1e-9));
-        for (r, w) in rows.iter().zip(&self.ways) {
+        for (r, w) in rows.iter().zip(self.dirs.iter().skip(3 * WAYS)) {
             let ok = num(r, 7) * last(*w);
             (sum, much, n) = (sum + get(r, 0) * all(ok), much + get(r, 8) * all(ok), n + ok);
         }
@@ -1379,7 +1368,7 @@ impl<'a> Stage<'a> {
         for (i, r) in rows.iter().enumerate() {
             let c = if num(r, 7) > rl(0.0) { get(r, 0) + get(r, 8) * mean } else { mean };
             self.table.put(c);
-            self.gather(*self.ways.at(i), c, 2);
+            self.gather(*self.dirs.at(i.wrapping_add(3 * WAYS)), c, 2);
         }
         discard(rows);
         discard(ids);
@@ -1408,7 +1397,7 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
         kind.put(if thin { CLEAR } else if m.emissive.max_comp() * m.emission_strength > rl(0.0) { GLOWS } else { SOLID });
     }
     let bulk = filled(kind.len().wrapping_mul(2), V3::zero());
-    let mut st = Stage { c, v, kind, bulk, solid: Vec::new(), mid, ball, views: Vec::new(), maps: Vec::new(), of: Vec::new(), lamps: Vec::new(), dirs: Vec::new(), ways: Vec::new(), table: Vec::new(), net: Vec::new(), dim: rl(0.0) };
+    let mut st = Stage { c, v, kind, bulk, solid: Vec::new(), mid, ball, views: Vec::new(), maps: Vec::new(), of: Vec::new(), lamps: Vec::new(), dirs: Vec::new(), table: Vec::new(), net: Vec::new(), dim: rl(0.0) };
     let lists = st.sort();
     let (mut front, mut pic): (Rows, Rows) = (Vec::new(), Vec::new());
     // What is solid, and then of glass, water and what is thin the two nearest layers, the farther first.
