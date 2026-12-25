@@ -282,6 +282,8 @@ struct Stage<'a> {
     net: Rows,
     /// The colour there and whether it may stand for those around.
     tint: Rows,
+    /// Of each see-through material six times what it fills and twice how much surface that has.
+    bulk: Vec<(Real, Real)>,
     unit: Real,
     /// How little of a lamp's light is not worth a look.
     dim: Real,
@@ -377,7 +379,7 @@ fn lit(m: &Map, p: V3, ng: V3, soft: Real) -> Real {
             // How wide, in points, the shadow of what is one step of depth off is.
             let wide = all(soft * scale / if v.far > rl(0.0) { v.far } else { a.z });
             // What only stands before the surface as that goes on into the ground, casts no shadow on it.
-            let least = if last { all(a.z) } else { zero };
+            let least = if last { high(all(a.z), zero) } else { zero };
             let (mut sum, mut any) = (zero, zero);
             let mut j = 0;
             while j < 8 {
@@ -452,7 +454,7 @@ impl<'a> Stage<'a> {
     fn around(&self, p: V3, n: V3, ng: V3) -> Near {
         let mut a = [0.0f32; 64];
         let low = self.c.ground.is_some();
-        let (mut e, mut way, mut shut, mut open, mut off) = (V3::zero(), V3::zero(), rl(0.0), rl(0.0), rl(0.0));
+        let (mut e, mut back, mut way, mut shut, mut open, mut off) = (V3::zero(), V3::zero(), V3::zero(), rl(0.0), rl(0.0), rl(0.0));
         for (k, w) in self.dirs.iter().enumerate() {
             let c = n.dot(w.0);
             let mut free = if low && w.0.z < rl(0.0) { rl(0.0) } else { rl(1.0) };
@@ -465,13 +467,15 @@ impl<'a> Stage<'a> {
                     }
                 }
             }
+            // What is hidden for the most part is so altogether.
+            free = smooth_t(free);
             set(&mut a, FREE.plus(k), V3::splat(free));
             let part = 1.0 / rl(self.dirs.len().f64_in());
             open += free * part;
             way = way.add(w.0.mul(free * part * 3.0));
             if c > rl(0.0) {
                 e = e.add(w.1.mul(c * free));
-                e = e.add(w.2.mul(c * (1.0 - free)));
+                back = back.add(w.2.mul(c * (1.0 - free)));
                 shut += (1.0 - free) * c * part * 4.0;
             }
         }
@@ -481,7 +485,8 @@ impl<'a> Stage<'a> {
         }
         set(&mut a, 0, n);
         set(&mut a, AT, p);
-        set(&mut a, SKY, e);
+        // Where things are all round, little light gets to them as well.
+        set(&mut a, SKY, e.add(back.mul(1.0 - 0.5 * shut * shut)));
         set(&mut a, WAY, way);
         set(&mut a, SHUT, v3(shut, open, off));
         a
@@ -598,6 +603,8 @@ impl<'a> Stage<'a> {
             }
             open += (sum / all - open) * smooth_step(rl(0.45), rl(0.35), rough);
         }
+        // A window that is a small part of what is about is not for all of it.
+        let open = if rough < rl(0.6) { smooth_t(smooth_t(fmin(open, rl(1.0)))) } else { open };
         let open = if self.c.ground.is_some() { open * smooth_step(rl(-0.3) * rough - 0.01, rl(0.3) * rough + 0.01, r.z) } else { open };
         // The rougher it is, the more it mirrors just what lights it.
         let dull = smooth_step(rl(0.3), rl(0.6), rough);
@@ -659,7 +666,8 @@ impl<'a> Stage<'a> {
     fn shade(&self, s: &Surf, m: &Mat, n: V3, wo: V3, a: &Near) -> V3 {
         let mut l = if s.front || m.lam > 0 { m.emit } else { V3::zero() };
         let round = m.lam > 1;
-        let nv = fmax(n.dot(wo), rl(0.02));
+        // Not all of an edge is seen as flat as its last point.
+        let nv = fmax(n.dot(wo), rl(0.2));
         let fw = (1.0 - nv).pow5();
         let f0 = V3::splat(m.f0).lerp(m.base, m.metallic);
         // Lazarov's fit of what a rough mirror sends back in all.
@@ -677,7 +685,8 @@ impl<'a> Stage<'a> {
         // From all round.
         let e = vec(a, SKY);
         if round {
-            l = l.add(m.base.hadamard(e).mul(rl(0.8) / PI));
+            // From strand to strand the light takes on more of their colour.
+            l = l.add(m.base.hadamard(m.base).hadamard(e).mul(rl(0.7) / PI / fmax(m.base.max_comp(), rl(0.01))));
         } else {
             l = l.add(dull.hadamard(e).mul(rl(1.0) / PI));
             if m.sheen > rl(0.0) {
@@ -873,13 +882,19 @@ impl<'a> Stage<'a> {
         if s.on.0 >= STRAND {
             return (c.hair(s), s.n);
         }
-        let (mut m, n) = c.material(s.mat, s.p, s.n, s.on, d, t * c.pix * 2.5, t * c.pix);
+        // A level or a steep way off takes in more of it.
+        let wide = t * c.pix / fmax(s.ng.dot(d).abs(), rl(0.1));
+        let (mut m, n) = c.material(s.mat, s.p, s.n, s.on, d, wide * 2.5, t * c.pix);
         let n = if c.air.wet > rl(0.0) { wet(&c.air, &mut m, s.p, n) } else { n };
         // Bumps finer than a pixel would only be noise.
         let raw = c.mats.at(s.mat);
         let far = if raw.bump > rl(0.0) && raw.sk != 0 { clamp(t * c.pix * raw.shader_scale * 4.0 - 0.3, rl(0.0), rl(1.0)) } else { rl(0.0) };
         let n = n.lerp(s.n, far).norm_in();
         m.rough += (1.0 - m.rough) * far * 0.3 * raw.bump;
+        if raw.sk == SH_CHECKER {
+            // The squares far off are one grey.
+            m.base = m.base.lerp(raw.color.add(raw.color2).mul(rl(0.5)), smooth_step(rl(0.35), rl(1.0), wide * raw.shader_scale));
+        }
         (m, if n.dot(s.ng) < rl(0.0) { s.n } else { n })
     }
 
@@ -905,14 +920,15 @@ impl<'a> Stage<'a> {
         if m.transmission > rl(0.0) {
             let k = self.v.f.dot(d);
             let thick = fmax(deep / k - t, rl(0.0));
-            let thick = fmin(thick, self.c.tex.at(s.mat).1 * 4.0);
+            let b = *self.bulk.at(s.mat);
+            let thick = fmin(thick, b.0.abs() * 2.0 / fmax(b.1, rl(1e-30)));
             let f = fresnel_dielectric(n.dot(d).abs(), m.ior);
             // What is behind is moved by as much as the light is bent.
             let by = thick * (1.0 - 1.0 / m.ior) / fmax(deep, rl(1e-6));
             let q = self.v.see(n.add(self.v.o)).mul(by * 0.5);
             let back = bil(pic, w, h, rl(x.f64_in()) + 0.5 - q.x, rl(y.f64_in()) + 0.5 + q.y);
             let md = medium(raw);
-            let tint = if md.1 > rl(0.0) { absorb(md, if s.front { thick } else { t }) } else { m.base };
+            let tint = if md.1 > rl(0.0) { absorb(md, thick) } else { m.base };
             let r = d.sub(n.mul(2.0 * n.dot(d))).norm_in();
             let g = back.hadamard(tint).mul(1.0 - f).add(self.mirror(a, s.p, s.ng, r, m.rough).mul(f));
             let mut hard = V3::zero();
@@ -1006,7 +1022,7 @@ fn maps(st: &mut Stage, kind: &Vec<u8>, mid: V3, ball: Real, seen: &Vec<(V3, Rea
         while k * 0.8 > half * 2.0 {
             k = k * 0.8;
         }
-        if half * 2.0 >= rl(1.0) || half < rl(0.0) {
+        if part > 2 && size > 256 || half * 2.0 >= rl(1.0) || half < rl(0.0) {
             return (all, true);
         }
         let snap = |x: Real| (x / (k * 16.0) + 0.5).floor() * (k * 16.0);
@@ -1147,7 +1163,7 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
     let deep = (mid.sub(cam.pos).len() + ball) * 4.0;
     let v = View { o: cam.pos, f: cam.fwd, r: cam.right.mul(k), u: cam.up.mul(k), far: if cam.ortho { 1.0 / deep } else { rl(0.0) }, w, h };
     let kind: Vec<u8> = c.mats.iter().map(|m| if m.alpha < rl(1.0) || m.transmission > rl(0.0) && m.metallic < rl(1.0) { CLEAR } else if m.emissive.max_comp() * m.emission_strength > rl(0.0) { GLOWS } else { SOLID }).collect();
-    let mut st = Stage { c, v, maps: Vec::new(), of: Vec::new(), lamps: Vec::new(), dirs: Vec::new(), table: Vec::new(), net: Vec::new(), tint: Vec::new(), unit: c.air.unit, dim: rl(0.0) };
+    let mut st = Stage { c, v, maps: Vec::new(), of: Vec::new(), lamps: Vec::new(), dirs: Vec::new(), table: Vec::new(), net: Vec::new(), tint: Vec::new(), bulk: filled(c.mats.len(), (rl(0.0), rl(0.0))), unit: c.air.unit, dim: rl(0.0) };
     // Which triangles each band of rows has.
     const BAND: usize = 32;
     let bands = h.plus(BAND - 1) / BAND;
@@ -1168,8 +1184,13 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
         } else if q[0].z <= rl(1e-3) && q[1].z <= rl(1e-3) && q[2].z <= rl(1e-3) {
             b = rl(0.0);
         }
+        let m = c.mat(i);
+        if i < n && *kind.at(m) == CLEAR {
+            let (x, b) = (t.e1.cross(t.e2), st.bulk.at_mut(m));
+            *b = (b.0 + t.p0.sub(mid).dot(x), b.1 + x.len());
+        }
         if a < b {
-            clear = clear || *kind.at(c.mat(i)) == CLEAR;
+            clear = clear || *kind.at(m) == CLEAR;
             let mut j = a.to_usize_in() / BAND;
             let e = b.to_usize_in().min(h.minus(1)) / BAND;
             while j <= e {
