@@ -39,7 +39,7 @@ mod walk {
             tris.push(Tri { p0: p, e1: v(t[1]).sub(p), e2: v(t[2]).sub(p) });
             attrs.push(TriAttr { n0: V3::zero(), n1: V3::zero(), n2: V3::zero(), mat: (i % 3) as u32, edge: i as u32 });
         }
-        Bvh::build(tris, attrs, false)
+        Bvh::build(tris, attrs, false, 4)
     }
 
     /// What is nearest by trying every triangle, with the rule for those equally far off, and how many the ray meets.
@@ -169,6 +169,7 @@ mod walk {
             try_out("few", &cloud(n, 1.0, 1.0, 0.0), 2000);
         }
         try_out("cloud", &cloud(3000, 1.0, 0.1, 0.0), 40000);
+        try_out("many", &cloud(30000, 1.0, 0.03, 0.0), 1000);
         try_out("tiny", &cloud(2000, 1e-3, 1e-4, 0.0), 40000);
         try_out("tiny far from 0", &cloud(1000, 1.0, 0.05, 1e4), 40000);
         try_out("huge", &cloud(1000, 1e6, 2e5, 0.0), 40000);
@@ -239,7 +240,7 @@ mod walk {
         let mut todo = vec![(0usize, 1usize)];
         while let Some((i, waits)) = todo.pop() {
             let w = &b.wides[i];
-            let n = w.kid.iter().filter(|k| **k != (b.quads.len() as u32 - 1) << 5 | 1).count();
+            let n = w.kid.iter().filter(|k| **k != 1).count();
             let waits = waits - 1 + n;
             most = most.max(waits);
             for j in 0..n {
