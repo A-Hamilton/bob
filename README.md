@@ -86,6 +86,8 @@ One solid part with one hole through it (`g=1`, the handle loop). Then Bob rende
 **See it live.** `bob-live scene.pipe` opens the scene in a live window on Windows, Linux and macOS
 and updates it on every save;
 `--lan` shows it on your phone too ([live preview](tools/live/README.md)).
+`bob-live scene.pipe --page scene.html` writes the view as one file you can send to anyone; it opens
+in any browser, with nothing to install.
 
 **5. Change it by asking.** "Make the mug blue and the handle thicker." The agent edits the script
 and Bob rebuilds it, usually in well under a second. To edit by hand, open the GLB in Blender; Bob's add-on
