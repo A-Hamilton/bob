@@ -623,14 +623,34 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
         // overlap, but not where the edge runs into more solid there, as at a mirror seam
         // (a concave edge meets the end and the solid goes on past it): going on would
         // carve a slot into that solid. end = the edge's end as 2k + (0 for pa, 1 for pb).
-        let runs = |end: usize| {
+        let mut run = [rl(0.0); 2];
+        for (run, end) in run.iter_mut().zip([(*ch.at(0)) ^ 1, (*ch.at(ch.len().minus(1)))]) {
+            calm();
             let (_, _, n1, n2) = (*es.at(end / 2));
             let p = end_of(&es, end);
             let d = p.sub(end_of(&es, end ^ 1)).norm();
-            let w = fmin((*ws.at(end / 2)).0, (*ws.at(end / 2)).1);
-            closed || fill || !(hollow.iter().any(|(a, b, _, _)| a.to(p) <= tol || b.to(p) <= tol) && ray.inside(p.add(d.mul(w * 0.5)).sub(n1.add(n2).mul(w * 0.01))))
-        };
-        let run = (runs((*ch.at(0)) ^ 1), runs((*ch.at(ch.len().minus(1)))));
+            let (u, v) = (*ws.at(end / 2));
+            let w = fmin(u, v);
+            let c = p.sub(n1.add(n2).mul(w * 0.01));
+            if fill {
+                // Where its faces grow narrow towards the end, a fill does so too, from as far back as
+                // both of its sides are on the part.
+                if let Some((_, prof)) = cutter_profile(pa, pb, n1, n2, u, v, segs, true) {
+                    let mut s = rl(0.0);
+                    while s < rl(10.0) {
+                        calm();
+                        let c = c.sub(d.mul(w * (s + 0.25)));
+                        if ray.inside(c.add(*prof.at(0))) && ray.inside(c.add(*prof.at(segs))) {
+                            *run = -w * s;
+                            break;
+                        }
+                        s = s * 2.0 + 1.0;
+                    }
+                }
+            } else if closed || !(hollow.iter().any(|(a, b, _, _)| a.to(p) <= tol || b.to(p) <= tol) && ray.inside(c.add(d.mul(w * 0.5)))) {
+                *run = fmax(u, v);
+            }
+        }
         if let Some(c) = chain_cutter(&es, &ws, &ch, closed, segs, fill, run) {
             // With a line and how far from it the cutter reaches, not its box: which cutters
             // share a batch below must not change when the part is turned. A chain's is just
@@ -1175,11 +1195,10 @@ fn bends_in(es: &Vec<(V3, V3, V3, V3)>, a: usize, b: usize) -> bool {
 }
 
 /// Edge code / 2 of a chain (see bevel), run from pa to pb if code is odd: its start, end,
-/// direction, how far its cutter runs on past an open end (a fill stops at the edge's
-/// ends), the cutter's profile, and its faces' normals, in the order of the faces of the
+/// direction, the cutter's profile, and its faces' normals, in the order of the faces of the
 /// edge before it, q.
 #[inline(never)]
-fn chain_edge(es: &Vec<(V3, V3, V3, V3)>, ws: &Vec<(Real, Real)>, code: usize, q: (V3, V3), segs: usize, fill: bool) -> Option<(V3, V3, V3, Real, Vec<V3>, (V3, V3))> {
+fn chain_edge(es: &Vec<(V3, V3, V3, V3)>, ws: &Vec<(Real, Real)>, code: usize, q: (V3, V3), segs: usize, fill: bool) -> Option<(V3, V3, V3, Vec<V3>, (V3, V3))> {
     let (mut pa, mut pb, mut n1, mut n2) = (*es.at(code / 2));
     let (mut w1, mut w2) = (*ws.at(code / 2));
     if code & 1 == 0 {
@@ -1190,22 +1209,22 @@ fn chain_edge(es: &Vec<(V3, V3, V3, V3)>, ws: &Vec<(Real, Real)>, code: usize, q
         std::mem::swap(&mut w1, &mut w2);
     }
     let (e, prof) = cutter_profile(pa, pb, n1, n2, w1, w2, segs, fill)?;
-    Some((pa, pb, e, if fill { rl(0.0) } else { fmax(w1, w2) }, prof, (n1, n2)))
+    Some((pa, pb, e, prof, (n1, n2)))
 }
 
 /// The prism to subtract along a convex edge, or with `fill` the one to add into a
 /// concave edge (the faces then run toward each other's outside); or one cutter swept
-/// along a chain of edges, mitred where they meet.
+/// along a chain of edges, mitred where they meet. run: how far it goes on past its ends.
 #[inline(never)]
-fn chain_cutter(es: &Vec<(V3, V3, V3, V3)>, ws: &Vec<(Real, Real)>, ch: &Vec<usize>, closed: bool, segs: usize, fill: bool, run: (bool, bool)) -> Option<BoxMesh> {
+fn chain_cutter(es: &Vec<(V3, V3, V3, V3)>, ws: &Vec<(Real, Real)>, ch: &Vec<usize>, closed: bool, segs: usize, fill: bool, run: [Real; 2]) -> Option<BoxMesh> {
     let nc = ch.len();
     let mut rings: Vec<Vec<V3>> = Vec::new();
     // The edge before: the last one, round a loop, its faces in the order of the first's.
     let (_, _, n1, n2) = (*es.at((*ch.at(0)) / 2));
-    let (_, _, mut f, _, mut pf, mut q) = chain_edge(es, ws, (*ch.at(nc.minus(1))), (n1, n2), segs, fill)?;
+    let (_, _, mut f, mut pf, mut q) = chain_edge(es, ws, (*ch.at(nc.minus(1))), (n1, n2), segs, fill)?;
     let mut j = 0;
     while j < nc {
-        let (v, b, e, w, pk, nq) = chain_edge(es, ws, (*ch.at(j)), if j == 0 { (n1, n2) } else { q }, segs, fill)?;
+        let (v, b, e, pk, nq) = chain_edge(es, ws, (*ch.at(j)), if j == 0 { (n1, n2) } else { q }, segs, fill)?;
         // Each profile point at the start, run on past an open end, or at a joint run along
         // both edges to their bisecting plane; and past the end of an open chain.
         let mv = e.add(f).norm();
@@ -1214,8 +1233,8 @@ fn chain_cutter(es: &Vec<(V3, V3, V3, V3)>, ws: &Vec<(Real, Real)>, ch: &Vec<usi
         let mut i = 0;
         while i < pk.len() {
             let (p, o) = ((*pk.at(i)), (*pf.at(i)));
-            r.put(if j == 0 && !closed { v.sub(e.mul(if run.0 { w } else { rl(0.0) })).add(p) } else { v.add(onto(p, e, mv).add(onto(o, f, mv)).mul(rl(0.5))) });
-            t.put(b.add(e.mul(if run.1 { w } else { rl(0.0) })).add(p));
+            r.put(if j == 0 && !closed { v.sub(e.mul(run[0])).add(p) } else { v.add(onto(p, e, mv).add(onto(o, f, mv)).mul(rl(0.5))) });
+            t.put(b.add(e.mul(run[1])).add(p));
             i = i.plus(1);
         }
         rings.put(r);
@@ -1228,6 +1247,23 @@ fn chain_cutter(es: &Vec<(V3, V3, V3, V3)>, ws: &Vec<(Real, Real)>, ch: &Vec<usi
         j = j.plus(1);
     }
     discard(pf);
+    // A run below 0: from there the profile narrows to the end.
+    for i in [0, 1] {
+        calm();
+        if run[i] < rl(0.0) {
+            let at = end_of(es, if i == 0 { (*ch.at(0)) ^ 1 } else { (*ch.at(nc.minus(1))) });
+            let mut tip = Vec::new();
+            for p in rings.at(if i == 0 { 0 } else { rings.len().minus(1) }) {
+                tip.put(at.add(p.sub(at).mul(rl(0.01))));
+            }
+            rings.put(tip);
+            if i == 0 {
+                // A fill has one edge, and so two rings before.
+                rings.swap(0, 2);
+                rings.swap(1, 2);
+            }
+        }
+    }
     Some(skin(&rings, closed))
 }
 

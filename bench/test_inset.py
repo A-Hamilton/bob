@@ -52,6 +52,19 @@ two = (box(2,2,.2) - box(.3,.3,1) - box(.3,.3,1,at=(.6,.6,0))) | inset(top, .05,
             self.assertFalse(d["ok"], s)
             self.assertIn("no room for a border this wide", d["error"])
 
+    def test_bevel_after_insets(self):
+        # The borders of recesses that slope are hollow where they meet, on lines that run out at the
+        # corners of the box. What fills those lines stood out from the corners by 0.6 of the bevel.
+        for sel in ("all", "concave"):
+            for w in (.002, .01, .02):
+                p = run(f"p = box(1,1,1,z0=0) | inset(sides,0.12,-0.05) | inset(top,0.12,-0.05) | bevel({sel},{w})\n")["parts"]["p"]
+                self.assertTrue(p["watertight"])
+                self.assertAlmostEqual(p["volume"], .8052, delta=.3 * w)
+                for lo, hi in zip(p["bbox_min"], (-.5, -.5, 0)):
+                    self.assertGreaterEqual(lo, hi - 1e-9)
+                for lo, hi in zip(p["bbox_max"], (.5, .5, 1)):
+                    self.assertLessEqual(lo, hi + 1e-9)
+
     def test_borders_that_just_meet(self):
         # They have room or they do not, but the flat side is never open or folded over itself.
         for y in (1, -1):
