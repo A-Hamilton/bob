@@ -2515,10 +2515,10 @@ fn walk(c: &Ctx, raw: &Material, alb: V3, p: V3, ng: V3, n: V3, wo: V3, ior: Rea
     None
 }
 
-/// Returns (radiance, denoiser albedo, denoiser normal, whether the camera ray met fur, and how far off). The guide
+/// Returns (radiance, denoiser albedo, denoiser normal, and how far off). The guide
 /// buffers follow mirror-like bounces so reflections and refractions stay sharp. Last, how far the first
 /// thing met is. `st` may tell of a flake there (see `FLAKE`).
-fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V3, V3, bool, Real) {
+fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V3, V3, Real) {
     let mut l = V3::zero();
     let mut beta = V3::splat(rl(1.0));
     let mut albedo = V3::zero();
@@ -2536,7 +2536,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
     let mut sig = (V3::zero(), rl(0.0)); // absorption of the medium the ray is in
     // The light on a flake need not have come far.
     let mut most = if st[STACK - 1].0 == FLAKE { c.bounces.min(1) } else { c.bounces };
-    let (mut fur, mut coat) = (false, false); // the last thing hit was a strand, and the first
+    let mut fur = false; // the last thing hit was a strand
     let mut np = 0usize;
     let mut splits = 0usize;
     let mut far = rl(-1.0);
@@ -2694,7 +2694,6 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             albedo = tint.hadamard(m.base);
             normal = n;
             guide = false;
-            coat = fur;
         }
         // Emission, MIS-weighted against emissive-triangle sampling.
         if m.emit.max_comp() > rl(0.0) && s.front && !(prev_pdf == rl(0.0) && after_opaque) {
@@ -2987,7 +2986,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
     blur = rl(0.0);
     guide = false;
     }
-    (l, albedo, normal, coat, far)
+    (l, albedo, normal, far)
 }
 
 /// How much fog a ray meets on its first `t` metres. It thins as exp(-z / high), 0: it does not; the
@@ -4934,8 +4933,6 @@ fn denoise_band(cur: &Rows, base: usize, t: &Rows, w: usize, h: usize, y0: usize
     out
 }
 
-const KEEP: f64 = 0.7;
-
 /// c, or black where it is no number.
 fn sound(c: V3) -> V3 {
     if c.x * 0.0 + c.y * 0.0 + c.z * 0.0 == rl(0.0) { c } else { V3::zero() }
@@ -4953,7 +4950,6 @@ struct Sum {
     an: V3,
     l2: V3,
     hits: usize,
-    furry: usize,
 }
 
 /// Adds the sample `s` of the pixel (x, y) of a picture of w by h.
@@ -4971,12 +4967,11 @@ fn sample(c: &Ctx, cam: &Cam, p: &mut Sum, (w, h, x, y): (usize, usize, usize, u
         o = cam.pos.add(cam.right.mul(x)).add(cam.up.mul(y));
         d = fp.sub(o).norm();
     }
-    let (l, a, n, fur, z) = trace(c, o, d, rng, st);
+    let (l, a, n, z) = trace(c, o, d, rng, st);
     if !c.fall.is_empty() {
         // Where fog hides all, nothing else does.
         far.put(if z < rl(0.0) { f32::MAX } else { (z * d.dot(cam.fwd)).to_f32() });
     }
-    p.furry = p.furry.plus(fur as usize);
     // Transparent: the colour is the mean of the rays that hit (straight alpha).
     if !(c.clear && z > rl(1e29)) {
         let ok = |c: V3| if c.x.is_finite() && c.y.is_finite() && c.z.is_finite() { c } else { V3::zero() };
@@ -5000,7 +4995,7 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
     let mut sums: Vec<Sum> = room(w);
     while sums.len() < w {
         let at = (y.times(w).plus(sums.len())) as u64;
-        sums.put(Sum { rng: Rng::new(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ at, at.plus(1)), acc: V3::zero(), aa: V3::zero(), an: V3::zero(), l2: V3::zero(), hits: 0, furry: 0 });
+        sums.put(Sum { rng: Rng::new(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ at, at.plus(1)), acc: V3::zero(), aa: V3::zero(), an: V3::zero(), l2: V3::zero(), hits: 0 });
     }
     // First a quarter of the samples, or half of a few. Where these differ little, in a block and those beside
     // it, that is enough, or half of them is. By its own alone, a block that missed the light would stop too early.
@@ -5043,12 +5038,10 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
         let inv = rl(1.0) / p.hits.max(1).f64_in();
         // Variances of the pixel means, over the three channels.
         let of = |s: Real, m: V3| fmax(s * inv - m.mul(inv).len2(), rl(0.0)) * inv;
-        // Most of what differs from sample to sample in fur is the hairs, not noise.
-        let hair = rl(1.0) - KEEP * inv * p.furry.f64_in();
         let part = rl(p.hits.f64_in()) / (*done.at(x / BLOCK)).f64_in();
         let c = if ctx_ref.part { part } else { rl(1.0) };
         let mut put = |k: usize, m: V3, v: Real| set_pixel(&mut rc, x.plus(w.times(k)), w, m.mul(inv).mul(c), v * c * c);
-        put(0, p.acc, of(p.l2.x, p.acc) * hair);
+        put(0, p.acc, of(p.l2.x, p.acc));
         put(4, p.aa, of(p.l2.y, p.aa));
         put(8, p.an, of(p.l2.z, p.an));
         if ctx_ref.clear {
