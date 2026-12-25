@@ -512,12 +512,8 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
                 i = i.plus(1);
             }
         }
-        let mut out = Mesh::new();
+        let mut out = faces_of(polys);
         out.look_of(m);
-        for p in polys {
-            add_face(&mut out, &p.v);
-        }
-        crate::csg::cleanup(&mut out);
         return out;
     }
     // A straight z prism is rebuilt from its outline, as Sculta does it: rounded corners for
@@ -931,24 +927,23 @@ pub fn crosses(p: &Vec<(Real, Real)>) -> bool {
     }
     let mut g = Grid::new(boxes);
     let mut near = Vec::new();
+    let mut found = false;
     i = 0;
-    while i < n {
+    while i < n && !found {
         let (_, u1, u2, _, _) = corner(p, i);
-        if (u1.0 * u2.1 - u1.1 * u2.0).abs() < rl(1e-12) && u1.0 * u2.0 + u1.1 * u2.1 > rl(0.0) {
-            return true;
-        }
+        found = (u1.0 * u2.1 - u1.1 * u2.0).abs() < rl(1e-12) && u1.0 * u2.0 + u1.1 * u2.1 > rl(0.0);
         // The later sides that come near this one.
         let (lo, hi) = *g.boxes.at(i);
         g.candidates(lo, hi, rl(0.0), &mut near);
         for j in &near {
             let j = *j as usize;
-            if j > i.plus(1) && (i > 0 || j.plus(1) < n) && seg_cross(end(i), end(i.plus(1)), end(j), end(j.plus(1))) {
-                return true;
-            }
+            found = found || j > i.plus(1) && (i > 0 || j.plus(1) < n) && seg_cross(end(i), end(i.plus(1)), end(j), end(j.plus(1)));
         }
         i = i.plus(1);
     }
-    false
+    discard(near);
+    discard(g);
+    found
 }
 
 /// The outline with each corner turning 20 degrees or more cut back by up to w along
@@ -1804,10 +1799,11 @@ fn offset_raw(m: &Mesh, t: Real, top: Real, tol: Real, most: Real) -> BoxMesh {
     }
     discard(vn);
     discard(adj);
-    for (vi, q) in moved {
+    for (vi, q) in &moved {
         calm();
-        (*out.verts.far_mut(vi)) = q;
+        (*out.verts.far_mut(*vi)) = *q;
     }
+    discard(moved);
     out
 }
 
@@ -1849,15 +1845,10 @@ fn convex_planes(m: &Mesh) -> Option<Vec<(V3, Real)>> {
     for c in m.verts.chunks(32) {
         groups.put(side(c.to_vec()));
     }
-    for (n, w) in &planes {
-        for g in &groups {
-            calm();
-            if !g.behind(*n, *w) && g.v.iter().any(|p| n.dot(*p) - *w > tol) {
-                return None;
-            }
-        }
-    }
-    Some(planes)
+    let ahead = |n: V3, w: Real, g: &Side| !g.behind(n, w) && g.v.iter().any(|p| n.dot(*p) - w > tol);
+    let beyond = planes.iter().any(|(n, w)| groups.iter().any(|g| ahead(*n, *w, g)));
+    discard(groups);
+    if beyond { None } else { Some(planes) }
 }
 
 /// Distinct face planes of a mesh.
@@ -2069,16 +2060,19 @@ fn erode_convex(m: &Mesh, planes: Vec<(V3, Real)>, t: Real, open_top: bool) -> B
             break;
         }
     }
-    let mut out = Mesh::new();
-    for p in polys {
-        let mut f = Vec::new();
-        for v in &p.v {
-            f.put(out.add_vert(*v));
-        }
-        out.faces.put(f);
-    }
-    crate::csg::cleanup(&mut out);
     discard(big);
+    faces_of(polys)
+}
+
+/// The mesh of some faces that close.
+#[inline(never)]
+fn faces_of(polys: Vec<Side>) -> BoxMesh {
+    let mut out = Mesh::new();
+    for p in &polys {
+        add_face(&mut out, &p.v);
+    }
+    discard(polys);
+    cleanup(&mut out);
     out
 }
 
@@ -2786,11 +2780,11 @@ pub fn section(m: &Mesh, z: Real) -> (Real, usize) {
     let mut parent = iota32(n.u32());
     let order = sort_order(&keys);
     let mut prev = None;
-    for j in order {
+    for j in &order {
         calm();
         let k = j.over(2);
         if *skip.at(k) { continue; }
-        let key = *keys.at(j);
+        let key = *keys.at(*j);
         if let Some((last, p)) = prev {
             if key == last {
                 fuse(&mut parent, p, k);

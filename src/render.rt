@@ -4109,6 +4109,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     let rs = &sc.render;
     let w = if rs.width < 8 { 8 } else { rs.width };
     let h = if rs.height < 8 { 8 } else { rs.height };
+    let threads = rs.threads.max(1);
     let clock = || clock(start);
     let t_start = clock();
     // Build geometry.
@@ -4201,7 +4202,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     }
     (lo, hi) = (held.lo, held.hi);
     let ntris = tris.len();
-    let bvh = Bvh::build(tris, attrs, false, if rs.fast { 0 } else { rs.threads.max(1) });
+    let bvh = Bvh::build(tris, attrs, false, if rs.fast { 0 } else { threads });
     let t_bvh = clock() - t_start;
     let plain = (V3::zero(), rl(1.0), AXES[0], AXES[2]);
     let ground = if rs.ground && !rs.transparent {
@@ -4219,9 +4220,10 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
         mats.put(Material::default_mat());
         tex.put(plain);
     }
-    let mut cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
+    let aspect = rl(w.f64()) / h.f64();
+    let mut cam = frame_camera(sc, &bvh.tris, lo, hi, aspect);
     if rs.photo && !rs.fast {
-        photograph(&mut cam, sc, &bvh, rl(w.f64()) / h.f64(), unit);
+        photograph(&mut cam, sc, &bvh, aspect, unit);
     }
     // Auto studio rig when nothing lights the scene, or on request.
     let mut world = World { hdri: String::new(), ..sc.world };
@@ -4288,7 +4290,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     let bounces = if rs.deep && mats.iter().any(|m| m.transmission > rl(0.5)) { 12 } else { rs.bounces };
     let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_cdf: Vec::new(), emit_near: Vec::new(), exp: rl(1.0), few: if rs.frames > rl(1.0) { 16 } else { 8 }, emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent, part: false, hair: Bvh::build(Vec::new(), Vec::new(), true, 1), air: Air { unit, ..sc.air }, fall: Vec::new() };
     if sc.furry() {
-        grow(&mut ctx, &cam, if rs.fast { 0 } else { rs.threads.max(1) });
+        grow(&mut ctx, &cam, if rs.fast { 0 } else { threads });
     }
     for k in 0..bvh.tris.len() {
         calm();
@@ -4306,8 +4308,6 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     }
     ctx.emit_near = near(&ctx.emit_cdf);
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
-    let threads = if rs.threads > 0 { rs.threads } else { 1 };
-    let aspect = rl(w.f64()) / h.f64();
     let mut rows = if rs.fast { draw::draw(&ctx, &cam, w, h, lo, hi, threads) } else { Vec::new() };
     if !rs.meter || rs.tonemap > 2 && rs.tonemap < 6 {
         held.gain = rl(1.0);
@@ -4365,7 +4365,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
         for r in &rows {
             calm();
             for v in r.span(w.times(12), w.times(13)) {
-                a.put((rl(f64::from(*v)) * 255.0 + 0.5).to_usize_in().min(255) as u8);
+                a.put(byte(rl(f64::from(*v)) * 255.0 + 0.5));
             }
         }
     }
@@ -4396,7 +4396,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
                     let had = rl(f64::from(*v)) / 255.0;
                     all = 1.0 - (1.0 - had) * by;
                     by = by * had;
-                    *v = (all * 255.0 + 0.5).to_usize_in().min(255) as u8;
+                    *v = byte(all * 255.0 + 0.5);
                 }
                 c = c.mul(by).add(pixel(q, x, w)).mul(1.0 / fmax(all, rl(1e-9)));
             }
@@ -4421,7 +4421,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     for r in &rows {
         calm();
         for c in r {
-            rgb.put(rl(f64::from(*c)).to_usize_in().min(255) as u8);
+            rgb.put(byte(rl(f64::from(*c))));
         }
     }
     let stats = cat!("render ", w, 'x', h, if rs.fast { " drawn (--fast)" } else { "" }, " spp=", spp, " bounces=", bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
@@ -4430,6 +4430,12 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     discard(alike);
     held.shared = (t_dn - t_bvh) * 0.001;
     Image { w, h, rgb, a, stats }
+}
+
+/// x, from 0 to 255, as a byte.
+#[inline(never)]
+fn byte(x: Real) -> u8 {
+    x.to_usize_in().min(255) as u8
 }
 
 /// Visible pixels and screen bounds for each scene part at the render camera and size, casting
