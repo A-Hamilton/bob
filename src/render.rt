@@ -714,7 +714,19 @@ struct Surf {
 }
 
 fn hash3(x: i64, y: i64, z: i64) -> Real {
-    let mut h = (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ z.wrapping_mul(83492791)).cast_unsigned();
+    let [x, y, z] = spread(x, y, z);
+    mix(x ^ y ^ z)
+}
+
+/// The three parts of what `mix` takes for a place.
+fn spread(x: i64, y: i64, z: i64) -> [i64; 3] {
+    [x.wrapping_mul(SPREAD[0]), y.wrapping_mul(SPREAD[1]), z.wrapping_mul(SPREAD[2])]
+}
+
+const SPREAD: [i64; 3] = [73856093, 19349663, 83492791];
+
+fn mix(h: i64) -> Real {
+    let mut h = h.cast_unsigned();
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51afd7ed558ccd);
     h ^= h >> 33;
@@ -741,15 +753,13 @@ pub fn value_noise(p: V3) -> (Real, V3) {
     let zi = p.z.floor();
     let (tx, ty, tz) = (p.x - xi, p.y - yi, p.z - zi);
     let (fx, fy, fz) = (smooth_t(tx), smooth_t(ty), smooth_t(tz));
-    let (x, y, z) = (xi.to_i64_in() as i64, yi.to_i64_in() as i64, zi.to_i64_in() as i64);
-    let c000 = hash3(x, y, z);
-    let c100 = hash3(x.plus(1), y, z);
-    let c010 = hash3(x, y.plus(1), z);
-    let c110 = hash3(x.plus(1), y.plus(1), z);
-    let c001 = hash3(x, y, z.plus(1));
-    let c101 = hash3(x.plus(1), y, z.plus(1));
-    let c011 = hash3(x, y.plus(1), z.plus(1));
-    let c111 = hash3(x.plus(1), y.plus(1), z.plus(1));
+    // `hash3` of the eight corners, with what they share worked out once.
+    let [x, y, z] = spread(xi.to_i64_in() as i64, yi.to_i64_in() as i64, zi.to_i64_in() as i64);
+    let x1 = x.wrapping_add(SPREAD[0]);
+    let (y1, z1) = (y.wrapping_add(SPREAD[1]), z.wrapping_add(SPREAD[2]));
+    let (a, b, c, d) = (y ^ z, y1 ^ z, y ^ z1, y1 ^ z1);
+    let (c000, c100, c010, c110) = (mix(x ^ a), mix(x1 ^ a), mix(x ^ b), mix(x1 ^ b));
+    let (c001, c101, c011, c111) = (mix(x ^ c), mix(x1 ^ c), mix(x ^ d), mix(x1 ^ d));
     let k1 = c100 - c000;
     let k2 = c010 - c000;
     let k3 = c001 - c000;
@@ -1894,7 +1904,7 @@ fn vexp(v: V3) -> V3 {
 #[inline(never)]
 fn sky(w: &World, d: V3) -> V3 {
     let z = d.z;
-    let glow = w.glow.mul((-fmax(z, rl(0.0)) / fmax(w.glow_height, rl(1e-3))).exp());
+    let glow = if w.glow == V3::zero() { w.glow } else { w.glow.mul((-fmax(z, rl(0.0)) / fmax(w.glow_height, rl(1e-3))).exp()) };
     if w.physical > rl(0.0) {
         // Single scattering: Rayleigh + Henyey-Greenstein Mie phase, lit by the sun as seen
         // through the air, fading as the sun sinks into the Earth's shadow.
@@ -1910,7 +1920,7 @@ fn sky(w: &World, d: V3) -> V3 {
         // Light scattered higher up crossed less air; a second, short path stands in for
         // multiple scattering, which keeps the sky blue as the sun sets.
         let k = 1.0 - clamp(z, rl(0.0), rl(1.0));
-        let ts = sky_tr(w, s.z, k * k * k * k).add(sky_tr(w, s.z, rl(0.15)).mul(rl(0.2)));
+        let ts = sky_tr(w, s.z, k * k * k * k).add(w.dusk);
         let c = v3(sc.x / bt.x, sc.y / bt.y, sc.z / bt.z).hadamard(V3::splat(rl(1.0)).sub(tv)).hadamard(ts).mul(4.0 * w.sun_strength * w.strength * smooth_step(rl(-0.12), rl(0.0), s.z));
         return c.lerp(w.bottom.mul(c.lum()), fmax(-z, rl(0.0)).sqrt()).add(glow);
     }
@@ -4033,6 +4043,8 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         }
         rlights.put(prep_light(&ws, true, 0));
     }
+    // The same for every ray through the air.
+    world.dusk = sky_tr(&world, world.sun_dir.z, rl(0.15)).mul(rl(0.2));
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let mut opaque: Vec<bool> = room(mats.len());
     for m in &mats {
