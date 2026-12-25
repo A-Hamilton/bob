@@ -645,7 +645,7 @@ impl Bvh {
                         }
                     }
                 }
-                left = left.minus(left.min(8));
+                left = left.saturating_sub(8);
                 g = g.plus(1);
             }
             if ray.sp == 0 {
@@ -2170,6 +2170,7 @@ struct Ctx<'a> {
     /// Where in `emit_cdf` each of as many equal parts of the total starts.
     emit_near: Vec<u32>,
     exp: Real, // the exposure, or 0: all pixels get all samples
+    few: usize, // with fewer than this they do too
     emit_total: Real,
     pix: Real, // angle of one pixel, for ray footprints
     env: &'a Env<'a>,
@@ -4103,12 +4104,13 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     let ntris = tris.len();
     let bvh = Bvh::build(tris, attrs, false, rs.threads);
     let t_bvh = clock() - t_start;
+    let plain = (V3::zero(), rl(1.0), AXES[0], AXES[2]);
     let ground = if rs.ground && !rs.transparent {
         mats.put(rs.ground_mat.clone());
         if let Some(m) = mats.last_mut() {
             m.fit(rl(1.0) / unit, unit);
         }
-        tex.put((V3::zero(), rl(1.0), AXES[0], AXES[2]));
+        tex.put(plain);
         Some((lo.z, mats.len() - 1))
     } else {
         None
@@ -4116,7 +4118,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     if sc.air.much > rl(0.0) {
         // Flakes and drops have the last one.
         mats.put(Material::default_mat());
-        tex.put((V3::zero(), rl(1.0), AXES[0], AXES[2]));
+        tex.put(plain);
     }
     let mut cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
     if rs.photo {
@@ -4182,7 +4184,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     }
     // Light crosses a glass of water through six surfaces or more before it reaches a lamp.
     let bounces = if rs.deep && mats.iter().any(|m| m.transmission > rl(0.5)) { 12 } else { rs.bounces };
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_cdf: Vec::new(), emit_near: Vec::new(), exp: rl(1.0), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent, part: false, hair: Bvh::build(Vec::new(), Vec::new(), true, 1), air: Air { unit, ..sc.air }, fall: Vec::new() };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_cdf: Vec::new(), emit_near: Vec::new(), exp: rl(1.0), few: if rs.frames > rl(1.0) { 16 } else { 8 }, emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent, part: false, hair: Bvh::build(Vec::new(), Vec::new(), true, 1), air: Air { unit, ..sc.air }, fall: Vec::new() };
     if sc.furry() {
         grow(&mut ctx, &cam, rs.threads);
     }
@@ -4952,10 +4954,11 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
     }
     // First a quarter of the samples, or half of a few. Where these differ little, in a block and those beside
     // it, that is enough, or half of them is. By its own alone, a block that missed the light would stop too early.
+    // Half of a few would show in a film, as it flickers.
     let n = w.plus(BLOCK).minus(1) / BLOCK;
     let mut done = filled(n, 0usize);
     let mut rough = filled(n, rl(0.0));
-    let (mut goal, mut least) = (if falls || spp < 8 || ctx_ref.exp <= rl(0.0) { spp } else if spp < 16 { spp.up() / 2 } else { spp / 4 }, rl(-1.0));
+    let (mut goal, mut least) = (if falls || spp < ctx_ref.few || ctx_ref.exp <= rl(0.0) { spp } else if spp < 16 { spp.up() / 2 } else { spp / 4 }, rl(-1.0));
     loop {
         let k = ctx_ref.exp / goal.f64_in();
         let mut b = 0;
