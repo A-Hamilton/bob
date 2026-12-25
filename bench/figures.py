@@ -124,7 +124,7 @@ def page1(pdf):
     style(ax, "x")
     decade_labels(ax, 0, 3, "x")
     ax.set_yticks([2, 1, 0])
-    ax.set_yticklabels(["Blender 4.0.2", "Sculta 0.5.0", "Bob"])
+    ax.set_yticklabels(["Blender 4.0.2", "Sculta 0.5.1", "Bob"])
     ax.get_yticklabels()[-1].set_fontweight("bold")
     ax.tick_params(axis="y", length=0, pad=10)
     ax.set_xlabel("Installed size (MB, log scale)", labelpad=10)
