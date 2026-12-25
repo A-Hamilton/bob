@@ -15,32 +15,40 @@ use crate::text::{fail, Fail, is, same as same_text, lower, st, trim, Piece, Quo
 #[derive(Drop)]
 pub struct Shaded {
     pub pos: Vec<V3>,
+    /// From `shade`, of each corner of the triangles; from `weld`, of each of `pos`, as `uv` is.
     pub nrm: Vec<V3>,
-    /// From `shade`, the vertex of the mesh that each of `pos` was, three to a triangle; from `weld`,
-    /// the corners of the triangles in `pos`.
+    /// The corners of the triangles in `pos`.
     pub idx: Vec<u32>,
-    /// (u, v, 1) of each vertex, zero where there is none; empty for a part without UVs.
+    /// (u, v, 1), zero where there is none; empty for a part without UVs.
     pub uv: Vec<V3>,
     /// From `shade`, the first corner with the same vertex and the same normal; empty for a part
     /// without smooth edges.
-    pub fan: Vec<usize>,
+    pub fan: Vec<u32>,
+}
+
+impl Shaded {
+    /// Where corner `c` of the triangles is.
+    #[inline(always)]
+    pub fn at(&self, c: usize) -> V3 {
+        *self.pos.at(*self.idx.at(c) as usize)
+    }
 }
 
 /// The cosine between faces that are taken to lie in one plane.
 const LEVEL: Real = rl(0.99999);
 
 /// Two triangles across an edge: their corners at one end of it, then those at the other.
-type Bent = [usize; 4];
+type Bent = [u32; 4];
 
-/// Which triangles are part of a bend (1): a flat stretch of them (`root`) meets others at up to the
+/// Which triangles are part of a bend: a flat stretch of them (`root`) meets others at up to the
 /// crease angle on two sides or more, as the faces round a cylinder do. The two halves of a shallow
-/// roof, which have just the ridge between them, are none (0), so it stays an edge.
-fn bends(root: &mut Vec<usize>, n: &Vec<V3>, bent: &Vec<Bent>) -> Vec<usize> {
+/// roof, which have just the ridge between them, are none, so it stays an edge.
+fn bends(root: &mut Vec<u32>, n: &Vec<V3>, bent: &Vec<Bent>) -> Vec<bool> {
     // The normal across the first bent edge of each stretch; one that faces another way is a second.
     let mut first = filled(n.len(), V3::zero());
-    let mut out = filled(n.len(), 0usize);
+    let mut out = filled(n.len(), false);
     for e in bent {
-        let (x, y) = (e[0] / 3, e[1] / 3);
+        let (x, y) = (e[0] as usize / 3, e[1] as usize / 3);
         for (x, y) in [(x, y), (y, x)] {
             let r = find(root, x);
             let m = *n.at(y);
@@ -48,7 +56,7 @@ fn bends(root: &mut Vec<usize>, n: &Vec<V3>, bent: &Vec<Bent>) -> Vec<usize> {
             if f.len2() <= rl(0.0) {
                 *f = m;
             } else if f.dot(m) <= LEVEL {
-                *out.at_mut(r) = 1;
+                *out.at_mut(r) = true;
             }
         }
     }
@@ -68,13 +76,12 @@ pub fn shade(m: &Mesh) -> Box<Shaded> {
         farea.put(n.len());
         fnorm.put(n.norm_in());
     }
-    let mut out = Box::new(Shaded { pos: room(ts.len().times(3)), nrm: room(ts.len().times(3)), idx: room(ts.len().times(3)), uv: m.uvs(), fan: Vec::new() });
     let nt = ts.len();
+    let mut out = Box::new(Shaded { pos: vs, nrm: room(nt.times(3)), idx: room(nt.times(3)), uv: m.uvs(), fan: Vec::new() });
     let mut i = 0;
     while i < nt {
         let mut c = 0;
         while c < 3 {
-            out.pos.put((*vs.at((*(*ts.at(i)).at(c)) as usize)));
             out.nrm.put((*fnorm.at(i)));
             out.idx.put(*(*ts.at(i)).at(c));
             c = c.plus(1);
@@ -87,22 +94,23 @@ pub fn shade(m: &Mesh) -> Box<Shaded> {
     }
     // Vertex -> its corners.
     let nc = nt.times(3);
-    let mut start = filled(vs.len() + 1, 0usize);
+    let nv = out.pos.len();
+    let mut start = filled32(nv.up(), 0);
     for v in &out.idx {
         let v = (*v as usize).plus(1);
         *start.at_mut(v) = start.at(v).plus(1);
     }
     let mut i = 0;
-    while i < vs.len() {
+    while i < nv {
         (*start.at_mut(i.plus(1))) = (*start.at_mut(i.plus(1))).plus((*start.at(i)));
         i += 1;
     }
     let mut fill = start.clone();
-    let mut inc = filled(nc, 0usize);
+    let mut inc = filled32(nc, 0);
     let mut c = 0;
     while c < nc {
         let f = fill.at_mut(*out.idx.at(c) as usize);
-        *inc.at_mut(*f) = c;
+        *inc.at_mut(*f as usize) = c.u32_in();
         *f = f.plus(1);
         c = c.plus(1);
     }
@@ -112,11 +120,11 @@ pub fn shade(m: &Mesh) -> Box<Shaded> {
     // the same whichever diagonal the vertex is on.
     let cos_t = deg(crease).cos();
     let auto = m.smooth == rl(0.0);
-    let mut fan = iota(nc);
-    let mut flat = if auto { iota(nt) } else { Vec::new() };
+    let mut fan = iota32(nc.u32());
+    let mut flat = if auto { iota32(nt.u32()) } else { Vec::new() };
     let mut bent: Vec<Bent> = Vec::new();
     // Each edge once, from the first of its triangles: the corners of a vertex are in order.
-    let mut fill = start.clone();
+    fill = start.clone();
     let mut x = 0;
     while x < nt {
         let o = x.times(3);
@@ -126,7 +134,7 @@ pub fn shade(m: &Mesh) -> Box<Shaded> {
             *fill.at_mut(a) = k;
             let end = *start.at(a.plus(1));
             while k < end {
-                let r = *inc.at(k);
+                let r = *inc.at(k as usize) as usize;
                 k = k.plus(1);
                 let y = r / 3;
                 let t = ts.at(y);
@@ -144,7 +152,7 @@ pub fn shade(m: &Mesh) -> Box<Shaded> {
                     unite(&mut fan, e[2], e[3]);
                 }
                 if auto && c >= cos_t && c <= LEVEL {
-                    bent.push(e);
+                    bent.push([p.u32_in(), r.u32_in(), q.u32_in(), e[3].u32_in()]);
                 }
             }
         }
@@ -155,8 +163,9 @@ pub fn shade(m: &Mesh) -> Box<Shaded> {
     if !bent.is_empty() {
         let bend = bends(&mut flat, &fnorm, &bent);
         for e in &bent {
+            let e = e.map(|i| i as usize);
             let (x, y) = (find(&mut flat, e[0] / 3), find(&mut flat, e[1] / 3));
-            if bend.at(x).plus(*bend.at(y)) > 0 {
+            if *bend.at(x) || *bend.at(y) {
                 unite(&mut fan, e[0], e[1]);
                 unite(&mut fan, e[2], e[3]);
             }
@@ -169,7 +178,7 @@ pub fn shade(m: &Mesh) -> Box<Shaded> {
     while c < nc {
         let r = find(&mut fan, c);
         if r < c {
-            *fan.at_mut(c) = r;
+            *fan.at_mut(c) = r.u32_in();
             *out.nrm.at_mut(r) = V3::zero();
             *out.nrm.at_mut(c) = V3::zero();
         }
@@ -177,14 +186,14 @@ pub fn shade(m: &Mesh) -> Box<Shaded> {
     }
     let mut c = 0;
     while c < nc {
-        let r = *fan.at(c);
+        let r = *fan.at(c) as usize;
         let t = c / 3;
         if r < c || *out.nrm.at(c) == V3::zero() {
             let i = c.modulo(3);
             let o = t.times(3);
-            let p = *out.pos.at(c);
-            let e1 = out.pos.at(o.plus(i.plus(1).modulo(3))).sub(p);
-            let e2 = out.pos.at(o.plus(i.plus(2).modulo(3))).sub(p);
+            let p = out.at(c);
+            let e1 = out.at(o.plus(i.plus(1).modulo(3))).sub(p);
+            let e2 = out.at(o.plus(i.plus(2).modulo(3))).sub(p);
             let w = *farea.at(t);
             *out.nrm.at_mut(r) = out.nrm.at(r).add(fnorm.at(t).mul(w * w.atan2(e1.dot(e2))));
         }
@@ -192,7 +201,7 @@ pub fn shade(m: &Mesh) -> Box<Shaded> {
     }
     let mut c = 0;
     while c < nc {
-        let r = *fan.at(c);
+        let r = *fan.at(c) as usize;
         *out.nrm.at_mut(c) = if r < c { *out.nrm.at(r) } else { out.nrm.at(c).norm_in() };
         c = c.plus(1);
     }
@@ -253,7 +262,7 @@ fn tex_path<'a>(scene: Option<&'a Scene>, ti: u8) -> &'a str {
 /// bones may move them apart. It is empty for other parts.
 #[inline(never)]
 pub fn weld(sh: &Shaded, src: &mut Vec<u32>) -> Box<Shaded> {
-    let n = sh.pos.len();
+    let n = sh.idx.len();
     let mut cap = 64;
     while cap < n {
         cap = cap.times(2);
@@ -266,14 +275,14 @@ pub fn weld(sh: &Shaded, src: &mut Vec<u32>) -> Box<Shaded> {
     while i < n {
         // The same as an earlier corner in all but its UVs.
         if let (Some(r), true) = (sh.fan.get(i).copied(), sh.uv.is_empty()) {
-            if r < i {
-                let c = *out.idx.at(r);
+            if (r as usize) < i {
+                let c = *out.idx.at(r as usize);
                 out.idx.put(c);
                 i += 1;
                 continue;
             }
         }
-        let (p, q, t) = (canon((*sh.pos.at(i))), snap_nrm((*sh.nrm.at(i))), sh.uv.get(i));
+        let (p, q, t) = (canon(sh.at(i)), snap_nrm((*sh.nrm.at(i))), sh.uv.get(i));
         let mut k = mix(mix(0, p), q);
         if let Some(t) = t {
             k = mix(k, *t);
