@@ -49,6 +49,22 @@ class VersionAndHelp(unittest.TestCase):
         self.assertLess(len(fur.stdout.splitlines()), 9)
         self.assertIn("render(size=(w,h)", self.run_bob("spec", "render").stdout)
         self.assertEqual(self.run_bob("spec", "nosuchword").returncode, 1)
+        # With what is set in below it, without lines that only have it in a longer word or list its name.
+        gear = self.run_bob("spec", "gear").stdout.splitlines()
+        self.assertTrue(gear[0].startswith("gear(teeth") and gear[1].startswith(" bore gives"), gear)
+        self.assertLess(len(gear), 4)
+        self.assertIn("Batch: several scripts", self.run_bob("spec", "Batch").stdout)
+        self.assertNotIn("instead", self.run_bob("spec", "inst").stdout)
+        self.assertIn('mat("windows"', self.run_bob("spec", "window").stdout)
+
+    def test_each_name_that_the_core_sends_to_is_explained(self):
+        core = self.run_bob("spec").stdout
+        names = next(l for l in core.splitlines() if l.startswith(" More")).split(": ", 1)[1].split()
+        self.assertGreater(len(names), 25)
+        for name in names:
+            said = self.run_bob("spec", name).stdout
+            self.assertIn(name, said)
+            self.assertLess(len(said.splitlines()), 12, name)
 
     def test_help_does_not_evaluate_the_script(self):
         usage = self.run_bob("eval", "--help")

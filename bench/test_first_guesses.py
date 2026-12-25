@@ -44,6 +44,12 @@ class FirstGuesses(unittest.TestCase):
                 if f.endswith(("jpg", "mp4", "exr")):
                     self.assertIn(".y4m", r.stderr)
 
+    def test_a_method_of_python(self):
+        for src in ("a = box(1).move(0,0,1)\n", "a = box(math.sin(1))\n"):
+            r = bob(src=src)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("use a | move(0,0,1) and sin(x)", r.stderr)
+
     def test_gif_keeps_its_time(self):
         for frames, fps, want in ((24, 12, 200), (30, 30, 100), (24, 24, 100)):
             with tempfile.TemporaryDirectory() as d:

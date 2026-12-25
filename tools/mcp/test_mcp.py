@@ -279,6 +279,34 @@ def test_tools(c, d):
     check(r["result"]["isError"] and "at most" in body(r), "render: bob's own error reaches the agent")
 
 
+def test_edits(c, d):
+    """A script is sent once: later calls name its file, and what changes in it."""
+    file = os.path.join(d, "kept", "cup.pipe")
+    text = "r = 0.5\ncup = cyl(r, 1)\n"
+    r = c.call("eval", {"path": "kept/cup.pipe", "script": text, "cwd": d})
+    check("vol=0.7804" in body(r) and open(file).read() == text, "edits: path keeps the script")
+    again = c.call("eval", {"path": "kept/cup.pipe", "cwd": d})
+    check(body(again) == body(r), "edits: path alone runs it again")
+    r = c.call("eval", {"path": "kept/cup.pipe", "edits": [["r = 0.5", "r = 1"], ["1)", "2)"]], "cwd": d})
+    check("vol=6.243" in body(r) and open(file).read() == "r = 1\ncup = cyl(r, 2)\n", "edits: done in turn, and kept")
+    r = c.call("render", {"path": file, "edits": ["r, 2", "r, 3"], "out": "cup.png", "size": "16x16", "spp": 1, "cwd": d})
+    check(len(images(r)) == 1 and "cyl(r, 3)" in open(file).read(), "edits: render takes them too, and one without a list round it")
+    r = c.call("eval", {"path": file, "sets": [{"r": 0.5}, {"r": 2}], "cwd": d})
+    check(body(r).startswith("2/2 ok"), "edits: a batch of a kept script")
+    for edits, why in (([["r = 1", "r = 9"], ["cup = cil", "x"]], "near it: cup = cyl(r, 3)"), ([["r", "q"]], "2 times"), ([["", "q"]], "not [old, new]"),
+                       ([["r = 1"]], "not [old, new]"), ("r", "a list")):
+        r = c.call("eval", {"path": file, "edits": edits, "cwd": d})
+        check(r["result"]["isError"] and why in body(r) and "r = 1\n" in open(file).read(), "edits: refused, the file as it was: " + body(r))
+    for args, why in (({"path": "none.pipe"}, "no such file"), ({"path": "cup.txt", "script": text}, ".pipe"), ({}, "missing argument"),
+                      ({"path": file, "scripts": {"a": text}}, "not both")):
+        r = c.call("eval", dict(args, cwd=d))
+        check(r["result"]["isError"] and why in body(r), "edits: " + body(r))
+    r = c.call("eval", {"script": text, "edits": [["r = 0.5", "r = 1"]], "cwd": d})
+    check("vol=3.121" in body(r), "edits: of a script sent along")
+    r = c.call("spec", {"topic": "gear, text3d"})
+    check("gear(teeth" in body(r) and "text3d(" in body(r) and "sheet(" not in body(r), "spec: some names, just their lines")
+
+
 def test_batch(c, d):
     sized = "w = 2\nh = 1\nplate = box(w, h, 0.2) | mat(\"steel\")\n"
     r = c.call("eval", {"script": sized, "sets": [{"w": 1}, {"w": 3, "h": 2}, "w=0"], "out_dir": "var", "cwd": d})
@@ -638,6 +666,7 @@ def main():
         c = Client(cwd=d)
         test_protocol(c)
         test_tools(c, d)
+        test_edits(c, d)
         test_batch(c, d)
         test_live(c, d)
         c.close()
