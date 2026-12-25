@@ -60,6 +60,38 @@ class Formats(unittest.TestCase):
             self.assertEqual(len(normals), len(ps))
             self.assertTrue(all(abs(sum(x * x for x in n) - 1) < 1e-3 for n in normals))
 
+    def glb(self, script):
+        data = self.export("glb", script)
+        return json.loads(data[20:20 + struct.unpack_from("<I", data, 12)[0]])
+
+    def test_glb(self):
+        """glTF is in metres: a scene in another unit is the same under one node that scales it."""
+        script = """
+plate = box(60,40,8) | color(1,0,0)
+group("arm/up", ["plate"], pivot=(1,2,3))
+rig = skeleton([("low",(0,0,0),(0,0,20),0),("high",0,(0,0,40),"low")])
+bar = box(5,5,40,z0=0) | bind(pose(rig, high=(40*t,0,0)))
+ball = sphere(5,at=(0,0,30+t))
+camera((90,0,0),(0,0,0))
+light("point",at=(0,0,50),power=100)
+sun((0,0,-1),strength=3)
+render(frames=3,fps=2)
+"""
+        for unit, metres in (("mm", 0.001), ("in", 0.0254)):
+            plain, doc = self.glb(script), self.glb(f'units("{unit}")\n{script}')
+            top, = doc["scenes"][0]["nodes"]
+            self.assertEqual(top, len(plain["nodes"]))
+            node = doc["nodes"].pop()
+            self.assertEqual((node["name"], node["children"]), ("units", plain["scenes"][0]["nodes"]))
+            for x in node["scale"]:
+                self.assertAlmostEqual(x, metres)
+            for key in ("nodes", "skins", "animations", "accessors", "cameras"):
+                self.assertEqual(doc[key], plain[key], key)
+            # A lamp a thousandth as far away needs a millionth of the power for the same light.
+            (lamp, sun), (lamp0, sun0) = (d["extensions"]["KHR_lights_punctual"]["lights"] for d in (doc, plain))
+            self.assertEqual(sun, sun0)
+            self.assertAlmostEqual(lamp["intensity"] / lamp0["intensity"] / metres ** 2, 1, places=4)
+
     def test_ply(self):
         lines = self.export("ply").decode("ascii").splitlines()
         body = lines.index("end_header") + 1

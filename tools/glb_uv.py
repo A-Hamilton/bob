@@ -8,7 +8,7 @@ need a UV set before they can put any texture on it.
 
 This writes one TEXCOORD_0 per primitive by the same projection the
 renderer uses (src/render.rt, `tri`): each vertex takes the plane its
-normal faces most, with tiles `bob_tscale` metres wide (from the
+normal faces most, with tiles `bob_tscale` units of the script wide (from the
 material's extras, else --scale). Bob welds a vertex only where position
 and normal match, so every vertex has one normal and one projection.
 The places of the nodes (pivot(), group(), inst()) count: copies of one
@@ -114,12 +114,18 @@ def box_uv(p, n, scale):
     return u / scale, -v / scale
 
 
+def script_unit(doc):
+    """Metres in one unit of the script: where that is not 1, Bob puts all under one node that scales by it."""
+    roots = [doc['nodes'][i] for s in doc.get('scenes', []) for i in s.get('nodes', [])]
+    return roots[0]['scale'][0] if len(roots) == 1 and roots[0].get('name') == 'units' and 'scale' in roots[0] else 1
+
+
 def material_scale(doc, index, fallback):
     if index is None:
         return fallback
     extras = doc.get('materials', [])[index].get('extras') or {}
     s = extras.get('bob_tscale')
-    return s if isinstance(s, (int, float)) and s > 0 and math.isfinite(s) else fallback
+    return s * script_unit(doc) if isinstance(s, (int, float)) and s > 0 and math.isfinite(s) else fallback
 
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
