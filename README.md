@@ -27,11 +27,12 @@ line](#how-to-use-it). If you want to support future work on Bob,
   `mat("windows")` puts lit rooms behind the glass of a whole street of houses.
 - **Moving characters:** skeletons, walk cycles, hair and straps that swing, and GLB files with
   named clips for game engines.
-- **Made for agents:** the core language fits on one screen (`bob spec`, about 1,000 tokens), and
-  every part comes back with compact checks an agent can read (closed solid, holes, volume, size,
+- **Made for agents:** the core language fits on one screen (`bob spec`, about 1,100 tokens), the
+  rest comes a name at a time (`bob spec gear`), and every part comes back with compact checks an agent can read (closed solid, holes, volume, size,
   parts that almost touch), so it can see and fix its own mistakes. Errors give the line, the
-  column and the fix, and `--preview` checks a scene without a full render. Batch runs build many models or variants in one call; through MCP, 20 variants of one
-  part cost about 70% fewer tokens per model than 20 separate calls. Works from the shell or as an
+  column and the fix, and `--preview` checks a scene without a full render. Through MCP a
+  script is sent once and after that only its changes. Batch runs build many models or variants in one call: 20 variants
+  of one part cost less than half the tokens per model of 20 calls with the whole script ([bench/tokens.py](bench/tokens.py)). Works from the shell or as an
   [MCP server](tools/mcp/README.md).
 
 ![Bob against Sculta and Blender](bench/results/figures/summary.png)
@@ -175,7 +176,7 @@ render(size=(1280,720), spp=64)
 
 ```sh
 bob eval --json --out plate.glb --render plate.png plate.pipe
-bob spec        # the language; bob spec all for every topic
+bob spec        # the language; bob spec gear for one name, bob spec all for every topic
 ```
 
 `panel = box(1) | inset(top, 0.1, depth=-0.2)` recesses the top face with a 0.1-wide border.

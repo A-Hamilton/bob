@@ -52,13 +52,13 @@ On macOS it also adds the usual Docker folders (`/usr/local/bin`, `/opt/homebrew
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
-| `spec` | optional `topic` (`materials`, `scene`, `anim`, `rig`, `sculta`, `fbx`, `cli`, `all`) | the language reference (`bob spec`) |
-| `eval` | `script`, optional `out` (list of `.glb`/`.stl`/`.obj`/`.3mf`/`.fbx`), optional `shapes` (FBX parameter values, e.g. `{"blink":1}`), `scene`, `cwd`; for a batch `scripts`, `sets`, `out_dir`, `ext` (below) | a line of checks for every part, with any warnings (such as parts that almost touch); a batch returns a JSON line per model |
-| `render` | `script`, `out` (`.png`/`.gif`/`.y4m`), optional `preview`, `size` (`WxH`), `spp`, `frames`, `show`, `cwd` | the written paths, warnings, any leaky parts and, for PNG, the picture itself |
+| `spec` | optional `topic` (one or more names, such as `gear thread`, or `materials`, `scene`, `anim`, `rig`, `sculta`, `fbx`, `cli`, `all`) | the language reference (`bob spec`), or what it says of these names |
+| `eval` | `script`, or `path` and `edits` ([below](#edits-a-script-is-sent-once)), optional `out` (list of `.glb`/`.stl`/`.obj`/`.3mf`/`.fbx`), optional `shapes` (FBX parameter values, e.g. `{"blink":1}`), `scene`, `cwd`; for a batch `scripts`, `sets`, `out_dir`, `ext` (below) | a line of checks for every part, with any warnings (such as parts that almost touch); a batch returns a JSON line per model |
+| `render` | `script`, or `path` and `edits`, `out` (`.png`/`.gif`/`.y4m`), optional `preview`, `size` (`WxH`), `spp`, `frames`, `show`, `cwd` | the written paths, warnings, any leaky parts and, for PNG, the picture itself |
 | `live_preview` | `path` (`.pipe`), optional `script` (written to `path` first), `lan`, `stop`, `cwd` | the link of a [live 3D view](../live/README.md) that updates on every save, and whether the script built |
 | `inspect` | `path` (`.stl`/`.obj`), optional `cwd` | the checks for an existing mesh |
 
-- Scripts go to `bob eval` on stdin, so no script files are needed.
+- Scripts go to `bob eval` on stdin, so no script files are needed; with `path` the script is kept in one.
 - Errors from Bob (a syntax error, a render that is too large) come back as tool results marked
   as errors, which the agent reads and fixes.
 - `render` sends PNGs back as images, shrunk to about 512 pixels wide (`show` sets the width, 0
@@ -66,6 +66,17 @@ On macOS it also adds the usual Docker folders (`/usr/local/bin`, `/opt/homebrew
   `preview: true` renders 400 pixels wide at 8 samples, to check a scene's composition quickly.
   For animations it shows the first frame.
 - `eval` without `scene` exports only the last part, as `bob eval --out` does.
+
+## Edits: a script is sent once
+
+An agent also pays for what it writes, so `eval` and `render` take a `path` (`.pipe`, in `cwd`):
+
+- `{"path": "mug.pipe", "script": "..."}` writes the script there and runs it.
+- `{"path": "mug.pipe", "edits": [["r = 0.04", "r = 0.05"]]}` changes it and runs it. The edits are `[old, new]` pairs,
+  done in turn. An old text that is not there just once is an error, and then the file stays as it was.
+- `{"path": "mug.pipe"}` runs it as it is, for example to render what `eval` has checked.
+
+The file is the whole state: it can also be edited by hand, and `live_preview` of the same `path` shows each change.
 
 ## Batches: many models in one call
 
@@ -80,8 +91,9 @@ An agent pays tokens for every call, so `eval` also builds many models at once, 
 
 The result is one line `N/M ok; files: ...`, then one compact JSON line per model with its `name`.
 A failing model does not stop the others; the call is marked as an error if any failed. Building
-20 size and colour variants of a table this way costs about 63 tokens a model, against about 207
-in 20 calls; the 32 scripts of `bench/tasks` cost 122 a model against 230.
+20 size and colour variants of a table with `sets` costs about 92 tokens a model, against 243 in 20 calls with the
+whole script and 105 in 20 calls with `edits` (`bench/tokens.py`, which says how it counts). Different scripts in one
+call save calls but no tokens: the 32 scripts of `bench/tasks` cost 208 a model against 192.
 
 ## Paths
 
