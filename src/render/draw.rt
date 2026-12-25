@@ -232,7 +232,7 @@ const GLOWS: u8 = 4;
 
 impl<'a> Ctx<'a> {
     /// The corners of primitive i of all triangles and strands, two triangles for a piece of a strand.
-    #[inline(always)]
+    #[inline(never)]
     fn put(&self, s: &mut Sheet, v: &View, i: usize, reach: Real) {
         let n = self.bvh.tris.len();
         if i < n {
@@ -272,12 +272,12 @@ struct Stage<'a> {
     /// The first map and how many of each lamp, and then those of `dirs`.
     of: Vec<(usize, usize)>,
     lamps: Vec<RLight>,
-    /// Ways all round, and the light from each, times the part of the sphere it stands for.
-    dirs: Vec<(V3, V3)>,
-    /// What the sky looks like out of focus: `BLURS` tables of LONG by LONG / 2 ways.
+    /// Ways all round, the light of the sky from each, and of what stands there, times the part of the sphere
+    /// it stands for.
+    dirs: Vec<(V3, V3, V3)>,
+    /// What the sky looks like out of focus, and as the last what stands about the camera: tables of LONG by
+    /// LONG / 2 ways.
     table: Vec<V3>,
-    /// The light of the things about, on the average.
-    mean: V3,
     /// For every GRID-th pixel what `around` gives.
     net: Rows,
     /// The colour there and whether it may stand for those around.
@@ -292,6 +292,8 @@ const GRID: usize = 4;
 const WAYS: usize = 32;
 /// The first lamps have maps.
 const LAMPS: usize = 12;
+/// Points of a side of the box that what stands about the camera is drawn on.
+const SIDE: usize = 16;
 
 /// How the sky and the things about light a point, as numbers from the places below on: how it faces, where it is,
 /// the light of the sky, from where the sky is seen (open + way . d), how much of what is about is things; how much
@@ -302,6 +304,7 @@ const SKY: usize = 6;
 const WAY: usize = 9;
 const SHUT: usize = 12;
 const OPEN: usize = 13;
+const OFF: usize = 14;
 const FREE: usize = 20;
 const LIT: usize = FREE + WAYS;
 
@@ -421,6 +424,16 @@ fn overlap(x: Real, w: Real) -> Real {
 }
 
 impl<'a> Stage<'a> {
+    /// Table k at d, between the ways it has.
+    #[inline(never)]
+    fn far(&self, d: V3, k: usize) -> V3 {
+        let (y, x) = (clamp(d.z, rl(-1.0), rl(1.0)).acos() / PI * 16.0 - 0.5, d.y.atan2(d.x) / PI * 16.0 + 47.5);
+        let y = clamp(y, rl(0.0), rl(14.999));
+        let (i, j) = (x.to_usize(), y.to_usize());
+        let of = |i: usize, j: usize| self.table.get(k.times(16).plus(j).times(32).plus(i % 32)).copied().unwrap_or(V3::zero());
+        of(i, j).lerp(of(i.up(), j), x - x.floor()).lerp(of(i, j.up()).lerp(of(i.up(), j.up()), x - x.floor()), y - y.floor())
+    }
+
     /// The sky or the picture around, as a surface that is `rough` mirrors it.
     #[inline(never)]
     fn sky(&self, d: V3, rough: Real) -> V3 {
@@ -428,15 +441,8 @@ impl<'a> Stage<'a> {
         if rough < rl(0.05) || self.table.is_empty() {
             return sharp(d);
         }
-        // Between two tables, and between the ways of each.
-        let (y, x) = (clamp(d.z, rl(-1.0), rl(1.0)).acos() / PI * 16.0 - 0.5, d.y.atan2(d.x) / PI * 16.0 + 47.5);
         let l = fmin(rough * 4.0, rl(2.999));
-        let y = clamp(y, rl(0.0), rl(14.999));
-        let at = |k: usize| {
-            let (i, j) = (x.to_usize(), y.to_usize());
-            let of = |i: usize, j: usize| *self.table.at(k.times(16).plus(j).times(32).plus(i % 32));
-            of(i, j).lerp(of(i.up(), j), x - x.floor()).lerp(of(i, j.up()).lerp(of(i.up(), j.up()), x - x.floor()), y - y.floor())
-        };
+        let at = |k: usize| self.far(d, k);
         let k = l.to_usize_in();
         if k == 0 { sharp(d).lerp(at(0), l) } else { at(k.minus(1)).lerp(at(k), l - l.floor()) }
     }
@@ -446,14 +452,17 @@ impl<'a> Stage<'a> {
     fn around(&self, p: V3, n: V3, ng: V3) -> Near {
         let mut a = [0.0f32; 64];
         let low = self.c.ground.is_some();
-        let (mut e, mut way, mut shut, mut open) = (V3::zero(), V3::zero(), rl(0.0), rl(0.0));
+        let (mut e, mut way, mut shut, mut open, mut off) = (V3::zero(), V3::zero(), rl(0.0), rl(0.0), rl(0.0));
         for (k, w) in self.dirs.iter().enumerate() {
             let c = n.dot(w.0);
             let mut free = if low && w.0.z < rl(0.0) { rl(0.0) } else { rl(1.0) };
             if free > rl(0.0) && (c > rl(0.0) || w.0.dot(ng) > rl(0.0)) {
                 let of = self.of.at(self.lamps.len().plus(k));
                 if of.1 > 0 {
-                    free = lit(self.maps.at(of.0), p, ng, rl(0.5)).abs().min(rl(1.0));
+                    free = lit(self.maps.at(of.0), p, ng, rl(0.5));
+                    if free < rl(0.0) {
+                        (free, off) = (rl(1.0), off + 1.0);
+                    }
                 }
             }
             set(&mut a, FREE.plus(k), V3::splat(free));
@@ -462,6 +471,7 @@ impl<'a> Stage<'a> {
             way = way.add(w.0.mul(free * part * 3.0));
             if c > rl(0.0) {
                 e = e.add(w.1.mul(c * free));
+                e = e.add(w.2.mul(c * (1.0 - free)));
                 shut += (1.0 - free) * c * part * 4.0;
             }
         }
@@ -473,7 +483,7 @@ impl<'a> Stage<'a> {
         set(&mut a, AT, p);
         set(&mut a, SKY, e);
         set(&mut a, WAY, way);
-        set(&mut a, SHUT, v3(shut, open, rl(0.0)));
+        set(&mut a, SHUT, v3(shut, open, off));
         a
     }
 
@@ -591,8 +601,11 @@ impl<'a> Stage<'a> {
         let open = if self.c.ground.is_some() { open * smooth_step(rl(-0.3) * rough - 0.01, rl(0.3) * rough + 0.01, r.z) } else { open };
         // The rougher it is, the more it mirrors just what lights it.
         let dull = smooth_step(rl(0.3), rl(0.6), rough);
-        let mut l = if dull < rl(1.0) && open > rl(0.0) { self.mean.lerp(self.sky(r, rough), open) } else { self.mean };
-        l = l.lerp(vec(a, SKY).mul(1.0 / PI).add(self.mean.mul(num(a, SHUT))), dull);
+        let mut l = if dull < rl(1.0) { self.far(r, 3) } else { V3::zero() };
+        if dull < rl(1.0) && open > rl(0.0) {
+            l = l.lerp(self.sky(r, rough), open);
+        }
+        l = l.lerp(vec(a, SKY).mul(1.0 / PI), dull);
         for (k, m) in self.lamps.iter().enumerate() {
             let dn = r.dot(m.dir);
             if m.kind != L_AREA || dn > rl(-1e-3) {
@@ -607,6 +620,8 @@ impl<'a> Stage<'a> {
             let (su, sv) = (m.size * 0.5, m.size2 * 0.5);
             let (u, v) = (q.dot(m.t) / su, q.dot(m.b) / sv);
             let k2 = overlap(u, w / su) * overlap(v, w / sv);
+            // Of a rough one `shade` has them.
+            let k2 = k2 * smooth_step(rl(0.45), rl(0.25), rough);
             if k2 > rl(0.0) {
                 l = l.add(m.le.mul(k2 * glare(m, clamp(u, rl(-1.0), rl(1.0)), clamp(v, rl(-1.0), rl(1.0))) * self.lamp(a, k, p, ng, m)));
             }
@@ -660,7 +675,7 @@ impl<'a> Stage<'a> {
         let coat = m.clearcoat * (0.04 + 0.96 * fw);
         let r = n.mul(2.0 * nv).sub(wo).norm_in();
         // From all round.
-        let e = vec(a, SKY).add(self.mean.mul(num(a, SHUT) * PI));
+        let e = vec(a, SKY);
         if round {
             l = l.add(m.base.hadamard(e).mul(rl(0.8) / PI));
         } else {
@@ -703,7 +718,7 @@ impl<'a> Stage<'a> {
             let f = if round {
                 strand(m, wo, wi, None).0
             } else if lt.kind == L_AREA {
-                dull.mul(c / PI * (1.0 - coat))
+                dull.mul(c / PI * (1.0 - coat)).lerp(eval_opaque(m, n, wo, wi).0, smooth_step(rl(0.25), rl(0.45), m.rough))
             } else {
                 eval_opaque(m, n, wo, wi).0
             };
@@ -822,7 +837,7 @@ impl<'a> Stage<'a> {
     fn plain(&self, id: u32, s: &Surf, t: Real, a: &[f32]) -> bool {
         let c = self.c;
         if id == 0 {
-            return c.env.img.is_none() && !c.lights.iter().any(|l| l.camera);
+            return !c.clear && c.env.img.is_none() && !c.lights.iter().any(|l| l.camera);
         }
         let m = c.mats.at(s.mat);
         s.on.0 < STRAND && m.sk == 0 && m.ti == [0; 5] && m.rough_var + m.fx.y + m.fx.z + m.transmission + m.clearcoat + c.air.wet <= rl(0.0) && m.roughness > rl(0.2) && m.alpha >= rl(1.0) && (m.fin <= FN_NONE || t * c.pix * 2.5 * m.fin_k >= rl(0.3)) && self.lamps.iter().take(LAMPS).enumerate().all(|(k, l)| {
@@ -958,6 +973,17 @@ fn lamps(st: &mut Stage, kind: &Vec<u8>) {
     }
 }
 
+/// Way i of a table, and the part of the sphere that it stands for.
+#[inline(never)]
+fn toward(i: usize) -> V3 {
+    let (t, p) = (PI * (rl((i / LONG).f64_in()) + 0.5) / 16.0, PI * (rl((i % LONG).f64_in()) - 15.5) / 16.0);
+    v3(t.sin() * p.cos(), t.sin() * p.sin(), t.cos())
+}
+
+fn share(i: usize) -> Real {
+    (PI * (rl((i / LONG).f64_in()) + 0.5) / 16.0).sin() * PI * PI / 256.0
+}
+
 /// Draws the maps of all lamps, and of the ways all round.
 #[inline(never)]
 fn maps(st: &mut Stage, kind: &Vec<u8>, mid: V3, ball: Real, seen: &Vec<(V3, Real)>, threads: usize) {
@@ -1018,11 +1044,7 @@ fn maps(st: &mut Stage, kind: &Vec<u8>, mid: V3, ball: Real, seen: &Vec<(V3, Rea
     }
     // The sky in small.
     let size = LONG.times(LONG / 2);
-    let way = |i: usize| {
-        let (t, p) = (PI * (rl((i / LONG).f64_in()) + 0.5) / 16.0, PI * (rl((i % LONG).f64_in()) - 15.5) / 16.0);
-        v3(t.sin() * p.cos(), t.sin() * p.sin(), t.cos())
-    };
-    let ways: Vec<V3> = (0..size).map(way).collect();
+    let ways: Vec<V3> = (0..size).map(toward).collect();
     let mut base: Vec<V3> = Vec::new();
     if let Some(g) = c.env.img {
         let mut sums = filled(size, (V3::zero(), rl(0.0)));
@@ -1050,9 +1072,8 @@ fn maps(st: &mut Stage, kind: &Vec<u8>, mid: V3, ball: Real, seen: &Vec<(V3, Rea
     for k in 0..WAYS {
         let z = 1.0 - (rl(k.f64_in()) * 2.0 + 1.0) / WAYS.f64_in();
         let (x, y) = circle(rl(k.f64_in()) * 0.6180339887 + 0.13, (1.0 - z * z).sqrt());
-        st.dirs.put((v3(x, y, z), V3::zero()));
+        st.dirs.put((v3(x, y, z), V3::zero(), V3::zero()));
     }
-    let part = |i: usize| (PI * (rl((i / LONG).f64_in()) + 0.5) / 16.0).sin() * PI * PI / 256.0;
     for (i, w) in ways.iter().enumerate() {
         let mut best = 0;
         for (k, d) in st.dirs.iter().enumerate() {
@@ -1061,7 +1082,7 @@ fn maps(st: &mut Stage, kind: &Vec<u8>, mid: V3, ball: Real, seen: &Vec<(V3, Rea
             }
         }
         let d = st.dirs.at_mut(best);
-        d.1 = d.1.add(base.at(i).mul(part(i)));
+        d.1 = d.1.add(base.at(i).mul(share(i)));
     }
     for d in &st.dirs {
         let from = views.len();
@@ -1076,7 +1097,7 @@ fn maps(st: &mut Stage, kind: &Vec<u8>, mid: V3, ball: Real, seen: &Vec<(V3, Rea
             let (mut sum, mut all) = (V3::zero(), rl(1e-9));
             for (i, q) in ways.iter().enumerate() {
                 let h = (1.0 + w.dot(*q)) * 0.5 * (a * a - 1.0) + 1.0;
-                let e = part(i) / (h * h * h * h);
+                let e = share(i) / (h * h * h * h);
                 sum = sum.add(base.at(i).mul(e));
                 all += e;
             }
@@ -1114,9 +1135,9 @@ fn bits(x: &f32) -> u32 {
     x.to_bits()
 }
 
-/// The picture of the scene, row by row.
+/// The picture of the scene, row by row, and how much of each pixel is covered, if it is to be transparent.
 #[inline(never)]
-pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usize) -> Vec<V3> {
+pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usize) -> (Vec<V3>, Vec<u8>) {
     let aspect = rl(w.f64_in()) / h.f64_in();
     let k = rl(h.f64_in()) * 0.5 / if cam.ortho { cam.ortho_h } else { cam.tan_half };
     let (mid, ball) = (lo.add(hi).mul(rl(0.5)), hi.sub(lo).len() * 0.5 + 1e-3);
@@ -1126,7 +1147,7 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
     let deep = (mid.sub(cam.pos).len() + ball) * 4.0;
     let v = View { o: cam.pos, f: cam.fwd, r: cam.right.mul(k), u: cam.up.mul(k), far: if cam.ortho { 1.0 / deep } else { rl(0.0) }, w, h };
     let kind: Vec<u8> = c.mats.iter().map(|m| if m.alpha < rl(1.0) || m.transmission > rl(0.0) && m.metallic < rl(1.0) { CLEAR } else if m.emissive.max_comp() * m.emission_strength > rl(0.0) { GLOWS } else { SOLID }).collect();
-    let mut st = Stage { c, v, maps: Vec::new(), of: Vec::new(), lamps: Vec::new(), dirs: Vec::new(), table: Vec::new(), mean: V3::zero(), net: Vec::new(), tint: Vec::new(), unit: c.air.unit, dim: rl(0.0) };
+    let mut st = Stage { c, v, maps: Vec::new(), of: Vec::new(), lamps: Vec::new(), dirs: Vec::new(), table: Vec::new(), net: Vec::new(), tint: Vec::new(), unit: c.air.unit, dim: rl(0.0) };
     // Which triangles each band of rows has.
     const BAND: usize = 32;
     let bands = h.plus(BAND - 1) / BAND;
@@ -1197,47 +1218,109 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
             }
         }
     }
+    // What stands about a place before the camera, as far on as nothing is in the way, on the sides of a box around it.
+    let from = cam.pos.add(cam.fwd.mul(seen.iter().fold(rl(1e30), |a, s| fmin(a, s.1)) * if seen.is_empty() { 0.0 } else { 0.8 }));
+    let sides: Vec<View> = AXES.iter().flat_map(|a| [*a, a.neg()]).map(|a| View::map(from, a, rl(1.0), SIDE, rl(0.0))).collect();
+    let (sr, eye) = (&sides, st.v);
+    let one = |k: usize| {
+        let v = sr.at(k);
+        let mut g = Sheet::new(v.w, 0, v.h, 1);
+        if let Some(z) = c.ground {
+            let l = v3(rl(0.0), rl(0.0), rl(1.0));
+            g.fill(&[l, l, l, v.plane(v3(rl(0.0), rl(0.0), z.0), l)], V3::zero(), V3::splat(rl(SIDE.f64_in())), GROUND);
+        }
+        for i in 0..c.many() {
+            if *kr.at(c.mat(i)) == SOLID {
+                c.put(&mut g, v, i, rl(1e300));
+            }
+        }
+        vec![g.id]
+    };
+    let about = par_rows(sides.len(), 1, threads, &one);
+    let mut hits = Vec::new();
+    for (v, ids) in sides.iter().zip(&about) {
+        st.v = *v;
+        for (i, id) in ids.iter().enumerate() {
+            let (x, y) = (rl((i % SIDE).f64_in()) + 0.5, rl((i / SIDE).f64_in()) + 0.5);
+            if bits(id) > 0 {
+                let q = st.hit(x, y, bits(id));
+                if q.2.p.sub(mid).len() < ball * 1.05 {
+                    seen.put((q.2.p, q.1));
+                }
+                hits.put((q.0, q.1, Some(q.2)));
+            } else {
+                hits.put((v.ray(x, y).1.norm_in(), rl(0.0), None));
+            }
+        }
+    }
+    st.v = eye;
     seen.sort_unstable_by(|a, b| a.1.0.total_cmp(&b.1.0));
     maps(&mut st, &kind, mid, ball, &seen, threads);
-    // The light from all round, at every few pixels; some of them also tell how light things are.
-    st.weave(h, &at, threads);
-    let s = &st;
+    // How light that is, and how much of the light on it comes from other such things.
+    let (s, hr) = (&st, &hits);
     let some = |j: usize| {
         let mut row = Vec::new();
-        for i in 0..w.over(GRID.times(2)).plus(1) {
-            let (x, y, id) = at(i.times(GRID.times(2)), j.times(GRID.times(2)));
-            if id > 0 {
-                let (d, t, f) = s.hit(rl(x.f64_in()) + 0.5, rl(y.f64_in()) + 0.5, id);
-                let mut a = [0.0f32; 64];
-                pass(&mut a, 0, s.net.at(j.times(2)), i.times(128));
-                let (m, n) = s.stuff(&f, d, t);
-                let much = m.base.mul(num(&a, SHUT) * (1.0 - m.metallic));
-                let sum = s.shade(&f, &Mat { clearcoat: rl(0.0), f0: rl(0.0), ..m }, n, d.neg(), &a);
-                for v in [sum, much] {
-                    for x in [v.x, v.y, v.z] {
-                        row.put(x.to_f32());
-                    }
+        for (d, t, f) in hr.iter().skip(j.times(SIDE)).take(SIDE) {
+            let (mut sum, mut much, mut ok) = (s.sky(*d, rl(0.0)), V3::zero(), rl(0.0));
+            if let Some(f) = f {
+                let (n, ng) = s.faces(f, f.n, *d);
+                let a = s.around(f.p, n, ng);
+                let (m, n) = s.stuff(f, *d, *t);
+                much = m.base.mul(num(&a, SHUT) * (1.0 - m.metallic));
+                sum = s.shade(f, &Mat { clearcoat: rl(0.0), f0: rl(0.0), emit: V3::zero(), ..m }, n, d.neg(), &a);
+                ok = rl(if num(&a, OFF) > rl(4.0) { 0.0 } else { 1.0 });
+            }
+            for v in [sum, much, v3(ok, rl(0.0), rl(0.0))] {
+                for x in [v.x, v.y, v.z] {
+                    row.put(x.to_f32());
                 }
             }
         }
         vec![row]
     };
-    let rows = par_rows(h.over(GRID.times(2)).plus(1), 1, threads, &some);
+    let rows = par_rows(hits.len() / SIDE, 1, threads, &some);
     let (mut sum, mut much, mut n) = (V3::zero(), V3::zero(), rl(1e-9));
     for r in &rows {
-        let mut i = 0;
-        while i < r.len() {
-            sum = sum.add(vec(r, i));
-            much = much.add(vec(r, i.plus(3)));
-            n += 1.0;
-            i = i.plus(6);
+        for k in 0..SIDE {
+            let (i, ok) = (k.times(9), num(r, k.times(9).plus(6)));
+            sum = sum.add(vec(r, i).mul(ok));
+            much = much.add(vec(r, i.plus(3)).mul(ok));
+            n += ok;
         }
     }
-    let of = |s: Real, m: Real| fmin(s / n, rl(1e4)) / (1.0 - fmin(m / n, rl(1.0)) * 0.7);
-    st.mean = v3(of(sum.x, much.x), of(sum.y, much.y), of(sum.z, much.z));
+    let of = |s: Real, m: Real| fmin(s / n, rl(1e4)) / (1.0 - fmin(m / n, rl(1.0)) * 0.8);
+    let mean = v3(of(sum.x, much.x), of(sum.y, much.y), of(sum.z, much.z));
+    let mut cols = Vec::new();
+    for (i, h) in hits.iter().enumerate() {
+        let (r, k) = (rows.at(i / SIDE), (i % SIDE).times(9));
+        let known = h.2.is_none() || num(r, k.plus(6)) > rl(0.0);
+        cols.put((h.0, if known { vec(r, k).add(vec(r, k.plus(3)).hadamard(mean)) } else { mean }));
+    }
+    // By way: the nearest for the table, and the mean of those near for the light.
+    for i in 0..LONG.times(LONG / 2) {
+        let w = toward(i);
+        let mut best = (rl(-2.0), V3::zero());
+        for q in &cols {
+            let c = q.0.dot(w);
+            if c > best.0 {
+                best = (c, q.1);
+            }
+        }
+        st.table.put(best.1);
+        let mut to = 0;
+        for (k, d) in st.dirs.iter().enumerate() {
+            if d.0.dot(w) > st.dirs.at(to).0.dot(w) {
+                to = k;
+            }
+        }
+        let d = st.dirs.at_mut(to);
+        d.2 = d.2.add(best.1.mul(share(i)));
+    }
+    // The light from all round, at every few pixels.
+    st.weave(h, &at, threads);
     // The colours: each thing in a pixel once, for all the points it has there.
     let paint = |s: &Stage, y: usize, id: &dyn Fn(usize, usize) -> u32, under: Option<(&Vec<V3>, &dyn Fn(usize) -> Real)>| {
-        let mut row = Vec::with_capacity(w.times(3));
+        let mut row = Vec::with_capacity(w.times(4));
         let mut patch = None;
         for x in 0..w {
             let ids = [0, 1, 2, 3].map(|k| id(x, k));
@@ -1252,12 +1335,13 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
             }
             if let Some((a, b)) = patch {
                 let l = a.lerp(b, rl((x % GRID).f64_in()) / GRID.f64_in());
-                for v in [l.x, l.y, l.z] {
+                for v in [l.x, l.y, l.z, rl(1.0)] {
                     row.put(v.to_f32());
                 }
                 continue;
             }
             let mut l = V3::zero();
+            let mut cover = rl(0.0);
             let mut k = 0;
             let mut done = [false; 4];
             while k < 4 {
@@ -1274,6 +1358,12 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
                         }
                         j += 1;
                     }
+                    if ids[k] > 0 {
+                        cover += n;
+                    } else if c.clear && under.is_none() {
+                        k += 1;
+                        continue;
+                    }
                     let c = match under {
                         Some((p, _)) if ids[k] == 0 => *p.at(y.times(w).plus(x)),
                         Some((p, deep)) => s.look(x, y, (sx / n * 0.25, sy / n * 0.25), ids[k], Some((p, deep(x)))),
@@ -1283,18 +1373,25 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
                 }
                 k += 1;
             }
-            for v in [l.x, l.y, l.z] {
+            if c.clear && under.is_none() {
+                l = l.mul(1.0 / fmax(cover, rl(0.25)));
+            }
+            for v in [l.x, l.y, l.z, cover] {
                 row.put(v.to_f32());
             }
         }
         row
     };
-    let gather = |rows: Rows| {
+    let mut over: Vec<u8> = if c.clear { filled(w.times(h), 0) } else { Vec::new() };
+    let mut gather = |rows: Rows| {
         let mut pic = room(w.times(h));
         for r in &rows {
             let mut x = 0;
             while x < w {
-                pic.put(v3(rl(f64::from(*r.at(x.times(3)))), rl(f64::from(*r.at(x.times(3).plus(1)))), rl(f64::from(*r.at(x.times(3).plus(2))))));
+                if let Some(a) = over.get_mut(pic.len()) {
+                    *a = (num(r, x.times(4).plus(3)) * 255.0).to_usize_in().max(*a as usize) as u8;
+                }
+                pic.put(vec(r, x.times(4)));
                 x = x.up();
             }
         }
@@ -1324,7 +1421,7 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
     };
     let mut pic = gather(par_rows(h, 1, threads, &row));
     if !clear {
-        return pic;
+        return (pic, over);
     }
     // Glass, water and what is thin: the two nearest layers, the farther first.
     for far in [true, false] {
@@ -1362,5 +1459,5 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
         let rows = par_rows(h, 1, threads, &row);
         pic = gather(rows);
     }
-    pic
+    (pic, over)
 }
