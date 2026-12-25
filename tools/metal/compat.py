@@ -51,6 +51,7 @@ def convert(name: str, source: str) -> str:
     elif name == "cli":
         # Rattle's write-failure handler takes a message and a source location.
         edit("core::panicking::abort_at(", "write_failed(", 2)
+        edit("film.into_inner().2", 'film.into_inner().expect("a frame panicked").2')
         source += '\nfn write_failed(msg: &str, _: &[u8]) -> ! { panic!("{msg}") }\n'
     elif name == "lang":
         edit("asked.span(", "asked.as_str().span(")
@@ -62,7 +63,9 @@ def convert(name: str, source: str) -> str:
         edit("use std::simd::StdFloat;", "")
         edit("(dyn Fn() -> Real + Unconditional)", "dyn Fn() -> Real")
         edit("Rows + Sync + Unconditional", "Rows + Sync")
-        edit("hd.join()", 'hd.join().expect("render worker panicked")')
+        # rustc's frames are larger than Rattle's, and Windows gives its first thread 16 MB as well.
+        edit("scope.spawn_with_stack(1 << 23, move || {", "std::thread::Builder::new().stack_size(1 << 24).spawn_scoped(scope, move || {")
+        edit("hd.join()", 'hd.expect("cannot start a thread").join().expect("render worker panicked")')
     elif name == "text":
         edit("use std::simd::cmp::SimdPartialEq;", '#[path = "render/lanes.rs"]\nmod wide;')
         edit("use std::simd::u8x32;", "use wide::u8x32;")

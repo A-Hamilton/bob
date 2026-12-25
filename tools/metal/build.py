@@ -34,10 +34,10 @@ def prepare(work):
              ('metal  {} (ray tracing)', 'metal  {}'),
              ('"--gpu" => o.metal = true,', '"--gpu" => o.metal = auto::ask(),'),
              ('"metal" | "gpu" => true,', '"metal" | "gpu" => auto::ask(),'),
-             ("    render::render(sc, &all, o.metal, &|| rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held).map_err(fail)\n",
+             ("    let img = render::render(sc, &all, o.metal, &|| rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held).map_err(fail)?;\n",
               "    let mut on = |metal| render::render(sc, &all, metal, &|| rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held).map_err(fail);\n"
               "    let metal = o.metal && auto::metal(sc);\n"
-              "    match on(metal) {\n        Err(e) if metal && auto::instead(&e) => on(false),\n        image => image,\n    }\n")]
+              "    let img = match on(metal) {\n        Err(e) if metal && auto::instead(&e) => on(false)?,\n        image => image?,\n    };\n")]
     for old, new in edits:
         if n != 1 or cli.count(old) != 1:
             raise ValueError(f"cli.rs: expected once: {old!r}")

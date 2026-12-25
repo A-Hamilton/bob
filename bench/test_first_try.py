@@ -165,7 +165,7 @@ class FirstTry(unittest.TestCase):
         nut = "a = cyl(4, 40, z0=0) + thread(4, 5, pitch=1.5, turns=20) | offset(0.2) | move(0,0,-10)\nb = polygon(6, 9, 7) | cut(a)"
         b = self.ok(nut)["parts"]["b"]
         self.assertTrue(b["watertight"])
-        self.assertEqual(b.get("pieces", 1), 1)
+        self.assertEqual(b.get("components", 1), 1)
 
     def test_offsets_of_smooth_parts(self):
         # Vertices whose normals are nearly one or nearly in one plane once flew off by a hundred offsets.
