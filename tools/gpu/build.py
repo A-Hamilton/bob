@@ -189,8 +189,7 @@ def prepare(work, windows):
           "    if metal {\n        if sc.air.much > rl(0.0) {\n"
           "            let open = if rs.shutter > rl(0.0) { rs.shutter } else { rl(if sc.air.rain { 0.5 } else { 0.25 }) } / sc.air.fps;\n"
           "            let n = (sc.air.much * if sc.air.rain { 200.0 } else { 600.0 }).to_usize().min(100000);\n"
-          "            let (ctx_ref, cam_ref) = (&ctx, &cam);\n"
-          "            let fall = par_rows(n, 1, threads, &|k: usize| vec![drift(ctx_ref, cam_ref, k.times(1024), 0, 0, open, w, h)]);\n"
+          "            let fall = par_rows(n, 1, threads, &Work::Fall(&ctx, &cam, 0, 0, open, w, h));\n"
           "            ctx.fall = fall;\n        }\n        return gpu::render("),
          # Without samples, where they are: `Flake` in fall.h. The card finds their light.
          ("const KEPT: usize = 12;", "const KEPT: usize = 16;"),
