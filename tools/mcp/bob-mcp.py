@@ -85,7 +85,8 @@ TOOLS = [
     },
     {
         "name": "render",
-        "description": "Render a script (or path, edits: as in eval) to out (.png .gif .y4m) and show the PNG. preview: small and fast. "
+        "description": "Render a script (or path, edits: as in eval) to out (.png .gif .y4m) and show the PNG. preview: small. "
+        "fast: drawn, no ray tracing: when the user wants it fast or quick, or a draft of a video; tell them so. Final or photoreal: leave it out. "
         "show: width sent back (default 512, 0 for none). frames>1 animates.",
         "inputSchema": {
             "type": "object",
@@ -93,6 +94,7 @@ TOOLS = [
                 **SOURCE,
                 "out": STRING,
                 "preview": BOOLEAN,
+                "fast": BOOLEAN,
                 "size": {"type": "string", "description": "WxH"},
                 "spp": {"type": "integer"},
                 "frames": {"type": "integer"},
@@ -105,10 +107,10 @@ TOOLS = [
     {
         "name": "live_preview",
         "description": "Link to a live 3D view of path (.pipe) for the user, updated on every save. "
-        "script: write it to path first. lan: also a phone link.",
+        "script: write it to path first. lan: also a phone link. fast: its pictures are drawn, not ray traced.",
         "inputSchema": {
             "type": "object",
-            "properties": {"path": STRING, "script": STRING, "lan": BOOLEAN, "stop": BOOLEAN, "cwd": STRING},
+            "properties": {"path": STRING, "script": STRING, "lan": BOOLEAN, "fast": BOOLEAN, "stop": BOOLEAN, "cwd": STRING},
             "required": ["path"],
         },
     },
@@ -860,6 +862,8 @@ def tool_render(args, job):
         argv += ["--frames", str(frames)]
     if args.get("preview"):
         argv.append("--preview")
+    if args.get("fast"):
+        argv.append("--fast")
     show = get_int(args, "show", 0, 8192)
     show = SHOW_WIDTH if show is None else show
     argv.append("-")
@@ -947,16 +951,16 @@ def tool_live(args, job):
     live = next((p for p in (os.path.join(here, "bob-live.py"), os.path.join(here, "..", "live", "bob-live.py")) if os.path.isfile(p)), None)
     if live is None:
         raise ToolError("bob-live.py is not beside bob-mcp.py; run Bob's installer again")
-    lan = bool(args.get("lan"))
+    lan, fast = bool(args.get("lan")), bool(args.get("fast"))
     with _previews_lock:
         proc, info = _previews.get(full, (None, None))
-        if proc is not None and (proc.poll() is not None or (lan and "lan" not in info)):
+        if proc is not None and (proc.poll() is not None or (lan and "lan" not in info) or fast != ("fast" in info)):
             close_preview(full)
             proc = None
         get_script(args, cwd)
         if proc is None:
             proc = subprocess.Popen(
-                [sys.executable, live, full, "--json", "--stdin", "--cwd", cwd] + (["--lan"] if lan else []),
+                [sys.executable, live, full, "--json", "--stdin", "--cwd", cwd] + (["--lan"] if lan else []) + (["--fast"] if fast else []),
                 cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 creationflags=0x08000000 if WINDOWS else 0,
             )
@@ -964,6 +968,8 @@ def tool_live(args, job):
                 info = json.loads(proc.stdout.readline())
             except ValueError:
                 raise ToolError("the live preview did not start: " + proc.stderr.read().decode("utf-8", "replace").strip()[-500:])
+            if fast:
+                info["fast"] = True
             _previews[full] = (proc, info)
     end = time.monotonic() + 30
     want = None

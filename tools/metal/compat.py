@@ -15,6 +15,7 @@ def translate(work: Path) -> None:
     """Every module of Bob as Rust in `work`, with the functions of Rattle's library that Rust's differ from."""
     modules = {p.stem: p for p in (ROOT / "src").glob("*.rt")}
     modules["kernel"] = ROOT / "kernel/src/lib.rt"
+    modules["draw"] = ROOT / "src/render/draw.rt"
     for name, path in modules.items():
         (work / f"{name}.rs").write_text(convert(name, path.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
     shutil.copy(ROOT / "tools/native/elementary.rs", work)
@@ -58,6 +59,7 @@ def convert(name: str, source: str) -> str:
         edit("asked.span(", "asked.as_str().span(")
     elif name == "render":
         # Bob 1.0 uses portable SIMD, still unstable in rustc. Keep stable Rust installs working.
+        edit("mod draw;", '#[path = "draw.rs"]\nmod draw;')
         edit("use std::simd::cmp::SimdPartialOrd;", "mod lanes;")
         edit("use std::simd::{f32x8, f64x2, f64x4, simd_swizzle, Select};", "use lanes::{f32x8, f64x2, f64x4};")
         source = re.sub(r"simd_swizzle!\((\w+), ", r"lanes::swizzle(\1, ", source)
@@ -69,6 +71,8 @@ def convert(name: str, source: str) -> str:
         edit("use std::sync::Mutex;", "use lanes::Mutex;")
         # rustc's frames are larger than Rattle's, and Windows gives its first thread 16 MB as well.
         edit("scope.spawn_with_stack(1 << 23, move || f());", 'std::thread::Builder::new().stack_size(1 << 24).spawn_scoped(scope, move || f()).expect("cannot start a thread");')
+    elif name == "draw":
+        edit("use std::simd::f32x4;", "use lanes::f32x4;")
     elif name == "text":
         edit("use std::simd::cmp::SimdPartialEq;", '#[path = "render/lanes.rs"]\nmod wide;')
         edit("use std::simd::u8x32;", "use wide::u8x32;")

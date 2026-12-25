@@ -16,7 +16,8 @@ shows you the PNG, and `inspect`.) What the spec does not say:
    An error gives line and column: fix exactly that. Sizes and contact are in the boxes, no render
    needed: a cup stands on a table when their z values meet.
 3. Look once, with `--preview` (400 px, 8 samples), then make the final files; a warning names the parts that
-   `--out` left out.
+   `--out` left out. If the user wants it fast or quick, or a draft of a video, add `--fast` (drawn, no ray
+   tracing) and tell them so. Final or photoreal: leave it out.
 4. Several models, or sizes of one, in one call: `bob eval --out-dir out a.pipe b.pipe`, or
    `--variant w=0.8 --variant 'w=1.6;top="steel"'` for the script's top-level `w = ...`
    (MCP: `scripts`, `sets`, `out_dir`). More: `bob spec Batch`.

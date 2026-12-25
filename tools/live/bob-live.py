@@ -211,6 +211,7 @@ class Preview:
         self.model, self.picture = b"", b""
         self.good = ""  # the script behind the model on screen
         self.job = self.shot = None
+        self.fast = False
         self.files, self.count = [], 0
         self.state = {"id": self.id, "name": os.path.basename(self.script), "status": "building", "rev": 0, "v": 0}
 
@@ -351,7 +352,7 @@ class Preview:
         what = "%s, %d x %d" % ("this view" if view else "the script's camera", w, h)
         old = self.state.get("render", {})
         self.put(render=dict(old, status="busy"))
-        argv = ["eval", "--json", "--preview", "--frames", "1", "--size", "%dx%d" % (w, h)] + (["--spp", "64"] if fine else [])
+        argv = ["eval", "--json", "--preview", "--frames", "1", "--size", "%dx%d" % (w, h)] + (["--spp", "64"] if fine else []) + (["--fast"] if self.fast else [])
         threading.Thread(target=self.trace, args=(argv, (src + extra).encode("utf-8"), rev, what, old), daemon=True).start()
 
     def trace(self, argv, src, rev, what, old):
@@ -769,6 +770,7 @@ def main():
     ap = argparse.ArgumentParser(prog="bob-live", description="Live 3D preview of a Bob script in a window or browser.")
     ap.add_argument("script", help="the .pipe file to watch")
     ap.add_argument("--lan", action="store_true", help="let phones and tablets on this network open it, with a key in the link")
+    ap.add_argument("--fast", action="store_true", help="draw the pictures as a game does, without ray tracing")
     ap.add_argument("--port", type=int, help="port to use (default %d, or a free one)" % PORT)
     ap.add_argument("--cwd", default=".", help="folder that relative paths in the script start from (default: this one)")
     ap.add_argument("--no-open", action="store_true", help="do not open a window")
@@ -795,6 +797,7 @@ def main():
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), lambda *_: stop.set())
     preview = Preview(a.script, a.cwd)
+    preview.fast = a.fast
     try:
         if a.page:
             try:
