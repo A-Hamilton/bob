@@ -216,23 +216,16 @@ impl Rig {
         cat!(if self.like == 2 { "mixamorig:" } else { "" }, l, w, r[side.min(2)])
     }
 
-    /// The motion that bone `i` gets from its parent with the turn `q` of its own.
-    #[inline(never)]
-    fn motion(&self, i: usize, q: Quat) -> Motion {
-        let b = self.get(i);
-        let m = if b.up == ROOT { Motion::NONE } else { self.get(b.up).motion };
-        m.q.mul(q).taking(b.head, m.moved(b.head.add(b.mv)))
-    }
-
     /// Works out where the pose takes every bone from the i-th on, after a change to that one. Gives the
     /// first bone without a length.
     #[inline(never)]
     pub fn settle(&mut self, mut i: usize) -> Option<usize> {
         let mut bad = None;
         while i < self.bones.len() {
-            let m = self.motion(i, self.get(i).q);
+            let up = self.get(i).up;
+            let m = if up == ROOT { Motion::NONE } else { self.get(up).motion };
             let b = self.get_mut(i);
-            b.motion = m;
+            b.motion = m.q.mul(b.q).taking(b.head, m.moved(b.head.add(b.mv)));
             let l = b.tail.sub(b.head).len();
             if !(l > rl(1e-12) && l.is_finite()) && bad.is_none() {
                 bad = Some(i);
@@ -428,21 +421,20 @@ mod heat {
     pub fn bend(m: &mut Mesh, key: u64, rest: Arc<Vec<Rest>>, pose: Value) -> Arc<Bind> {
         let mut pose = pose;
         if let Value::Rig(rig) = &mut pose {
-            // After the bones come the half bones between them and their parents.
+            // For now the half bones between them and their parents come after the bones.
             let n = rig.bones.len();
-            let mut moves = room(n.times(2));
-            for i in 0..n.times(2) {
+            for i in 0..n {
                 calm();
-                let q = rig.get(i.modulo(n)).q;
-                moves.put(rig.motion(i.modulo(n), if i < n { q } else { q.half() }));
+                rig.get_mut(i).on = true;
+                rig.bones.put(*rig.get(i));
+                let b = rig.get_mut(n.plus(i));
+                b.q = b.q.half();
             }
+            rig.settle(n);
             for (o, r) in m.verts.iter_mut().zip(rest.iter()) {
-                *o = r.bent(&moves);
+                *o = r.bent(rig);
             }
-            for b in rig.bones.iter_mut() {
-                calm();
-                b.on = true;
-            }
+            rig.bones.truncate(n);
         }
         let b = Arc::new(Bind { key, rest, rig: pose, mark: mark(&m.verts, 0) });
         m.drape(Some(b.clone()));
@@ -616,11 +608,11 @@ mod heat {
         /// Where the pose takes the vertex: the sum of the moves rather than of the places, so a rest
         /// pose moves nothing.
         #[inline(never)]
-        fn bent(&self, moves: &Vec<Motion>) -> V3 {
+        fn bent(&self, rig: &Rig) -> V3 {
             let mut o = self.p;
             for (k, w) in self.s.some().iter().enumerate() {
                 if *w > rl(0.0) {
-                    o = o.add(moves.at(self.s.b[k % 4] as usize).moved(self.p).sub(self.p).mul(*w));
+                    o = o.add(rig.bones.at(self.s.b[k % 4] as usize).motion.moved(self.p).sub(self.p).mul(*w));
                 }
             }
             o

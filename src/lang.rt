@@ -1234,10 +1234,9 @@ pub struct Interp {
     done: Vec<(String, std::rc::Rc<Expr>)>,
     /// The clip to run, from 1, with time[0] in it. 0: time[0] counts through all of them.
     pub pick: usize,
-    /// Set while only the poses of bound parts count, for the clips of a GLB: then `lone` has the parts
-    /// that need not be bent for it (see `unread`), and the statement for one of those sets `still`.
+    /// Set while only the poses of bound parts count, for the clips of a GLB: then the statement for a part
+    /// that need not be bent for it (see `unread`) sets `still`.
     pub posing: bool,
-    lone: String,
     still: bool,
     /// The number of the clip that runs.
     clip: usize,
@@ -1309,32 +1308,37 @@ fn reads(e: &Expr, n: &str) -> bool {
     }
 }
 
-/// The variables of `prog` that no other statement or function has to do with, and that hold a part that
-/// bind() bent, with at most a new look after that.
+/// Whether nothing in `prog` has to do with the variable `n` but the statement that sets it to `e`, a part
+/// that bind() bent, with at most a new look after that.
 #[inline(never)]
-fn unread(prog: &Vec<Stmt>) -> String {
-    let mut out = String::new();
+fn unread(prog: &Vec<Stmt>, n: &str, mut e: &Expr) -> bool {
+    let mut k = 1;
+    while k > 0 {
+        let Expr::Call(it, _, _) = e else { return false };
+        k = which(&it.0, "bind mat smooth");
+        // A look with UVs wants them in the part.
+        if k > 2 || it.1.is_empty() || it.2.iter().any(|w| among(&w.0, "uv normal_tex")) {
+            return false;
+        }
+        e = it.1.at(0);
+    }
     for st in prog {
-        let Stmt::Assign(n, e, _) = st else { continue };
-        let mut e: &Expr = e;
-        while let Expr::Call(it, _, _) = e {
-            let k = which(&it.0, "mat smooth bind");
-            let Some(x) = it.1.first().filter(|_| k < 3) else { break };
-            e = x;
-            if k < 2 {
-                continue;
+        calm();
+        let e: &Expr = match st {
+            Stmt::Def(f) => {
+                if among(&f.name, "bind mat smooth") || f.params.iter().any(|p| p.1.iter().any(|e| reads(e, n))) {
+                    return false;
+                }
+                &f.body
             }
-            if !prog.iter().any(|st| match st {
-                Stmt::Def(f) => among(&f.name, " mat smooth bind ") || reads(&f.body, n) || f.params.iter().any(|p| p.1.iter().any(|e| reads(e, n))),
-                Stmt::Assign(_, e, _) => reads(e, n),
-                Stmt::Expr(e, _) => reads(e, n),
-            }) {
-                put!(out, n, ' ');
-            }
-            break;
+            Stmt::Assign(_, e, _) => e,
+            Stmt::Expr(e, _) => e,
+        };
+        if reads(e, n) {
+            return false;
         }
     }
-    out
+    true
 }
 
 /// `u` if it is the name of a unit.
@@ -1386,7 +1390,7 @@ impl Args<'_> {
     fn base(&mut self, name: Word) -> Result<BoxMesh, Fail> {
         if self.get(0, name).is_some() && self.kw(name).is_none() {
             if let Some(Value::Mesh(m)) = self.pos.get_mut(0) {
-                return Ok(own(std::mem::replace(m, Arc::new(Mesh::new()))));
+                return Ok(own(std::mem::replace(m, shared(Mesh::new()))));
             }
         }
         self.mesh(0, name)
@@ -2021,7 +2025,12 @@ fn fmt_num(v: Real) -> String {
 
 /// A mesh value. One shared copy of the allocation instead of one at every operation.
 fn mesh_val(m: BoxMesh) -> Value {
-    Value::Mesh(Arc::new(m))
+    Value::Mesh(shared(m))
+}
+
+#[inline(never)]
+fn shared(m: BoxMesh) -> Shared {
+    Arc::new(m)
 }
 
 /// The mesh itself: a copy, if others have it too.
@@ -2038,7 +2047,7 @@ fn smoothed(m: Shared, angle: Real) -> Shared {
     }
     let mut m = own(m);
     m.smooth = angle;
-    Arc::new(m)
+    shared(m)
 }
 
 const OP_ADD: u8 = 0;
@@ -2135,7 +2144,7 @@ pub fn once(warn: &mut Vec<String>, w: String) {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), defs: [1, 1], texts: Vec::new(), moving: false, swings: Vec::new(), pick: 0, posing: false, lone: String::new(), still: false, clip: 0, again: 0, asked: None, push: V3::zero(), inst: false, keep: false, kept: Vec::new(), kept_at: Vec::new(), owed: Vec::new(), named: String::new(), more: false, timed: false, moved: String::new(), read: String::new() }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), defs: [1, 1], texts: Vec::new(), moving: false, swings: Vec::new(), pick: 0, posing: false, still: false, clip: 0, again: 0, asked: None, push: V3::zero(), inst: false, keep: false, kept: Vec::new(), kept_at: Vec::new(), owed: Vec::new(), named: String::new(), more: false, timed: false, moved: String::new(), read: String::new() }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -2344,7 +2353,6 @@ impl Interp {
     pub fn run(&mut self, prog: &Vec<Stmt>) -> Result<(), Fail> {
         // The variable whose cuts and adds wait for more of them, and those.
         let mut late: (&str, Vec<Step>) = ("", Vec::new());
-        self.lone = if self.posing { unread(prog) } else { String::new() };
         let mut i = 0;
         while i < prog.len() {
             let st = prog.far(i);
@@ -2366,7 +2374,7 @@ impl Interp {
                         self.named = crate::text::st(name);
                     }
                     self.more = self.waits(name, e, prog, i);
-                    self.still = among(name, &self.lone);
+                    self.still = self.posing && unread(prog, name, e);
                     let v = self.stmt_value(e, line, true)?;
                     let v = match v {
                         Value::List(_) if is_meshes(&v) && !starts(name, "_") => mesh_val(to_mesh(&v).unwrap()),
@@ -2401,7 +2409,7 @@ impl Interp {
                     self.timed = false;
                     let v = self.stmt_value(e, line, false)?;
                     if is_meshes(&v) && self.scene.parts.is_empty() {
-                        let mm = smoothed(Arc::new(to_mesh(&v).unwrap()), self.scene.default_smooth);
+                        let mm = smoothed(shared(to_mesh(&v).unwrap()), self.scene.default_smooth);
                         self.scene.set_part("result", mm.clone(), None);
                         self.set_var("result", Value::Mesh(mm));
                         self.note_moved("result");
@@ -3068,13 +3076,13 @@ impl Interp {
             i = i.up();
         }
         if i == self.swings.len() {
-            self.swings.push(Swing { line, clip, step: 0, b: Vec::new(), seen: Vec::new() });
+            self.swings.push(Swing { line, clip, step: 0, b: Vec::new(), seen: Value::None });
         }
         let w = self.swings.at_mut(i);
         if w.step > last || w.b.len() != now.bones.len() {
             w.step = 0;
             w.b.clear();
-            w.seen.clear();
+            w.seen = Value::None;
             for _ in 0..now.bones.len() {
                 w.b.push(Tip { does: 0, was: V3::zero(), off: V3::zero(), v: V3::zero(), pace: V3::zero() });
             }
@@ -3088,32 +3096,33 @@ impl Interp {
                 keep.put((st(n), v.clone()));
             }
             let warned = self.scene.warn.len();
-            let mut got = Ok(Value::None);
-            while got.is_ok() && self.swings.at(i).step < last {
+            while self.swings.at(i).step < last {
                 let k = self.swings.at(i).step.modulo(round);
                 // A round of up to 5 seconds has the poses of the one before.
-                if let Some((push, v)) = self.swings.at(i).seen.get(k) {
-                    self.push = *push;
-                    got = Ok(v.clone());
-                } else {
+                if round > 600 || k >= items(&self.swings.at(i).seen).len() {
                     self.time[0] = h * k.f64() * time[2];
-                    got = self.pose_then();
+                    let got = self.pose_then();
                     self.time = time;
                     self.again = 0;
-                    if let (Ok(v), true) = (&got, round <= 600) {
-                        self.swings.at_mut(i).seen.put((self.push, v.clone()));
+                    let got = got?;
+                    let w = self.swings.at_mut(i);
+                    let now = pair(got, v3val(self.push));
+                    match &mut w.seen {
+                        Value::List(all) if round <= 600 => all.put(now),
+                        seen => *seen = list_val(one(now)),
                     }
                 }
-                if let Ok(Value::Rig(r)) = &mut got {
+                let w = self.swings.at_mut(i);
+                // The wind of that moment, which may change with t.
+                let all = items(&w.seen);
+                let [pose, wind] = items(all.at(k.min(all.len().minus(1)))) else { break };
+                s.sag = to_v3(wind).unwrap_or(V3::zero()).mul(give);
+                if let Value::Rig(r) = &mut pose.clone() {
                     if r.bones.len() == now.bones.len() {
-                        // The wind of that moment, which may change with t.
-                        s.sag = self.push.mul(give);
-                        let w = self.swings.at_mut(i);
                         s.swing(r, w, if w.step == 0 { rl(0.0) } else { h }, k == 0, false);
                     }
                 }
             }
-            got?;
             self.scene.warn.truncate(warned);
             self.vars = keep;
         }
@@ -3301,16 +3310,10 @@ impl Interp {
     fn bind(&mut self, a: &mut Args) -> Result<Value, Fail> {
         self.timed = true;
         if let (true, Some(Value::Mesh(m))) = (self.still, a.pos.get_mut(0)) {
-            // One triangle of it does.
-            let mut o = Mesh::new();
-            o.look_of(m);
-            for _ in 0..m.faces.len().min(1).times(3) {
-                o.verts.put(V3::zero());
+            self.still = !m.faces.is_empty();
+            if self.still {
+                *m = shared(Mesh::new());
             }
-            if !m.faces.is_empty() {
-                o.tri(0, 1, 2);
-            }
-            *m = Arc::new(o);
         }
         let mut m = a.base(w!("part"))?;
         self.bend(&mut m, a.get(1, w!("rig")).unwrap_or(&Value::None).clone(), a)?;
@@ -3339,7 +3342,7 @@ impl Interp {
     fn bend(&mut self, m: &mut Mesh, v: Value, a: &Args) -> Result<(), Fail> {
         let mut v = v;
         let r = match &mut v {
-            Value::Rig(r) if !m.faces.is_empty() => r,
+            Value::Rig(r) if self.still || !m.faces.is_empty() => r,
             _ => return Err(m!("bind: needs a part that is not empty and a skeleton: part | bind(pose(rig, ...))").fail()),
         };
         if let Some(only) = a.get(2, w!("bones")) {
@@ -3351,14 +3354,6 @@ impl Interp {
                 let i = bone_at(r, "bind", word(w))?;
                 r.get_mut(i).on = true;
             }
-        }
-        if self.still {
-            for b in r.bones.iter_mut() {
-                calm();
-                b.on = true;
-            }
-            m.mat.set(Some(Arc::new(rig::Bind { key: 0, rest: Arc::new(Vec::new()), rig: v, mark: 0 })), Vec::new());
-            return Ok(());
         }
         // Weights depend on the rest shape alone: the next frame takes them from here.
         let (mut key, mut old) = self.rest_of(m, &v);
@@ -3502,7 +3497,7 @@ impl Interp {
                     let to = known_unit(a.word(99, w!("to"), &from))?;
                     let k = unit_mm(&from) / unit_mm(&to);
                     for (n, m) in &f.parts {
-                        self.scene.set_part(n, Arc::new(m.transformed(&Mat::scale(V3::splat(k)))), None);
+                        self.scene.set_part(n, shared(m.transformed(&Mat::scale(V3::splat(k)))), None);
                     }
                     self.scene.units = to;
                 }
@@ -3581,7 +3576,7 @@ impl Interp {
                 let stretch = |s: V3| s.x != s.y || s.y != s.z;
                 let bake = group.is_some() && sc.iter().any(|s| stretch(*s))
                     && (p.smooth > rl(0.0) || p.faces.iter().any(|f| warped_quad(&p, f) != 0));
-                let source = Arc::new(p);
+                let source = shared(p);
                 // Without name=, a second call for the same part numbers its copies on from the first's.
                 let mut first = 0usize;
                 while a.get(99, w!("name")).is_none() && self.scene.part(&cat!(base, '_', first)).is_some() {
@@ -3596,7 +3591,7 @@ impl Interp {
                     };
                     let mut copy = source.transformed(&t);
                     copy.mat.turn(&Mat::euler_deg(*rot.at(i)));
-                    self.scene.set_part(&cat!(base, '_', first.plus(i)), Arc::new(copy), placement);
+                    self.scene.set_part(&cat!(base, '_', first.plus(i)), shared(copy), placement);
                     i += 1;
                 }
                 self.inst = true;
@@ -5142,7 +5137,7 @@ fn follow(a: &Args) -> Result<Value, Fail> {
             for p in o.verts.iter_mut() {
                 *p = anim::placed(f, *p);
             }
-            *m = Arc::new(o);
+            *m = shared(o);
         }
         _ => {
             let (x, y, z) = (f.0.turn(vf(1.0, 0.0, 0.0)), f.0.turn(vf(0.0, 1.0, 0.0)), f.0.turn(vf(0.0, 0.0, 1.0)));
