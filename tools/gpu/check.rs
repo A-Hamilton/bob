@@ -147,9 +147,13 @@ impl Check {
 }
 
 fn picture(png: &[u8]) -> Option<Picture> {
-    let (w, h, px) = crate::uv::decode_png(png, false)?;
+    let mut im = crate::mesh::Img::new(String::new());
+    if !crate::uv::decode_png(png, false, &mut im) {
+        return None;
+    }
+    let (w, h) = (im.w, im.h);
     let to = |x: crate::math::Real| x.to_f32() as f64 * 255.0;
-    Some(Picture { size: (w, h), values: px.iter().flat_map(|p| [to(p.x), to(p.y), to(p.z)]).collect() })
+    Some(Picture { size: (w, h), values: (0..w * h).map(|i| im.at(i)).flat_map(|p| [to(p.x), to(p.y), to(p.z)]).collect() })
 }
 
 /// The root of the mean square of the differences.
