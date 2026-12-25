@@ -144,19 +144,19 @@ struct Node {
     /// The nodes in front and behind; 0 = none (index 0 is never a child).
     sides: [usize; 2],
     polys: Vec<Poly>,
+    /// The box of all polygons here and below; without end until compute_boxes().
+    bx: (V3, V3),
 }
 
 #[derive(Drop)]
 struct Bsp {
     nodes: Vec<Node>,
-    /// Bounding box of all polygons in each node's subtree.
-    boxes: Vec<(V3, V3)>,
 }
 
 impl Bsp {
     fn new(polys: Vec<Poly>) -> Bsp {
-        let mut b = Bsp { nodes: Vec::new(), boxes: Vec::new() };
-        b.nodes.put(Node { plane: None, sides: [0; 2], polys: Vec::new() });
+        let mut b = Bsp { nodes: Vec::new() };
+        b.new_node();
         b.build(0, polys);
         b.compute_boxes();
         b
@@ -164,27 +164,23 @@ impl Bsp {
 
     #[inline(never)]
     fn compute_boxes(&mut self) {
-        let n = self.nodes.len();
-        self.boxes = filled(n, (V3::splat(rl(1e300)), V3::splat(rl(-1e300))));
         // Children always have larger indices than their parent.
-        let mut i = n;
+        let mut i = self.nodes.len();
         while i > 0 {
             i -= 1;
             let mut lo = V3::splat(rl(1e300));
             let mut hi = V3::splat(rl(-1e300));
             for p in &(*self.nodes.at(i)).polys {
-                for v in &p.v {
-                    lo = lo.min(*v);
-                    hi = hi.max(*v);
-                }
+                let b = poly_box(p);
+                (lo, hi) = (lo.min(b.0), hi.max(b.1));
             }
             for k in self.nodes.at(i).sides {
                 if k != 0 {
-                    lo = lo.min(self.boxes.at(k).0);
-                    hi = hi.max(self.boxes.at(k).1);
+                    let b = self.nodes.at(k).bx;
+                    (lo, hi) = (lo.min(b.0), hi.max(b.1));
                 }
             }
-            (*self.boxes.at_mut(i)) = (lo, hi);
+            self.nodes.at_mut(i).bx = (lo, hi);
         }
     }
 
@@ -206,7 +202,7 @@ impl Bsp {
 
     #[inline(never)]
     fn new_node(&mut self) -> usize {
-        self.nodes.put(Node { plane: None, sides: [0; 2], polys: Vec::new() });
+        self.nodes.put(Node { plane: None, sides: [0; 2], polys: Vec::new(), bx: (V3::splat(rl(-1e300)), V3::splat(rl(1e300))) });
         self.nodes.len() - 1
     }
 
@@ -299,7 +295,7 @@ impl Bsp {
             let mut bk = Vec::new();
             let mut cof = Vec::new();
             let mut cob = Vec::new();
-            let (blo, bhi) = if nid < self.boxes.len() { self.boxes[nid] } else { (V3::splat(rl(-1e300)), V3::splat(rl(1e300))) };
+            let (blo, bhi) = self.nodes.at(nid).bx;
             let pad = 1e-6 * (1.0 + bhi.sub(blo).len().min(rl(1e6)));
             for p in ps {
                 // A polygon away from every surface in this subtree is wholly
@@ -349,7 +345,7 @@ impl Bsp {
 /// for from_polys to join again.
 #[inline(never)]
 fn to_polys(m: &Mesh) -> Vec<(Poly, usize)> {
-    let mut out = Vec::with_capacity(m.faces.len());
+    let mut out = Vec::new();
     let mut single = Mesh::new();
     let ws = splits(m);
     let mut fi = 0;
@@ -796,7 +792,7 @@ pub fn tris_in(m: &Mesh, lo: V3, hi: V3, pad: Real) -> Vec<(V3, V3, V3)> {
 #[inline(never)]
 pub fn tris_near((vs, ts): &(Vec<V3>, Vec<[u32; 3]>), lo: V3, hi: V3, pad: Real) -> Vec<(V3, V3, V3)> {
     let all = pad >= rl(1e300);
-    let mut out = room(if all { ts.len() } else { 0 });
+    let mut out = Vec::new();
     for t in ts {
         let [a, b, c] = tri_points(vs, t);
         if all || boxes_overlap(a.min(b).min(c), a.max(b).max(c), lo, hi, pad) {
@@ -1594,7 +1590,7 @@ fn both(a: &Mesh, b: &Mesh) -> (Vec<(Poly, usize)>, usize, Vec<(V3, V3)>) {
 /// outside if not `inner`, go to `out`, turned over if `flip`.
 #[inline(never)]
 fn sort_out(ps: &[(Poly, usize)], cand: &Vec<bool>, ins: &Vec<bool>, inner: bool, flip: bool, out: &mut Vec<Poly>) -> (Vec<Poly>, Vec<Poly>) {
-    let mut all: Vec<Poly> = room(ps.len());
+    let mut all: Vec<Poly> = Vec::new();
     let mut c: Vec<Poly> = Vec::new();
     let mut i = 0;
     for (p, _) in ps {
@@ -1671,6 +1667,13 @@ fn boolean_impl(a: &Mesh, b: &Mesh, op: Op) -> BoxMesh {
         let b1 = ta.clip_polys(0, cb);
         let b2 = ta.clip_polys(0, flip_all(b1));
         pour(if op == Op::Subtract { b2 } else { flip_all(b2) }, &mut out);
+        discard(ta);
+        discard(tb);
+    } else {
+        discard(all_a);
+        discard(all_b);
+        discard(ca);
+        discard(cb);
     }
     let merged = merge_fragments(out, &mut originals, false);
     let mut r = from_polys(merged, &a.mat, a.smooth, rl(0.0), Vec::new());
@@ -1695,7 +1698,7 @@ fn merge_fragments(ps: Vec<Poly>, originals: &mut Vec<(Poly, usize)>, general: b
     }
     let mut done = filled(n, false);
     let mut groups: Vec<Vec<Poly>> = vec![Vec::new(); n];
-    let mut out = room(ps.len());
+    let mut out = Vec::new();
     for p in ps {
         let id = p.id as usize;
         if id < n && (*count.at(id)) > 1 {
@@ -1762,26 +1765,18 @@ fn merge_group(g: &Vec<Poly>, general: bool) -> Option<Vec<Vec<V3>>> {
     let loops = boundary_loops(&m)?;
     discard(m);
     let n0 = (*g.at(0)).n;
-    if loops.len() == 1 {
-        let (d, convex) = lone_loop(&loops[0], n0);
-        if d < rl(0.5) {
-            discard(loops);
-            return None;
-        }
+    let (d, convex) = if loops.len() == 1 { lone_loop(&loops[0], n0) } else { (rl(1.0), false) };
+    if !(d < rl(0.5)) {
         // BSP clipping needs convex polygons (collinear points allowed).
         if convex {
             return Some(loops);
         }
-        if !general {
-            discard(loops);
-            return None;
+        if general {
+            return triangulate_loops(loops, n0, eps);
         }
     }
-    if !general {
-        discard(loops);
-        return None;
-    }
-    triangulate_loops(loops, n0, eps)
+    discard(loops);
+    None
 }
 
 /// Cancel opposite edges and walk the unpaired ones in face order.
@@ -2258,7 +2253,7 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
         discard(l);
         if o.len() >= 3 { loops3.put(o) } else { discard(o) }
     }
-    let mut loops2: Vec<Vec<(Real, Real)>> = room(loops3.len());
+    let mut loops2: Vec<Vec<(Real, Real)>> = Vec::new();
     let mut boxes: Vec<(V3, V3)> = room(loops3.len());
     for l in &loops3 {
         let mut flat = room(l.len());
@@ -2980,7 +2975,7 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
     let nc = keys.len();
     let ord = sort_order(&keys);
     // Hits of corner c, in order along the edge: from where in hitv, and how many.
-    let mut at: Vec<(usize, usize)> = filled(nc, (0, 0));
+    let mut at: Vec<(u32, u32)> = filled(nc, (0, 0));
     let mut hitv: Vec<u32> = Vec::new();
     let mut cand: Vec<u32> = Vec::new();
     let mut hits: Vec<u32> = Vec::new();
@@ -3083,7 +3078,7 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
                         }
                     }
                 }
-                *at.at_mut(c) = (hitv.len(), hits.len());
+                *at.at_mut(c) = (hitv.len().u32(), hits.len().u32());
                 if !hits.is_empty() {
                     for i in &sort_order(&ks) {
                         hitv.put(*hits.at(*i));
@@ -3128,7 +3123,7 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
             let mut h = 0;
             while h < n {
                 calm();
-                let v = *hitv.at(from.plus(h));
+                let v = *hitv.at(from.plus(h) as usize);
                 if *nf.last().unwrap() != v {
                     nf.put(v);
                 }
@@ -3240,7 +3235,7 @@ pub fn union_all(mut parts: Vec<BoxMesh>) -> BoxMesh {
         return all;
     }
     while parts.len() > 1 {
-        let mut next = Vec::with_capacity(parts.len() / 2 + 1);
+        let mut next = Vec::new();
         parts.reverse();
         while let Some(a) = parts.pop() {
             next.put(match parts.pop() {
@@ -3599,7 +3594,7 @@ fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<P
             }
         }
     }
-    let mut out: Vec<Poly> = room(frags.len());
+    let mut out: Vec<Poly> = Vec::new();
     let mut at = 0;
     while at != usize::MAX {
         let f = frags.at_mut(at);
@@ -3916,7 +3911,7 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
     let np = p.n;
     let k = p.v.len();
     // Outward edge normals of p (in its plane).
-    let mut en: Vec<(V3, Real)> = room(k);
+    let mut en: Vec<(V3, Real)> = Vec::new();
     let mut i = 0;
     while i < k {
         let a = p.v[i];
@@ -4088,7 +4083,7 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
             }
             let ord = sort_order(&ks);
             discard(ks);
-            let mut s: Vec<(Real, V3)> = room(l0.len());
+            let mut s: Vec<(Real, V3)> = Vec::new();
             for i in &ord {
                 s.put((*l0.at(*i)));
             }
