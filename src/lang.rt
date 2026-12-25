@@ -1231,6 +1231,11 @@ pub struct Interp {
     done: Vec<(String, std::rc::Rc<Expr>)>,
     /// The clip to run, from 1, with time[0] in it. 0: time[0] counts through all of them.
     pub pick: usize,
+    /// Set while only the poses of bound parts count, for the clips of a GLB: then `lone` has the parts
+    /// that need not be bent for it (see `unread`), and the statement for one of those sets `still`.
+    pub posing: bool,
+    lone: String,
+    still: bool,
     /// The number of the clip that runs.
     clip: usize,
     /// What jiggle() worked out, kept from frame to frame.
@@ -1299,6 +1304,34 @@ fn reads(e: &Expr, n: &str) -> bool {
         Expr::Call(it, _, _) => it.1.iter().any(|x| reads(x, n)) || it.2.iter().any(|x| reads(&x.2, n)),
         Expr::Cond(a, b, c) => reads(a, n) || reads(b, n) || reads(c, n),
     }
+}
+
+/// The variables of `prog` that no other statement or function has to do with, and that hold a part that
+/// bind() bent, with at most a new look after that.
+#[inline(never)]
+fn unread(prog: &Vec<Stmt>) -> String {
+    let mut out = String::new();
+    for st in prog {
+        let Stmt::Assign(n, e, _) = st else { continue };
+        let mut e: &Expr = e;
+        while let Expr::Call(it, _, _) = e {
+            let k = which(&it.0, "mat smooth bind");
+            let Some(x) = it.1.first().filter(|_| k < 3) else { break };
+            e = x;
+            if k < 2 {
+                continue;
+            }
+            if !prog.iter().any(|st| match st {
+                Stmt::Def(f) => among(&f.name, " mat smooth bind ") || reads(&f.body, n) || f.params.iter().any(|p| p.1.iter().any(|e| reads(e, n))),
+                Stmt::Assign(_, e, _) => reads(e, n),
+                Stmt::Expr(e, _) => reads(e, n),
+            }) {
+                put!(out, n, ' ');
+            }
+            break;
+        }
+    }
+    out
 }
 
 /// `u` if it is the name of a unit.
@@ -2099,7 +2132,7 @@ pub fn once(warn: &mut Vec<String>, w: String) {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), defs: [1, 1], texts: Vec::new(), moving: false, swings: Vec::new(), pick: 0, clip: 0, again: 0, asked: None, push: V3::zero(), inst: false, keep: false, kept: Vec::new(), kept_at: Vec::new(), owed: Vec::new(), named: String::new(), more: false, timed: false, moved: String::new(), read: String::new() }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), defs: [1, 1], texts: Vec::new(), moving: false, swings: Vec::new(), pick: 0, posing: false, lone: String::new(), still: false, clip: 0, again: 0, asked: None, push: V3::zero(), inst: false, keep: false, kept: Vec::new(), kept_at: Vec::new(), owed: Vec::new(), named: String::new(), more: false, timed: false, moved: String::new(), read: String::new() }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -2116,6 +2149,7 @@ impl Interp {
         self.defs = old.defs;
         self.renew();
         self.pick = old.pick;
+        self.posing = old.posing;
         self.held = old.held;
         discard(old);
     }
@@ -2307,6 +2341,7 @@ impl Interp {
     pub fn run(&mut self, prog: &Vec<Stmt>) -> Result<(), Fail> {
         // The variable whose cuts and adds wait for more of them, and those.
         let mut late: (&str, Vec<Step>) = ("", Vec::new());
+        self.lone = if self.posing { unread(prog) } else { String::new() };
         let mut i = 0;
         while i < prog.len() {
             let st = prog.far(i);
@@ -2328,6 +2363,7 @@ impl Interp {
                         self.named = crate::text::st(name);
                     }
                     self.more = self.waits(name, e, prog, i);
+                    self.still = among(name, &self.lone);
                     let v = self.stmt_value(e, line, true)?;
                     let v = match v {
                         Value::List(_) if is_meshes(&v) && !starts(name, "_") => mesh_val(to_mesh(&v).unwrap()),
@@ -3251,6 +3287,18 @@ impl Interp {
     /// part | bind(pose, bones=): the part bent with the skeleton, or with those bones only.
     fn bind(&mut self, a: &mut Args) -> Result<Value, Fail> {
         self.timed = true;
+        if let (true, Some(Value::Mesh(m))) = (self.still, a.pos.get_mut(0)) {
+            // One triangle of it does.
+            let mut o = Mesh::new();
+            o.look_of(m);
+            for _ in 0..m.faces.len().min(1).times(3) {
+                o.verts.put(V3::zero());
+            }
+            if !m.faces.is_empty() {
+                o.tri(0, 1, 2);
+            }
+            *m = Arc::new(o);
+        }
         let mut m = a.base(w!("part"))?;
         self.bend(&mut m, a.get(1, w!("rig")).unwrap_or(&Value::None).clone(), a)?;
         Ok(mesh_val(m))
@@ -3290,6 +3338,14 @@ impl Interp {
                 let i = bone_at(r, "bind", word(w))?;
                 r.get_mut(i).on = true;
             }
+        }
+        if self.still {
+            for b in r.bones.iter_mut() {
+                calm();
+                b.on = true;
+            }
+            m.mat.set(Some(Arc::new(rig::Bind { key: 0, rest: Arc::new(Vec::new()), rig: v, mark: 0 })), Vec::new());
+            return Ok(());
         }
         // Weights depend on the rest shape alone: the next frame takes them from here.
         let (mut key, mut old) = self.rest_of(m, &v);
