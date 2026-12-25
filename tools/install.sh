@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Bob, its agent skill, its MCP server (tools/mcp/bob-mcp.py) and `bob-live`, the live
 # preview in a browser (tools/live).
-#   Linux x86-64: the native binary.
+#   Linux x86-64: the native binary, or the one for processors without AVX2.
 #   macOS: a native program, with Metal on Apple Silicon. If it cannot be had or does not run, Bob is
 #   compiled from its source where Rust and Xcode's Command Line Tools are installed, and else the
 #   Linux binary runs through Docker (Docker Desktop, OrbStack or Colima).
@@ -92,7 +92,13 @@ Darwin-*)
 esac
 case "$MODE" in
 linux)
-    get bob-linux-x86_64 "$BIN/bob.new" || { echo "Bob could not be downloaded." >&2; exit 1; }
+    NAME=bob-linux-x86_64
+    # What the binary uses, in the kernel's words. A system that says nothing gets the usual one.
+    FLAGS=" $(sed -n '/^flags/{p;q;}' /proc/cpuinfo 2>/dev/null || :) "
+    for F in avx2 fma bmi1 bmi2; do
+        case $FLAGS in "  " | *" $F "*) ;; *) NAME=bob-linux-x86_64-noavx ;; esac
+    done
+    get $NAME "$BIN/bob.new" || { echo "Bob could not be downloaded ($NAME)." >&2; exit 1; }
     chmod +x "$BIN/bob.new"
     mv -f "$BIN/bob.new" "$BIN/bob"
     ;;

@@ -3,6 +3,8 @@
 
     BOB=dist/bob-linux-x86_64 python3 tools/native/compare.py make same.json      on Linux
     BOB=target/bob-windows-x86_64.exe python3 tools/native/compare.py check same.json
+    BOB=... python3 tools/native/compare.py check same.json bench/cases/01 "picture of examples/teapot"
+                                            only what starts with one of these, for a slow machine
 
 For every case, task and example that is the report and the exported GLB and OBJ, without the times; then two small
 pictures, traced on the processor."""
@@ -57,24 +59,26 @@ def picture(script):
         return [digest(out)]
 
 
-def results():
+def results(some):
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        names = scripts()
+        names = [n for n in scripts() if n.startswith(some)]
         out = dict(zip(names, pool.map(export, names)))
     for name in PICTURES:
-        out["picture of " + name] = picture(name)
+        if ("picture of " + name).startswith(some):
+            out["picture of " + name] = picture(name)
     return out
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ("make", "check"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("make", "check") or sys.argv[1] == "make" and len(sys.argv) > 3:
         sys.exit(__doc__)
-    got = results()
+    some = tuple(sys.argv[3:]) or ""
+    got = results(some)
     if sys.argv[1] == "make":
         Path(sys.argv[2]).write_text(json.dumps(got), encoding="utf-8")
         print("%d results" % len(got))
         return
-    want = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    want = {n: v for n, v in json.loads(Path(sys.argv[2]).read_text(encoding="utf-8")).items() if n.startswith(some)}
     bad = [name for name in want if got.get(name) != want[name]]
     for name in bad:
         print("DIFFERENT", name)
@@ -82,7 +86,7 @@ def main():
             if a != b:
                 print("   ", str(a)[:300], "\n   ", str(b)[:300])
     print("same: %d of %d" % (len(want) - len(bad), len(want)))
-    sys.exit(bool(bad) or set(got) != set(want))
+    sys.exit(bool(bad) or set(got) != set(want) or not want)
 
 
 if __name__ == "__main__":
