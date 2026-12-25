@@ -310,6 +310,23 @@ fn level_rims(m: &Mesh, es: &Vec<(V3, V3, V3, V3)>, ax: V3, tol: Real) -> &'stat
     if hi > lo + tol { "rims" } else if hi > (a + b) * 0.5 { "top" } else { "bottom" }
 }
 
+/// boolean_near for bevel. With `check`, the part stays as it was if closed_shape then says otherwise.
+#[inline(never)]
+fn near_checked(m: &mut BoxMesh, c: &Mesh, tools: &[&Mesh], op: Op, check: Option<(usize, i64)>) -> Result<(), bool> {
+    if check.is_none() {
+        return boolean_near(m, c, tools, op, true, true);
+    }
+    let old = m.dup();
+    let r = boolean_near(m, c, tools, op, true, true);
+    cleanup(m);
+    if closed_shape(m) == check {
+        discard(old);
+        return r;
+    }
+    discard(std::mem::replace(m, old));
+    Err(true)
+}
+
 /// Rounds (segs > 1) or chamfers (segs == 1) the selected convex edges by
 /// subtracting a profile prism along each edge.
 pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
@@ -692,6 +709,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
     let mut out = m.dup();
     let r0 = closed_shape(&out);
     let mut quick = r0.is_some();
+    let mut check = None;
     let mut tries = 4;
     loop {
         let mut work: Vec<Vec<usize>> = Vec::new();
@@ -723,12 +741,12 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
                         c.append(&(*cutters.at(*j)).0);
                         tools.put(&(*cutters.at(*j)).0);
                     }
-                    if boolean_near(&mut out, &c, &tools, op, true, true).is_err() {
+                    if near_checked(&mut out, &c, &tools, op, check).is_err() {
                         for j in some {
                             calm();
                             // Left out if it splits the part, or opens or closes a tunnel.
                             let t = &(*cutters.at(*j)).0;
-                            if boolean_near(&mut out, t, &[t], op, true, true) == Err(true) {
+                            if near_checked(&mut out, t, &[t], op, check) == Err(true) {
                                 rest.put(*j);
                             }
                         }
@@ -771,14 +789,16 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
         }
         discard(work);
         // Corners next to edges, and edges of four faces, can go unseen from close by. If the
-        // part does not hold once they are joined: all of it the long way.
+        // part does not hold once they are joined: again with a look after every step, and only if that
+        // does not help, all of it the long way.
         if quick {
             cleanup(&mut out);
         }
         if !quick || closed_shape(&out) == r0 {
             break;
         }
-        quick = false;
+        quick = check.is_none();
+        check = r0;
         out = m.dup();
     }
     discard(cutters);

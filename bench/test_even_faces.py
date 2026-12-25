@@ -103,6 +103,12 @@ class EvenFaces(unittest.TestCase):
         self.assertLess(len(ts), 3000)
         self.assertLess(self.thin(ts, 1), 100)
 
+    def test_fans_that_a_cut_leaves(self):
+        # The caps of a gear with a bore come out of the cut as triangles, most from one corner.
+        ts = self.solid("a = gear(20, 1, 3) | cut(cyl(2,20,segs=48))")
+        corners = collections.Counter(tuple(round(x, 6) for x in p) for t in ts for p, _ in t)
+        self.assertLess(max(corners.values()), 30)
+
     def test_flat_stays_flat(self):
         # The corners of a large face next to small round edges keep its normal to 2 degrees.
         ts = self.solid("a = box(10,10,2) | cut(box(4,4,9)) | bevel(all,0.1,segs=3)")
