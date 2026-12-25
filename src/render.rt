@@ -40,7 +40,8 @@ struct TriAttr {
 #[derive(Clone, Copy)]
 struct Node {
     b: Bin,
-    // Leaf when count > 0: tris [start, start+count). Otherwise left = start and right = start + 1.
+    // Leaf when count > 0: tris [start, start+count). Otherwise the first of its two comes right after it, and the
+    // second `start` after it.
     start: u32,
     count: u32,
 }
@@ -102,7 +103,7 @@ struct Ray {
 
 impl Ray {
     /// The root of the tree is the first node deferred.
-    #[inline(always)]
+    #[inline(never)]
     fn new(o: V3, d: V3, best: Real) -> Ray {
         let i = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
         // More than rounding to single precision moves it.
@@ -228,6 +229,13 @@ fn touch(p: &[f32x8; 8], o: [f32x8; 3], d: [f32x8; 3], tbest: f32, at: &mut [f32
     bits
 }
 
+/// Component c of p0 (from `mid`), e1, e2, in that order, of triangle k.
+#[inline(never)]
+fn part(tris: &Vec<Tri>, k: usize, c: usize, mid: V3) -> Real {
+    let t = tris.at(k);
+    (if c < 3 { t.p0.sub(mid) } else if c < 6 { t.e1 } else { t.e2 }).axis(c % 3)
+}
+
 /// Each leaf's pieces of strands by eight, after one that has none, and the first eight of each node.
 #[inline(never)]
 fn locks(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Lock>, Vec<u32>) {
@@ -240,31 +248,23 @@ fn locks(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Lock>, Vec<u32>) {
         let mut k = nd.start as usize;
         let end = k.plus(nd.count as usize);
         while k < end {
-            let mut p = [f32x8::splat(0.0); 8];
+            let mut l = Lock { p: [f32x8::splat(0.0); 8], base: k.u32_in() };
             let mut c = 0;
             while c < 8 {
                 let mut a = [0.0f32; 8];
                 let mut j = 0;
                 while j < 8 && k.plus(j) < end {
-                    let t = tris.at(k.plus(j));
-                    a[j] = (if c < 3 { t.p0.sub(mid) } else if c < 6 { t.e1 } else { t.e2 }).axis(c % 3).to_f32();
+                    a[j] = part(tris, k.plus(j), c, mid).to_f32();
                     j = j.up();
                 }
-                p[c] = f32x8::from_array(a);
+                l.p[c] = f32x8::from_array(a);
                 c = c.up();
             }
-            out.put(Lock { p, base: k.u32_in() });
+            out.put(l);
             k = k.plus(8);
         }
     }
     (out, first)
-}
-
-/// Component c of p0, e1, e2 (in that order) of four triangles, as lanes.
-#[inline(never)]
-fn lanes(t: &[Tri; 4], c: usize) -> f64x4 {
-    let f = |t: &Tri| (if c < 3 { t.p0 } else if c < 6 { t.e1 } else { t.e2 }).axis(c % 3).get();
-    f64x4::from_array([f(&t[0]), f(&t[1]), f(&t[2]), f(&t[3])])
 }
 
 /// Each leaf's triangles in quads, after one that has none, and the first quad of each node.
@@ -272,23 +272,23 @@ fn lanes(t: &[Tri; 4], c: usize) -> f64x4 {
 fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>, idx: &Vec<u32>) -> (Vec<Quad>, Vec<u32>) {
     let mut qs: Vec<Quad> = room(tris.len() / 2);
     let mut first = room(nodes.len());
-    let z = Tri { p0: V3::zero(), e1: V3::zero(), e2: V3::zero() };
     qs.put(Quad { p: [f64x4::splat(0.0); 9], base: 0, was: [0; 4] });
     for nd in nodes {
         first.put(qs.len().u32_in());
         let mut k = nd.start as usize;
         let end = k.plus(nd.count as usize);
         while k < end {
-            let (mut t, mut was) = ([z; 4], [0; 4]);
-            let mut j = 0;
-            while j < 4 && k.plus(j) < end {
-                (t[j], was[j]) = (*tris.at(k.plus(j)), *idx.at(k.plus(j)));
-                j = j.up();
-            }
-            let mut q = Quad { p: [f64x4::splat(0.0); 9], base: k.u32_in(), was };
+            let mut q = Quad { p: [f64x4::splat(0.0); 9], base: k.u32_in(), was: [0; 4] };
             let mut c = 0;
             while c < 9 {
-                q.p[c] = lanes(&t, c);
+                let mut a = [0.0; 4];
+                let mut j = 0;
+                while j < 4 && k.plus(j) < end {
+                    a[j] = part(tris, k.plus(j), c, V3::zero()).get();
+                    q.was[j] = *idx.at(k.plus(j));
+                    j = j.up();
+                }
+                q.p[c] = f64x4::from_array(a);
                 c = c.up();
             }
             qs.put(q);
@@ -331,38 +331,45 @@ fn widen(nodes: &Vec<Node>, first: &Vec<u32>) -> Vec<Wide> {
             grow = k < 8;
             if grow {
                 let l = on[k % 8];
-                (on[k % 8], on[n % 8]) = (l.plus(1), nodes.at(l).start as usize);
+                (on[k % 8], on[n % 8]) = (l.plus(1), l.plus(nodes.at(l).start as usize));
                 n = n.up();
             }
         }
-        let (mut lo, mut hi, mut kid) = ([[f32::INFINITY; 8]; 3], [[f32::NEG_INFINITY; 8]; 3], [1; 8]);
+        let mut w = Wide { b: [[f32x8::splat(0.0); 2]; 3], kid: [1; 8] };
         let mut j = 0;
         while j < n {
             let k = on[j % 8];
             let nd = nodes.at(k);
-            let b = nd.b.to_array();
-            for a in [0, 1, 2] {
-                lo[a % 3][j % 8] = b[a % 8];
-                hi[a % 3][j % 8] = -b[a % 4 + 4];
-            }
             if nd.count > 0 {
-                kid[j % 8] = *first.at(k) << 5 | nd.count;
+                w.kid[j % 8] = *first.at(k) << 5 | nd.count;
             } else if nd.start > 0 {
-                kid[j % 8] = todo.len().u32_in() << 5;
+                w.kid[j % 8] = todo.len().u32_in() << 5;
                 todo.put(k);
             }
             j = j.up();
         }
-        let two = |a: usize| [f32x8::from_array(lo[a % 3]), f32x8::from_array(hi[a % 3])];
-        wides.push(Wide { b: [two(0), two(1), two(2)], kid });
+        // The low sides and the high ones, of which a box has the negative. One that is not there is never met.
+        let mut c = 0;
+        while c < 6 {
+            let mut a = [1e30f32; 8];
+            let mut j = 0;
+            while j < n {
+                a[j % 8] = nodes.at(on[j % 8]).b.to_array()[c % 2 * 4 + c / 2];
+                j = j.up();
+            }
+            let a = f32x8::from_array(a);
+            w.b[c / 2][c % 2] = if c % 2 == 0 { a } else { -a };
+            c = c.up();
+        }
+        wides.push(w);
         i = i.up();
     }
     wides
 }
 
 /// The tree of some triangles by their boxes, which end up in the order of the tree, the first one as number `from`.
-/// The first of a node's two comes right after it, the second is at `start`. `at` is the box around them and the
-/// one around their middles, and `fork` how many threads may work on it; the tree is the same for any number.
+/// `at` is the box around them and the one around their middles, and `fork` how many threads may work on it; the
+/// tree is the same for any number.
 #[inline(never)]
 fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usize, fork: usize) -> Vec<Node> {
     // Of the bins of each axis: the box, how many are in it, and the box with those after it.
@@ -376,7 +383,7 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
     while let Some((up, s, e, deep, (all, mids))) = stack.pop() {
         let ni = nodes.len();
         if let Some(nd) = nodes.get_mut(up) {
-            nd.start = ni.u32_in();
+            nd.start = ni.minus(up).u32_in();
         }
         let count = e.minus(s);
         nodes.put(Node { b: all, start: from.plus(s).u32_in(), count: count.u32_in() });
@@ -466,17 +473,10 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
                     done.lock()[k % 2] = some;
                 }
             });
-            let [l, r] = done.into_inner();
-            let more = l.len().plus(1);
-            nodes.at_mut(0).start = more.u32_in();
-            for (some, by) in [(l, 1), (r, more)] {
-                calm();
-                for mut nd in some {
-                    if nd.count == 0 {
-                        nd.start = (nd.start as usize).plus(by).u32_in();
-                    }
-                    nodes.put(nd);
-                }
+            let sides = done.into_inner();
+            nodes.at_mut(0).start = sides[0].len().plus(1).u32_in();
+            for nd in sides.iter().flatten() {
+                nodes.put(*nd);
             }
             return nodes;
         }
@@ -583,7 +583,7 @@ impl Bvh {
                                             return Some(Hit { t: tt, u, v, tri: k });
                                         }
                                         let t = &(*self.tris.at(k));
-                                        *tr = tr.hadamard(pass_through(&(*mats.at(mi)), t.e1.cross(t.e2).norm_in(), d, tt));
+                                        *tr = tr.hadamard(pass_through(&(*mats.at(mi)), across(t.e1, t.e2), d, tt));
                                         if tr.max_comp() < rl(1e-3) {
                                             return Some(Hit { t: tt, u, v, tri: k });
                                         }
@@ -2166,9 +2166,6 @@ struct Ctx<'a> {
     tex: &'a Vec<Place>,
     // Emissive triangles: bvh index, radiance, cumulative lum * area.
     emit_tri: Vec<u32>,
-    emit_le: Vec<V3>,
-    emit_ng: Vec<V3>,
-    emit_lum: Vec<Real>,
     emit_cdf: Vec<Real>,
     /// Where in `emit_cdf` each of as many equal parts of the total starts.
     emit_near: Vec<u32>,
@@ -2268,10 +2265,23 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// The direction that triangle t faces.
+#[inline(never)]
+fn facing(pos: &Vec<V3>, t: usize) -> V3 {
+    let [a, b, c] = three(pos, t.times(3));
+    across(b.sub(a), c.sub(a))
+}
+
+/// The direction that a triangle of sides e1 and e2 faces.
+#[inline(never)]
+fn across(e1: V3, e2: V3) -> V3 {
+    e1.cross(e2).norm_in()
+}
+
 /// Three directions that turn with the triangle of sides e1 and e2.
 #[inline(never)]
 fn frame(e1: V3, e2: V3) -> [V3; 3] {
-    let (x, z) = (e1.norm(), e1.cross(e2).norm());
+    let (x, z) = (e1.norm(), across(e1, e2));
     [x, z.cross(x), z]
 }
 
@@ -2359,12 +2369,12 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
     }
 }
 
-/// Light that could add no more than `l` to the picture is looked for at random where that is hardly
-/// visible, and then counts for more: how much more, or 0 if it is not.
+/// Where it `may` be, light that could add no more than `l` to the picture is looked for at random where that is
+/// hardly visible, and then counts for more: how much more, or 0 if it is not.
 #[inline(never)]
-fn worth(c: &Ctx, l: V3, rng: &mut Rng) -> Real {
+fn worth(c: &Ctx, l: V3, may: bool, rng: &mut Rng) -> Real {
     let much = l.max_comp() * c.exp * 40.0;
-    if much >= rl(1.0) || c.exp <= rl(0.0) {
+    if !may || much >= rl(1.0) || c.exp <= rl(0.0) {
         rl(1.0)
     } else if rl(rng.next_u32() as f64) * 2.3283064365386963e-10 < much {
         1.0 / much
@@ -2398,11 +2408,13 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let lo = pick(&c.emit_cdf, &c.emit_near, rng.f());
     let k = (*c.emit_tri.at(lo)) as usize;
     let t = &(*c.bvh.tris.at(k));
-    let le = (*c.emit_le.at(lo));
+    let mi = (*c.bvh.attrs.at(k)).mat as usize;
+    let mt = &(*c.mats.at(mi));
+    let le = mt.emissive.mul(mt.emission_strength);
     let r1 = rng.f().sqrt();
     let r2 = rng.f();
     let q = t.p0.add(t.e1.mul(r1 * (1.0 - r2))).add(t.e2.mul(r1 * r2));
-    let ng = (*c.emit_ng.at(lo));
+    let ng = across(t.e1, t.e2);
     let dv = q.sub(p);
     let dist2 = dv.len2();
     if dist2 < rl(1e-12) {
@@ -2414,9 +2426,7 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     if cos_l <= rl(1e-6) {
         return None; // emitters glow from their front side only
     }
-    let pdf = (*c.emit_lum.at(lo)) * dist2 / (c.emit_total * cos_l);
-    let mi = (*c.bvh.attrs.at(k)).mat as usize;
-    let mt = &(*c.mats.at(mi));
+    let pdf = le.lum() * dist2 / (c.emit_total * cos_l);
     let plain = mt.ti[0] == 0 && (mt.sk == 0 || (mt.sk != SH_WINDOWS && mt.lit <= rl(0.0)));
     let le = if plain { le } else { c.material(mi, q, ng, (k, r1 * (1.0 - r2), r1 * r2), wi, rl(1e3), rl(0.0)).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
@@ -2838,7 +2848,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                     continue;
                 }
                 let v = beta.hadamard(f).hadamard(ls.radiance);
-                let more = if bounce > 0 || fur { worth(c, v.mul(many), rng) } else { rl(1.0) };
+                let more = worth(c, v.mul(many), bounce > 0 || fur, rng);
                 if more <= rl(0.0) {
                     continue;
                 }
@@ -2874,7 +2884,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 let (f, of) = if wi.dot(sng) > back { eval_opaque(&m, n, wo, wi) } else { (V3::zero(), (n, rl(0.0))) };
                 if f.max_comp() > rl(0.0) {
                     let v = beta.hadamard(f).hadamard(le).mul(1.0 / lpdf);
-                    let more = if bounce > 0 { worth(c, v, rng) } else { rl(1.0) };
+                    let more = worth(c, v, bounce > 0, rng);
                     let tr = if more > rl(0.0) { shadow(c, po, wi, dist, st).mul(more) } else { V3::zero() };
                     if tr.max_comp() > rl(0.0) {
                         let w = power_heuristic(lpdf, pdf_opaque(&m, n, wo, wi, lp, of));
@@ -4044,7 +4054,6 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         let mut eb = u32::MAX;
         if mt.fx.x > rl(0.0) || mt.fur().is_some() {
             let nt = sh.idx.len() / 3;
-            let fnr = |t: usize| (*sh.pos.at(t.times(3).plus(1))).sub((*sh.pos.at(t.times(3)))).cross((*sh.pos.at(t.times(3).plus(2))).sub((*sh.pos.at(t.times(3))))).norm_in();
             {
                 eb = (edges.len() / 3).u32_in();
                 let mut keys: Vec<u64> = room(nt.times(3));
@@ -4061,7 +4070,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
                 while j.plus(1) < ord.len() {
                     let (e1, e2) = ((*ord.at(j)), (*ord.at(j.plus(1))));
                     if (*keys.at(e1)) == (*keys.at(e2)) {
-                        let (n1, n2) = (fnr(e1 / 3), fnr(e2 / 3));
+                        let (n1, n2) = (facing(&sh.pos, e1 / 3), facing(&sh.pos, e2 / 3));
                         if n1.dot(n2) < cs {
                             (*edges.at_mut(base.plus(e1))) = n2;
                             (*edges.at_mut(base.plus(e2))) = n1;
@@ -4173,7 +4182,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     }
     // Light crosses a glass of water through six surfaces or more before it reaches a lamp.
     let bounces = if rs.deep && mats.iter().any(|m| m.transmission > rl(0.5)) { 12 } else { rs.bounces };
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_near: Vec::new(), exp: rl(1.0), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent, part: false, hair: Bvh::build(Vec::new(), Vec::new(), true, 1), air: Air { unit, ..sc.air }, fall: Vec::new() };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_cdf: Vec::new(), emit_near: Vec::new(), exp: rl(1.0), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent, part: false, hair: Bvh::build(Vec::new(), Vec::new(), true, 1), air: Air { unit, ..sc.air }, fall: Vec::new() };
     if sc.furry() {
         grow(&mut ctx, &cam, rs.threads);
     }
@@ -4183,16 +4192,11 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         let m = &(*mats.at((*bvh.attrs.at(k)).mat as usize));
         let le = m.emissive.mul(m.emission_strength);
         if le.max_comp() > rl(0.0) {
-            let cr = bvh.tris[k].e1.cross(bvh.tris[k].e2);
-            let cl = cr.len();
-            let ll = le.lum();
-            let pw = ll * cl * 0.5;
+            let t = bvh.tris.at(k);
+            let pw = le.lum() * t.e1.cross(t.e2).len() * 0.5;
             if pw > rl(0.0) {
                 ctx.emit_total += pw;
                 ctx.emit_tri.put(k.u32_in());
-                ctx.emit_le.put(le);
-                ctx.emit_ng.put(if cl > rl(1e-300) { cr.mul(1.0 / cl) } else { vf(0.0, 0.0, 1.0) });
-                ctx.emit_lum.put(ll);
                 ctx.emit_cdf.put(ctx.emit_total);
             }
         }
@@ -4950,13 +4954,14 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
     // it, that is enough, or half of them is. By its own alone, a block that missed the light would stop too early.
     let n = w.plus(BLOCK).minus(1) / BLOCK;
     let mut done = filled(n, 0usize);
-    let mut rough = filled(n.plus(2), rl(0.0));
+    let mut rough = filled(n, rl(0.0));
     let (mut goal, mut least) = (if falls || spp < 8 || ctx_ref.exp <= rl(0.0) { spp } else if spp < 16 { spp.up() / 2 } else { spp / 4 }, rl(-1.0));
     loop {
         let k = ctx_ref.exp / goal.f64_in();
         let mut b = 0;
         while b < n {
-            if *rough.at(b) + *rough.at(b.plus(1)) + *rough.at(b.plus(2)) >= 3.0 * least {
+            // The first and the last have themselves beside them.
+            if *rough.at(b.saturating_sub(1)) + *rough.at(b) + *rough.at(b.up().min(n.minus(1))) >= 3.0 * least {
                 let from = b.times(BLOCK);
                 let to = from.plus(BLOCK).min(w);
                 let mut sum = rl(0.0);
@@ -4971,15 +4976,7 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
                     let part = rl(p.hits.f64_in()) / goal.f64_in();
                     sum += part * (rl(1.0) - part) + (p.l2.x * k * ctx_ref.exp - m) / (m.sqrt() + 0.05);
                 }
-                let one = sum / to.minus(from).f64_in();
-                *rough.at_mut(b.plus(1)) = one;
-                // The first and the last have themselves beside them.
-                if b == 0 {
-                    *rough.at_mut(0) = one;
-                }
-                if to == w {
-                    *rough.at_mut(b.plus(2)) = one;
-                }
+                *rough.at_mut(b) = sum / to.minus(from).f64_in();
                 *done.at_mut(b) = goal;
             }
             b = b.plus(1);
@@ -4989,28 +4986,21 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
         }
         (goal, least) = if goal < spp / 2 { (spp / 2, rl(0.003)) } else { (spp, rl(if spp < 16 { 0.01 } else { 0.015 })) };
     }
-    let mut from = 0;
-    while from < w {
-        let to = from.plus(BLOCK).min(w);
-        let n = *done.at(from / BLOCK);
-        for (i, p) in sums.span(from, to).iter().enumerate() {
-            let inv = rl(1.0) / p.hits.max(1).f64_in();
-            // Variances of the pixel means, over the three channels.
-            let of = |s: Real, m: V3| fmax(s * inv - m.mul(inv).len2(), rl(0.0)) * inv;
-            // Most of what differs from sample to sample in fur is the hairs, not noise.
-            let hair = rl(1.0) - KEEP * inv * p.furry.f64_in();
-            let part = rl(p.hits.f64_in()) / n.f64_in();
-            let c = if ctx_ref.part { part } else { rl(1.0) };
-            let x = from.plus(i);
-            let mut put = |k: usize, m: V3, v: Real| set_pixel(&mut rc, x.plus(w.times(k)), w, m.mul(inv).mul(c), v * c * c);
-            put(0, p.acc, of(p.l2.x, p.acc) * hair);
-            put(4, p.aa, of(p.l2.y, p.aa));
-            put(8, p.an, of(p.l2.z, p.an));
-            if ctx_ref.clear {
-                (*rc.at_mut(x.plus(w.times(12)))) = part.to_f32();
-            }
+    for (x, p) in sums.iter().enumerate() {
+        let inv = rl(1.0) / p.hits.max(1).f64_in();
+        // Variances of the pixel means, over the three channels.
+        let of = |s: Real, m: V3| fmax(s * inv - m.mul(inv).len2(), rl(0.0)) * inv;
+        // Most of what differs from sample to sample in fur is the hairs, not noise.
+        let hair = rl(1.0) - KEEP * inv * p.furry.f64_in();
+        let part = rl(p.hits.f64_in()) / (*done.at(x / BLOCK)).f64_in();
+        let c = if ctx_ref.part { part } else { rl(1.0) };
+        let mut put = |k: usize, m: V3, v: Real| set_pixel(&mut rc, x.plus(w.times(k)), w, m.mul(inv).mul(c), v * c * c);
+        put(0, p.acc, of(p.l2.x, p.acc) * hair);
+        put(4, p.aa, of(p.l2.y, p.aa));
+        put(8, p.an, of(p.l2.z, p.an));
+        if ctx_ref.clear {
+            (*rc.at_mut(x.plus(w.times(12)))) = part.to_f32();
         }
-        from = to;
     }
     if falls {
         strew(&ctx_ref.fall, &far, spp, w, y, &mut rc);
