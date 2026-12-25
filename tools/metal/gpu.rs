@@ -234,18 +234,18 @@ pub(super) fn render(
     let mut hdri = [0; 4];
     for (i, img) in ctx.imgs.iter().enumerate() {
         let start = pixels.len();
-        let env = i + 1 == ctx.imgs.len() && !ctx.env.img.is_empty();
+        let env = i + 1 == ctx.imgs.len() && !ctx.env.img.is_none();
         // Pictures on by UVs have smaller copies behind them, and so has the sky then, which needs none.
-        let px = if env { &img.px[..ctx.env.cdf.len()] } else { &img.px[..] };
-        if start.saturating_add(px.len()) > u32::MAX as usize {
+        let n = if env { ctx.env.cdf.len() } else { img.len() };
+        if start.saturating_add(n) > u32::MAX as usize {
             return Err("Metal texture index exceeds 32 bits".to_owned());
         }
-        let info = [img.w as u32, img.h as u32, start as u32, px.len() as u32];
+        let info = [img.w as u32, img.h as u32, start as u32, n as u32];
         images.push(info);
         if env {
             hdri = info;
         }
-        pixels.extend(px.iter().enumerate().map(|(j, &p)| xyz(p, if env { ctx.env.cdf[j].to_f32() } else { 0.0 })));
+        pixels.extend((0..n).map(|j| xyz(img.at(j), if env { ctx.env.cdf[j].to_f32() } else { 0.0 })));
     }
     if ctx.mats.iter().flat_map(|m| m.ti).any(|id| id as usize > images.len()) {
         return Err("missing texture referenced by a material".to_owned());
@@ -274,7 +274,7 @@ pub(super) fn render(
     if a.lit || a.much > super::rl(0.0) || a.low > super::rl(0.0) || a.wet > super::rl(0.0) {
         air.push(Air {
             wind: xyz(a.wind, a.t.to_f32()),
-            more: [a.low.to_f32(), a.wet.to_f32(), a.unit.to_f32(), if ctx.env.img.is_empty() { 2.5 } else { 1.0 }, if a.rain { 0.85 } else { 0.45 }],
+            more: [a.low.to_f32(), a.wet.to_f32(), a.unit.to_f32(), if ctx.env.img.is_none() { 2.5 } else { 1.0 }, if a.rain { 0.85 } else { 0.45 }],
             // Depths of samples take 1 GB at most.
             marks: [a.lit as u32, materials.len() as u32 - 1, spp.min(64).min((1 << 28) / (w * h)).max(1) as u32],
         });

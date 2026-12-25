@@ -151,6 +151,7 @@ FIELD_EXEMPT = {
     "World.sky": "render.rt folds it into the studio rig",
     "World.sun_color": "render.rt folds it into the sun light",
     "World.sun_size": "render.rt folds it into the sun light",
+    "World.dusk": "only what the shaders work out for each ray, kept",
     "World.hdri": "the HDRI is the last image",
     "World.hdri_rot": "Env.rot",
     "Ctx.emit_tri": "the shaders find emitters from emit_cdf",
