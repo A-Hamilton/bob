@@ -4941,40 +4941,59 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
     let mut far = Vec::new();
     // BVH traversal stack, set up once per row.
     let mut st: Stack = [(0, 0.0); STACK];
+    let mut sums: Vec<Sum> = room(w);
+    while sums.len() < w {
+        let at = (y.times(w).plus(sums.len())) as u64;
+        sums.put(Sum { rng: Rng::new(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ at, at.plus(1)), acc: V3::zero(), aa: V3::zero(), an: V3::zero(), l2: V3::zero(), hits: 0, furry: 0 });
+    }
+    // First a quarter of the samples, or half of a few. Where these differ little, in a block and those beside
+    // it, that is enough, or half of them is. By its own alone, a block that missed the light would stop too early.
+    let n = w.plus(BLOCK).minus(1) / BLOCK;
+    let mut done = filled(n, 0usize);
+    let mut rough = filled(n.plus(2), rl(0.0));
+    let (mut goal, mut least) = (if falls || spp < 8 || ctx_ref.exp <= rl(0.0) { spp } else if spp < 16 { spp.up() / 2 } else { spp / 4 }, rl(-1.0));
+    loop {
+        let k = ctx_ref.exp / goal.f64_in();
+        let mut b = 0;
+        while b < n {
+            if *rough.at(b) + *rough.at(b.plus(1)) + *rough.at(b.plus(2)) >= 3.0 * least {
+                let from = b.times(BLOCK);
+                let to = from.plus(BLOCK).min(w);
+                let mut sum = rl(0.0);
+                for (i, p) in sums.span_mut(from, to).iter_mut().enumerate() {
+                    let mut s = *done.at(b);
+                    while s < goal {
+                        sample(ctx_ref, cam_ref, p, (w, h, from.plus(i), y), aspect, s, &mut st, &mut far);
+                        s = s.plus(1);
+                    }
+                    // The variance of one sample as the eye has it, for which the dark counts more.
+                    let m = p.acc.mul(k).len2();
+                    let part = rl(p.hits.f64_in()) / goal.f64_in();
+                    sum += part * (rl(1.0) - part) + (p.l2.x * k * ctx_ref.exp - m) / (m.sqrt() + 0.05);
+                }
+                let one = sum / to.minus(from).f64_in();
+                *rough.at_mut(b.plus(1)) = one;
+                // The first and the last have themselves beside them.
+                if b == 0 {
+                    *rough.at_mut(0) = one;
+                }
+                if to == w {
+                    *rough.at_mut(b.plus(2)) = one;
+                }
+                *done.at_mut(b) = goal;
+            }
+            b = b.plus(1);
+        }
+        if goal >= spp {
+            break;
+        }
+        (goal, least) = if goal < spp / 2 { (spp / 2, rl(0.003)) } else { (spp, rl(if spp < 16 { 0.01 } else { 0.015 })) };
+    }
     let mut from = 0;
     while from < w {
         let to = from.plus(BLOCK).min(w);
-        let mut sums: Vec<Sum> = Vec::with_capacity(BLOCK);
-        let mut x = from;
-        while x < to {
-            let at = (y.times(w).plus(x)) as u64;
-            let _ = sums.push_within_capacity(Sum { rng: Rng::new(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ at, at.plus(1)), acc: V3::zero(), aa: V3::zero(), an: V3::zero(), l2: V3::zero(), hits: 0, furry: 0 });
-            x = x.plus(1);
-        }
-        // First a quarter of the samples. Where these differ little that is enough, or half of them is.
-        let (mut n, mut goal, mut least) = (0usize, if falls || spp < 16 || ctx_ref.exp <= rl(0.0) { spp } else { spp / 4 }, rl(0.003));
-        loop {
-            let k = ctx_ref.exp / goal.f64_in();
-            let mut rough = rl(0.0);
-            for (i, p) in sums.iter_mut().enumerate() {
-                let mut s = n;
-                while s < goal {
-                    sample(ctx_ref, cam_ref, p, (w, h, from.plus(i), y), aspect, s, &mut st, &mut far);
-                    s = s.plus(1);
-                }
-                // The variance of one sample as the eye has it, for which the dark counts more.
-                let m = p.acc.mul(k).len2();
-                let part = rl(p.hits.f64_in()) / goal.f64_in();
-                rough += part * (rl(1.0) - part) + (p.l2.x * k * ctx_ref.exp - m) / (m.sqrt() + 0.05);
-            }
-            n = goal;
-            if n >= spp || rough < least * to.minus(from).f64_in() {
-                break;
-            }
-            goal = if least > rl(0.01) { spp } else { spp / 2 };
-            least = rl(0.015);
-        }
-        for (i, p) in sums.iter().enumerate() {
+        let n = *done.at(from / BLOCK);
+        for (i, p) in sums.span(from, to).iter().enumerate() {
             let inv = rl(1.0) / p.hits.max(1).f64_in();
             // Variances of the pixel means, over the three channels.
             let of = |s: Real, m: V3| fmax(s * inv - m.mul(inv).len2(), rl(0.0)) * inv;
