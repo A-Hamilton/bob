@@ -2576,8 +2576,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             if c.air.lit && bounce == 0 {
                 l = l.add(beta.hadamard(halo(c, o, d, tmax, rng, st)));
             }
-            let fc = if wd.physical > rl(0.0) || c.air.lit { sky(wd, v3(d.x, d.y, fmax(d.z, rl(0.03))).norm_in()) } else { wd.fog_color.mul(wd.strength) };
-            l = l.add(beta.hadamard(fc.mul(1.0 - tr)));
+            l = l.add(beta.hadamard(haze(c, d).mul(1.0 - tr)));
             beta = beta.mul(tr);
             if tr < rl(1e-4) {
                 break;
@@ -2585,12 +2584,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         }
         if let (Some((t, s)), true) = (&hit, wd.sweep.z > rl(0.0)) {
             if c.ground.is_some_and(|g| g.1 == s.mat) {
-                let p = o.add(d.mul(*t)).sub(wd.sweep);
-                let r = (p.x * p.x + p.y * p.y).sqrt() / wd.sweep.z;
-                let k = smooth_step(rl(0.5), rl(3.25), r);
-                // A soft glow behind the part, which falls off to the horizon.
-                let far = smooth_step(rl(2.5), rl(12.0), r);
-                let glow = if wd.room == V3::zero() { V3::splat(rl(0.55)).lerp(wd.horizon, far) } else { sky(wd, v3(p.x, p.y, rl(0.0)).norm()) };
+                let (glow, k) = backdrop(wd, o.add(d.mul(*t)));
                 // The part is lit by the lamps: it sees less of the backdrop than the camera does.
                 let k2 = if blur > rl(0.0) { 0.5 * k } else { k };
                 l = l.add(beta.hadamard(glow).mul(k2 * wd.strength));
@@ -3001,6 +2995,23 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
     guide = false;
     }
     (l, albedo, normal, far)
+}
+
+/// The colour of fog along d.
+#[inline(never)]
+fn haze(c: &Ctx, d: V3) -> V3 {
+    let w = c.world;
+    if w.physical > rl(0.0) || c.air.lit { sky(w, v3(d.x, d.y, fmax(d.z, rl(0.03))).norm_in()) } else { w.fog_color.mul(w.strength) }
+}
+
+/// A soft glow behind the part, which falls off to the horizon, and how much of it the ground shows at p.
+#[inline(never)]
+fn backdrop(w: &World, p: V3) -> (V3, Real) {
+    let p = p.sub(w.sweep);
+    let r = (p.x * p.x + p.y * p.y).sqrt() / w.sweep.z;
+    let far = smooth_step(rl(2.5), rl(12.0), r);
+    let glow = if w.room == V3::zero() { V3::splat(rl(0.55)).lerp(w.horizon, far) } else { sky(w, v3(p.x, p.y, rl(0.0)).norm()) };
+    (glow, smooth_step(rl(0.5), rl(3.25), r))
 }
 
 /// How much fog a ray meets on its first `t` metres. It thins as exp(-z / high), 0: it does not; the
@@ -3560,13 +3571,13 @@ fn trace_rows(ctx: &Ctx, cam: &Cam, seed: u64, w: usize, h: usize, spp: usize, a
 /// The light of the picture, the mean luminance of a small quick render of it (a white wall in the
 /// open is about 1). It is the same whatever size and samples are asked for.
 #[inline(never)]
-fn meter(ctx: &Ctx, cam: &Cam, seed: u64, aspect: Real, threads: usize) -> Real {
-    let h = 30;
-    let w = (rl(30.0) * aspect).to_usize().clamp(8, 80);
+fn meter(ctx: &Ctx, cam: &Cam, seed: u64, aspect: Real, threads: usize, drawn: &Rows, w: usize) -> Real {
     let (mut sum, mut n) = (rl(0.0), rl(1e-9));
-    let rows = trace_rows(ctx, cam, seed, w, h, 4, aspect, threads, None, rl(0.0));
+    let small = (rl(30.0) * aspect).to_usize().clamp(8, 80);
+    let traced = if drawn.is_empty() { trace_rows(ctx, cam, seed, small, 30, 4, aspect, threads, None, rl(0.0)) } else { Vec::new() };
+    let (rows, w) = if drawn.is_empty() { (&traced, small) } else { (drawn, w) };
     let mut i = 0;
-    while i < w.times(h) {
+    while i < w.times(rows.len()) {
         let v = pixel(rows.at(i / w), i % w, w).lum();
         // Transparent: only where there is something.
         if !ctx.clear || v > rl(0.0) {
@@ -3575,7 +3586,7 @@ fn meter(ctx: &Ctx, cam: &Cam, seed: u64, aspect: Real, threads: usize) -> Real 
         }
         i = i.up();
     }
-    discard(rows);
+    discard(traced);
     sum / n
 }
 
@@ -4304,20 +4315,12 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
     let aspect = rl(w.f64()) / h.f64();
-    let (drawn, cover) = if rs.fast { draw::draw(&ctx, &cam, w, h, lo, hi, threads) } else { (Vec::new(), Vec::new()) };
+    let mut rows = if rs.fast { draw::draw(&ctx, &cam, w, h, lo, hi, threads) } else { Vec::new() };
     if !rs.meter || rs.tonemap > 2 && rs.tonemap < 6 {
         held.gain = rl(1.0);
     } else if held.gain <= rl(0.0) {
         // Too much light by far would wash the colours out.
-        let lev = if rs.fast {
-            let mut sum = rl(0.0);
-            for c in &drawn {
-                sum += fmin(c.lum(), rl(4.0));
-            }
-            sum / rl(drawn.len().f64())
-        } else {
-            meter(&ctx, &cam, rs.seed, aspect, threads)
-        };
+        let lev = meter(&ctx, &cam, rs.seed, aspect, threads, &rows, w);
         // The studio's own lights are set for the part, and lamps in it may be too weak; elsewhere the
         // dark is taken as meant.
         let (low, top) = if !studio { (0.0, 0.4) } else if own { (0.2, 0.4) } else if rs.photo { (0.27, 0.27) } else { (0.45, 0.45) };
@@ -4341,18 +4344,16 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     // Noise that nothing smooths is best the same all over.
     ctx.exp = if rs.denoise && spp < 4096 { rl(exp) } else { rl(0.0) };
     // Render rows interleaved across threads.
-    let mut rows = {
+    if !rs.fast {
         let ctx_ref = &ctx;
         let cam_ref = &cam;
         let seed = sc.render.seed.wrapping_add((moment as u64).wrapping_mul(0x5851_F42D_4C95_7F2D));
-        if rs.fast {
-            Vec::new()
-        } else if held.film && ctx.exp > rl(0.0) && spp > SOME && !rs.transparent && moment == 0 && last && ctx.fall.is_empty() {
+        rows = if held.film && ctx.exp > rl(0.0) && spp > SOME && !rs.transparent && moment == 0 && last && ctx.fall.is_empty() {
             film_rows(ctx_ref, cam_ref, seed, w, h, spp, aspect, threads)
         } else {
             trace_rows(ctx_ref, cam_ref, seed, w, h, spp, aspect, threads, None, rl(0.0))
-        }
-    };
+        };
+    }
     for (r, o) in rows.iter_mut().zip(sum.iter()) {
         // The last makes it the mean of the moments.
         blend(r, o, w, if last { rl(1.0) / moment.plus(1).f64() } else { rl(1.0) });
@@ -4367,7 +4368,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     let t_trace = clock() - t_start;
     let spp = spp.times(moment.plus(1));
     let h = if last { h } else { 0 };
-    let mut a: Vec<u8> = cover;
+    let mut a: Vec<u8> = Vec::new();
     if rs.transparent {
         for r in &rows {
             calm();
@@ -4377,7 +4378,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         }
     }
     let mut fall = Vec::new();
-    if h > 0 && sc.air.much > rl(0.0) {
+    if h > 0 && sc.air.much > rl(0.0) && !rs.fast {
         // What falls is not noise.
         for r in rows.iter() {
             let mut q = filled(w.times(5), 0.0f32);
@@ -4389,7 +4390,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     if h > 0 && rs.denoise && spp < 4096 && !rs.fast {
         rows = denoise(rows, w, h, spp, threads);
     }
-    let mut color = drawn;
+    let mut color = room(w.times(h));
     for (y, r) in rows.iter_mut().enumerate() {
         // Each row is freed once it is copied, so the frame is never held twice.
         let r = std::mem::take(r);
