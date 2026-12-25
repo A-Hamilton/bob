@@ -748,7 +748,7 @@ pub enum Value {
     Num(Real),
     Str(Box<String>),
     List(Box<Vec<Value>>),
-    Mesh(BoxMesh),
+    Mesh(Shared),
     Sym(Box<String>),
     Rig(Box<Rig>),
     None,
@@ -781,7 +781,7 @@ impl Clone for Value {
             Value::Num(x) => Value::Num(*x),
             Value::Str(s) => text_val(st(s)),
             Value::List(xs) => list_val((**xs).clone()),
-            Value::Mesh(m) => Value::Mesh(m.dup()),
+            Value::Mesh(m) => Value::Mesh(m.clone()),
             Value::Sym(s) => sym_val(s),
             Value::Rig(r) => Value::Rig(r.clone()),
             Value::None => Value::None,
@@ -983,13 +983,13 @@ pub struct GlbInstances {
 #[derive(Drop)]
 pub struct GlbPlacement {
     pub group: usize,
-    pub source: std::sync::Arc<BoxMesh>,
+    pub source: Shared,
     pub transform: Mat,
 }
 
 #[derive(Drop)]
 pub struct Scene {
-    pub parts: Vec<(String, BoxMesh)>,
+    pub parts: Vec<(String, Shared)>,
     pub glb_instances: Option<GlbInstances>,
     pub last: String,
     pub lights: Vec<Light>,
@@ -1156,11 +1156,11 @@ impl Scene {
     }
 
     pub fn part(&self, name: &str) -> Option<&Mesh> {
-        self.place(name).map(|i| &*self.parts.at(i).1)
+        self.place(name).map(|i| &**self.parts.at(i).1)
     }
 
     #[inline(never)]
-    fn set_part(&mut self, name: &str, m: BoxMesh, placement: Option<Box<GlbPlacement>>) {
+    fn set_part(&mut self, name: &str, m: Shared, placement: Option<Box<GlbPlacement>>) {
         self.used.retain(|u| !is(u, name));
         self.last = st(name);
         if let Some(i) = self.place(name) {
@@ -1248,7 +1248,7 @@ pub struct Interp {
     pub keep: bool,
     /// Parts that come out the same in every frame, each with the variables that hold a part and were
     /// read for it, and where the script makes them.
-    kept: Vec<(String, BoxMesh)>,
+    kept: Vec<(String, Shared)>,
     kept_at: Vec<u64>,
     /// The cuts and adds not yet done to the part that the first argument of a call gave, or that a
     /// variable holds, and the name of that one; whether the next call can leave its own there.
@@ -1350,7 +1350,7 @@ impl Args<'_> {
     fn base(&mut self, name: Word) -> Result<BoxMesh, Fail> {
         if self.get(0, name).is_some() && self.kw(name).is_none() {
             if let Some(Value::Mesh(m)) = self.pos.get_mut(0) {
-                return Ok(std::mem::replace(m, Mesh::new()));
+                return Ok(own(std::mem::replace(m, Arc::new(Mesh::new()))));
             }
         }
         self.mesh(0, name)
@@ -1574,21 +1574,24 @@ fn named(p: &str, w: &str) -> bool {
 /// Moves the meshes in `v`, lists included, to the end of `r` (the first one with its look and all).
 #[inline(never)]
 fn gather(v: &mut Value, r: &mut BoxMesh) {
-    match v {
-        Value::Mesh(m) if r.verts.is_empty() => std::mem::swap(r, m),
+    // Each goes at once: a join of many small parts needs their room.
+    match std::mem::replace(v, Value::None) {
         Value::Mesh(m) => {
-            r.uv_with(m);
-            r.take(m);
+            let mut m = own(m);
+            if r.verts.is_empty() {
+                std::mem::swap(r, &mut m);
+            } else {
+                r.uv_with(&m);
+                r.take(&mut m);
+            }
         }
-        Value::List(xs) => {
+        Value::List(mut xs) => {
             for x in xs.iter_mut() {
                 gather(x, r);
             }
         }
         _ => {}
     }
-    // What is left goes at once: a join of many small parts needs their room.
-    discard(std::mem::replace(v, Value::None));
 }
 
 #[inline(never)]
@@ -1982,7 +1985,24 @@ fn fmt_num(v: Real) -> String {
 
 /// A mesh value. One shared copy of the allocation instead of one at every operation.
 fn mesh_val(m: BoxMesh) -> Value {
-    Value::Mesh(m)
+    Value::Mesh(Arc::new(m))
+}
+
+/// The mesh itself: a copy, if others have it too.
+#[inline(never)]
+fn own(m: Shared) -> BoxMesh {
+    Arc::try_unwrap(m).unwrap_or_else(|m| m.dup())
+}
+
+/// `m` smooth up to `angle` if it does not say how smooth it is.
+#[inline(never)]
+fn smoothed(m: Shared, angle: Real) -> Shared {
+    if m.smooth != rl(0.0) || angle == rl(0.0) {
+        return m;
+    }
+    let mut m = own(m);
+    m.smooth = angle;
+    Arc::new(m)
 }
 
 const OP_ADD: u8 = 0;
@@ -2243,7 +2263,7 @@ impl Interp {
         while i < n {
             if *self.kept_at.at(i) == at {
                 let (read, m) = self.kept.at(i);
-                let (read, v) = (st(read), mesh_val(m.dup()));
+                let (read, v) = (st(read), Value::Mesh(m.clone()));
                 let mut from = 0;
                 while let Some(to) = find(&read, " ", from) {
                     self.note_read(read.as_str().span(from, to));
@@ -2267,7 +2287,7 @@ impl Interp {
                     discard(self.kept.pop());
                     self.kept_at.pop();
                 }
-                self.kept.put((st(&self.read), m.dup()));
+                self.kept.put((st(&self.read), m.clone()));
                 self.kept_at.put(at);
             }
         }
@@ -2317,10 +2337,7 @@ impl Interp {
                         self.done.pop();
                     }
                     if let Value::Mesh(m) = v {
-                        let mut mm = m;
-                        if mm.smooth == rl(0.0) {
-                            mm.smooth = self.scene.default_smooth;
-                        }
+                        let mm = smoothed(m, self.scene.default_smooth);
                         if !self.owed.is_empty() {
                             late.0 = name;
                             std::mem::swap(&mut self.owed, &mut late.1);
@@ -2328,11 +2345,11 @@ impl Interp {
                         if !starts(name, "_") {
                             // Shown as it is until the rest is done, only to hold its place.
                             if late.0.is_empty() || !is(name, late.0) || self.scene.part(name).is_none() {
-                                self.scene.set_part(name, mm.dup(), None);
+                                self.scene.set_part(name, mm.clone(), None);
                             }
                         }
                         self.pieces(name, &mm);
-                        self.set_var(name, mesh_val(mm));
+                        self.set_var(name, Value::Mesh(mm));
                     } else {
                         self.set_var(name, v);
                     }
@@ -2345,12 +2362,9 @@ impl Interp {
                     self.timed = false;
                     let v = self.stmt_value(e, line, false)?;
                     if is_meshes(&v) && self.scene.parts.is_empty() {
-                        let mut mm = to_mesh(&v).unwrap();
-                        if mm.smooth == rl(0.0) {
-                            mm.smooth = self.scene.default_smooth;
-                        }
-                        self.scene.set_part("result", mm.dup(), None);
-                        self.set_var("result", mesh_val(mm));
+                        let mm = smoothed(Arc::new(to_mesh(&v).unwrap()), self.scene.default_smooth);
+                        self.scene.set_part("result", mm.clone(), None);
+                        self.set_var("result", Value::Mesh(mm));
                         self.note_moved("result");
                     }
                 }
@@ -3237,11 +3251,9 @@ impl Interp {
     /// part | bind(pose, bones=): the part bent with the skeleton, or with those bones only.
     fn bind(&mut self, a: &mut Args) -> Result<Value, Fail> {
         self.timed = true;
-        let mut out = mesh_val(a.base(w!("part"))?);
-        if let Value::Mesh(m) = &mut out {
-            self.bend(m, a.get(1, w!("rig")).unwrap_or(&Value::None).clone(), a)?;
-        }
-        Ok(out)
+        let mut m = a.base(w!("part"))?;
+        self.bend(&mut m, a.get(1, w!("rig")).unwrap_or(&Value::None).clone(), a)?;
+        Ok(mesh_val(m))
     }
 
     /// A key for the rest shape `m` with the skeleton `v`, and which of `binds` has its weights, or usize::MAX.
@@ -3421,7 +3433,7 @@ impl Interp {
                     let to = known_unit(a.word(99, w!("to"), &from))?;
                     let k = unit_mm(&from) / unit_mm(&to);
                     for (n, m) in &f.parts {
-                        self.scene.set_part(n, m.transformed(&Mat::scale(V3::splat(k))), None);
+                        self.scene.set_part(n, Arc::new(m.transformed(&Mat::scale(V3::splat(k)))), None);
                     }
                     self.scene.units = to;
                 }
@@ -3500,7 +3512,7 @@ impl Interp {
                 let stretch = |s: V3| s.x != s.y || s.y != s.z;
                 let bake = group.is_some() && sc.iter().any(|s| stretch(*s))
                     && (p.smooth > rl(0.0) || p.faces.iter().any(|f| warped_quad(&p, f) != 0));
-                let source = std::sync::Arc::new(p);
+                let source = Arc::new(p);
                 // Without name=, a second call for the same part numbers its copies on from the first's.
                 let mut first = 0usize;
                 while a.get(99, w!("name")).is_none() && self.scene.part(&cat!(base, '_', first)).is_some() {
@@ -3515,7 +3527,7 @@ impl Interp {
                     };
                     let mut copy = source.transformed(&t);
                     copy.mat.turn(&Mat::euler_deg(*rot.at(i)));
-                    self.scene.set_part(&cat!(base, '_', first.plus(i)), copy, placement);
+                    self.scene.set_part(&cat!(base, '_', first.plus(i)), Arc::new(copy), placement);
                     i += 1;
                 }
                 self.inst = true;
@@ -5056,9 +5068,13 @@ fn follow(a: &Args) -> Result<Value, Fail> {
     let f = p.place(p.len * u, a.num(99, w!("bank"), rl(0.0)), false);
     match &mut v {
         Value::Rig(r) => anim::moved(r, f),
-        Value::Mesh(m) => for p in m.verts.iter_mut() {
-            *p = anim::placed(f, *p);
-        },
+        Value::Mesh(m) => {
+            let mut o = m.dup();
+            for p in o.verts.iter_mut() {
+                *p = anim::placed(f, *p);
+            }
+            *m = Arc::new(o);
+        }
         _ => {
             let (x, y, z) = (f.0.turn(vf(1.0, 0.0, 0.0)), f.0.turn(vf(0.0, 1.0, 0.0)), f.0.turn(vf(0.0, 0.0, 1.0)));
             let turn = v3(y.z.atan2(z.z), -clamp(x.z, rl(-1.0), rl(1.0)).asin(), x.y.atan2(x.x)).mul(rl(180.0) / PI);
