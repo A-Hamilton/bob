@@ -877,8 +877,10 @@ pub fn pierced(m: &Mesh) -> bool {
 
 /// The outside of a closed surface that passes through itself: its faces are cut where they cross,
 /// and only the pieces stay that have the solid behind them and none in front. What the surface
-/// runs around inside out, as where two offset walls have passed each other, is not solid.
-pub fn untangle(m: &Mesh) -> BoxMesh {
+/// runs around inside out, as where two offset walls have passed each other, is not solid. With
+/// `once`, one face stays where two lie on each other.
+#[inline(never)]
+pub fn untangle(m: &Mesh, once: bool) -> BoxMesh {
     let (lo, hi) = m.bbox();
     // The tolerances of local_polys.
     let size = fmax(hi.sub(lo).len(), rl(1e-12));
@@ -904,13 +906,20 @@ pub fn untangle(m: &Mesh) -> BoxMesh {
                 crossing.put(&ps.far(j).0);
             }
         }
-        for f in split_local(p.clone(), &crossing, eps, seps) {
-            let c = centroid(&f);
+        let parts = split_local(p.clone(), &crossing, eps, seps);
+        for f in &parts {
+            let c = centroid(f);
             let d = f.n.mul(eps * 10.0);
-            if ray.wound(c.sub(d)) && !ray.wound(c.add(d)) {
-                out.put(f);
+            let mut keep = ray.wound(c.sub(d)) && !ray.wound(c.add(d));
+            for j in &near {
+                let q = &ps.at(*j as usize).0;
+                keep = keep && !(once && (*j as usize) < i && (q.n.dot(c) - q.w).abs() < eps && pt_in_convex(c, &q.v, q.n, rl(0.0)));
+            }
+            if keep {
+                out.put(f.clone());
             }
         }
+        discard(parts);
         discard(crossing);
         i = i.up();
     }
@@ -1072,6 +1081,13 @@ pub fn boolean_in(mut a: BoxMesh, b: &Mesh, op: Op) -> BoxMesh {
         return a;
     }
     let mut o = boolean_try(&a, b, op, true);
+    // Not closed: one of them can pass through itself, such as a join() of parts that overlap.
+    if !is_watertight(&o) && is_watertight(&a) && is_watertight(b) {
+        let clean = boolean_try(&untangle(&a, true), &untangle(b, true), op, false);
+        if is_watertight(&clean) && !clean.faces.is_empty() {
+            discard(std::mem::replace(&mut o, clean));
+        }
+    }
     discard(a);
     drop_unused(&mut o);
     o

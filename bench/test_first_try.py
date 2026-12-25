@@ -154,6 +154,17 @@ class FirstTry(unittest.TestCase):
         self.error("a = [1,2][(1,)]", "cannot index a list")
         self.error("a = box(1)[0:1]", "cannot index")
 
+    def test_tools_that_pass_through_themselves(self):
+        # join() does no boolean, so its parts cross: a cut or an add with them is still closed, and as with a list.
+        for x in (0, 0.001, 0.5):
+            both = f"sphere(1, at=(0,0,2)), sphere(1, at=({x},0,2))"
+            for op in ("cut", "add"):
+                a, b = (self.quiet(f"a = box(4) | {op}({t})")["a"] for t in (f"join({both})", f"[{both}]"))
+                self.assertTrue(a["watertight"] and b["watertight"], (op, x))
+                self.assertAlmostEqual(a["volume"], b["volume"], delta=0.02)
+        nut = "a = cyl(4, 40, z0=0) + thread(4, 5, pitch=1.5, turns=20) | offset(0.2) | move(0,0,-10)\nb = polygon(6, 9, 7) | cut(a)"
+        self.assertTrue(self.ok(nut)["parts"]["b"]["watertight"])
+
     def test_offsets_of_smooth_parts(self):
         # Vertices whose normals are nearly one or nearly in one plane once flew off by a hundred offsets.
         limb = "join(tube([(0,0,0),(0.02,0,0.5),(0,0,1)], [0.09,0.06,0.05]), sphere(0.11, at=(0,0,1.1)))"
@@ -167,6 +178,7 @@ class FirstTry(unittest.TestCase):
     def test_hints(self):
         self.error("a = hole(1)", "cut(cyl(r, h))")
         self.error("a = rounded_box(1)", "fillet")
+        self.error('a = box(1) | mat("wool", color="red")', 'mat("red_paint")')
         self.assertNotIn("did you mean", self.error("a = steel(1)"))
         self.error("body = box(1)\na = bdoy", "did you mean 'body'")
         self.assertLess(len(self.error('a = box(1) | mat("steel", metalic=1)', "'metallic'")), 90)
