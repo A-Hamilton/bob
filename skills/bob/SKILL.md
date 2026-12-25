@@ -21,6 +21,8 @@ MCP the same steps are the tools `spec`, `eval`, `render` (it shows you the PNG)
    sizes and contact from the boxes (a cup stands on a table when their z values meet): no render
    needed. An error gives the line and column: fix exactly that.
 4. Look once: `bob eval -q --preview --render s.png s.pipe` (400 px, 8 samples).
+   If the user wants it fast or quick, or a draft of a video, add `--fast` (drawn, no ray tracing) and
+   tell them so. Final or photoreal: leave it out.
 5. Final: `bob eval -q --render s.png --out s.glb s.pipe`. `--out` writes the last part
    (all the parts bound to a skeleton, if there are any) and a warning names the rest; add
    `--scene` for every part, with the lights and camera. `-q` leaves out the report.
