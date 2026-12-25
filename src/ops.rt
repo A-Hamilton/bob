@@ -1658,39 +1658,48 @@ fn offset_raw(m: &Mesh, t: Real, top: Real, tol: Real) -> BoxMesh {
             continue;
         }
         // Least squares: sum n n^T x = sum n (n.p - t), regularized toward the
-        // average-normal offset.
+        // average-normal offset. Normals that are nearly in one plane, as round a
+        // thin limb, or nearly one send it far along the surface; then it has more weight.
         let mut avg = V3::zero();
         for q in ns {
             calm();
             avg = avg.add(*q);
         }
-        let avg = avg.norm();
-        let reg = rl(1e-10);
-        let mut a = [[rl(0.0); 3]; 3];
-        let mut r = [rl(0.0); 3];
-        let guess = p.sub(avg.mul(t));
-        for q in ns {
-            let d = if q.z > rl(0.999) && (p.z - top).abs() < tol { q.dot(p) + t } else { q.dot(p) - t };
-            let qa = [q.x, q.y, q.z];
+        // Twice as far as the average normal has to go to meet the offset planes, squared.
+        let far = 4.0 * t * t * rl(ns.len().times(ns.len()).f64()) / fmax(avg.len2(), rl(0.01));
+        let guess = p.sub(avg.norm().mul(t));
+        let mut reg = rl(1e-10);
+        while reg < rl(1.0) {
+            let mut a = [[rl(0.0); 3]; 3];
+            let mut r = [rl(0.0); 3];
+            for q in ns {
+                let d = if q.z > rl(0.999) && (p.z - top).abs() < tol { q.dot(p) + t } else { q.dot(p) - t };
+                let qa = [q.x, q.y, q.z];
+                let mut u = 0;
+                while u < 3 {
+                    let mut v = 0;
+                    while v < 3 {
+                        a[u][v] += qa[u] * qa[v];
+                        v = v.up();
+                    }
+                    r[u] += qa[u] * d;
+                    u = u.up();
+                }
+            }
+            let ga = [guess.x, guess.y, guess.z];
             let mut u = 0;
             while u < 3 {
-                let mut v = 0;
-                while v < 3 {
-                    a[u][v] += qa[u] * qa[v];
-                    v = v.up();
-                }
-                r[u] += qa[u] * d;
+                a[u][u] += reg;
+                r[u] += reg * ga[u];
                 u = u.up();
             }
+            let x = solve3(a, r);
+            (*out.verts.at_mut(i)) = x.unwrap_or(guess);
+            if x.is_some_and(|x| x.sub(p).len2() <= far) {
+                break;
+            }
+            reg = reg * 100.0;
         }
-        let ga = [guess.x, guess.y, guess.z];
-        let mut u = 0;
-        while u < 3 {
-            a[u][u] += reg;
-            r[u] += reg * ga[u];
-            u = u.up();
-        }
-        (*out.verts.at_mut(i)) = solve3(a, r).unwrap_or(guess);
         i = i.up();
     }
     // A vertex inside a straight edge sees only the two normals beside it,
@@ -1766,7 +1775,7 @@ fn solve3(a: [[Real; 3]; 3], r: [Real; 3]) -> Option<V3> {
     let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
         - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
         + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
-    if det.abs() < rl(1e-18) {
+    if det.abs() < rl(1e-12) {
         return None;
     }
     let dx = r[0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
