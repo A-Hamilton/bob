@@ -128,6 +128,15 @@ group("assembly/rack/parts", ["crate"], pivot=(-11,17,23))
         np.testing.assert_array_equal(grouped["normals"], plain["normals"])
         np.testing.assert_allclose(grouped["vertices"], plain["vertices"], atol=2e-6)
 
+    def test_units_keep_the_numbers_of_the_script(self):
+        script = 'c=box(4,2,6,at=(1,0,0))\ngroup("g",["c"],pivot=(7,13,19))\nlight("point",at=(2,3,40),power=50)\n'
+        plain = self.sample(script)
+        for source in (bob_scene._instrument, lambda s: (s, "ignored", [])):
+            with patch.object(bob_scene, "_instrument", source):
+                scene = self.sample('units("mm")\n' + script)
+            np.testing.assert_allclose(scene["vertices"], plain["vertices"], atol=2e-6)
+            self.assertAlmostEqual(scene["lights"][0]["power"], 50, places=3)
+
     def test_scene_without_meshes(self):
         # Bob 1.0.1 can omit both the nodes array and the BIN chunk.
         doc = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{}]}
