@@ -1978,39 +1978,28 @@ fn clip_convex(polys: &mut Vec<Side>, n: V3, w: Real) {
         c = c.mul(rl(1.0) / cut_pts.len().f64());
         let u = perp(n);
         let v = n.cross(u);
-        let mut pts: Vec<(Real, V3)> = Vec::new();
+        let (mut pts, mut ks): (Vec<V3>, Vec<u64>) = (Vec::new(), Vec::new());
         for p in &cut_pts {
             let d = p.sub(c);
             let ang = d.dot(v).atan2(d.dot(u));
             // From the last one back: the face before has often left the same point.
             let mut j = pts.len();
-            while j > 0 && !(pts.at(j.minus(1)).1.sub(*p).len2() < rl(1e-18)) {
+            while j > 0 && !(pts.at(j.minus(1)).sub(*p).len2() < rl(1e-18)) {
                 j = j.minus(1);
             }
             if j == 0 {
-                pts.put((ang, *p));
+                pts.put(*p);
+                ks.put(fkey(ang));
             }
-        }
-        {
-            let mut ks: Vec<u64> = room(pts.len());
-            for x in &pts {
-                ks.put(fkey(x.0));
-            }
-            let ord = sort_order(&ks);
-            let mut s: Vec<(Real, V3)> = Vec::new();
-            for i in &ord {
-                s.put((*pts.at(*i)));
-            }
-            pts = s;
-            discard(ks);
-            discard(ord);
         }
         if pts.len() >= 3 {
             // Counter-clockwise around n seen from outside: angle increases about n... cap normal must be +n.
             let mut cap: Vec<V3> = room(pts.len());
-            for q in &pts {
-                cap.put(q.1);
+            let ord = sort_order(&ks);
+            for i in &ord {
+                cap.put(*pts.at(*i));
             }
+            discard(ord);
             // Area-weighted (Newell-style) normal: the first three points can
             // be collinear (cut points from T-junction vertices), whose
             // cross product is pure rounding noise.
@@ -2025,6 +2014,7 @@ fn clip_convex(polys: &mut Vec<Side>, n: V3, w: Real) {
             }
             polys.put(side(cap));
         }
+        discard(ks);
         discard(pts);
     }
 }
@@ -2235,155 +2225,99 @@ pub fn subsurf(m: &Mesh, levels: usize, crease: Real) -> BoxMesh {
 
 #[inline(never)]
 fn catmull_clark(m: &Mesh, crease: Real) -> BoxMesh {
-    let nv = m.verts.len();
     // Two faces meeting at more than `crease` have normals whose dot is below ct; -2 never is.
     let ct = if crease > rl(0.0) { deg(crease).cos() } else { rl(-2.0) };
-    let list = face_sides(m);
-    // Unique edges with up to two faces.
-    let mut ekeys: Vec<(u32, u32)> = Vec::new();
-    let mut efaces: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < list.len() {
-        let (a, b, f0) = list[i];
-        if i + 1 < list.len() && list[i + 1].0 == a && list[i + 1].1 == b {
-            ekeys.put((a, b));
-            efaces.put((f0, list[i + 1].2));
-            i += 2;
-        } else {
-            ekeys.put((a, b));
-            efaces.put((f0, usize::MAX));
-            i = i.up();
-        }
-    }
+    // At each vertex the sum of the middles, and how many: of its faces, of its edges and of its sharp
+    // edges (on the boundary, or creased).
+    let mut near: Vec<Near> = filled(m.verts.len(), [(V3::zero(), 0); 3]);
     let mut fpts: Vec<V3> = room(m.faces.len());
     for f in &m.faces {
         let mut c = V3::zero();
         for i in f {
-            c = c.add((*m.verts.at(*i as usize)));
+            c = c.add(*m.verts.at(*i as usize));
         }
-        fpts.put(c.mul(rl(1.0) / f.len().f64()));
-    }
-    let mut epts: Vec<V3> = room(ekeys.len());
-    let mut e = 0;
-    while e < ekeys.len() {
-        let (a, b) = ekeys[e];
-        let (f0, f1) = (*efaces.at(e));
-        let pa = (*m.verts.at(a as usize));
-        let pb = (*m.verts.at(b as usize));
-        if f1 == usize::MAX || crease > rl(0.0) && m.face_normal(m.faces.at(f0)).dot(m.face_normal(m.faces.at(f1))) < ct {
-            (*efaces.at_mut(e)).1 = usize::MAX;
-            epts.put(pa.add(pb).mul(rl(0.5)));
-        } else {
-            epts.put(pa.add(pb).add((*fpts.at(f0))).add((*fpts.at(f1))).mul(rl(0.25)));
+        let c = c.mul(rl(1.0) / f.len().f64());
+        for i in f {
+            meet(&mut near, *i, 0, c);
         }
-        e = e.up();
+        fpts.put(c);
     }
-    // Vertex accumulators.
-    let mut fsum = filled(nv, V3::zero());
-    let mut fcount = filled(nv, 0usize);
-    let mut fi = 0;
-    while fi < m.faces.len() {
-        for i in &m.faces[fi] {
-            (*fsum.at_mut(*i as usize)) = (*fsum.at(*i as usize)).add((*fpts.at(fi)));
-            (*fcount.at_mut(*i as usize)) = (*fcount.at_mut(*i as usize)).plus(1);
-        }
-        fi = fi.up();
-    }
-    let mut esum = filled(nv, V3::zero());
-    let mut ecount = filled(nv, 0usize);
-    // The sharp edges at each vertex (on the boundary, or creased) and their midpoints.
-    let mut bsum = filled(nv, V3::zero());
-    let mut boundary = filled(nv, 0usize);
-    let mut e = 0;
-    while e < ekeys.len() {
-        let (a, b) = ekeys[e];
-        let mid = (*m.verts.at(a as usize)).add((*m.verts.at(b as usize))).mul(rl(0.5));
-        (*esum.at_mut(a as usize)) = (*esum.at(a as usize)).add(mid);
-        (*esum.at_mut(b as usize)) = (*esum.at(b as usize)).add(mid);
-        (*ecount.at_mut(a as usize)) = (*ecount.at_mut(a as usize)).plus(1);
-        (*ecount.at_mut(b as usize)) = (*ecount.at_mut(b as usize)).plus(1);
-        if (*efaces.at(e)).1 == usize::MAX {
-            for v in [a, b] {
-                (*boundary.at_mut(v as usize)) = (*boundary.at(v as usize)).plus(1);
-                (*bsum.at_mut(v as usize)) = (*bsum.at(v as usize)).add(mid);
+    // Unique edges with up to two faces, and where each gets its new vertex.
+    let list = face_sides(m);
+    let mut edges: Vec<u64> = Vec::new();
+    let mut epts: Vec<V3> = Vec::new();
+    let mut i = 0;
+    while i < list.len() {
+        let (a, b, f0) = list[i];
+        i = i.up();
+        let both = m.verts.at(a as usize).add(*m.verts.at(b as usize));
+        let mid = both.mul(rl(0.5));
+        let (mut at, mut kinds) = (mid, 3);
+        if let Some((c, d, f1)) = list.get(i) {
+            if *c == a && *d == b {
+                i = i.up();
+                if !(crease > rl(0.0) && m.face_normal(m.faces.at(f0)).dot(m.face_normal(m.faces.at(*f1))) < ct) {
+                    (at, kinds) = (both.add(*fpts.at(f0)).add(*fpts.at(*f1)).mul(rl(0.25)), 2);
+                }
             }
         }
-        e = e.up();
+        for k in 1..kinds {
+            meet(&mut near, a, k, mid);
+            meet(&mut near, b, k, mid);
+        }
+        edges.put(ekey(a, b));
+        epts.put(at);
     }
     let mut out = Mesh::new();
     out.mat = m.mat.clone();
     out.smooth = if m.smooth > rl(0.0) { m.smooth } else { rl(180.0) };
     out.pivot = m.pivot.clone();
-    let mut i = 0;
-    while i < nv {
-        let p = m.verts[i];
-        let n = (*fcount.at(i)).f64();
-        let k = (*boundary.at(i));
-        let bs = (*bsum.at(i));
-        if (*fcount.at(i)) == 0 || k > 2 || (k > 0 && crease <= rl(0.0)) {
-            out.add_vert(p);
-        } else if k == 2 {
-            out.add_vert(bs.mul(rl(0.25)).add(p.mul(rl(0.5))));
-        } else if k == 1 {
-            out.add_vert(bs.add(p).mul(rl(0.5)));
+    for (p, [f, e, b]) in m.verts.iter().zip(near.iter()) {
+        out.add_vert(if f.1 == 0 || b.1 > 2 || (b.1 > 0 && crease <= rl(0.0)) {
+            *p
+        } else if b.1 == 2 {
+            b.0.mul(rl(0.25)).add(p.mul(rl(0.5)))
+        } else if b.1 == 1 {
+            b.0.add(*p).mul(rl(0.5))
         } else {
-            let fa = (*fsum.at(i)).mul(rl(1.0) / n);
-            let r = (*esum.at(i)).mul(rl(1.0) / (*ecount.at(i)).f64_in());
-            out.add_vert(fa.add(r.mul(rl(2.0))).add(p.mul(rl(n) - 3.0)).mul(rl(1.0) / n));
-        }
-        i = i.up();
+            let n = f.1.f64();
+            let r = e.0.mul(rl(1.0) / e.1.f64_in());
+            f.0.mul(rl(1.0) / n).add(r.mul(rl(2.0))).add(p.mul(rl(n) - 3.0)).mul(rl(1.0) / n)
+        });
     }
-    let fbase = out.verts.len().u32();
-    for p in &fpts {
+    let fbase = out.verts.len();
+    for p in fpts.iter().chain(epts.iter()) {
         out.add_vert(*p);
     }
-    let ebase = out.verts.len().u32();
-    for p in &epts {
-        out.add_vert(*p);
-    }
-    let find_edge = |a: u32, b: u32| -> u32 {
-        let key = if a < b { (a, b) } else { (b, a) };
-        let mut lo = 0usize;
-        let mut hi = ekeys.len();
-        while lo < hi {
-            let mid = (lo.plus(hi)) / 2;
-            if (*ekeys.at(mid)) < key {
-                lo = mid.plus(1);
-            } else {
-                hi = mid;
-            }
-        }
-        lo.u32()
+    let edge = |a: u32, b: u32| {
+        let key = ekey(a, b);
+        fbase.plus(fpts.len()).plus(edges.partition_point(|e| *e < key)).u32()
     };
-    let mut fi = 0;
-    while fi < m.faces.len() {
-        let f = &m.faces[fi];
+    for (fi, f) in m.faces.iter().enumerate() {
         let k = f.len();
-        let mut i = 0;
-        while i < k {
+        for i in 0..k {
             calm();
-            let prev = f[(i + k - 1) % k];
             let cur = f[i];
-            let next = f[(i + 1) % k];
-            let e_prev = ebase.plus(find_edge(prev, cur));
-            let e_next = ebase.plus(find_edge(cur, next));
-            out.quad(cur, e_next, fbase.plus(fi.u32()), e_prev);
-            i = i.up();
+            let last = edge(f[(i + k - 1) % k], cur);
+            out.quad(cur, edge(cur, f[(i + 1) % k]), fbase.plus(fi).u32(), last);
         }
-        fi = fi.up();
     }
-    discard(efaces);
     discard(fpts);
     discard(epts);
-    discard(fsum);
-    discard(fcount);
-    discard(esum);
-    discard(ecount);
-    discard(bsum);
-    discard(boundary);
-    discard(ekeys);
+    discard(near);
+    discard(edges);
     discard(list);
     out
+}
+
+/// What meets at a vertex, for `catmull_clark`.
+type Near = [(V3, usize); 3];
+
+/// Adds the middle p to those of kind k at vertex v.
+#[inline(never)]
+fn meet(near: &mut Vec<Near>, v: u32, k: usize, p: V3) {
+    let to = &mut near.at_mut(v as usize)[k % 3];
+    *to = (to.0.add(p), to.1.up());
 }
 
 /// `v` with coordinate `a` (0, 1, 2) set to `x`.
