@@ -22,6 +22,8 @@ line](#how-to-use-it). If you want to support future work on Bob,
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
   scattering, photo textures, depth of field and lens effects. One line, `photo()`, puts the subject
   in a room with window light and a camera lens.
+- **Or fast:** ask your agent to "render fast" and Bob draws the picture instead of ray tracing it (`--fast`), for
+  drafts, quick looks and long videos.
 - **Fur, weather and buildings:** `fur()` grows hair, grass or plush on any part, `snow()`, `rain()`,
   `fog()` and `wind()` fill the air, and
   `mat("windows")` puts lit rooms behind the glass of a whole street of houses.
@@ -232,6 +234,8 @@ More scenes are in [examples/](examples).
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
   mapping. `--size 1920x1080` or `render(size=(3840,2160))`
   sets the image size, up to 8192x4096 pixels in all.
+  `--fast` or `render(fast=true)` draws instead of tracing, on the CPU: shadows, reflections of the sky and
+  lamps, glass and fur, without motion blur, lens blur, snow and rain (a warning says when a scene has them).
   `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
   backdrop, while the sky still lights the model. There are GPU builds: [bob-gpu](tools/gpu/README.md), a
   separate download for NVIDIA cards on Linux and Windows, and for AMD cards (experimental, so far run on one, on Linux). Also experimental: [Metal](tools/metal/README.md) for Apple Silicon and

@@ -1,5 +1,9 @@
 Bob 1.3.1
 
+- **Render fast:** `--fast`, or `render(fast=true)`, draws the picture instead of ray tracing it. Tell your agent "render fast" and it uses it by itself. For drafts, quick looks and long videos; it leaves out motion blur, lens blur, snow and rain and says so.
+- **Fewer tokens:** an agent that follows Bob's own guide needs about 25 % fewer tokens than with 1.3 over ten typical jobs. `bob spec gear` explains one name instead of a whole topic, and through MCP a script is sent once and after that only its changes.
+- **Cleaner models:** flat faces with holes and curved cuts get even triangles instead of long thin fans, and often far fewer: a pipe flange went from 6,722 to 2,922, a set of gears from 12,400 to 6,552.
+- **Better bevels:** `bevel` after `inset` leaves no small pieces at the corners, and one cut that fails no longer costs the other edges their bevel.
 - **Faster pictures:** renders take about 20 % less time on average over 15 test scenes, with less noise.
 - **Faster video:** animations render about 1.2 to 2.8 times as fast in our tests, depending on the scene, with less flicker in most.
 - **Cleaner fur:** the colored specks in shaded fur are gone.
