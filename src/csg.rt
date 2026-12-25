@@ -2506,7 +2506,7 @@ fn split_fans(m: &mut Mesh, radial: bool, eps: Real, orig: &mut Option<BoxMesh>)
     }
     if nonman && radial {
         *orig = Some(m.dup());
-        pair_radial(m, &dcount, &corners, &mut parent);
+        pair_radial(m, &dcount, &corners, &cv, &mut parent);
     }
     discard(dcount);
     for (a, b) in &joins {
@@ -2584,27 +2584,15 @@ fn key_range(sk: &Vec<u64>, k: u64) -> (usize, usize) {
     (lo, hi)
 }
 
-fn pair_radial(m: &Mesh, dcount: &Vec<usize>, corners: &Vec<(usize, usize)>, parent: &mut Vec<u32>) {
-    let mut start: Vec<usize> = room(m.faces.len());
-    let mut acc = 0usize;
-    for f in &m.faces {
-        start.put(acc);
-        acc = acc.plus(f.len());
-    }
+fn pair_radial(m: &Mesh, dcount: &Vec<usize>, corners: &Vec<(usize, usize)>, cv: &Vec<(u32, u32)>, parent: &mut Vec<u32>) {
     // Corners leaving along a non-manifold directed edge, sorted by edge.
     let mut keys: Vec<u64> = Vec::new();
     let mut cis: Vec<usize> = Vec::new();
-    let mut ci = 0;
-    while ci < corners.len() {
-        let (fi, i) = (*corners.at(ci));
-        let f = &(*m.faces.at(fi));
-        let a = (*f.at(i));
-        let b = (*f.at((i.plus(1)).modulo(f.len())));
-        if (*dcount.at(ci)) > 1 {
-            keys.put(pkey(a, b));
+    for (ci, (v, next)) in cv.iter().enumerate() {
+        if *dcount.at(ci) > 1 {
+            keys.put(pkey(*v, cv.at(*next as usize).0));
             cis.put(ci);
         }
-        ci = ci.plus(1);
     }
     let ord = sort_order(&keys);
     let mut sk: Vec<u64> = room(ord.len());
@@ -2662,24 +2650,14 @@ fn pair_radial(m: &Mesh, dcount: &Vec<usize>, corners: &Vec<(usize, usize)>, par
             if is_fwd {
                 // The solid lies on the side of decreasing angle.
                 let (cg, _) = (*cs.at((*ord.at((j.plus(nn).minus(1)).modulo(nn)))));
-                let (ff, fi_) = (*corners.at(cf));
-                let (gf, gi) = (*corners.at(cg));
-                // F: a at fi_, b at fi_+1. G: b at gi, a at gi+1. Join the corners at a, then at b.
-                let fs = (*start.at(ff));
-                let gs = (*start.at(gf));
-                let mut x = fs.plus(fi_);
-                let mut y = gs.plus((gi.plus(1)).modulo((*m.faces.at(gf)).len()));
-                for s2 in 0..2 {
-                    fuse(parent, x, y);
-                    x = fs.plus((fi_.plus(1)).modulo((*m.faces.at(ff)).len()));
-                    y = gs.plus(gi);
-                }
+                // Join the corners at a, where this face starts and the other ends, then those at b.
+                fuse(parent, cf, cv.at(cg).1 as usize);
+                fuse(parent, cv.at(cf).1 as usize, cg);
             }
             j = j.plus(1);
         }
         discard(ord);
     }
-    discard(start);
     discard(ord);
     discard(sk);
     discard(sc);
@@ -3539,47 +3517,33 @@ fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<P
 
 /// Whether two convex polygons may cross: boxes overlap and each spans or
 /// touches the other's plane.
-#[inline]
+#[inline(never)]
 fn may_cross(p: &Poly, pb: &(V3, V3), q: &Poly, qb: &(V3, V3), eps: Real) -> bool {
     if !boxes_overlap(pb.0, pb.1, qb.0, qb.1, eps) {
         return false;
     }
-    let side = |poly: &Poly, n: V3, w: Real| -> (bool, bool) {
-        let mut f = false;
-        let mut b = false;
+    // Whether all of a face is on one side of a plane, and how many of its corners are on it.
+    let side = |poly: &Poly, n: V3, w: Real| -> (bool, usize) {
+        let (mut front, mut behind, mut on) = (false, false, 0);
         for v in &poly.v {
             let d = n.dot(*v) - w;
             if d > eps {
-                f = true;
+                front = true;
             } else if d < -eps {
-                b = true;
+                behind = true;
+            } else {
+                on = on.plus(1);
             }
         }
-        (f, b)
+        (front != behind, on)
     };
-    let (f1, b1) = side(p, q.n, q.w);
-    if (f1 && !b1) || (b1 && !f1) {
+    if side(p, q.n, q.w).0 {
         return false;
     }
     // q may touch p's plane along an edge (a vertex ring lying exactly in
     // the plane); that edge still cuts p, so only reject strict separation.
-    let mut f2 = false;
-    let mut b2 = false;
-    let mut on2 = 0;
-    for v in &q.v {
-        let d = p.n.dot(*v) - p.w;
-        if d > eps {
-            f2 = true;
-        } else if d < -eps {
-            b2 = true;
-        } else {
-            on2 = on2.plus(1);
-        }
-    }
-    if on2 < 2 && ((f2 && !b2) || (b2 && !f2)) {
-        return false;
-    }
-    true
+    let (apart, on) = side(q, p.n, p.w);
+    on >= 2 || !apart
 }
 
 fn centroid(p: &Poly) -> V3 {
