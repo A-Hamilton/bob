@@ -1,6 +1,7 @@
 // The command line: `bob eval`, `bob render`, `bob check` and the rest.
 
 use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::lang::*;
 use crate::math::*;
@@ -714,12 +715,15 @@ fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, las
     Ok(render::render(sc, &all, &|| rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held))
 }
 
-/// Renders frame `k` of `n` (evaluating the script again for it when there are several) and
-/// writes it to every picture and video the command line names; gives the render's statistics.
+/// Renders frame `k` of `n` (evaluating the script again for it when there are several), with
+/// `threads` if not 0.
 #[unconfined]
 #[inline(never)]
-fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, Fail> {
+fn picture(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, threads: usize) -> Result<render::Image, Fail> {
     prepare_frame(it, src, o, rl(k.f64()), n, fps, n > 1)?;
+    if threads > 0 {
+        it.scene.render.threads = threads;
+    }
     // With shutter=, the frame is the mean of moments spread over the time that the shutter is open.
     let open = it.scene.render.shutter.min(rl(1.0));
     let moments = if open > rl(0.0) { (it.scene.render.spp / 2).max(1).min(32) } else { 1 };
@@ -733,6 +737,9 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
             prepare_frame(it, src, o, at, n, fps, true)?;
             let sc = &mut it.scene;
             let r = &mut sc.render;
+            if threads > 0 {
+                r.threads = threads;
+            }
             // What falls crosses the air for its part of the time.
             r.shutter = open / moments.f64();
             // One picture: its size, its samples, and whether it snows, stay as at its start.
@@ -745,10 +752,89 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
         j = j.plus(1);
         let img = render_image(&it.scene, o, &mut sum, j.minus(1), j == moments, &mut it.held)?;
         if j == moments {
-            return write_frame(img, o, k, n, fps, written);
+            return Ok(img);
         }
         discard(img);
     }
+}
+
+/// Renders frame `k` of `n` and writes it to every picture and video the command line names; gives
+/// the render's statistics.
+#[unconfined]
+#[inline(never)]
+fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, Fail> {
+    write_frame(picture(it, src, o, k, n, fps, 0)?, o, k, n, fps, written)
+}
+
+/// The room in bytes that the frames rendered at a time may take together, more or less.
+const ROOM: usize = 1 << 30;
+
+/// Renders all `n` frames. Most of the work on a frame is shared by the threads, but not running the
+/// script and building the scene. Where that takes long, each of several threads makes frames of its
+/// own, with an interpreter of its own, and they write them in turn. `cold` is how many seconds the
+/// first run of the script took, which each has to do again.
+#[unconfined]
+#[inline(never)]
+fn render_frames(it: &mut Interp, src: &str, o: &Opts, n: usize, fps: usize, cold: Real, written: &mut Vec<String>) -> Result<String, Fail> {
+    let mut k = 0;
+    let mut stats = String::new();
+    while k < n {
+        let t = std::time::Instant::now();
+        let img = picture(it, src, o, k, n, fps, 0)?;
+        let shared = img.shared;
+        let alone = rl(t.elapsed().as_secs_f64()) - shared;
+        let size = img.w.times(img.h).times(400).plus(img.tris.times(600));
+        stats = write_frame(img, o, k, n, fps, written)?;
+        k = k.up();
+        // The last frame is made here, for the report, as are those that are too few for all.
+        let threads = it.scene.render.threads;
+        let many = threads.min(ROOM / size.max(1)).max(1);
+        let turns = n.minus(k).max(1).minus(1) / many;
+        let end = k.plus(turns.times(many));
+        let gain = turns.f64() * (many.f64() - 1.0) * alone;
+        if k != 2 || gain < cold + 0.05 * turns.f64() * many.f64() * (alone + shared) {
+            continue;
+        }
+        let (next, turn, held) = (AtomicUsize::new(k), AtomicUsize::new(k), it.held);
+        let (next, turn) = (&next, &turn);
+        let each = threads.plus(many).minus(1) / many;
+        let failed: Vec<Result<(), Fail>> = std::thread::scope(|scope| {
+            let mut hs = Vec::new();
+            for _ in 0..many {
+                hs.put(scope.spawn_with_stack(1 << 23, move || {
+                    let mut it = Interp::new();
+                    it.held = held;
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        if k >= end {
+                            return Ok(());
+                        }
+                        let img = picture(&mut it, src, o, k, n, fps, each);
+                        loop {
+                            let now = turn.load(Ordering::Acquire);
+                            if now == k {
+                                break;
+                            }
+                            if now > n {
+                                return Ok(());
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        // One that fails stops those after it.
+                        let done = img.and_then(|img| write_frame(img, o, k, n, fps, &mut Vec::new()));
+                        turn.store(if done.is_ok() { k.up() } else { usize::MAX }, Ordering::Release);
+                        done?;
+                    }
+                }));
+            }
+            hs.into_iter().map(|hd| hd.join()).collect()
+        });
+        for r in failed {
+            r?;
+        }
+        k = end;
+    }
+    Ok(stats)
 }
 
 /// Writes the picture of frame `k` to every file the command line names; gives its statistics.
@@ -1131,10 +1217,8 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
         it.held = held;
     }
     let mut render_stats = String::new();
-    let mut k = 0;
-    while k < n && !o.renders.is_empty() {
-        render_stats = render_frame(&mut it, &src, o, k, n, fps, &mut written)?;
-        k += 1;
+    if !o.renders.is_empty() {
+        render_stats = render_frames(&mut it, &src, o, n, fps, spent, &mut written)?;
     }
     let spent = spent + rl(t1.elapsed().as_secs_f64());
     let sc = &it.scene;
