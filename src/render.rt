@@ -39,7 +39,7 @@ struct TriAttr {
 
 #[derive(Clone, Copy)]
 struct Node {
-    b: Bin,
+    b: [f32; 6],
     // Leaf when count > 0: tris [start, start+count). Otherwise the first of its two comes right after it, and the
     // second `start` after it.
     start: u32,
@@ -103,7 +103,7 @@ struct Ray {
 
 impl Ray {
     /// The root of the tree is the first node deferred.
-    #[inline(never)]
+    #[inline(always)]
     fn new(o: V3, d: V3, best: Real) -> Ray {
         let i = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
         // More than rounding to single precision moves it.
@@ -167,10 +167,16 @@ fn boxed(p: V3, r: Real, n: f32) -> Bin {
     f32x8::from_array([below(a.x), below(a.y), below(a.z), n, below(b.x), below(b.y), below(b.z), n])
 }
 
+/// The low corner of a box and the negative of the high one.
+#[inline(always)]
+fn ends(b: Bin) -> [f32; 6] {
+    let [a, b, c, _, d, e, f, _] = b.to_array();
+    [a, b, c, d, e, f]
+}
+
 /// Half the surface of a box.
-fn area(b: &Bin) -> Real {
-    let a = b.to_array();
-    let [x, y, z] = [0, 1, 2].map(|k| rl(f64::from(-a[k % 8])) - rl(f64::from(a[k % 4 + 4])));
+fn area(b: [f32; 6]) -> Real {
+    let [x, y, z] = [0, 1, 2].map(|k| rl(f64::from(-b[k % 3])) - rl(f64::from(b[k % 3 + 3])));
     if x < rl(0.0) { rl(0.0) } else { x * y + y * z + z * x }
 }
 
@@ -285,7 +291,7 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>, idx: &Vec<u32>) -> (Vec<Quad>, Vec<
                 let mut j = 0;
                 while j < 4 && k.plus(j) < end {
                     a[j] = part(tris, k.plus(j), c, V3::zero()).get();
-                    q.was[j] = *idx.at(k.plus(j));
+                    q.was[j] = *idx.at(k.plus(j)) ^ DONE;
                     j = j.up();
                 }
                 q.p[c] = f64x4::from_array(a);
@@ -322,7 +328,7 @@ fn widen(nodes: &Vec<Node>, first: &Vec<u32>) -> Vec<Wide> {
             let (mut k, mut most, mut j) = (8usize, rl(-1.0), 0usize);
             while j < n {
                 let nd = nodes.at(on[j % 8]);
-                let a = area(&nd.b);
+                let a = area(nd.b);
                 if nd.count == 0 && nd.start > 0 && a > most {
                     (k, most) = (j, a);
                 }
@@ -354,7 +360,7 @@ fn widen(nodes: &Vec<Node>, first: &Vec<u32>) -> Vec<Wide> {
             let mut a = [1e30f32; 8];
             let mut j = 0;
             while j < n {
-                a[j % 8] = nodes.at(on[j % 8]).b.to_array()[c % 2 * 4 + c / 2];
+                a[j % 8] = nodes.at(on[j % 8]).b[c % 2 * 3 + c / 2];
                 j = j.up();
             }
             let a = f32x8::from_array(a);
@@ -386,7 +392,7 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
             nd.start = ni.minus(up).u32_in();
         }
         let count = e.minus(s);
-        nodes.put(Node { b: all, start: from.plus(s).u32_in(), count: count.u32_in() });
+        nodes.put(Node { b: ends(all), start: from.plus(s).u32_in(), count: count.u32_in() });
         if count <= most {
             continue;
         }
@@ -428,7 +434,7 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
                 // Past an empty bin the parts are those of the split before.
                 if more > 0 && some < count {
                     all = both(all, one);
-                    let cost = area(&all) * (some.f64_in()) + area(&bins.at(b).2) * (count.minus(some).f64_in());
+                    let cost = area(ends(all)) * (some.f64_in()) + area(ends(bins.at(b).2)) * (count.minus(some).f64_in());
                     if cost < best_cost {
                         best_cost = cost;
                         (best_axis, best_split) = (axis, split as f32);
@@ -439,7 +445,7 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
             axis = axis.up();
         }
         let same = best_cost >= rl(1e299);
-        if (same || best_cost >= area(&all) * (count.f64_in()) * 1.2) && count <= 16 {
+        if (same || best_cost >= area(ends(all)) * (count.f64_in()) * 1.2) && count <= 16 {
             continue;
         }
         // Where all middles coincide, or the tree gets too deep, it is split halfway.
@@ -487,6 +493,9 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
     nodes
 }
 
+/// See `Bvh::build`.
+const DONE: u32 = 1 << 31;
+
 impl Bvh {
     #[inline(never)]
     fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>, hair: bool, threads: usize) -> Bvh {
@@ -507,17 +516,20 @@ impl Bvh {
             idx.put(b.to_array()[3].to_bits() ^ 0x4000_0000);
         }
         discard(boxes);
-        // In the order of the tree. The boxes have just made room for the copies.
-        let mut all = room(n);
-        for i in &idx {
-            all.put(*tris.at(*i as usize));
+        // Into the order of the tree, in place: round each circle of those that take the place of the next. The
+        // top bit marks the ones done.
+        for i in 0..n {
+            let (t, a) = (*tris.at(i), *attrs.at(i));
+            let mut j = i;
+            let mut k = *idx.at(i);
+            while k < DONE {
+                *idx.at_mut(j) = k | DONE;
+                let from = k as usize;
+                (*tris.at_mut(j), *attrs.at_mut(j)) = if from == i { (t, a) } else { (*tris.at(from), *attrs.at(from)) };
+                j = from;
+                k = *idx.at(j);
+            }
         }
-        tris = all;
-        let mut all = room(n);
-        for i in &idx {
-            all.put(*attrs.at(*i as usize));
-        }
-        attrs = all;
         let (mut qs, mut ls) = (Vec::new(), Vec::new());
         let first;
         if hair {
@@ -2939,8 +2951,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         d = wi;
         bounce += 1;
         if bounce > 3 {
-            // In a white room the light that such paths still bring is worth their time; not so in fur.
-            let q = clamp(beta.max_comp() * if fur { 1.0 } else { 2.0 }, rl(0.05), rl(0.95));
+            let q = clamp(beta.max_comp(), rl(0.05), rl(0.95));
             if rng.f() > q {
                 break;
             }
