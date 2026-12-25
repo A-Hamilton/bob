@@ -183,8 +183,8 @@ def prepare(work, windows):
     edit(work / "render.rs",
          ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, halves, render, wanted};"),
          ("pub fn render(sc: &Scene,", "fn render_on(sc: &Scene,"),
-         ("    // The CPU adds up the moments of motion blur.\n    let metal = metal && last && moment == 0;",
-          "    let metal = metal && select::can(parts, moment, last);"),
+         ("    // The CPU adds up the moments of motion blur.\n    let metal = metal && last && moment == 0 && !sc.render.fast;",
+          "    let metal = metal && !sc.render.fast && select::can(parts, moment, last);"),
          ("    if metal {\n        return gpu::render(",
           "    if metal {\n        if sc.air.much > rl(0.0) {\n"
           "            let open = if rs.shutter > rl(0.0) { rs.shutter } else { rl(if sc.air.rain { 0.5 } else { 0.25 }) } / sc.air.fps;\n"
