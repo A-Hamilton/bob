@@ -163,7 +163,9 @@ class FirstTry(unittest.TestCase):
                 self.assertTrue(a["watertight"] and b["watertight"], (op, x))
                 self.assertAlmostEqual(a["volume"], b["volume"], delta=0.02)
         nut = "a = cyl(4, 40, z0=0) + thread(4, 5, pitch=1.5, turns=20) | offset(0.2) | move(0,0,-10)\nb = polygon(6, 9, 7) | cut(a)"
-        self.assertTrue(self.ok(nut)["parts"]["b"]["watertight"])
+        b = self.ok(nut)["parts"]["b"]
+        self.assertTrue(b["watertight"])
+        self.assertEqual(b.get("pieces", 1), 1)
 
     def test_offsets_of_smooth_parts(self):
         # Vertices whose normals are nearly one or nearly in one plane once flew off by a hundred offsets.
@@ -180,6 +182,7 @@ class FirstTry(unittest.TestCase):
     def test_hints(self):
         self.error("a = hole(1)", "cut(cyl(r, h))")
         self.error("a = rounded_box(1)", "fillet")
+        self.error("w, h = 1, 2", "as two lines")
         self.error('a = box(1) | mat("wool", color="red")', 'mat("red_paint")')
         self.assertNotIn("did you mean", self.error("a = steel(1)"))
         self.error("body = box(1)\na = bdoy", "did you mean 'body'")
