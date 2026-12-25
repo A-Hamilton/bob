@@ -1,5 +1,5 @@
 // Plain drawing, as games do it: no rays, no samples, no noise. Triangles go onto the picture with a depth
-// for each of four points of a pixel; lamps have shadow maps, the sky and the room are a few dozen soft lamps
+// for each of eight points of a pixel; lamps have shadow maps, the sky and the room are a few dozen soft lamps
 // all round, with maps of their own; what shines mirrors the sky; and glass is seen through.
 // Places in lists are reckoned without checks of the sums, as each list checks the place itself.
 
@@ -58,7 +58,7 @@ trait Small {
 impl Small for usize {
     #[inline(always)]
     fn f(self) -> f64 {
-        f64::from(self as u32)
+        f64::from((self % (1 << 32)) as u32)
     }
 }
 
@@ -178,8 +178,8 @@ impl Sheet<'_> {
         let (x0, x1) = (int(lo.x, self.w), int(hi.x + 1.0, self.w));
         let (mut y, y1) = (int(lo.y, self.y1).max(self.y0), int(hi.y + 1.0, self.y1));
         let step = 8 / self.per.max(1);
-        let (ox, oy) = if step == 2 {
-            (f32x8::from_array([0.375, 0.875, 0.125, 0.625, 1.375, 1.875, 1.125, 1.625]), f32x8::from_array([0.125, 0.375, 0.625, 0.875, 0.125, 0.375, 0.625, 0.875]))
+        let (ox, oy) = if step == 1 {
+            (f32x8::from_array(ACROSS), f32x8::from_array(DOWN))
         } else {
             (f32x8::from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]), f32x8::splat(0.5))
         };
@@ -278,6 +278,11 @@ fn small(d: &Vec<f32>, w: usize) -> Vec<f32> {
     }
     out
 }
+
+/// Where in a pixel its points are.
+const PER: usize = 8;
+const ACROSS: [f32; PER] = [0.5625, 0.4375, 0.8125, 0.3125, 0.1875, 0.0625, 0.6875, 0.9375];
+const DOWN: [f32; PER] = [0.3125, 0.6875, 0.5625, 0.1875, 0.8125, 0.4375, 0.9375, 0.0625];
 
 /// What each material is to the drawing, and with 8 the ground too.
 const SOLID: u8 = 1;
@@ -398,14 +403,9 @@ fn mix(a: f32x4, b: f32x4, t: Real) -> f32x4 {
     a + (b - a) * all(t)
 }
 
-fn dot(a: f32x4, b: f32x4) -> f32 {
-    let [x, y, z, _] = (a * b).to_array();
-    x + y + z
-}
-
 fn times(a: f32x4, b: f32x4) -> Real {
     let [x, y, z, _] = (a * b).to_array();
-    rl(f64::from(x + y + z))
+    rl(f64::from(x)) + f64::from(y) + f64::from(z)
 }
 
 /// How much of a box `w` to each side of x is within -1 to 1.
@@ -427,10 +427,10 @@ fn toward(m: &RLight, p: &V3) -> (V3, Real) {
 /// Which of the first n of `ways` is nearest to w.
 #[inline(never)]
 fn nearest(ways: &[f32x4], n: usize, w: f32x4) -> usize {
-    let mut best = (-2.0f32, few(0));
+    let mut best = (rl(-2.0), few(0));
     for (k, c) in ways.iter().take(n).enumerate() {
         calm();
-        let c = dot(*c, w);
+        let c = times(*c, w);
         if c > best.0 {
             best = (c, k);
         }
@@ -538,7 +538,7 @@ impl<'a> Stage<'a> {
     #[inline(never)]
     fn point(&self, of: &Rows, part: usize, x: usize, y: usize, k: usize) -> f32 {
         let (x, y) = (x.min(self.v.w.wrapping_sub(1)), y.min(self.v.h.wrapping_sub(1)));
-        *of.at((y / BAND).wrapping_mul(2).wrapping_add(part)).at((y % BAND).wrapping_mul(self.v.w.wrapping_add(7) / 8 * 8).wrapping_add(x).wrapping_mul(4).wrapping_add(k))
+        *of.at((y / BAND).wrapping_mul(2).wrapping_add(part)).at((y % BAND).wrapping_mul(self.v.w.wrapping_add(7) / 8 * 8).wrapping_add(x).wrapping_mul(PER).wrapping_add(k))
     }
 
     fn id(&self, of: &Rows, x: usize, y: usize, k: usize) -> u32 {
@@ -661,35 +661,36 @@ impl<'a> Stage<'a> {
     #[inline(never)]
     fn around(&self, p: &V3, n: &V3, ng: &V3, a: &mut Near) {
         let (n4, g4) = (four(n), four(ng));
+        let (mut open, mut shut, mut off) = (rl(0.0), rl(0.0), rl(0.0));
         let (mut e, mut hid) = (f32x4::splat(0.0), f32x4::splat(0.0));
         for k in 0..few(WAYS) {
             let w = *self.dirs.at(k);
-            let c = dot(w, n4);
+            let c = times(w, n4);
             let of = *self.of.at(self.lamps.len().wrapping_add(k));
-            let mut free = if of.1 > 0 { 1.0f32 } else { 0.0 };
-            if of.1 > 0 && (c > 0.0 || dot(w, g4) > 0.0) {
-                free = self.lit(of.0, p, ng, rl(0.5)).to_f32();
-                if free < 0.0 {
-                    free = 1.0;
-                    a[OFF] += 1.0;
+            let mut free = rl(if of.1 > 0 { 1.0 } else { 0.0 });
+            if of.1 > 0 && (c > rl(0.0) || times(w, g4) > rl(0.0)) {
+                free = self.lit(of.0, p, ng, rl(0.5));
+                if free < rl(0.0) {
+                    free = rl(1.0);
+                    off += 1.0;
                 }
             }
             // What is hidden for the most part is so altogether.
-            free = free * free * (3.0 - 2.0 * free);
-            *a.at_mut(FREE.wrapping_add(k)) = free;
-            a[OPEN] += free / 32.0;
-            if c > 0.0 {
-                e = e + *self.dirs.at(k.wrapping_add(WAYS)) * f32x4::splat(c * free);
-                hid = hid + *self.dirs.at(k.wrapping_add(2 * WAYS)) * f32x4::splat(c * (1.0 - free));
-                a[SHUT] += (1.0 - free) * c / 8.0;
+            free = smooth_t(free);
+            *a.at_mut(FREE.wrapping_add(k)) = free.to_f32();
+            open += free / 32.0;
+            if c > rl(0.0) {
+                e = e + *self.dirs.at(k.wrapping_add(WAYS)) * all(c * free);
+                hid = hid + *self.dirs.at(k.wrapping_add(2 * WAYS)) * all(c * (1.0 - free));
+                shut += (1.0 - free) * c / 8.0;
             }
         }
         for (k, m) in self.lamps.iter().take(LAMPS).enumerate() {
             *a.at_mut(LIT.wrapping_add(k)) = if toward(m, p).0.dot(*ng) < rl(-0.5) { 0.0 } else { self.free(k, p, ng, m).to_f32() };
         }
         // Where things are all round, little light gets to them as well.
-        let k = 1.0 - 0.5 * a[SHUT] * a[SHUT];
-        set(a, SKY, e + hid * f32x4::splat(k));
+        set(a, SKY, e + hid * all(1.0 - 0.5 * shut * shut));
+        (a[SHUT], a[OPEN], a[OFF]) = (shut.to_f32(), open.to_f32(), off.to_f32());
     }
 
     /// The same from the points of the net about the pixel (x, y), where p faces n and is d off: from those that are
@@ -765,7 +766,7 @@ impl<'a> Stage<'a> {
     fn band(&self, lists: &Vec<Vec<u32>>, front: &Rows, pass: usize, b: usize) -> Rows {
         let draw = |limit: &[f32]| {
             let old = if pass == 0 { Vec::new() } else { same(front.at(b.wrapping_mul(2))) };
-            self.sheet(&self.v, (b.wrapping_mul(BAND), b.wrapping_mul(BAND).wrapping_add(BAND).min(self.v.h)), 4, lists.at(b), if pass == 0 { SOLID | GLOWS | 8 } else { CLEAR }, old, limit)
+            self.sheet(&self.v, (b.wrapping_mul(BAND), b.wrapping_mul(BAND).wrapping_add(BAND).min(self.v.h)), PER, lists.at(b), if pass == 0 { SOLID | GLOWS | 8 } else { CLEAR }, old, limit)
         };
         let g = draw(&[]);
         // The farther of two layers is what is behind the nearer.
@@ -815,16 +816,16 @@ impl<'a> Stage<'a> {
         let mut open = num(a, OPEN);
         let r4 = four(r);
         if rough < rl(0.45) {
-            let (mut sum, mut all) = (0.0f32, 1e-9f32);
+            let (mut sum, mut all) = (rl(0.0), rl(1e-9));
             let dirs = &self.dirs[..];
             for k in 0..few(WAYS) {
-                let c = dot(r4, *dirs.at(k)) - 0.8;
-                if c > 0.0 {
-                    sum += c * c * *a.at(FREE.wrapping_add(k));
+                let c = times(r4, *dirs.at(k)) - 0.8;
+                if c > rl(0.0) {
+                    sum += c * c * num(a, FREE.wrapping_add(k));
                     all += c * c;
                 }
             }
-            open += (rl(f64::from(sum / all)) - open) * smooth_step(rl(0.45), rl(0.35), rough);
+            open += (sum / all - open) * smooth_step(rl(0.45), rl(0.35), rough);
         }
         // A window that is a small part of what is about is not for all of it.
         let open = if rough < rl(0.6) { smooth_t(smooth_t(fmin(open, rl(1.0)))) } else { open };
@@ -956,11 +957,12 @@ impl<'a> Stage<'a> {
 
     /// Whether two things in a pixel are parts of one smooth surface.
     fn alike(&self, a: u32, b: u32) -> bool {
-        let n = HAIR.min(a).min(b) > 0 && a.max(b) < HAIR;
-        n && {
-            let (p, q) = (self.c.bvh.attrs.at(a as usize - 1), self.c.bvh.attrs.at(b as usize - 1));
-            p.mat == q.mat && p.n0.dot(q.n0) > rl(0.96)
+        if a.min(b) == 0 || a.max(b) >= HAIR {
+            return a == b;
         }
+        let (p, q) = (self.c.bvh.attrs.at(a as usize - 1), self.c.bvh.attrs.at(b as usize - 1));
+        // Of windows each point is looked at.
+        p.mat == q.mat && p.n0.dot(q.n0) > rl(0.96) && self.c.mats.at(p.mat as usize).sk != SH_WINDOWS
     }
 
     /// The way to the point (x, y) of the picture v, how far off what is there is, and that, if it is of `id`. For
@@ -1017,7 +1019,7 @@ impl<'a> Stage<'a> {
         if id == 0 {
             l = self.sky(&d, rl(0.0));
             if !probe.is_empty() {
-                probe[7] = 1.0;
+                set(probe, 4, f32x4::splat(1.0));
             } else {
                 l = l + self.glow(None, &o, &o, &d, rl(0.0));
             }
@@ -1029,7 +1031,7 @@ impl<'a> Stage<'a> {
             if !probe.is_empty() {
                 (m.clearcoat, m.f0, m.emit) = (rl(0.0), rl(0.0), V3::zero());
                 set(probe, 8, four(&m.base) * all(num(&a, SHUT) * (1.0 - m.metallic)));
-                probe[7] = if a[OFF] > 4.0 { 0.0 } else { 1.0 };
+                set(probe, 4, f32x4::splat(if a[OFF] > 4.0 { 0.0 } else { 1.0 }));
             }
             // Dirt, where little of the sky gets.
             let k = part(c.mats.at(s.mat).fx.z * num(&a, SHUT));
@@ -1091,7 +1093,7 @@ impl<'a> Stage<'a> {
             for k in 0..few(4) {
                 let (i, j) = (px.to_usize().wrapping_add(k % 2), py.to_usize().wrapping_add(k / 2));
                 let w = (1.0 - (i.f() - px).abs()) * (1.0 - (j.f() - py).abs());
-                g = g + self.behind(under.1, i, j) * all(w);
+                g = g + self.behind(under.1, i, j, d) * all(w);
             }
             let md = medium(raw);
             let f = fresnel_dielectric(c.abs(), m.ior);
@@ -1100,14 +1102,17 @@ impl<'a> Stage<'a> {
             (m.base, m.rough) = (V3::zero(), fmax(m.rough, rl(0.08)));
             l = mix(l, g + self.direct(s, m, n, &d.neg(), a, f32x4::splat(0.0)) + four(&m.emit), m.transmission * (1.0 - m.metallic));
         }
-        mix(self.behind(under.1, i, j), l, part(raw.alpha))
+        mix(self.behind(under.1, i, j, d), l, part(raw.alpha))
     }
 
-    /// The colour of a pixel, or of the last one there is.
+    /// The colour of a pixel, or of the last one there is, seen along d: where a transparent picture has nothing, that
+    /// of the sky.
     #[inline(never)]
-    fn behind(&self, of: &Rows, x: usize, y: usize) -> f32x4 {
-        let v = &self.v;
-        four(&pixel(of.at(y.min(v.h.wrapping_sub(1))), x.min(v.w.wrapping_sub(1)), v.w))
+    fn behind(&self, of: &Rows, x: usize, y: usize, d: &V3) -> f32x4 {
+        let (w, h) = (self.v.w, self.v.h);
+        let (row, x) = (of.at(y.min(h.wrapping_sub(1))), x.min(w.wrapping_sub(1)));
+        let l = four(&pixel(row, x, w));
+        if self.c.clear { mix(self.sky(d, rl(0.0)), l, num(row, w.wrapping_mul(12).wrapping_add(x))) } else { l }
     }
 
     /// Row y of the picture of the things `of`, over `under`: planes as `pixel` reads them, and if it is to be
@@ -1120,31 +1125,31 @@ impl<'a> Stage<'a> {
             None => filled(w.wrapping_mul(if clear { 13 } else { 4 }).wrapping_add(7), 0.0f32),
         };
         for x in 0..w {
-            let mut ids = [0; 4];
-            for k in 0..few(4) {
-                ids[k % 4] = self.id(of, x, y, k);
+            let mut ids = [0; PER];
+            for k in 0..few(PER) {
+                ids[k % PER] = self.id(of, x, y, k);
             }
             let zero = f32x4::splat(0.0);
             let (mut l, mut cover) = (zero, rl(0.0));
             // Each thing once, in the middle of the points that it has.
-            let mut done = [false; 4];
-            for k in 0..few(4) {
-                let k = k % 4;
+            let mut done = [false; PER];
+            for k in 0..few(PER) {
+                let k = k % PER;
                 let (mut n, mut sx, mut sy) = (rl(0.0), rl(0.0), rl(0.0));
-                for j in k..few(4) {
-                    let j = j % 4;
-                    if !done[j] && (ids[j] == ids[k] || self.alike(ids[j], ids[k])) {
+                for j in k..few(PER) {
+                    let j = j % PER;
+                    if !done[j] && (j == k || self.alike(ids[j], ids[k])) {
                         done[j] = true;
-                        n += 0.25;
-                        sx += [0.375, 0.875, 0.125, 0.625][j];
-                        sy += [0.125, 0.375, 0.625, 0.875][j];
+                        n += 0.125;
+                        sx += f64::from(ACROSS[j]);
+                        sy += f64::from(DOWN[j]);
                     }
                 }
                 if n > rl(0.0) {
                     let c = match under {
-                        Some(u) if ids[k] == 0 => self.behind(u.1, x, y),
+                        Some(u) if ids[k] == 0 => four(&pixel(u.1.at(y), x, w)),
                         None if ids[k] == 0 && clear => zero,
-                        _ => self.look(&self.v, x.f() + sx / n * 0.25, y.f() + sy / n * 0.25, ids[k], under, &mut []),
+                        _ => self.look(&self.v, x.f() + sx / n * 0.125, y.f() + sy / n * 0.125, ids[k], under, &mut []),
                     };
                     // What is no number is black.
                     l = l + (c - c).simd_ge(zero).select(c * all(n), zero);
@@ -1155,7 +1160,7 @@ impl<'a> Stage<'a> {
             }
             if clear {
                 if under.is_none() {
-                    l = l * all(1.0 / fmax(cover, rl(0.25)));
+                    l = l * all(1.0 / fmax(cover, rl(0.125)));
                 }
                 let a = row.at_mut(w.wrapping_mul(12).wrapping_add(x));
                 *a = a.max(cover.to_f32());
