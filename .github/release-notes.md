@@ -4,7 +4,7 @@ Bob 1.3.1
 - **Faster video:** animations render about 1.2 to 2.8 times as fast in our tests, depending on the scene, with less flicker in most.
 - **Cleaner fur:** the colored specks in shaded fur are gone.
 - **Less memory:** scenes with many parts or photo textures need up to three quarters less memory to render, and characters and trees build faster.
-- **Share as a page:** `bob-live scene.pipe --page scene.html` writes one file with the model to turn around in any browser.
+- **View as a page:** `bob-live scene.pipe --page scene.html` saves your model as one file to open and turn around in any browser. You can send the file to others too.
 - **Faster:** gears, arches, simplified meshes and bent or twisted parts build faster. Parts with many gears take less than half the time, bent and twisted parts about a third.
 - **Better bends:** `deform` makes far fewer triangles and is closer to the exact shape when it bends or twists.
 - **Closed parts:** spheres with many overlapping cuts could end up with one open edge. They are now closed.
