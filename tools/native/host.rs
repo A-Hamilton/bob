@@ -15,6 +15,8 @@ pub fn start(run: fn()) {
 }
 
 pub use system::{cores, place};
+#[cfg(windows)]
+pub use system::memory;
 
 /// The arguments, with the scripts that a pattern such as `*.pipe` or `parts\*.pipe` stands for: the shells of
 /// Windows pass it on as it is. One that fits nothing stays, so that the error names it.
@@ -218,7 +220,7 @@ mod system {
 /// Blocks of up to 32 KB come from lists of free ones by size here, in a set that a thread shares only with others
 /// of its number modulo 64; larger blocks are the system's.
 #[cfg(any(windows, target_env = "musl"))]
-mod memory {
+mod heap {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::UnsafeCell;
     use std::sync::atomic::{AtomicBool, Ordering};
