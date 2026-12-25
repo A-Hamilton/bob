@@ -141,8 +141,8 @@ fn split(
 #[derive(Drop)]
 struct Node {
     plane: Option<Plane>,
-    front: usize, // 0 = none (index 0 is never a child)
-    back: usize,
+    /// The nodes in front and behind; 0 = none (index 0 is never a child).
+    sides: [usize; 2],
     polys: Vec<Poly>,
 }
 
@@ -156,7 +156,7 @@ struct Bsp {
 impl Bsp {
     fn new(polys: Vec<Poly>) -> Bsp {
         let mut b = Bsp { nodes: Vec::new(), boxes: Vec::new() };
-        b.nodes.put(Node { plane: None, front: 0, back: 0, polys: Vec::new() });
+        b.nodes.put(Node { plane: None, sides: [0; 2], polys: Vec::new() });
         b.build(0, polys);
         b.compute_boxes();
         b
@@ -178,15 +178,11 @@ impl Bsp {
                     hi = hi.max(*v);
                 }
             }
-            let f = (*self.nodes.at(i)).front;
-            let b = (*self.nodes.at(i)).back;
-            if f != 0 {
-                lo = lo.min((*self.boxes.at(f)).0);
-                hi = hi.max((*self.boxes.at(f)).1);
-            }
-            if b != 0 {
-                lo = lo.min((*self.boxes.at(b)).0);
-                hi = hi.max((*self.boxes.at(b)).1);
+            for k in self.nodes.at(i).sides {
+                if k != 0 {
+                    lo = lo.min(self.boxes.at(k).0);
+                    hi = hi.max(self.boxes.at(k).1);
+                }
             }
             (*self.boxes.at_mut(i)) = (lo, hi);
         }
@@ -200,25 +196,34 @@ impl Bsp {
                 Some(pl) => pl,
                 None => return true,
             };
-            let d = pl.n.dot(p) - pl.w;
-            if d >= rl(0.0) {
-                if node.front == 0 {
-                    return true;
-                }
-                id = node.front;
-            } else {
-                if node.back == 0 {
-                    return false;
-                }
-                id = node.back;
+            let front = pl.n.dot(p) - pl.w >= rl(0.0);
+            id = if front { node.sides[0] } else { node.sides[1] };
+            if id == 0 {
+                return front;
             }
         }
     }
 
     #[inline(never)]
     fn new_node(&mut self) -> usize {
-        self.nodes.put(Node { plane: None, front: 0, back: 0, polys: Vec::new() });
+        self.nodes.put(Node { plane: None, sides: [0; 2], polys: Vec::new() });
         self.nodes.len() - 1
+    }
+
+    /// Gives `polys` as work to the node in front of node id or behind it, made if there is none.
+    #[inline(never)]
+    fn grow(&mut self, id: usize, front: bool, polys: Vec<Poly>, work: &mut Vec<(usize, Vec<Poly>)>) {
+        if polys.is_empty() {
+            discard(polys);
+            return;
+        }
+        let k = usize::from(!front);
+        let mut side = *self.nodes.at(id).sides.at(k);
+        if side == 0 {
+            side = self.new_node();
+            *self.nodes.at_mut(id).sides.at_mut(k) = side;
+        }
+        work.put((side, polys));
     }
 
     fn build(&mut self, root: usize, polys: Vec<Poly>) {
@@ -257,24 +262,8 @@ impl Bsp {
             }
             pour(cof, &mut (*self.nodes.at_mut(id)).polys);
             pour(cob, &mut (*self.nodes.at_mut(id)).polys);
-            if !fr.is_empty() {
-                if (*self.nodes.at(id)).front == 0 {
-                    let n = self.new_node();
-                    (*self.nodes.at_mut(id)).front = n;
-                }
-                work.put(((*self.nodes.at(id)).front, fr));
-            } else {
-                discard(fr);
-            }
-            if !bk.is_empty() {
-                if (*self.nodes.at(id)).back == 0 {
-                    let n = self.new_node();
-                    (*self.nodes.at_mut(id)).back = n;
-                }
-                work.put(((*self.nodes.at(id)).back, bk));
-            } else {
-                discard(bk);
-            }
+            self.grow(id, true, fr, &mut work);
+            self.grow(id, false, bk, &mut work);
         }
     }
 
@@ -289,9 +278,7 @@ impl Bsp {
                 pl.n = pl.n.neg();
                 pl.w = -pl.w;
             }
-            let t = node.front;
-            node.front = node.back;
-            node.back = t;
+            node.sides = [node.sides[1], node.sides[0]];
         }
     }
 
@@ -330,13 +317,13 @@ impl Bsp {
             }
             pour(cof, &mut fr);
             pour(cob, &mut bk);
-            if node.front != 0 {
-                work.put((node.front, fr));
+            if node.sides[0] != 0 {
+                work.put((node.sides[0], fr));
             } else {
                 pour(fr, &mut out);
             }
-            if node.back != 0 {
-                work.put((node.back, bk));
+            if node.sides[1] != 0 {
+                work.put((node.sides[1], bk));
             } else {
                 discard(bk);
             }
@@ -386,10 +373,8 @@ fn to_polys(m: &Mesh) -> Vec<(Poly, usize)> {
                 single.verts.put((*m.verts.at(*i as usize)));
             }
             let mut idx = Vec::new();
-            let mut i = 0;
-            while i < f.len() {
+            for i in 0..f.len() {
                 idx.put(i.u32_in());
-                i += 1;
             }
             single.faces.put(idx);
             let (vs, ts) = single.tri_mesh();
@@ -440,8 +425,7 @@ pub fn cut_cells(m: &Mesh, tris: &(Vec<V3>, Vec<[u32; 3]>), pieces: usize, lo: V
     }
     // How many layers there are to a length of 1.
     let per = v3(n.x.ceil() / sz.x, n.y.ceil() / sz.y, n.z.ceil() / sz.z);
-    let mut a = 0;
-    while a < 3 {
+    for a in 0..3 {
         let dir = crate::ops::put(V3::zero(), a, rl(1.0));
         let (from, thick) = (dir.dot(lo), 1.0 / dir.dot(per));
         let mut done = Vec::new();
@@ -467,7 +451,6 @@ pub fn cut_cells(m: &Mesh, tris: &(Vec<V3>, Vec<[u32; 3]>), pieces: usize, lo: V
             }
         }
         pour(done, &mut all);
-        a = a.plus(1);
     }
     for p in all.iter_mut() {
         // Those with four corners are halved one way and the other in turn, like the squares of a chessboard:
@@ -642,10 +625,9 @@ fn buckets((n, m): (usize, usize), nn: usize, r: &Vec<Cells>) -> (Vec<usize>, Ve
             i += 1;
         }
         if pass == 0 {
-            let mut c = 0;
-            while c < nn {
+            for c in 0..nn {
+                calm();
                 (*start.at_mut(c.plus(1))) = (*start.at(c.plus(1))).plus((*start.at(c)));
-                c += 1;
             }
             idx = filled32((*start.at(nn)), 0);
         } else {
@@ -1185,7 +1167,7 @@ pub fn boolean_near(a: &mut Mesh, b: &Mesh, tools: &[&Mesh], op: Op, same: bool,
         let mut skip: Vec<u64> = Vec::new();
         for e in &y {
             let (i, j) = ((*at.at((*e >> 32) as usize)), (*at.at((*e & 0xffff_ffff) as usize)));
-            skip.put(pkey(i.min(j), i.max(j)));
+            skip.put(ekey(i, j));
         }
         discard(at);
         sort_keys(&mut skip);
@@ -1345,8 +1327,8 @@ fn near_split(a: &mut Mesh, tools: &[&Mesh], (lo, hi): (V3, V3), pad: Real, s: R
     }
     let mut p = Mesh::new();
     let mut w = 0;
-    let mut fi = 0;
-    while fi < nf {
+    for fi in 0..nf {
+        calm();
         let f = a.faces.at(fi);
         let mut stay = !(*close.at(fi));
         for v in f {
@@ -1359,7 +1341,6 @@ fn near_split(a: &mut Mesh, tools: &[&Mesh], (lo, hi): (V3, V3), pad: Real, s: R
             a.faces.swap(fi, w);
             w = w.up();
         }
-        fi = fi.up();
     }
     while a.faces.len() > w {
         p.faces.put(a.faces.pop().unwrap());
@@ -1815,55 +1796,39 @@ pub fn boundary_loops(m: &Mesh) -> Option<Vec<Vec<V3>>> {
             i = i.up();
         }
     }
-    let mut keyed: Vec<(u32, u32, usize)> = room(edges.len());
-    let mut i = 0;
-    while i < edges.len() {
-        let (a, b) = edges[i];
-        keyed.put(if a < b { (a, b, i) } else { (b, a, i) });
-        i = i.up();
+    let mut keys: Vec<u64> = room(edges.len());
+    for (a, b) in &edges {
+        keys.put(ekey(*a, *b));
     }
-    {
-        let mut ks: Vec<u64> = room(keyed.len());
-        for x in &keyed {
-            ks.put(pkey(x.0, x.1));
-        }
-        let ord = sort_order(&ks);
-        let mut s: Vec<(u32, u32, usize)> = room(keyed.len());
-        for i in &ord {
-            s.put((*keyed.at(*i)));
-        }
-        discard(ord);
-        keyed = s;
-    }
+    let ord = sort_order(&keys);
+    let forward = |e: usize| edges.at(e).0 < edges.at(e).1;
     let mut alive = filled(edges.len(), true);
     let mut i = 0;
-    while i < keyed.len() {
+    while i < ord.len() {
         let mut j = i;
-        while j < keyed.len() && keyed[j].0 == keyed[i].0 && keyed[j].1 == keyed[i].1 {
+        let mut ahead = 0;
+        while j < ord.len() && *keys.at(*ord.at(j)) == *keys.at(*ord.at(i)) {
+            if forward(*ord.at(j)) {
+                ahead = ahead.plus(1);
+            }
             j = j.up();
         }
-        // Cancel forward/backward pairs inside the run.
-        let mut fwd: Vec<usize> = Vec::new();
-        let mut bwd: Vec<usize> = Vec::new();
-        let mut k = i;
-        while k < j {
-            let e = (*keyed.at(k)).2;
-            if (*edges.at(e)).0 < (*edges.at(e)).1 {
-                fwd.put(e);
-            } else {
-                bwd.put(e);
+        // Cancel forward/backward pairs inside the run, the last first.
+        let pairs = ahead.min(j.minus(i).minus(ahead));
+        let mut left = (pairs, pairs);
+        for k in (i..j).rev() {
+            calm();
+            let e = *ord.at(k);
+            let n = if forward(e) { &mut left.0 } else { &mut left.1 };
+            if *n > 0 {
+                *n = n.minus(1);
+                *alive.at_mut(e) = false;
             }
-            k = k.up();
         }
-        while !fwd.is_empty() && !bwd.is_empty() {
-            (*alive.at_mut(fwd.pop().unwrap())) = false;
-            (*alive.at_mut(bwd.pop().unwrap())) = false;
-        }
-        discard(fwd);
-        discard(bwd);
         i = j;
     }
-    discard(keyed);
+    discard(keys);
+    discard(ord);
     let mut rest: Vec<(u32, u32)> = Vec::new();
     for (i, e) in edges.iter().enumerate() {
         if *alive.at(i) {
@@ -1936,7 +1901,7 @@ fn convex_merge(tris: Vec<Vec<usize>>, pts: &Vec<(Real, Real)>) -> Vec<Vec<usize
         while k < 3 {
             let a = (*t.at(k)).u32_in();
             let b = (*t.at((k + 1) % 3)).u32_in();
-            ks.put(if a < b { pkey(a, b) } else { pkey(b, a) });
+            ks.put(ekey(a, b));
             k = k.up();
         }
         i = i.up();
@@ -1995,15 +1960,11 @@ fn convex_merge(tris: Vec<Vec<usize>>, pts: &Vec<(Real, Real)>) -> Vec<Vec<usize
         let qk = (*polys.at(q)).len();
         // P rotated to start at b and end at a; Q rotated to start at a and end at b.
         let mut merged: Vec<usize> = room(pk.plus(qk).minus(2));
-        let mut j = 0;
-        while j < pk {
+        for j in 0..pk {
             merged.put((*(*polys.at(p)).at((pi + 1 + j) % pk)));
-            j = j.up();
         }
-        let mut j = 2;
-        while j < qk {
+        for j in 2..qk {
             merged.put((*(*polys.at(q)).at((qi + j) % qk)));
-            j = j.up();
         }
         // Convexity at a and b.
         let m = merged.len();
@@ -2211,13 +2172,12 @@ fn bridge_pick(ring2: &Vec<(Real, Real)>, hp: (Real, Real), loops2: &Vec<Vec<(Re
     while t < k {
         let j = if t < 12 {
             let mut m = (rl(f64::INFINITY), usize::MAX);
-            let mut i = 0;
-            while i < k {
+            for i in 0..k {
+                calm();
                 let x = far(*ring2.at(i));
                 if x < m.0 && (x > last.0 || (x == last.0 && i > last.1)) {
                     m = (x, i);
                 }
-                i += 1;
             }
             last = m;
             if m.1 == usize::MAX {
@@ -2263,10 +2223,8 @@ fn bridge_pick(ring2: &Vec<(Real, Real)>, hp: (Real, Real), loops2: &Vec<Vec<(Re
 #[inline(never)]
 fn splice<T: Copy>(ring: &mut Vec<T>, pick: usize, hole: &Vec<T>, hv: usize) {
     let more = hole.len().plus(2);
-    let mut t = 0;
-    while t < more {
+    for t in 0..more {
         ring.put(*ring.at(pick));
-        t = t.plus(1);
     }
     let mut j = ring.len();
     while j > pick.plus(more) {
@@ -2360,12 +2318,10 @@ pub fn triangulate_loops(loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<Vec<V
         // come, a grid of holes can end in a ring that has no ear.
         let maxx = |l: &Vec<(Real, Real)>| -> (usize, Real) {
             let mut bi = 0;
-            let mut j = 1;
-            while j < l.len() {
+            for j in 1..l.len() {
                 if (*l.at(j)).0 > (*l.at(bi)).0 {
                     bi = j;
                 }
-                j = j.up();
             }
             (bi, (*l.at(bi)).0)
         };
@@ -2485,7 +2441,7 @@ fn split_fans(m: &mut Mesh, radial: bool, eps: Real, orig: &mut Option<BoxMesh>)
             cv.put(a);
             cnext.put(base.plus((i + 1) % k));
             corners.put((fi, i));
-            keys.put(if a < b { pkey(a, b) } else { pkey(b, a) });
+            keys.put(ekey(a, b));
             i += 1;
         }
     }
@@ -2510,10 +2466,8 @@ fn split_fans(m: &mut Mesh, radial: bool, eps: Real, orig: &mut Option<BoxMesh>)
         if (key >> 32) == (key & 0xFFFF_FFFF) {
             // A loop a->a is its own reverse.
             let run = e.minus(i);
-            let mut j = i;
-            while j < e {
+            for j in i..e {
                 (*dcount.at_mut((*ord.at(j)))) = run;
-                j = j.plus(1);
             }
             if run == 1 {
                 joins.put((c0, (*cnext.at(c0))));
@@ -2609,8 +2563,8 @@ fn split_fans(m: &mut Mesh, radial: bool, eps: Real, orig: &mut Option<BoxMesh>)
     let mut first_root: Vec<usize> = filled(m.verts.len(), usize::MAX);
     let mut need: Vec<usize> = Vec::new();
     let mut keys: Vec<u64> = Vec::new();
-    let mut ci = 0;
-    while ci < nc {
+    for ci in 0..nc {
+        calm();
         let v = (*cv.at(ci));
         let r = find(&mut parent, ci);
         if (*first_root.at(v as usize)) == usize::MAX {
@@ -2619,7 +2573,6 @@ fn split_fans(m: &mut Mesh, radial: bool, eps: Real, orig: &mut Option<BoxMesh>)
             need.put(ci);
             keys.put(((v as u64) << 32) | (r as u64));
         }
-        ci += 1;
     }
     discard(parent);
     discard(first_root);
@@ -2766,12 +2719,10 @@ fn pair_radial(m: &Mesh, dcount: &Vec<usize>, corners: &Vec<(usize, usize)>, par
                 let gs = (*start.at(gf));
                 let mut x = fs.plus(fi_);
                 let mut y = gs.plus((gi.plus(1)).modulo((*m.faces.at(gf)).len()));
-                let mut s2 = 0;
-                while s2 < 2 {
+                for s2 in 0..2 {
                     fuse(parent, x, y);
                     x = fs.plus((fi_.plus(1)).modulo((*m.faces.at(ff)).len()));
                     y = gs.plus(gi);
-                    s2 = s2.plus(1);
                 }
             }
             j = j.plus(1);
@@ -3022,20 +2973,18 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
             let ib = f[(e + 1) % k];
             ca.put(ia);
             cb.put(ib);
-            keys.put(if ia < ib { pkey(ia, ib) } else { pkey(ib, ia) });
+            keys.put(ekey(ia, ib));
             e += 1;
         }
     }
     let nc = keys.len();
     let ord = sort_order(&keys);
-    // Hits of corner c: hitv[hs[c]..hs[c] + hl[c]], in order along the edge.
-    let mut hs: Vec<usize> = filled(nc, 0);
-    let mut hl: Vec<usize> = filled(nc, 0);
+    // Hits of corner c, in order along the edge: from where in hitv, and how many.
+    let mut at: Vec<(usize, usize)> = filled(nc, (0, 0));
     let mut hitv: Vec<u32> = Vec::new();
     let mut cand: Vec<u32> = Vec::new();
-    let mut hits: Vec<(Real, u32)> = Vec::new();
+    let mut hits: Vec<u32> = Vec::new();
     let mut ks: Vec<u64> = Vec::new();
-    let mut s: Vec<(Real, u32)> = Vec::new();
     let mut r = 0;
     while r < nc {
         let key = (*keys.at((*ord.at(r))));
@@ -3117,6 +3066,7 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
             }
             if l2 > eps * eps {
                 hits.clear();
+                ks.clear();
                 for vi in &cand {
                     calm();
                     let vi = *vi;
@@ -3128,27 +3078,16 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
                         // one in each it would go round twice, and twice as often in the next step.
                         let h2 = proj.sub(p).len2();
                         if h2 <= eps * eps * 4.0 && h2 < l2 * fmin(t * (2.0 - t), 1.0 - t * t) {
-                            hits.put((t, vi));
+                            hits.put(vi);
+                            ks.put(fkey(t));
                         }
                     }
                 }
-                if hits.len() > 1 {
-                    ks.clear();
-                    for h in &hits {
-                        ks.put(fkey(h.0));
+                *at.at_mut(c) = (hitv.len(), hits.len());
+                if !hits.is_empty() {
+                    for i in &sort_order(&ks) {
+                        hitv.put(*hits.at(*i));
                     }
-                    let ord = sort_order(&ks);
-                    s.clear();
-                    for i in &ord {
-                        s.put((*hits.at(*i)));
-                    }
-                    discard(ord);
-                    std::mem::swap(&mut hits, &mut s);
-                }
-                (*hs.at_mut(c)) = hitv.len();
-                (*hl.at_mut(c)) = hits.len();
-                for h in &hits {
-                    hitv.put(h.1);
                 }
             }
             q = q.plus(1);
@@ -3171,7 +3110,7 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
         turn = turn.plus(1);
         let mut plain = k >= 3;
         for v in &f {
-            plain = plain && (*seen.at(*v as usize)) != turn && (*hl.at(c)) == 0;
+            plain = plain && (*seen.at(*v as usize)) != turn && at.at(c).1 == 0;
             (*seen.at_mut(*v as usize)) = turn;
             c = c.plus(1);
         }
@@ -3185,11 +3124,11 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
         let mut e = 0;
         while e < k {
             nf.put(f[e]);
-            let s0 = (*hs.at(c));
+            let (from, n) = *at.at(c);
             let mut h = 0;
-            while h < (*hl.at(c)) {
+            while h < n {
                 calm();
-                let v = (*hitv.at(s0.plus(h)));
+                let v = *hitv.at(from.plus(h));
                 if *nf.last().unwrap() != v {
                     nf.put(v);
                 }
@@ -3253,14 +3192,12 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
             new_faces.put(nf);
         }
     }
-    discard(hs);
-    discard(hl);
+    discard(at);
     discard(hitv);
     discard(seen);
     m.faces = new_faces;
     discard(grid);
     discard(hits);
-    discard(s);
 }
 
 /// Whether the boxes of up to 1024 parts, none with UVs, are all apart.
