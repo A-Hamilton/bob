@@ -1873,26 +1873,33 @@ pub fn cap_openings(m: &Mesh, tris: &mut Vec<(V3, V3, V3)>) -> bool {
     true
 }
 
+/// The side of `poly` from a to b.
+#[inline(never)]
+fn side_of(poly: &Vec<usize>, a: usize, b: usize) -> Option<usize> {
+    for i in 0..poly.len() {
+        if *poly.at(i) == a && *poly.at(i.up().modulo(poly.len())) == b {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// Hertel-Mehlhorn: drop triangulation diagonals while pieces stay convex.
 #[inline(never)]
 fn convex_merge(tris: Vec<Vec<usize>>, pts: &Vec<(Real, Real)>) -> Vec<Vec<usize>> {
     let mut polys = tris;
     let np = polys.len();
-    let mut alive = filled(np, true);
-    let mut owner: Vec<usize> = iota(np);
+    // The polygon that each one went into, itself for those left.
+    let mut owner = iota32(np.u32());
     // Edges shared by exactly two triangles, in edge-key order.
     let mut ks: Vec<u64> = room(np.times(3));
-    let mut i = 0;
-    while i < np {
-        let t = &polys[i];
-        let mut k = 0;
-        while k < 3 {
-            let a = (*t.at(k)).u32_in();
-            let b = (*t.at((k + 1) % 3)).u32_in();
-            ks.put(ekey(a, b));
-            k = k.up();
+    for t in &polys {
+        let mut a = *t.at(2);
+        for b in t {
+            calm();
+            ks.put(ekey(a.u32_in(), b.u32_in()));
+            a = *b;
         }
-        i = i.up();
     }
     let ord = sort_order(&ks);
     let tol = rl(1e-12);
@@ -1908,42 +1915,21 @@ fn convex_merge(tris: Vec<Vec<usize>>, pts: &Vec<(Real, Real)>) -> Vec<Vec<usize
         if !two {
             continue;
         }
-        let (e, p0, q0) = (((k >> 32) as usize, (k & 0xffff_ffff) as usize), *ord.at(first) / 3, *ord.at(first.up()) / 3);
-        let mut p = p0;
-        while (*owner.at(p)) != p {
-            p = (*owner.at(p));
-        }
-        let mut q = q0;
-        while (*owner.at(q)) != q {
-            q = (*owner.at(q));
-        }
-        if p == q || !(*alive.at(p)) || !(*alive.at(q)) {
+        let (a, b) = ((k >> 32) as usize, (k & 0xffff_ffff) as usize);
+        let p = find(&mut owner, *ord.at(first) / 3);
+        let q = find(&mut owner, *ord.at(first.up()) / 3);
+        if p == q {
             continue;
         }
         // Orient: P holds a->b, Q holds b->a.
-        let find_dir = |poly: &Vec<usize>, a: usize, b: usize| -> Option<usize> {
-            let k = poly.len();
-            let mut i = 0;
-            while i < k {
-                if (*poly.at(i)) == a && (*poly.at((i.plus(1)).modulo(k))) == b {
-                    return Some(i);
-                }
-                i = i.up();
-            }
-            None
-        };
-        let (a, b) = e;
-        let (a, b, pi) = match find_dir(&(*polys.at(p)), a, b) {
+        let (a, b, pi) = match side_of(polys.at(p), a, b) {
             Some(i) => (a, b, i),
-            None => match find_dir(&(*polys.at(p)), b, a) {
+            None => match side_of(polys.at(p), b, a) {
                 Some(i) => (b, a, i),
                 None => continue,
             },
         };
-        let qi = match find_dir(&(*polys.at(q)), b, a) {
-            Some(i) => i,
-            None => continue,
-        };
+        let Some(qi) = side_of(polys.at(q), b, a) else { continue };
         let pk = (*polys.at(p)).len();
         let qk = (*polys.at(q)).len();
         // P rotated to start at b and end at a; Q rotated to start at a and end at b.
@@ -1970,21 +1956,17 @@ fn convex_merge(tris: Vec<Vec<usize>>, pts: &Vec<(Real, Real)>) -> Vec<Vec<usize
             continue;
         }
         discard(std::mem::replace(polys.at_mut(p), merged));
-        (*alive.at_mut(q)) = false;
-        (*owner.at_mut(q)) = p;
+        *owner.at_mut(q) = p.u32();
     }
     discard(ks);
     discard(ord);
-    discard(owner);
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < np {
-        if (*alive.at(i)) {
+    for i in 0..np {
+        if *owner.at(i) as usize == i {
             out.put(std::mem::take(polys.at_mut(i)));
         }
-        i = i.up();
     }
-    discard(alive);
+    discard(owner);
     discard(polys);
     out
 }
@@ -4108,38 +4090,27 @@ fn chain_region(edges: Vec<(V3, V3)>, np: V3, eps: Real, tol: Real, pinch: bool)
         }
         i.u32_in()
     };
-    let mut de0: Vec<(u32, u32)> = room(edges.len());
+    let mut ks: Vec<u64> = Vec::new();
     for (a, b) in &edges {
         let ia = id_of(*a, &mut pts, &mut grid);
         let ib = id_of(*b, &mut pts, &mut grid);
         if ia != ib {
-            de0.put((ia, ib));
+            ks.put(pkey(ia, ib));
         }
     }
     discard(edges);
     discard(grid);
     // Coplanar boundaries can repeat a crossing segment (drop duplicates) or
     // oppose it (both cancel).
-    {
-        let mut ks: Vec<u64> = room(de0.len());
-        for x in &de0 {
-            ks.put(pkey(x.0, x.1));
-        }
-        sort_dedup(&mut ks);
-        de0.clear();
-        for k in &ks {
-            de0.put(((*k >> 32).u32_in(), (*k & 0xffff_ffff) as u32));
-        }
-        discard(ks);
-    }
-    let mut de: Vec<(u32, u32)> = room(de0.len());
-    for e in &de0 {
+    sort_dedup(&mut ks);
+    let mut de: Vec<(u32, u32)> = Vec::new();
+    for k in &ks {
         calm();
-        if de0.binary_search(&(e.1, e.0)).is_err() {
-            de.put(*e);
+        if ks.binary_search(&k.rotate_left(32)).is_err() {
+            de.put(((*k >> 32) as u32, (*k & 0xffff_ffff) as u32));
         }
     }
-    discard(de0);
+    discard(ks);
     if pinch {
         part_pinches(&mut de, &mut pts, np);
     }
