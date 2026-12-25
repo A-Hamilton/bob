@@ -64,7 +64,6 @@ def convert(name: str, source: str) -> str:
         edit("use std::simd::num::SimdFloat;", "")
         edit("use std::simd::StdFloat;", "")
         edit("(dyn Fn() -> Real + Unconditional)", "dyn Fn() -> Real")
-        edit("Rows + Sync + Unconditional", "Rows + Sync")
         edit("(dyn Fn() + Sync + Unconditional)", "(dyn Fn() + Sync)")
         # Its locks can not be left broken by a panic, as the program ends with it.
         edit("use std::sync::Mutex;", "use lanes::Mutex;")
