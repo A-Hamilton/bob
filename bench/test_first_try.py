@@ -139,6 +139,31 @@ class FirstTry(unittest.TestCase):
         for s in ("for i in range(3):\n  a = box(1)", "a = 2\nif a > 1:\n  b = box(1)", "import math", "def f(x):\n  return x"):
             self.error(s, "a if c else b")
 
+    def test_conditions_bind_loosest(self):
+        def x(source):
+            return self.quiet(source)["a"]["bbox_min"][0]
+        for c, first in ((1, -0.5), (0, 4)):
+            self.assertAlmostEqual(x(f"a = box(1) if {c} else box(2) | move(5,0,0)"), first)
+            self.assertAlmostEqual(x(f"a = (box(1) if {c} else box(2)) | move(5,0,0)"), 4.5 if c else 4)
+            self.assertAlmostEqual(x(f"a = box(1) | move(5,0,0) if {c} else box(2)"), 4.5 if c else -1)
+
+    def test_slices(self):
+        for part, n in (("[1:3]", 2), ("[:2]", 2), ("[-2:]", 2), ("[:]", 5), ("[3:99]", 2), ("[3:1]", 0), ("[:-1]", 4), ("[1:][1:3]", 2)):
+            self.quiet(f"L = [0,1,2,3,4]\nassert len(L{part}) == {n}\na = box(1)")
+        self.quiet("L = [0,1,2,3,4]\nassert L[-2:][0] == 3\na = box(1)")
+        self.error("a = [1,2][(1,)]", "cannot index a list")
+        self.error("a = box(1)[0:1]", "cannot index")
+
+    def test_offsets_of_smooth_parts(self):
+        # Vertices whose normals are nearly one or nearly in one plane once flew off by a hundred offsets.
+        limb = "join(tube([(0,0,0),(0.02,0,0.5),(0,0,1)], [0.09,0.06,0.05]), sphere(0.11, at=(0,0,1.1)))"
+        for body, v in (("sphere(1)", 0.05), (limb, 0.02)):
+            box = [self.quiet(f"a = {body} | remesh({v}){t}")["a"]["bbox_max"] for t in ("", " | offset(0.01)", " | offset(-0.01)")]
+            for i in range(3):
+                self.assertAlmostEqual(box[1][i] - box[0][i], 0.01, delta=0.002)
+                self.assertAlmostEqual(box[2][i] - box[0][i], -0.01, delta=0.002)
+        self.warned("a = box(1) + box(0.5, at=(0.6,0.1,0.5)) | remesh(0.05) | offset(0.42)", "remesh() after it")
+
     def test_hints(self):
         self.error("a = hole(1)", "cut(cyl(r, h))")
         self.error("a = rounded_box(1)", "fillet")

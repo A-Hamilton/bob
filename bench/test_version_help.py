@@ -42,6 +42,14 @@ class VersionAndHelp(unittest.TestCase):
         subprocess.run([sys.executable, root / "tools/text/pack.py", "--check"], check=True)
         self.assertEqual(self.run_bob("spec", "all").stdout, (root / "src/spec.txt").read_text())
 
+    def test_spec_of_a_word_is_its_lines(self):
+        fur = self.run_bob("spec", "fur")
+        self.assertEqual(fur.returncode, 0, fur.stderr)
+        self.assertIn("part | fur(length=m", fur.stdout)
+        self.assertLess(len(fur.stdout.splitlines()), 9)
+        self.assertIn("render(size=(w,h)", self.run_bob("spec", "render").stdout)
+        self.assertEqual(self.run_bob("spec", "nosuchword").returncode, 1)
+
     def test_help_does_not_evaluate_the_script(self):
         usage = self.run_bob("eval", "--help")
         for source in ("not valid (((", "p = box(1)\n"):

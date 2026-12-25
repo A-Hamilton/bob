@@ -294,6 +294,7 @@ pub enum Expr {
     Not(Box<Expr>),
     /// A call, where its name is, and what the name was found to be (see `call_in`).
     Call(Box<(String, Vec<Expr>, Vec<Kwarg>)>, Pos, Cell<u64>),
+    /// An item of a list, or for a list of two ends the items between them.
     Index(Box<Expr>, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
 }
@@ -506,12 +507,13 @@ impl Parser {
         Some(name)
     }
 
+    /// Operations bind tighter than a condition, as in Python: in a if c else b | op the op is b's.
     #[inline(never)]
     fn expr(&mut self) -> Expr {
         if !self.enter() {
             return Expr::Num(rl(0.0));
         }
-        let mut lhs = self.cond();
+        let mut lhs = self.binary(0);
         while self.skip(b'|') {
             let at = self.at();
             let name = self.name(0, ": expected an operation after '|', found ");
@@ -522,34 +524,28 @@ impl Parser {
             }
             lhs = Expr::Call(Box::new((name, args, kwargs)), at, Cell::new(0));
         }
+        if self.is_id(w!("if")) {
+            self.step();
+            let c = self.binary(0);
+            if !self.is_id(w!("else")) {
+                discard(lhs);
+                discard(c);
+                return self.fail(words!(self.at(), ": expected else"));
+            }
+            self.step();
+            lhs = Expr::Cond(bx(c), bx(lhs), bx(self.expr()));
+        }
         self.depth = self.depth.minus(1);
         lhs
     }
 
-    fn cond(&mut self) -> Expr {
-        let a = self.binary(0);
-        if !self.is_id(w!("if")) {
-            return a;
-        }
-        self.step();
-        let c = self.binary(0);
-        if !self.is_id(w!("else")) {
-            discard(a);
-            discard(c);
-            return self.fail(words!(self.at(), ": expected else"));
-        }
-        self.step();
-        let b = self.deeper(0);
-        Expr::Cond(bx(c), bx(a), bx(b))
-    }
-
-    /// The rule `k` a level deeper: 0 for cond, 2 for not and 6 for a sign.
+    /// The rule `k` a level deeper: 2 for not and 6 for a sign.
     #[inline(never)]
     fn deeper(&mut self, k: u8) -> Expr {
         if !self.enter() {
             return Expr::Num(rl(0.0));
         }
-        let a = if k == 0 { self.cond() } else { self.binary(k) };
+        let a = self.binary(k);
         self.depth = self.depth.minus(1);
         a
     }
@@ -598,10 +594,21 @@ impl Parser {
         }
     }
 
+    /// An end of a slice, or `d` where the next is `c` already.
+    #[inline(never)]
+    fn end(&mut self, c: u8, d: f64) -> Expr {
+        if self.is_sym(c) { Expr::Num(rl(d)) } else { self.expr() }
+    }
+
     fn postfix(&mut self) -> Expr {
         let mut a = self.atom();
         while self.skip(b'[') {
-            let i = self.expr();
+            let mut i = self.end(b':', 0.0);
+            if self.skip(b':') {
+                let mut ends = one(i);
+                ends.put(self.end(b']', f64::MAX));
+                i = Expr::List(ends);
+            }
             self.expect(b']');
             a = Expr::Index(bx(a), bx(i));
         }
@@ -2663,6 +2670,19 @@ impl Interp {
                         let k = list_index(n, xs.len())?;
                         Ok(xs.at(k).clone())
                     }
+                    (Value::List(xs), Value::List(ends)) if matches!(ends.as_slice(), [Value::Num(_), Value::Num(_)]) => {
+                        let n = rl(xs.len().f64());
+                        let mut i = [0usize; 2];
+                        for k in 0..2 {
+                            let e = number(ends.at(k));
+                            i[k] = clamp(if e < rl(0.0) { e + n } else { e }, rl(0.0), n).to_usize();
+                        }
+                        let mut out = Vec::new();
+                        for k in i[0]..i[1] {
+                            out.put(xs.at(k).clone());
+                        }
+                        Ok(list_val(out))
+                    }
                     (a, _) => Err(words!("cannot index a ", a.kind())),
                 }
             }
@@ -2769,7 +2789,7 @@ impl Interp {
                 Ok(false)
             }
             Expr::Index(a, i) => {
-                if !self.index_path(a, path)? {
+                if matches!(**i, Expr::List(_)) || !self.index_path(a, path)? {
                     return Ok(false);
                 }
                 // Evaluating the index adds and drops variables, but changes none before them.
@@ -3957,7 +3977,7 @@ impl Interp {
                 let t = a.num(1, w!("t"), rl(0.1));
                 let (r, ok) = ops::offset_inward(&m, -t);
                 if !ok {
-                    self.note(words!(w!("offset: "), fmt_num(t), t!(" is more than the part has room for: faces turn inside out")));
+                    self.note(words!(w!("offset: "), fmt_num(t), t!(" is more than the part has room for: faces turn inside out (above 0, remesh() after it mends them)")));
                 }
                 r
             }
@@ -6129,18 +6149,30 @@ fn place(mut m: BoxMesh, a: &Args) -> Result<BoxMesh, Fail> {
 }
 
 /// What `bob spec TOPIC` prints: the core for no topic, the section headed `@TOPIC` for a
-/// topic, everything for `all`, and nothing for a topic there is none of.
+/// topic, everything for `all`, and for another word the lines that have it.
 #[inline(never)]
 pub fn spec_text(t: &str) -> String {
     let s = unpacked(6);
     if w!("all").is(t) {
         return s;
     }
-    let start = if t.is_empty() { Some(0) } else { find(&s, &cat!(w!("\n@"), t, '\n'), 0).map(|i| i.up()) };
-    match start {
-        Some(i) => st(s.get(i..find(&s, "\n@", i.up()).unwrap_or(s.len())).unwrap_or("")),
-        None => String::new(),
+    let x = s.as_str();
+    let topic = if t.is_empty() { Some(0) } else { find(x, &cat!(w!("\n@"), t, '\n'), 0).map(|i| i.up()) };
+    if let Some(i) = topic {
+        return st(x.span(i, find(x, "\n@", i.up()).unwrap_or(x.len())));
     }
+    // The lines that have the word.
+    let mut out = String::new();
+    let mut i = 0;
+    while i < x.len() {
+        let j = find(x, "\n", i).unwrap_or(x.len());
+        let l = x.span(i, j);
+        if has(l, t) {
+            put!(out, l, '\n');
+        }
+        i = j.up();
+    }
+    out
 }
 
 /// One of the packed texts. 0, 1 and 2 are the skeletons that come with Bob (biped, bird, quadruped), as
