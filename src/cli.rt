@@ -120,9 +120,9 @@ fn say(s: &str) {
 /// `say`, taking the text: the one drop is here rather than at every call.
 #[unconfined]
 #[inline(never)]
-fn say_s(s: Words) {
+fn say_s(mut s: Words) {
     say(&s);
-    discard(s);
+    free!(s);
 }
 
 /// Prints `s` and a newline.
@@ -143,11 +143,11 @@ fn complain(e: &str) {
 #[unconfined]
 #[inline(never)]
 fn complain_as(pre: &str, e: &str) {
-    let line = cat!(pre, e, '\n');
+    let mut line = cat!(pre, e, '\n');
     if std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).is_err() {
         core::panicking::abort_at("failed printing to stderr", b"");
     }
-    discard(line);
+    free!(line);
 }
 
 /// Writes the JSON line of an error, with `tag` first; an empty one has been written before.
@@ -235,7 +235,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, Fail> {
                 if starts(a, "--") {
                     return Err(words!("unknown option ", a));
                 }
-                o.script = st(a);
+                renew(&mut o.script, st(a));
                 o.scripts.put(st(a));
             }
         }
@@ -313,13 +313,13 @@ impl Piece for G {
             d += 1;
         }
         // Without the zeros at its end.
-        let s = cat!(Fixed(x, d));
+        let mut s = cat!(Fixed(x, d));
         let mut n = s.len();
         while d > 0 && n > 0 && *s.as_bytes().at(n.minus(1)) == b'0' {
             n = n.minus(1);
         }
         put!(*out, s.as_str().span(0, if n > 0 && *s.as_bytes().at(n.minus(1)) == b'.' { n.minus(1) } else { n }));
-        crate::math::discard(s);
+        free!(s);
     }
 }
 
@@ -452,12 +452,12 @@ fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usize) 
     it.reset();
     it.strict = o.strict;
     if f == rl(0.0) && o.scene {
-        it.scene.glb_instances = Some(GlbInstances { groups: 0, placements: Vec::new() });
+        renew(&mut it.scene.glb_instances, Some(GlbInstances { groups: 0, placements: Vec::new() }));
     }
     it.time = [f, rl(n.f64()), rl(fps.f64())];
     // Parts are kept if the script is going to run again: a clip has its frames or names in it.
     it.keep = (n > 1 || has(src, "frames") || has(src, "clips")) && !(o.outs.is_empty() && o.renders.is_empty()) && !o.sets.iter().any(|s| has(s, "\n"));
-    let prog = it.parsed(src, usize::MAX, &o.sets)?;
+    let mut prog = it.parsed(src, usize::MAX, &o.sets)?;
     it.run(&prog)?;
     it.forget();
     let r = &mut it.scene.render;
@@ -479,6 +479,7 @@ fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usize) 
     if o.preview && o.spp == 0 {
         r.spp = r.spp.min(8);
     }
+    free!(prog);
     Ok(())
 }
 
@@ -494,7 +495,7 @@ pub fn set_var(prog: &mut Vec<Stmt>, s: &str) -> Result<(), Fail> {
             i += 1;
         }
         match prog.get_mut(i) {
-            Some(Stmt::Assign(_, old, _)) => discard(std::mem::replace(old, e.clone())),
+            Some(Stmt::Assign(_, old, _)) => replace_by(old, e.clone()),
             _ => return Err(words!(w!("--set "), name, m!(": the script has no top-level `"), name, w!(" = ...`"))),
         }
     }
@@ -627,7 +628,7 @@ fn decode_hdr(b: &[u8], im: &mut Img) -> bool {
             im.raw.put(c(0) | c(1) << 8 | c(2) << 16 | c(3) << 24);
         }
     }
-    discard(sl);
+    free!(sl);
     true
 }
 
@@ -698,7 +699,7 @@ fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, las
             break;
         }
     }
-    let empty = held.hi.x < held.lo.x && all.iter().all(|m| m.faces.is_empty());
+    let mut empty = held.hi.x < held.lo.x && all.iter().all(|m| m.faces.is_empty());
     if empty && last {
         return Err(m!("nothing to render: the script makes no part, or only empty ones (names that start with _ are not parts)").fail());
     }
@@ -708,6 +709,7 @@ fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, las
         // An empty first moment does not set the camera or the exposure for a part that enters later.
         (held.hi, held.view, held.gain) = (V3::splat(rl(-1e300)), V3::zero(), rl(0.0));
     }
+    free!(empty, all);
     Ok(img)
 }
 
@@ -795,7 +797,7 @@ fn by_all(src: &str, o: &Opts, k: usize, end: usize, many: usize, n: usize, fps:
         let mut it = Interp::new();
         it.held = held;
         some_frames(&mut it, src, o, k.plus(next.fetch_add(1, Ordering::Relaxed)), end, many, n, fps, film);
-        discard(it);
+        let_go(it);
     });
 }
 
@@ -884,7 +886,7 @@ fn film(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize, fps
         let (name, m) = it.scene.parts.at(*j);
         if let Some(b) = m.mat.bind() {
             if b.mark == crate::rig::mark(&m.verts, 0) {
-                t.rest = m.dup();
+                replace_by(&mut t.rest, m.dup());
                 t.rest.hold();
                 for (p, r) in t.rest.verts.iter_mut().zip(b.rest.iter()) {
                     calm();
@@ -957,16 +959,16 @@ fn film(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize, fps
     it.pick = 0;
     it.posing = false;
     std::mem::swap(&mut scene, &mut it.scene);
-    discard(scene);
+    let_go(scene);
     for t in takes.iter_mut() {
         if t.path.len() < k || t.key == 0 {
-            t.path = Vec::new();
+            empty(&mut t.path);
         }
     }
     if !still.is_empty() && k > 1 {
         once(&mut it.scene.warn, cat!(t!("the GLB has these as stills, for their shape changes over the frames:"), still));
     }
-    discard(still);
+    free!(still);
     bad.map(|_| (takes, spans))
 }
 
@@ -988,7 +990,7 @@ fn animated(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize,
     if !spans.at(0).name.is_empty() {
         std::mem::swap(&mut it.scene.clips, &mut spans);
     }
-    discard(spans);
+    free!(spans);
     Ok(data)
 }
 
@@ -1039,7 +1041,7 @@ fn allowed(o: &Opts, n: usize, fps: usize, past: &Vec<u64>) -> Result<(), Fail> 
     while i < m.plus(o.renders.len()) {
         let path = if i < m { o.outs.at(i) } else { o.renders.at(i.minus(m)) };
         let many = n > 1 && ends_with_ci(path, ".png");
-        let f = if many { numbered(path, k) } else { st(path) };
+        let mut f = if many { numbered(path, k) } else { st(path) };
         let key = path_key(&f);
         if past.iter().any(|p| *p == key) {
             return Err(words!(m!("batch already wrote "), f));
@@ -1048,6 +1050,7 @@ fn allowed(o: &Opts, n: usize, fps: usize, past: &Vec<u64>) -> Result<(), Fail> 
         if !many || k == n {
             (i, k) = (i.up(), 0);
         }
+        free!(f);
     }
     Ok(())
 }
@@ -1065,8 +1068,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, Fail>, tag: &str, past: &mut Vec<u64>
         past.put(path_key(f));
     }
     // Here, and not at each of the places where that returns.
-    discard(chosen);
-    discard(written);
+    free!(chosen, written);
     r
 }
 
@@ -1139,7 +1141,7 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
     // The report is about frame 0, the one that --out writes, so it comes before the renders.
     let spent = rl(t0.elapsed().as_secs_f64());
     let found = std::mem::take(&mut it.scene.warn);
-    let log = std::mem::take(&mut it.scene.log);
+    let mut log = std::mem::take(&mut it.scene.log);
     let sc = &it.scene;
     let mut warns = if o.quiet { found } else { warnings(sc, found) };
     if sc.has_coat_map() && o.outs.iter().any(|p| ends_with_ci(p, ".glb")) {
@@ -1214,17 +1216,14 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
     let total = (spent + rl(t1.elapsed().as_secs_f64())) * 1000.0;
     let r = r.map(|stats| tell(o, &it.scene, tag, rl(t_eval), total, [&warns, &log, &*written], &pj, &lines, stats));
     // Here, and not at each of the places where `tell` returns.
-    discard(pj);
-    discard(lines);
-    discard(log);
-    discard(warns);
+    free!(pj, log, warns);
     r
 }
 
 /// The report of a script that ran, on standard output, and its warnings: the parts as JSON `pj` or as `lines`.
 #[unconfined]
 #[inline(never)]
-fn tell(o: &Opts, sc: &Scene, tag: &str, t_eval: Real, total: Real, [warns, log, written]: [&Vec<String>; 3], pj: &str, lines: &Vec<Line>, stats: String) {
+fn tell(o: &Opts, sc: &Scene, tag: &str, t_eval: Real, total: Real, [warns, log, written]: [&Vec<String>; 3], pj: &str, lines: &Vec<Line>, mut stats: String) {
     if o.quiet {
         for w in warns {
             complain_as("warning: ", w);
@@ -1288,6 +1287,7 @@ fn tell(o: &Opts, sc: &Scene, tag: &str, t_eval: Real, total: Real, [warns, log,
             say_s(words!(w!("wrote "), w, '\n'));
         }
     }
+    free!(stats);
 }
 
 /// The first three numbers among the words of a line of a mesh file after the first, 0 for those it
@@ -1368,17 +1368,18 @@ fn load_gltf(data: &Vec<u8>, f: &mut read::Loaded) {
             put!(f.why, m!(": its data is not beside it: "), name);
             break;
         }
-        let p = cat!(f.path.as_str().span(0, f.path.len().minus(base(&f.path).len())), name);
+        let mut p = cat!(f.path.as_str().span(0, f.path.len().minus(base(&f.path).len())), name);
         match read_bytes("reading ", &p) {
             Ok(b) => *d = b,
             Err(e) => put!(f.why, w!(": "), *e),
         }
-        discard(p);
+        free!(p);
     }
     put!(f.unit, 'm');
     if f.why.is_empty() {
         read::gltf(&j, &files, bin, f);
     }
+    free!(files);
 }
 
 /// Reads the mesh file at `path`.
@@ -1389,7 +1390,7 @@ fn load_file(path: String) -> Result<read::Loaded, Fail> {
     if k > 99 {
         return Err(words!(m!("unsupported mesh format: "), path));
     }
-    let data = read_bytes("reading ", &path)?;
+    let mut data = read_bytes("reading ", &path)?;
     let mut all = read::Loaded { path, parts: Vec::new(), unit: String::new(), bad: false, why: String::new(), left: data.len().times(32).plus(1 << 27) };
     let f: &mut read::Loaded = &mut all;
     let mut m = Mesh::new();
@@ -1416,6 +1417,7 @@ fn load_file(path: String) -> Result<read::Loaded, Fail> {
             finish(m, rl(0.0), &mut f.why);
         }
     }
+    free!(data);
     if f.why.is_empty() { Ok(all) } else { Err(words!(f.path, f.why)) }
 }
 
@@ -1476,16 +1478,17 @@ fn load_mesh(data: &Vec<u8>, stl: bool, f: &mut read::Loaded, m: &mut Mesh) {
             } else if w == 4 {
                 m.faces.put(std::mem::take(&mut f));
             } else if w == 1 {
-                let f = line_face(line, m.verts.len(), 0);
+                let mut f = line_face(line, m.verts.len(), 0);
                 if f.len() >= 3 {
                     if !vt.is_empty() {
-                        let g = line_face(line, vt.len(), 1);
+                        let mut g = line_face(line, vt.len(), 1);
                         has = has || !g.is_empty();
                         uv::face(&f, &g, &m.verts, &vt, &mut on);
+                        free!(g);
                     }
                     m.faces.put(f);
                 } else {
-                    discard(f);
+                    free!(f);
                 }
             } else {
                 let p = line_point(line).0;
@@ -1493,8 +1496,9 @@ fn load_mesh(data: &Vec<u8>, stl: bool, f: &mut read::Loaded, m: &mut Mesh) {
             }
         }
         cut = stl && !w!("endsolid").within(&text);
+        free!(known);
     }
-    discard(vt);
+    free!(vt);
     if cut {
         put!(*why, ": the STL file is cut short");
     }
@@ -1538,7 +1542,7 @@ fn eval_loaded(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usi
 #[unconfined]
 fn cmd_run(mut o: Opts) -> Result<(), Fail> {
     let r = run_all(&mut o);
-    discard(o);
+    let_go(o);
     r
 }
 
@@ -1554,8 +1558,8 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
     if o.exts.is_empty() && !o.out_dir.is_empty() {
         o.exts.put(w!("glb").text());
     }
-    let vs = std::mem::take(&mut o.variants);
-    let (mut scripts, exts) = (std::mem::take(&mut o.scripts), std::mem::take(&mut o.exts));
+    let mut vs = std::mem::take(&mut o.variants);
+    let (mut scripts, mut exts) = (std::mem::take(&mut o.scripts), std::mem::take(&mut o.exts));
     if scripts.is_empty() {
         scripts.put(w!("-").text());
     }
@@ -1581,7 +1585,7 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
             let mut tag = String::new();
             if batch {
                 let mut name = st(s.get(lo..hi).unwrap_or("bob"));
-                tag = cat!(w!("\"script\":"), Quoted(s, true), ',');
+                renew(&mut tag, cat!(w!("\"script\":"), Quoted(s, true), ','));
                 o.json = true;
                 o.quiet = false;
                 while o.sets.len() > nset {
@@ -1599,6 +1603,7 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
                     let p = if o.out_dir.is_empty() { cat!(name, '.', e) } else { cat!(o.out_dir, '/', name, '.', e) };
                     if w!("png").is(e) || w!("gif").is(e) || w!("y4m").is(e) { o.renders.put(p) } else { o.outs.put(p) }
                 }
+                free!(name);
             }
             o.script = st(s);
             if let Err(e) = cmd_eval(o, &src, &tag, &mut past) {
@@ -1609,13 +1614,11 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
                     e
                 });
             }
-            discard(tag);
+            free!(tag);
             k += 1;
         }
     }
-    discard(past);
-    discard(vs);
-    discard(exts);
+    free!(past, vs, exts, scripts);
     r
 }
 
@@ -1626,13 +1629,15 @@ fn inspect(path: &str, json: bool) -> Result<(), Fail> {
     let one = f.parts.len() == 1 && kind(path, READS) < 4;
     let (mut out, mut sep) = (String::new(), if json { t!("{\"ok\":true,\"parts\":{").text() } else { String::new() });
     for (name, m) in &f.parts {
-        let (j, t) = part_json(if ask(one) { path } else { name }, m, &report(m), json, true);
+        let (mut j, mut t) = part_json(if ask(one) { path } else { name }, m, &report(m), json, true);
         put!(out, sep, if ask(json) { &j } else { &t });
         sep.clear();
         put!(sep, if ask(json) { ',' } else { '\n' });
+        free!(j, t);
     }
     put!(out, if json { "}}\n" } else { "\n" });
     say(&out);
+    free!(sep, out);
     Ok(())
 }
 
