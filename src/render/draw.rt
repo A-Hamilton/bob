@@ -9,7 +9,7 @@ use std::simd::f32x4;
 /// if in perspective) long. The depth of a point is 1 / its way ahead; with `far` above 0, where nothing gets
 /// smaller, 1 - `far` times that. It is flat in the picture, and more is nearer.
 #[derive(Clone, Copy)]
-struct View {
+pub struct View {
     o: V3,
     f: V3,
     r: V3,
@@ -269,7 +269,7 @@ const GLOWS: u8 = 4;
 
 /// All that lights a point.
 #[derive(Drop)]
-struct Stage<'a> {
+pub struct Stage<'a> {
     c: &'a Ctx<'a>,
     v: View,
     /// What each material is.
@@ -401,17 +401,30 @@ fn toward(m: &RLight, p: &V3) -> (V3, Real) {
     (q.norm_in(), fmax(q.len(), rl(1e-4)))
 }
 
-/// Which of n ways is nearest to w.
+/// Which of the first n of `ways` is nearest to w.
 #[inline(never)]
-fn nearest(n: usize, w: f32x4, at: &(dyn Fn(usize) -> f32x4 + Unconditional)) -> usize {
+fn nearest(ways: &[f32x4], n: usize, w: f32x4) -> usize {
     let mut best = (rl(-2.0), 0);
-    for k in 0..n {
-        let c = times(at(k), w);
+    for (k, c) in ways.iter().take(n).enumerate() {
+        let c = times(*c, w);
         if c > best.0 {
             best = (c, k);
         }
     }
     best.1
+}
+
+/// What the threads do for a drawing: a band of the picture, given its first two layers; its rows, over another;
+/// those of the net; what stands about the camera, on the sides of a box; the maps of a lamp; how light each point
+/// of that box is.
+#[derive(Clone, Copy)]
+pub enum Job<'a> {
+    Band(&'a Vec<Vec<u32>>, &'a Rows, usize),
+    Paint(&'a Rows, Option<(&'a Rows, &'a Rows)>),
+    Net(&'a Rows),
+    Side(&'a Vec<View>),
+    Maps,
+    Box(&'a Vec<View>, &'a Rows),
 }
 
 /// The way to a place in piece i of the table, and how much of the sphere that is.
@@ -694,26 +707,75 @@ impl<'a> Stage<'a> {
         set(a, AT, four(&s.p));
     }
 
-    /// The net for a picture of `of`.
+    /// The rows that a thread makes, from number i on.
     #[inline(never)]
-    fn weave(&self, of: &Rows, threads: usize) -> Rows {
-        let v = &self.v;
-        let n = v.w.over(GRID).plus(5);
-        par_rows(v.h.over(GRID).plus(5), 1, threads, &|j: usize| {
-            let mut row = filled(n.times(64), 0.0f32);
-            for (i, to) in row.chunks_exact_mut(64).enumerate() {
-                let (x, y) = (i.times(GRID).min(v.w.minus(1)), j.times(GRID).min(v.h.minus(1)));
-                let id = self.id(of, x, y, 0);
-                if id > 0 {
-                    let (x, y) = (rl(x.f()) + 0.5, rl(y.f()) + 0.5);
-                    let (d, t, f) = self.hit(v, x, y, id);
-                    let mut a = [0.0f32; 64];
-                    self.near(x, y, &f, &f.n, &d, t, &mut a);
-                    to.copy_from_slice(&a);
-                }
+    pub fn rows(&self, job: &Job, i: usize) -> Rows {
+        match *job {
+            Job::Band(lists, front, pass) => self.band(lists, front, pass, i / 2),
+            Job::Paint(of, under) => one(self.paint(i, of, under)),
+            Job::Net(of) => one(self.knots(of, i)),
+            Job::Side(sides) => one(self.sheet(sides.at(i), (0, SIDE), 1, &self.solid, SOLID | 8, Vec::new(), Vec::new()).id),
+            Job::Maps => {
+                let v = self.views.at(i);
+                let a = self.sheet(v, (0, v.h), 1, &self.solid, SOLID, Vec::new(), Vec::new()).d;
+                let b = small(&a, v.w);
+                let c = small(&b, v.w / 4);
+                vec![a, b, c]
             }
-            one(row)
-        })
+            Job::Box(sides, ids) => one(self.spot(sides, ids, i)),
+        }
+    }
+
+    /// Band b of what pass 0 to 2 draws: its depths and ids.
+    #[inline(never)]
+    fn band(&self, lists: &Vec<Vec<u32>>, front: &Rows, pass: usize, b: usize) -> Rows {
+        let mut limit = Vec::new();
+        let mut n = pass;
+        loop {
+            // The farther of two layers is what is behind the nearer.
+            let old = if pass == 0 { Vec::new() } else { same(front.at(b.times(2))) };
+            let g = self.sheet(&self.v, (b.times(BAND), b.times(BAND).plus(BAND).min(self.v.h)), 4, lists.at(b), if pass == 0 { SOLID | GLOWS | 8 } else { CLEAR }, old, limit);
+            if n != 1 {
+                return vec![g.d, g.id];
+            }
+            limit = g.d;
+            n = 2;
+        }
+    }
+
+    /// Row j of the net for a picture of `of`.
+    #[inline(never)]
+    fn knots(&self, of: &Rows, j: usize) -> Vec<f32> {
+        let v = &self.v;
+        let mut row = filled(v.w.over(GRID).plus(5).times(64), 0.0f32);
+        for (i, to) in row.chunks_exact_mut(64).enumerate() {
+            let (x, y) = (i.times(GRID).min(v.w.minus(1)), j.times(GRID).min(v.h.minus(1)));
+            let id = self.id(of, x, y, 0);
+            if id > 0 {
+                let (x, y) = (rl(x.f()) + 0.5, rl(y.f()) + 0.5);
+                let (d, t, f) = self.hit(v, x, y, id);
+                let mut a = [0.0f32; 64];
+                self.near(x, y, &f, &f.n, &d, t, &mut a);
+                to.copy_from_slice(&a);
+            }
+        }
+        row
+    }
+
+    /// Point i of the box about the camera: the way there and whether it is seen by the light, its light, and how
+    /// much of the light on it comes from other such things.
+    #[inline(never)]
+    fn spot(&self, sides: &Vec<View>, ids: &Rows, i: usize) -> Vec<f32> {
+        let (v, k) = (sides.at(i / (SIDE * SIDE)), i % (SIDE * SIDE));
+        let id = ids.at(i / (SIDE * SIDE)).at(k).to_bits();
+        let (x, y) = (rl((k % SIDE).f()) + 0.5, rl((k / SIDE).f()) + 0.5);
+        let mut row = filled(12, 0.0f32);
+        let l = self.look(v, x, y, id, None, &mut row);
+        set(&mut row, 0, four(&v.ray(x, y).1.norm()));
+        row[3] = if id == 0 { 1.0 } else { row[7] };
+        let [r, g, b, _] = l.to_array();
+        (row[4], row[5], row[6]) = (r, g, b);
+        row
     }
 
     /// What a mirror facing ng at p shows along r.
@@ -1164,7 +1226,7 @@ impl<'a> Stage<'a> {
     /// Adds light c from w to that of the nearest of `dirs`.
     #[inline(never)]
     fn gather(&mut self, w: f32x4, c: f32x4, kind: usize) {
-        let k = nearest(WAYS, w, &|k| *self.dirs.at(k));
+        let k = nearest(&self.dirs, WAYS, w);
         let d = self.dirs.at_mut(k.plus(kind.times(WAYS)));
         *d = *d + c * all(last(w));
     }
@@ -1289,40 +1351,22 @@ impl<'a> Stage<'a> {
             sides.put(View::map(&from, &AXES[k / 2 % 3].mul(rl(if k % 2 > 0 { -1.0 } else { 1.0 })), rl(1.0), SIDE, rl(0.0)));
         }
         const ALL: usize = 6 * SIDE * SIDE;
-        let (s, sr) = (&*self, &sides);
-        let ids = par_rows(6, 1, threads, &|k: usize| one(s.sheet(sr.at(k), (0, SIDE), 1, &s.solid, SOLID | 8, Vec::new(), Vec::new()).id));
-        let ir = &ids;
-        let at = |i: usize| (sr.at(i / (SIDE * SIDE)), i % SIDE, i / SIDE % SIDE, ir.at(i / (SIDE * SIDE)).at(i % (SIDE * SIDE)).to_bits());
+        let ids = par_rows(6, 1, threads, &Work::Draw(self, Job::Side(&sides)));
         for i in 0..ALL {
-            let a = at(i);
-            self.note(a.0, a.1, a.2, a.3, &mut seen);
+            let k = i % (SIDE * SIDE);
+            let side = i / (SIDE * SIDE);
+            self.note(sides.at(side), k % SIDE, k / SIDE, ids.at(side).at(k).to_bits(), &mut seen);
         }
         self.aim(&seen);
-        let s = &*self;
-        let maps = par_rows(self.views.len(), 3, threads, &|i: usize| {
-            let v = s.views.at(i);
-            let a = s.sheet(v, (0, v.h), 1, &s.solid, SOLID, Vec::new(), Vec::new()).d;
-            let b = small(&a, v.w);
-            let c = small(&b, v.w / 4);
-            vec![a, b, c]
-        });
+        let maps = par_rows(self.views.len(), 3, threads, &Work::Draw(self, Job::Maps));
         swap(&mut self.maps, maps);
         // How light that is, and how much of the light on it comes from other such things.
-        let s = &*self;
-        let rows = par_rows(ALL, 1, threads, &|i: usize| {
-            let a = at(i);
-            let (x, y) = (rl(a.1.f()) + 0.5, rl(a.2.f()) + 0.5);
-            let mut row = filled(12, 0.0f32);
-            let l = s.look(a.0, x, y, a.3, None, &mut row);
-            set(&mut row, 0, four(&a.0.ray(x, y).1.norm()));
-            row[3] = if a.3 == 0 { 1.0 } else { row[7] };
-            let [r, g, b, _] = l.to_array();
-            (row[4], row[5], row[6]) = (r, g, b);
-            one(row)
-        });
+        let rows = par_rows(ALL, 1, threads, &Work::Draw(self, Job::Box(&sides, &ids)));
         let zero = f32x4::splat(0.0);
         let (mut sum, mut much, mut n) = (zero, zero, rl(1e-9));
+        let mut to = Vec::new();
         for r in &rows {
+            to.put(get(r, 0));
             let ok = num(r, 7);
             (sum, much, n) = (sum + get(r, 4) * all(ok), much + get(r, 8) * all(ok), n + ok);
         }
@@ -1330,11 +1374,12 @@ impl<'a> Stage<'a> {
         // By way: the nearest for the table, and the mean of those near for the light.
         for i in 0..few(TABLE) {
             let w = *self.ways.at(i);
-            let r = rows.at(nearest(ALL, w, &|k| get(rows.at(k), 0)));
+            let r = rows.at(nearest(&to, ALL, w));
             let c = if *r.at(3) > 0.0 { get(r, 4) + get(r, 8) * mean } else { mean };
             self.table.put(c);
             self.gather(w, c, 2);
         }
+        discard(to);
         discard(rows);
         discard(ids);
         discard(seen);
@@ -1367,26 +1412,14 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
     let (mut front, mut pic): (Rows, Rows) = (Vec::new(), Vec::new());
     // What is solid, and then of glass, water and what is thin the two nearest layers, the farther first.
     for pass in 0..few(3) {
-        let (s, lr, fr) = (&st, &lists, &front);
-        let bands = |b: usize| {
-            let b = b / 2;
-            let of = |d: Vec<f32>, limit: Vec<f32>| s.sheet(&s.v, (b.times(BAND), b.times(BAND).plus(BAND).min(h)), 4, lr.at(b), if pass == 0 { SOLID | GLOWS | 8 } else { CLEAR }, d, limit);
-            let old = || if pass == 0 { Vec::new() } else { same(fr.at(b.times(2))) };
-            let mut g = of(old(), Vec::new());
-            if pass == 1 {
-                g = of(old(), g.d);
-            }
-            vec![g.d, g.id]
-        };
-        let layer = par_rows(lists.len().times(2), 2, threads, &bands);
+        let layer = par_rows(lists.len().times(2), 2, threads, &Work::Draw(&st, Job::Band(&lists, &front, pass)));
         if pass == 0 {
             st.light(&layer, threads);
         }
         swap(&mut st.net, Vec::new());
-        let net = st.weave(&layer, threads);
+        let net = par_rows(h.over(GRID).plus(5), 1, threads, &Work::Draw(&st, Job::Net(&layer)));
         swap(&mut st.net, net);
-        let (s, la, pr) = (&st, &layer, &pic);
-        let rows = par_rows(h, 1, threads, &|y: usize| one(s.paint(y, la, if pass == 0 { None } else { Some((fr, pr)) })));
+        let rows = par_rows(h, 1, threads, &Work::Draw(&st, Job::Paint(&layer, if pass == 0 { None } else { Some((&front, &pic)) })));
         swap(&mut pic, rows);
         if pass == 0 {
             swap(&mut front, layer);
