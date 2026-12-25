@@ -359,7 +359,8 @@ pub fn stl(parts: &Vec<&Mesh>) -> Vec<u8> {
     for m in parts {
         let (vs, ts) = m.stl_mesh();
         for t in ts {
-            tris.put(((*vs.at((*t.at(0)) as usize)), (*vs.at((*t.at(1)) as usize)), (*vs.at((*t.at(2)) as usize))));
+            let [a, b, c] = tri_points(&vs, &t);
+            tris.put((a, b, c));
         }
         discard(vs);
     }
@@ -583,6 +584,14 @@ impl<'a> Piece for Jfs<'a> {
     }
 }
 
+/// The three numbers of a colour or a point: `[x,y,z]`.
+impl<'a> Piece for &'a V3 {
+    #[inline(never)]
+    fn put_to(self, out: &mut String) {
+        put!(*out, '[', Jfs(&[self.x, self.y, self.z]), ']');
+    }
+}
+
 /// A point as a glTF translation: `[x,y,z]`, Y up.
 #[derive(Clone, Copy)]
 struct Yup(V3);
@@ -590,8 +599,18 @@ struct Yup(V3);
 impl Piece for Yup {
     #[inline(never)]
     fn put_to(self, out: &mut String) {
-        let q = yup(self.0);
-        put!(*out, '[', Jfs(&[q.x, q.y, q.z]), ']');
+        put!(*out, &yup(self.0));
+    }
+}
+
+/// The place and the turn of a node at the first that looks along the second.
+#[derive(Clone, Copy)]
+struct Looks(V3, V3);
+
+impl Piece for Looks {
+    #[inline(never)]
+    fn put_to(self, out: &mut String) {
+        put!(*out, ",\"translation\":", Yup(self.0), ",\"rotation\":[", Jfs(&quat_look(yup(self.1))), ']');
     }
 }
 
@@ -850,14 +869,14 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
             }
         }
         // min / max as stored: rounding to f32 keeps the order, so round the f64 extremes.
-        let f = |v: V3| -> V3 { v3(rl(crate::cli::wide_f32(v.x.to_f32().to_bits())), rl(crate::cli::wide_f32(v.y.to_f32().to_bits())), rl(crate::cli::wide_f32(v.z.to_f32().to_bits()))) };
+        let f = |x: Real| rl(crate::cli::wide_f32(x.to_f32().to_bits()));
         let (mut lo, mut hi) = (V3::splat(rl(1e300)), V3::splat(rl(-1e300)));
         for p in &sh.pos {
             let p = yup(p.sub(pv));
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        let (lo, hi) = (f(lo), f(hi));
+        let (lo, hi) = (v3(f(lo.x), f(lo.y), f(lo.z)), v3(f(hi.x), f(hi.y), f(hi.z)));
         // Positions.
         let off_p = bin.len();
         push_points(&mut bin, &sh.pos, pv);
@@ -881,7 +900,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
             bin.put(0);
         }
         let (near, kind) = (",\"target\":34962", ",\"type\":\"VEC3\"");
-        let range = cat!(kind, ",\"min\":[", Jfs(&[lo.x, lo.y, lo.z]), "],\"max\":[", Jfs(&[hi.x, hi.y, hi.z]), ']');
+        let range = cat!(kind, ",\"min\":", &lo, ",\"max\":", &hi);
         table(&mut views, &mut accessors, n_view, off_p, len_p, sh.pos.len(), "5126", near, &range);
         discard(range);
         if own {
@@ -918,7 +937,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
         }
         if mt.sheen > rl(0.0) {
             put!(ext, Sep);
-            put!(ext, t!("\"KHR_materials_sheen\":{\"sheenColorFactor\":["), Jfs(&[mt.color.x * mt.sheen, mt.color.y * mt.sheen, mt.color.z * mt.sheen]), t!("],\"sheenRoughnessFactor\":0.5}"));
+            put!(ext, t!("\"KHR_materials_sheen\":{\"sheenColorFactor\":"), &mt.color.mul(mt.sheen), t!(",\"sheenRoughnessFactor\":0.5}"));
             uses(&mut ext_used, "KHR_materials_sheen");
         }
         let base = mean_color(mt);
@@ -929,31 +948,25 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
         put!(mat, t!("\"baseColorFactor\":["),
             Jfs(&[normalized_factor(base.x), normalized_factor(base.y), normalized_factor(base.z), alpha]),
             "],\"metallicFactor\":", Jf(normalized_factor(mt.metallic)), ",\"roughnessFactor\":", Jf(if sheet && mt.ti[1] > 0 { rl(1.0) } else { normalized_factor(mt.roughness) }),
-            "},\"emissiveFactor\":[", Jfs(&[clamp(mt.emissive.x, rl(0.0), rl(1.0)), clamp(mt.emissive.y, rl(0.0), rl(1.0)), clamp(mt.emissive.z, rl(0.0), rl(1.0))]), ']',
+            "},\"emissiveFactor\":", &mt.emissive.max(V3::zero()).min(V3::splat(rl(1.0))),
             if alpha < rl(1.0) { ",\"alphaMode\":\"BLEND\"" } else { "" });
         if !ext.is_empty() {
             put!(mat, ",\"extensions\":{", ext, '}');
         }
         let boxed = |k: usize| tex_path(scene, if sheet { 0 } else { *mt.ti.at(k) });
-        let (tp0, tp1, tp2) = (boxed(0), boxed(1), boxed(2));
-        if !mt.shader.is_empty() || !tp0.is_empty() || !tp1.is_empty() || !tp2.is_empty() {
+        let some = (0..3).any(|k| !boxed(k).is_empty());
+        if !mt.shader.is_empty() || some {
             put!(mat, w!(",\"extras\":{"));
             if !mt.shader.is_empty() {
-                put!(mat, "\"bob_shader\":", Quoted(&mt.shader, false), ",\"bob_color\":[", Jfs(&[mt.color.x, mt.color.y, mt.color.z]), "],\"bob_color2\":[", Jfs(&[mt.color2.x, mt.color2.y, mt.color2.z]), "],\"bob_scale\":", Jf(mt.shader_scale.abs()));
+                put!(mat, "\"bob_shader\":", Quoted(&mt.shader, false), ",\"bob_color\":", &mt.color, ",\"bob_color2\":", &mt.color2, ",\"bob_scale\":", Jf(mt.shader_scale.abs()));
             }
-            if !tp0.is_empty() || !tp1.is_empty() || !tp2.is_empty() {
-                if !mt.shader.is_empty() {
-                    put!(mat, ',');
-                }
-                put!(mat, "\"bob_tscale\":", Jf(mt.tscale));
-                if !tp0.is_empty() {
-                    put!(mat, ",\"bob_texture\":", Quoted(tp0, false));
-                }
-                if !tp1.is_empty() {
-                    put!(mat, w!(",\"bob_rough_tex\""), ':', Quoted(tp1, false));
-                }
-                if !tp2.is_empty() {
-                    put!(mat, ",\"bob_bump_tex\":", Quoted(tp2, false));
+            if some {
+                put!(mat, Sep, "\"bob_tscale\":", Jf(mt.tscale));
+                for (k, name) in [w!("texture"), w!("rough_tex"), w!("bump_tex")].iter().enumerate() {
+                    calm();
+                    if !boxed(k).is_empty() {
+                        put!(mat, ",\"bob_", *name, "\":", Quoted(boxed(k), false));
+                    }
                 }
             }
             put!(mat, '}');
@@ -1010,16 +1023,13 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
             let area = lt == L_AREA;
             let intensity = if lt == L_SUN { l.power } else { l.power * metres * metres / if area { 2.0 * PI } else { 4.0 * PI } };
             let (inner, outer) = if area { (rl(0.0), rl(1.5707)) } else { (deg(l.angle * 0.5) * (1.0 - l.blend), fmin(deg(l.angle * 0.5), rl(1.5707))) };
-            put!(lights_json, w!("{\"name\":\""), l.kind, '_', li, w!("\",\"type\":\""), ty, w!("\",\"color\":["), Jfs(&[l.color.x, l.color.y, l.color.z]), "],\"intensity\":", Jf(intensity));
+            put!(lights_json, w!("{\"name\":\""), l.kind, '_', li, w!("\",\"type\":\""), ty, w!("\",\"color\":"), &l.color, ",\"intensity\":", Jf(intensity));
             if lt == L_SPOT || area {
                 put!(lights_json, t!(",\"spot\":{\"innerConeAngle\":"), Jf(rl(inner.get())), t!(",\"outerConeAngle\":"), Jf(rl(outer.get())), '}');
             }
             put!(lights_json, '}');
-            let q = quat_look(yup(l.dir));
-            let p = yup(l.pos);
-            put!(nodes, Sep, "{\"name\":\"light_", li, w!("\",\"translation\":"), '[', Jfs(&[p.x, p.y, p.z]), "],\"rotation\":[", Jfs(&[q[0], q[1], q[2], q[3]]), t!("],\"extensions\":{\"KHR_lights_punctual\":{\"light\":"), li, w!("}}}"));
-            let sep = if node_ids.is_empty() { "" } else { "," };
-            put!(node_ids, sep, node_count);
+            put!(nodes, Sep, "{\"name\":\"light_", li, '"', Looks(l.pos, l.dir), t!(",\"extensions\":{\"KHR_lights_punctual\":{\"light\":"), li, w!("}}}"));
+            put!(node_ids, Sep, node_count);
             node_count = node_count.plus(1);
             li = li.plus(1);
         }
@@ -1029,14 +1039,11 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
         if sc.camera.set {
             let c = &sc.camera;
             cams = cat!(t!("\"cameras\":[{\"type\":\"perspective\",\"perspective\":{\"yfov\":"), Jf(deg(c.fov)), t!(",\"znear\":0.01,\"aspectRatio\":"), Jf(rl(sc.render.width.f64()) / sc.render.height.f64()), w!("}}],"));
-            let q = quat_look(yup(c.target.sub(c.pos).norm()));
-            let p = yup(c.pos);
             if let Some(t) = takes.last() {
                 movers.put((node_count, V3::zero(), V3::zero(), &t.path));
             }
-            put!(nodes, Sep, t!("{\"name\":\"camera\",\"camera\":0,\"translation\":["), Jfs(&[p.x, p.y, p.z]), "],\"rotation\":[", Jfs(&[q[0], q[1], q[2], q[3]]), w!("]}"));
-            let sep = if node_ids.is_empty() { "" } else { "," };
-            put!(node_ids, sep, node_count);
+            put!(nodes, Sep, t!("{\"name\":\"camera\",\"camera\":0"), Looks(c.pos, c.target.sub(c.pos).norm()), '}');
+            put!(node_ids, Sep, node_count);
             node_count = node_count.plus(1);
         }
     }
@@ -1078,7 +1085,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>, takes: &Vec<Take>,
     let rigs = skeletons(&skins, &movers, spans, fps, node_count.plus(paths.len()), &mut n_acc, &mut bin, &mut views, &mut accessors, &mut nodes, &mut node_ids);
     if metres != rl(1.0) && !node_ids.is_empty() {
         // One node above all others: points, pivots, bones and clips stay as the script has them.
-        put!(nodes, t!(",{\"name\":\"units\",\"scale\":["), Jfs(&[metres, metres, metres]), "],\"children\":[", node_ids, w!("]}"));
+        put!(nodes, t!(",{\"name\":\"units\",\"scale\":"), &V3::splat(metres), ",\"children\":[", node_ids, w!("]}"));
         node_ids.clear();
         put!(node_ids, skins.iter().fold(node_count.plus(paths.len()), |n, t| n.up().plus(t.pose(0).bones.len().times(2))));
     }
@@ -1341,6 +1348,7 @@ fn curve(c: &mut Film, span: &mut Clip, free: bool, node: usize, path: usize, ho
         return;
     }
     for f in 1..if still { 1 } else { span.n } {
+        calm();
         // A key at f is needed if a line from the last key to f + 1 misses a frame between.
         let k = *keys.at(keys.len().minus(1));
         let mut ok = f < end;
@@ -1678,6 +1686,7 @@ pub fn png(w: usize, h: usize, channels: usize, px: &Vec<u8>) -> Vec<u8> {
         let row = px.span(y.times(stride), (y.plus(1)).times(stride));
         let mut x = 0;
         while x < stride {
+            calm();
             let left = if x >= channels { (*row.at(x - channels)) } else { 0 };
             raw.put((*row.at(x)).wrapping_sub(left));
             x += 1;

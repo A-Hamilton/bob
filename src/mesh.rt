@@ -359,13 +359,6 @@ impl Material {
         self.sk = shader_kind(s);
     }
 
-    /// Sets the procedural shader by kind (SH_CHECKER..=SH_RIPPLE).
-    #[inline(never)]
-    pub fn set_shader_kind(&mut self, k: u8) {
-        self.shader = st(shader_name(k));
-        self.sk = k;
-    }
-
     #[inline(never)]
     pub fn default_mat() -> Material {
         Material {
@@ -583,18 +576,7 @@ impl Mesh {
 
     #[inline(never)]
     pub fn face_normal(&self, f: &Vec<u32>) -> V3 {
-        // Newell's method.
-        let mut n = V3::zero();
-        let mut i = 0;
-        while i < f.len() {
-            let a = (*self.verts.at((*f.at(i)) as usize));
-            i += 1;
-            let b = (*self.verts.at((*f.at(if i < f.len() { i } else { 0 })) as usize));
-            n.x += (a.y - b.y) * (a.z + b.z);
-            n.y += (a.z - b.z) * (a.x + b.x);
-            n.z += (a.x - b.x) * (a.y + b.y);
-        }
-        n.norm_in()
+        ring_normal(f.len(), &|i| *self.verts.at(*f.at(i) as usize)).norm_in()
     }
 
     /// Triangulates every face. Convex faces with collinear (T-junction)
@@ -618,8 +600,9 @@ impl Mesh {
         for f in &self.faces {
             let mut good = f.len() > 3;
             for _ in 2..f.len() {
+                calm();
                 if let (Some(t), true) = (ts.get(i), good) {
-                    let [a, b, c] = t.map(|i| *vs.at(i as usize));
+                    let [a, b, c] = tri_points(&vs, t);
                     if angle(a, b, c).1 < fmax(a.sub(b).len2(), c.sub(a).len2()) * if f.len() > 4 { 0.015 } else { 1e-6 } {
                         good = false;
                         any = true;
@@ -706,10 +689,8 @@ impl Mesh {
                 let mut i = start;
                 while i < out.len() {
                     let t = *out.at(i);
-                    let a = stl_point(*verts.at(t[0] as usize));
-                    let b = stl_point(*verts.at(t[1] as usize));
-                    let c = stl_point(*verts.at(t[2] as usize));
-                    if b.sub(a).cross(c.sub(a)).dot(n) <= rl(0.0) {
+                    let [a, b, c] = tri_points(&verts, &t).map(|p| stl_point(p));
+                    if tri_normal(a, b, c).dot(n) <= rl(0.0) {
                         if stored.verts.is_empty() {
                             for v in &self.verts {
                                 stored.verts.put(stl_point(*v));
@@ -748,14 +729,18 @@ impl Mesh {
     }
 }
 
+/// The corners of a triangle.
+#[inline(never)]
+pub fn tri_points(vs: &Vec<V3>, t: &[u32; 3]) -> [V3; 3] {
+    t.map(|i| *vs.at(i as usize))
+}
+
 /// Signed volume enclosed by triangles.
 #[inline(never)]
 pub fn tri_volume(vs: &Vec<V3>, ts: &Vec<[u32; 3]>) -> Real {
     let mut v = rl(0.0);
     for t in ts {
-        let a = (*vs.at((*t.at(0)) as usize));
-        let b = (*vs.at((*t.at(1)) as usize));
-        let c = (*vs.at((*t.at(2)) as usize));
+        let [a, b, c] = tri_points(vs, t);
         v += a.dot(b.cross(c));
     }
     v / 6.0
@@ -766,10 +751,8 @@ pub fn tri_volume(vs: &Vec<V3>, ts: &Vec<[u32; 3]>) -> Real {
 pub fn tri_area(vs: &Vec<V3>, ts: &Vec<[u32; 3]>) -> Real {
     let mut s = rl(0.0);
     for t in ts {
-        let a = (*vs.at((*t.at(0)) as usize));
-        let b = (*vs.at((*t.at(1)) as usize));
-        let c = (*vs.at((*t.at(2)) as usize));
-        s += b.sub(a).cross(c.sub(a)).len() * 0.5;
+        let [a, b, c] = tri_points(vs, t);
+        s += tri_normal(a, b, c).len() * 0.5;
     }
     s
 }
@@ -961,10 +944,8 @@ fn stl_point(p: V3) -> V3 {
 
 #[inline(never)]
 fn faces_forward(m: &Mesh, t: [u32; 3], n: V3) -> bool {
-    let a = *m.verts.at(t[0] as usize);
-    let b = *m.verts.at(t[1] as usize);
-    let c = *m.verts.at(t[2] as usize);
-    b.sub(a).cross(c.sub(a)).dot(n) > rl(0.0)
+    let [a, b, c] = tri_points(&m.verts, &t);
+    tri_normal(a, b, c).dot(n) > rl(0.0)
 }
 
 /// Clips the ears of a ring of corners 0..n, always the one with the lowest index. A corner that
@@ -1103,7 +1084,7 @@ impl Flats<'_> {
     #[inline(never)]
     fn wide(&self, h: u32, p: V3) -> V3 {
         let a = next(h);
-        self.at(a).sub(p).cross(self.at(next(a)).sub(p))
+        tri_normal(p, self.at(a), self.at(next(a)))
     }
 
     /// Whether the triangles of h and g are in one plane.
@@ -1278,12 +1259,12 @@ fn even(vs: &Vec<V3>, ts: &mut Vec<[u32; 3]>, near: &mut Vec<bool>) {
     let mut todo = Vec::new();
     for t in &*ts {
         if t.iter().any(|v| *near.at(*v as usize)) {
-            let [a, b, c] = t.map(|i| *vs.at(i as usize));
+            let [a, b, c] = tri_points(vs, t);
             let (x, y) = angle(a, b, c);
             let mut up = V3::zero();
             let flat = y <= rl(1e-6) * (x.abs() + y);
             if !flat {
-                up = b.sub(a).cross(c.sub(a)).norm();
+                up = tri_normal(a, b, c).norm();
             }
             m.up.put(up);
             for v in t {
@@ -1313,6 +1294,7 @@ fn even(vs: &Vec<V3>, ts: &mut Vec<[u32; 3]>, near: &mut Vec<bool>) {
     }
     todo.clear();
     for h in 0..n.u32() {
+        calm();
         if h < *m.twin.at(h as usize) {
             todo.put(h);
         }
@@ -1439,7 +1421,7 @@ const MANY: usize = 64;
 /// the line of a side by at most `tol` of the side's length.
 #[inline(never)]
 pub fn near_tri(p: V3, a: V3, b: V3, c: V3, n: V3, tol: Real) -> bool {
-    let within = |u: V3, v: V3| v.sub(u).cross(p.sub(u)).dot(n) >= -tol * v.sub(u).len2();
+    let within = |u: V3, v: V3| tri_normal(u, v, p).dot(n) >= -tol * v.sub(u).len2();
     // The side across an ear first: most points near one are past it.
     within(c, a) && within(a, b) && within(b, c)
 }

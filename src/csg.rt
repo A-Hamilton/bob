@@ -32,18 +32,7 @@ impl Clone for Poly {
 impl Poly {
     #[inline(never)]
     fn from_pts(v: Vec<V3>) -> Option<Poly> {
-        // Newell normal for robustness.
-        let mut n = V3::zero();
-        let k = v.len();
-        let mut i = 0;
-        while i < k {
-            let a = v[i];
-            let b = v[(i + 1) % k];
-            n.x += (a.y - b.y) * (a.z + b.z);
-            n.y += (a.z - b.z) * (a.x + b.x);
-            n.z += (a.x - b.x) * (a.y + b.y);
-            i += 1;
-        }
+        let n = ring_normal(v.len(), &|i| *v.at(i));
         if n.len() < rl(1e-20) {
             return None;
         }
@@ -353,15 +342,6 @@ impl Bsp {
             }
         }
         out
-    }
-
-    fn clip_to(&mut self, other: &Bsp) {
-        let mut i = 0;
-        while i < self.nodes.len() {
-            let ps = std::mem::take(&mut self.nodes[i].polys);
-            self.nodes[i].polys = other.clip_polys(0, ps);
-            i += 1;
-        }
     }
 
     fn all(&self) -> Vec<Poly> {
@@ -747,7 +727,7 @@ impl Grid {
 #[inline(never)]
 fn pierces(u: V3, v: V3, t: &(V3, V3, V3), eps: Real) -> bool {
     let (p, q, r) = (*t);
-    let n = q.sub(p).cross(r.sub(p));
+    let n = tri_normal(p, q, r);
     let l = n.len();
     let n = n.mul(rl(1.0) / l);
     let (d, f) = (u.sub(p).dot(n), v.sub(p).dot(n));
@@ -756,7 +736,7 @@ fn pierces(u: V3, v: V3, t: &(V3, V3, V3), eps: Real) -> bool {
     }
     let x = u.lerp(v, d / (d - f));
     // Which side of an edge x is on, in units of length.
-    let on = |a: V3, b: V3| b.sub(a).cross(x.sub(a)).dot(n) > -eps * b.sub(a).len();
+    let on = |a: V3, b: V3| tri_normal(a, b, x).dot(n) > -eps * b.sub(a).len();
     // Nothing crosses a triangle without an area.
     l > eps * (q.sub(p).len() + r.sub(p).len()) && on(p, q) && on(q, r) && on(r, p)
 }
@@ -764,7 +744,7 @@ fn pierces(u: V3, v: V3, t: &(V3, V3, V3), eps: Real) -> bool {
 /// The normal of a triangle as pierces() has it: not a number without an area.
 #[inline(never)]
 pub fn unit_normal(t: &(V3, V3, V3)) -> V3 {
-    let n = t.1.sub(t.0).cross(t.2.sub(t.0));
+    let n = tri_normal(t.0, t.1, t.2);
     n.mul(rl(1.0) / n.len())
 }
 
@@ -836,7 +816,7 @@ pub fn tris_near((vs, ts): &(Vec<V3>, Vec<[u32; 3]>), lo: V3, hi: V3, pad: Real)
     let all = pad >= rl(1e300);
     let mut out = room(if all { ts.len() } else { 0 });
     for t in ts {
-        let (a, b, c) = ((*vs.at((*t.at(0)) as usize)), (*vs.at((*t.at(1)) as usize)), (*vs.at((*t.at(2)) as usize)));
+        let [a, b, c] = tri_points(vs, t);
         if all || boxes_overlap(a.min(b).min(c), a.max(b).max(c), lo, hi, pad) {
             out.push((a, b, c));
         }
@@ -863,7 +843,7 @@ pub fn pierced(m: &Mesh) -> bool {
             grid.query(p.min(q), p.max(q), rl(0.0), &mut near);
             for id in &near {
                 let (x, y, z) = *tris.at(*id as usize);
-                let n = y.sub(x).cross(z.sub(x));
+                let n = tri_normal(x, y, z);
                 let denom = d.dot(n);
                 if denom.abs() <= rl(1e-10) * d.len() * n.len() { continue; }
                 let t = x.sub(p).dot(n) / denom;
@@ -1108,7 +1088,7 @@ fn drop_dust(m: &mut Mesh) {
     let (o, _) = m.bbox();
     let mut all = rl(0.0);
     for [a, b, c] in &ts {
-        let v = vs.at(*a as usize).sub(o).dot(vs.at(*b as usize).sub(o).cross(vs.at(*c as usize).sub(o)));
+        let v = vs.at(*a as usize).sub(o).dot(tri_normal(o, *vs.at(*b as usize), *vs.at(*c as usize)));
         *size.at_mut(find(&mut of, *a as usize)) += v;
         all += v;
     }
@@ -2133,17 +2113,7 @@ fn ring_is_convex(ring3: &Vec<V3>) -> bool {
 #[inline(never)]
 fn ring_shape(r: &Vec<V3>) -> (V3, bool) {
     let k = r.len();
-    let mut n = V3::zero();
-    let mut i = 0;
-    while i < k {
-        let a = (*r.at(i));
-        let b = (*r.at((i + 1) % k));
-        n.x += (a.y - b.y) * (a.z + b.z);
-        n.y += (a.z - b.z) * (a.x + b.x);
-        n.z += (a.x - b.x) * (a.y + b.y);
-        i = i.up();
-    }
-    let n = n.norm_in();
+    let n = ring_normal(k, &|i| *r.at(i)).norm_in();
     let mut i = 0;
     while i < k {
         let a = (*r.at(i));
@@ -3483,7 +3453,7 @@ impl RayGrid {
         let (mut i, mut k) = (0, 0usize);
         while i < tris.len() {
             let (a, b, c) = *tris.at(i);
-            if b.sub(a).cross(c.sub(a)).x.abs() >= rl(1e-300) {
+            if tri_normal(a, b, c).x.abs() >= rl(1e-300) {
                 *tris.at_mut(k) = (a, b, c);
                 k = k.plus(1);
             }
@@ -3557,7 +3527,7 @@ impl RayGrid {
                 continue;
             }
             // x of the triangle's plane at (y, z).
-            let n = b.sub(a).cross(c.sub(a));
+            let n = tri_normal(a, b, c);
             if n.x.abs() < rl(1e-300) {
                 continue;
             }
@@ -3759,7 +3729,7 @@ fn centroid(p: &Poly) -> V3 {
         let a = p.v[0];
         let b = (*p.v.at(i));
         let d = (*p.v.at(i.plus(1)));
-        let ar = b.sub(a).cross(d.sub(a)).len();
+        let ar = tri_normal(a, b, d).len();
         c = c.add(a.add(b).add(d).mul(ar / 3.0));
         aw += ar;
         i = i.up();
@@ -3769,6 +3739,7 @@ fn centroid(p: &Poly) -> V3 {
     } else {
         let mut s = V3::zero();
         for v in &p.v {
+            calm();
             s = s.add(*v);
         }
         s.mul(rl(1.0) / k.f64())
@@ -4370,6 +4341,7 @@ fn walk_loops(edges: &Vec<(u32, u32)>, next: &Vec<u32>, pts: &Vec<V3>) -> Option
     let mut used = filled(pts.len(), false);
     let mut loops: Vec<Vec<V3>> = Vec::new();
     for (a, _) in edges {
+        calm();
         if (*used.at(*a as usize)) {
             continue;
         }
