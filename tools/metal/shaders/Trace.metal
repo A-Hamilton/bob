@@ -365,6 +365,10 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
     if (guide && (!mirror || bounce >= 3)) {
         albedo = tint*m.base;
         normal = n;
+#ifdef BOB_FUR
+        // Of a strand how far off it is, in pixels, as that tells it from others, and a mark no normal has.
+        if (s.strand) normal = float3(log(travel) / cfg.params.z, 0.0f, 100.0f);
+#endif
         guide = false;
     }
     if (max3(m.emit) > 0.0f && s.front && !counted) {
