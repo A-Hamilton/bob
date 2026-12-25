@@ -614,15 +614,15 @@ impl Mesh {
         // Those of quads are good, and so are others not thinner than those in a circle of 100. Worked
         // on is what has a corner of a face with one that is.
         let mut near = filled(vs.len(), false);
-        let mut i = 0;
+        let (mut i, mut fine) = (0, true);
         for f in &self.faces {
             let mut good = f.len() > 4;
             for _ in 2..f.len() {
                 if let (Some(t), true) = (ts.get(i), good) {
                     let [a, b, c] = t.map(|i| *vs.at(i as usize));
-                    let l = fmax(a.sub(b).len2(), fmax(b.sub(c).len2(), c.sub(a).len2()));
-                    if b.sub(a).cross(c.sub(a)).len() < l * 0.015 {
+                    if angle(a, b, c).1 < fmax(a.sub(b).len2(), c.sub(a).len2()) * 0.015 {
                         good = false;
+                        fine = false;
                         for v in f {
                             calm();
                             *near.at_mut(*v as usize) = true;
@@ -632,7 +632,9 @@ impl Mesh {
                 i = i.up();
             }
         }
-        even(&vs, &mut ts, &near);
+        if !fine {
+            even(&vs, &mut ts, &near);
+        }
         discard(near);
         (vs, ts)
     }
@@ -1166,20 +1168,17 @@ impl Flats<'_> {
     #[inline(never)]
     fn drop(&mut self, fan: &Vec<u32>) {
         let p = self.at(*fan.at(0));
-        // The ends of the edge, each less p, if there is one.
-        let mut ends = [V3::zero(); 2];
+        // The ends of the edge, if there is one.
+        let mut ends = [p; 2];
         let mut n = 0;
         for h in fan {
             if !self.level(*h, *self.twin.at(*h as usize)) {
-                ends[n % 2] = self.at(next(*h)).sub(p);
+                ends[n % 2] = self.at(next(*h));
                 n = n.up();
             }
         }
-        if fan.len() < 3 {
-            return;
-        }
-        let [a, b] = ends;
-        if n > 0 && (n != 2 || a.dot(b) > rl(0.0) || a.cross(b).len() > rl(1e-7) * a.len() * b.len()) {
+        let (x, y) = angle(p, ends[0], ends[1]);
+        if fan.len() < 3 || n > 0 && (n != 2 || y > rl(-1e-7) * x) {
             return;
         }
         for h in fan {
@@ -1188,7 +1187,7 @@ impl Flats<'_> {
             let w = self.at(next(h));
             // All other triangles stay ones that face the same way.
             if (n == 0 || !self.level(h, g)) && fan.iter().all(|f| *f == h || *f == next(g) || {
-                self.wide(*f, w).dot(*self.up.at(*f as usize / 3)) > rl(1e-6) * self.wide(*f, p).len()
+                self.wide(*f, w).norm().dot(*self.up.at(*f as usize / 3)) > rl(0.5)
             }) {
                 let to = *self.of.at(next(h) as usize);
                 for f in fan {
@@ -1276,13 +1275,22 @@ impl Flats<'_> {
 fn even(vs: &Vec<V3>, ts: &mut Vec<[u32; 3]>, near: &Vec<bool>) {
     let mut m = Flats { vs, of: Vec::new(), twin: Vec::new(), up: Vec::new() };
     let mut out = room(ts.len());
+    let mut todo = Vec::new();
     for t in &*ts {
         if t.iter().any(|v| *near.at(*v as usize)) {
             let [a, b, c] = t.map(|i| *vs.at(i as usize));
             let (x, y) = angle(a, b, c);
-            m.up.put(if y > rl(1e-6) * (x.abs() + y) { b.sub(a).cross(c.sub(a)).norm() } else { V3::zero() });
+            let mut up = V3::zero();
+            let flat = y <= rl(1e-6) * (x.abs() + y);
+            if !flat {
+                up = b.sub(a).cross(c.sub(a)).norm();
+            }
+            m.up.put(up);
             for v in t {
                 calm();
+                if flat {
+                    todo.put(m.of.len().u32());
+                }
                 m.of.put(*v);
             }
         } else {
@@ -1292,28 +1300,26 @@ fn even(vs: &Vec<V3>, ts: &mut Vec<[u32; 3]>, near: &Vec<bool>) {
     let n = m.of.len();
     m.twin = filled32(n, NONE);
     m.link();
-    let mut todo = Vec::new();
     // First only the flat triangles go, then points, and what is left is made even.
-    for all in [false, true] {
-        let mut seen = filled(if all { vs.len() } else { 0 }, false);
-        for h in 0..n.u32() {
-            let v = *m.of.at(h as usize) as usize;
-            if all && v != NONE as usize && !*seen.at(v) {
-                *seen.at_mut(v) = true;
-                if m.fan(h, &mut todo) {
-                    m.drop(&todo);
-                }
+    m.settle(&mut todo);
+    let mut seen = filled(vs.len(), false);
+    for h in 0..n.u32() {
+        let v = *m.of.at(h as usize) as usize;
+        if v != NONE as usize && !*seen.at(v) {
+            *seen.at_mut(v) = true;
+            if m.fan(h, &mut todo) {
+                m.drop(&todo);
             }
         }
-        discard(seen);
-        todo.clear();
-        for h in 0..n.u32() {
-            if all && h < *m.twin.at(h as usize) || *m.up.at(h as usize / 3) == V3::zero() {
-                todo.put(h);
-            }
-        }
-        m.settle(&mut todo);
     }
+    discard(seen);
+    todo.clear();
+    for h in 0..n.u32() {
+        if h < *m.twin.at(h as usize) {
+            todo.put(h);
+        }
+    }
+    m.settle(&mut todo);
     discard(todo);
     for t in m.of.chunks(3) {
         if *t.at(0) != NONE {
@@ -1839,14 +1845,11 @@ pub fn make_icosphere(r: Real, subdiv: usize) -> BoxMesh {
 #[inline(never)]
 pub fn extrude2d(pts: &Vec<(Real, Real)>, z0: Real, z1: Real) -> BoxMesh {
     // A point given twice in a row would be a side without a direction.
-    let mut own: Vec<(Real, Real)> = room(pts.len());
-    for p in pts {
-        if own.last() != Some(p) {
-            own.put(*p);
+    let mut own = room(pts.len());
+    for i in 0..pts.len() {
+        if pts[i] != pts[(i + 1) % pts.len()] {
+            own.put(pts[i]);
         }
-    }
-    while own.len() > 1 && own.last() == own.first() {
-        own.pop();
     }
     let pts = &own;
     // Bottom below top whichever order they come in, or the solid is inside out.
