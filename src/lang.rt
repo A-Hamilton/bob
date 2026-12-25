@@ -1696,9 +1696,9 @@ fn sym_val(s: &str) -> Value {
 
 /// Puts the items of the list `xs` behind those in `to`.
 #[inline(never)]
-fn add_items(xs: Box<Vec<Value>>, to: &mut Vec<Value>) {
-    for x in *xs {
-        to.put(x);
+fn add_items(xs: &mut Vec<Value>, to: &mut Vec<Value>) {
+    for x in xs {
+        to.put(std::mem::replace(x, Value::None));
     }
 }
 
@@ -2667,13 +2667,13 @@ impl Interp {
                 Ok(list_val(out))
             }
             Expr::Flat(inner) => match self.eval(inner)? {
-                Value::List(groups) => {
+                Value::List(mut groups) => {
                     let mut out = Vec::new();
-                    for g in *groups {
+                    for g in groups.iter_mut() {
                         calm();
                         match g {
                             Value::List(xs) => add_items(xs, &mut out),
-                            v => out.put(v),
+                            v => out.put(std::mem::replace(v, Value::None)),
                         }
                     }
                     Ok(list_val(out))
@@ -4845,31 +4845,18 @@ pub fn point_tri_dist(p: V3, a: V3, b: V3, c: V3) -> Real {
     p.sub(a.add(ab.mul(v)).add(ac.mul(w))).len()
 }
 
-fn binop(op: u8, a: Value, b: Value) -> Result<Value, Fail> {
-    match (a, b) {
+fn binop(op: u8, mut a: Value, mut b: Value) -> Result<Value, Fail> {
+    let r = match (&mut a, &mut b) {
         (Value::Num(x), Value::Num(y)) => {
-            let r = match op {
+            let (x, y) = (*x, *y);
+            return Ok(Value::Num(match op {
                 OP_ADD => x + y,
                 OP_SUB => x - y,
                 OP_MUL => x * y,
-                OP_DIV => {
-                    if y == rl(0.0) {
-                        return Err(fail(st("division by zero")));
-                    }
-                    x / y
-                }
-                OP_FLOOR_DIV => {
-                    if y == rl(0.0) {
-                        return Err(fail(st("division by zero")));
-                    }
-                    (x / y).floor()
-                }
-                OP_MOD => {
-                    if y == rl(0.0) {
-                        return Err(fail(st("modulo by zero")));
-                    }
-                    x - y * (x / y).floor()
-                }
+                OP_DIV | OP_FLOOR_DIV | OP_MOD if y == rl(0.0) => return Err(fail(st(if op == OP_MOD { "modulo by zero" } else { "division by zero" }))),
+                OP_DIV => x / y,
+                OP_FLOOR_DIV => (x / y).floor(),
+                OP_MOD => x - y * (x / y).floor(),
                 OP_POW => x.powf(y),
                 OP_EQ => bool_num(x == y),
                 OP_NE => bool_num(x != y),
@@ -4878,35 +4865,35 @@ fn binop(op: u8, a: Value, b: Value) -> Result<Value, Fail> {
                 OP_LE => bool_num(x <= y),
                 OP_GE => bool_num(x >= y),
                 _ => return Err(words!(m!("unknown operator "), op_name(op))),
-            };
-            Ok(Value::Num(r))
+            }));
         }
-        (Value::Str(x), y) if op == OP_ADD => Ok(text_val(cat!(x, show(&y)))),
-        (x, Value::Str(y)) if op == OP_ADD => Ok(text_val(cat!(show(&x), y))),
-        (Value::Str(x), Value::Str(y)) if op == OP_EQ || op == OP_NE => Ok(Value::Num(bool_num(is(&x, &y) == (op == OP_EQ)))),
-        (Value::Sym(x), Value::Sym(y)) if op == OP_EQ => Ok(Value::Num(bool_num(is(&x, &y)))),
-        (Value::List(mut x), Value::List(y)) if op == OP_ADD => {
-            add_items(y, &mut x);
-            Ok(list_val(*x))
+        (Value::Str(x), y) if op == OP_ADD => Ok(text_val(cat!(x, show(y)))),
+        (x, Value::Str(y)) if op == OP_ADD => Ok(text_val(cat!(show(x), y))),
+        (Value::Str(x), Value::Str(y)) if op == OP_EQ || op == OP_NE => Ok(Value::Num(bool_num(is(x, y) == (op == OP_EQ)))),
+        (Value::Sym(x), Value::Sym(y)) if op == OP_EQ => Ok(Value::Num(bool_num(is(x, y)))),
+        (Value::List(x), Value::List(y)) if op == OP_ADD => {
+            add_items(y, x);
+            Ok(std::mem::replace(&mut a, Value::None))
         }
         (Value::List(x), Value::Num(s)) if op == OP_MUL || op == OP_DIV => {
-            let mut x = x;
+            let mut all = true;
             for v in x.iter_mut() {
                 match v {
-                    Value::Num(n) => *n = if op == OP_MUL { *n * s } else { *n / s },
-                    _ => return Err(m!("vector arithmetic needs numbers").fail()),
+                    Value::Num(n) => *n = if op == OP_MUL { *n * *s } else { *n / *s },
+                    _ => all = false,
                 }
             }
-            Ok(Value::List(x))
+            if all { Ok(std::mem::replace(&mut a, Value::None)) } else { Err(m!("vector arithmetic needs numbers").fail()) }
         }
         (Value::Mesh(x), Value::Mesh(y)) => match op {
-            OP_ADD => Ok(mesh_val(boolean(&x, &y, Op::Union))),
-            OP_SUB => Ok(mesh_val(boolean(&x, &y, Op::Subtract))),
-            OP_MUL => Ok(mesh_val(boolean(&x, &y, Op::Intersect))),
+            OP_ADD | OP_SUB | OP_MUL => Ok(mesh_val(boolean(x, y, if op == OP_ADD { Op::Union } else if op == OP_SUB { Op::Subtract } else { Op::Intersect }))),
             _ => Err(words!("cannot apply ", op_name(op), w!(" to meshes"))),
         },
         (a, b) => Err(words!("cannot apply '", op_name(op), w!("' to a "), a.kind(), w!(" and a "), b.kind())),
-    }
+    };
+    discard(a);
+    discard(b);
+    r
 }
 
 #[inline(never)]
