@@ -6,6 +6,9 @@
     python3 tools/native/build.py macos        target/bob-macos-arm64, with Metal; only on a Mac, with Xcode's Command Line Tools
     python3 tools/native/build.py macos-intel  target/bob-macos-x86_64, on the processor alone; only on a Mac
     python3 tools/native/build.py linux        target/bob-linux-rust: the same code on Linux, for tests
+    python3 tools/native/build.py windows-noavx    target/bob-windows-x86_64-noavx.exe and
+    python3 tools/native/build.py linux-noavx      target/bob-linux-x86_64-noavx, for every 64-bit processor from Intel
+                                               and AMD, those without AVX2 too: slower, the same results
 
 Needs rustc and cargo 1.97 with `rustup component add rust-src`; for another system than this one also `rustup target
 add` of its target, and for Windows llvm-dlltool. Set RUSTC, CARGO or DLLTOOL to name another one, BOB_SYSROOT for a
@@ -15,6 +18,7 @@ import hashlib
 import importlib.util
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +38,8 @@ TARGETS = {
     "macos": ("aarch64-apple-darwin", "bob-macos-arm64"),
     "macos-intel": ("x86_64-apple-darwin", "bob-macos-x86_64"),
     "linux": ("x86_64-unknown-linux-gnu", "bob-linux-rust"),
+    "windows-noavx": ("x86_64-pc-windows-gnu", "bob-windows-x86_64-noavx.exe"),
+    "linux-noavx": ("x86_64-unknown-linux-musl", "bob-linux-x86_64-noavx"),
 }
 # Windows' own libraries as rustc's makers pack them for its GNU target: only names to link against.
 MINGW = ("https://static.rust-lang.org/dist/2026-07-09/rust-mingw-1.97.0-x86_64-pc-windows-gnu.tar.xz",
@@ -93,6 +99,22 @@ def windows(work):
          ('memory("/proc/self/status", "VmHWM:")', "crate::host::memory().1"))
 
 
+def noavx(work):
+    """For processors without AVX2, and even AVX: sse2.rs has what is a call into the C library then."""
+    shutil.copy(HERE / "sse2.rs", work)
+    edit(work / "main.rs", ("mod host;", "mod host;\nmod sse2;"))
+    edit(work / "real.rs", *((f"self.0.{f}()", f"crate::sse2::{f}(self.0)") for f in ("floor", "ceil", "round", "trunc")))
+    edit(work / "render/lanes.rs", ("f64::floor", "crate::sse2::floor"))
+    edit(work / "elementary.rs",
+         ("a.mul_add(b, -p)", "crate::sse2::lost(a, b, p)"),
+         ("(exponent * 0.5).floor()", "crate::sse2::floor(exponent * 0.5)"),
+         ("(high * 1.4426950408889634).round_ties_even()", "crate::sse2::round_even(high * 1.4426950408889634)"),
+         ("x.trunc()", "crate::sse2::trunc(x)"))
+    s = (work / "elementary.rs").read_text(encoding="utf-8").replace(".mul_add(", ".fused(")
+    s = re.sub(r"^(mod \w+ \{)$", r"\1\n    use crate::sse2::Fused as _;", s, flags=re.M)
+    (work / "elementary.rs").write_text(s, encoding="utf-8", newline="\n")
+
+
 def mingw(sysroot, target):
     """The folder with Windows' import libraries: rustup has it only where rustc itself is of the GNU kind."""
     libs = Path(sysroot) / "lib/rustlib" / target / "lib/self-contained"
@@ -131,7 +153,7 @@ def dlltool():
     raise ValueError("Missing llvm-dlltool, which is in LLVM's package (Debian and Ubuntu: llvm). DLLTOOL names another one.")
 
 
-def compile(work, target, out, *more, std=True):
+def compile(work, target, out, *more, std=True, cpu="x86-64-v3"):
     """rustc over main.rs in `work`: one program that needs no file beside it.
 
     With `std`, cargo compiles the standard library along, without the parts that print a backtrace. No panic of
@@ -140,8 +162,8 @@ def compile(work, target, out, *more, std=True):
     sysroot = os.environ.get("BOB_SYSROOT") or subprocess.check_output([rustc, "--print", "sysroot"], text=True).strip()
     flags = [f"--sysroot={sysroot}", "-Awarnings"]
     if target.startswith("x86_64"):
-        # As the Linux file: AVX2 and fused multiply-add. host.rs looks for them first.
-        flags += ["-Ctarget-cpu=x86-64-v3"]
+        # Unless told otherwise as the Linux file: AVX2 and fused multiply-add. host.rs looks for them first.
+        flags += [f"-Ctarget-cpu={cpu}"]
     if "windows" in target:
         # The stack of the first thread, 1 MB otherwise: a script may call itself, as on Linux.
         flags += ["-Clinker=rust-lld", "-Clink-self-contained=yes", f"-L{mingw(sysroot, target)}",
@@ -191,11 +213,15 @@ def build(name, out=None):
             (work / "render").mkdir()
             shutil.copy(HERE.parent / "metal/lanes.rs", work / "render")
         host(work)
-        if name != "linux":
+        if "linux" not in name:
             words(work)
-        if name == "windows":
+        if "windows" in name:
             windows(work)
-        compile(work, target, out, *more)
+        cpu = "x86-64-v3"
+        if "noavx" in name:
+            noavx(work)
+            cpu = "x86-64"
+        compile(work, target, out, *more, cpu=cpu)
     print(f"Built {out}, {out.stat().st_size} bytes")
 
 

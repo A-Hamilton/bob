@@ -112,7 +112,8 @@ Each system gets one small program of its own that needs nothing beside it, chec
 SHA256SUMS: 64-bit Linux, Windows (`bob.exe`) and macOS, with [Metal](tools/metal/README.md) on Apple
 Silicon. The Linux file is the one that is proved. The others are [the same sources](tools/native/README.md)
 compiled with rustc, and experimental until people have used them. GitHub's machines build and test them for each
-release, and only a program that gives the same models as the Linux file, byte for byte, is put on it. Where
+release, and only a program that gives the same models as the Linux file, byte for byte, is put on it. Processors
+without AVX2 get such a program too, on Linux and Windows: the installers look at the processor. Where
 there is none that runs, the installers go back to the Linux file, in WSL on Windows and in Docker on a Mac. They
 also save `skills/bob/SKILL.md` as a Claude Code skill; for other agents, put it wherever the agent reads its
 instructions.
@@ -151,6 +152,8 @@ curl -LO https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64
 curl -LO https://github.com/bndrwe/bob/releases/latest/download/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS && chmod +x bob-linux-x86_64
 ```
+
+If it stops with "Illegal instruction", the processor has no AVX2: take `bob-linux-x86_64-noavx` instead.
 
 </details>
 
@@ -347,8 +350,9 @@ Prerequisites are in [bench/README.md](bench/README.md).
 
 ## Compatibility
 
-- **Runs on:** 64-bit Linux, Windows and macOS 13 or later, on Intel and AMD processors from about 2013 on
-  (AVX2) and on Apple Silicon. The programs for Windows and macOS are built and tested on GitHub's machines and
+- **Runs on:** 64-bit Linux, Windows 10 or later and macOS 13 or later, on every 64-bit Intel and AMD processor and
+  on Apple Silicon. Those without AVX2 (most before 2013, and cheap ones long after) have a slower program of their
+  own on Linux and Windows, which is not the proved one. The programs for Windows and macOS are built and tested on GitHub's machines and
   experimental until people have used them ([details](tools/native/README.md)).
 - **Renders on:** the CPU, on every core. Or a graphics card, with [`bob-gpu`](tools/gpu/README.md), a separate download: NVIDIA on Linux and
   Windows, AMD experimental. Experimental builds:

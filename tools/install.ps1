@@ -1,7 +1,7 @@
 # Installs Bob on Windows: bob.exe, the MCP server (tools/mcp/bob-mcp.py) and `bob-live` (live preview in a
 # browser, tools/live), which need Python 3, and the agent skill. Nothing else is needed, no administrator either.
-# Where bob.exe cannot be had or does not run, the Linux program is put in WSL and `bob` calls that;
-# $env:BOB_WSL = '1' asks for it.
+# Processors without AVX2 get a bob.exe of their own. Where neither can be had or runs, the Linux program is put in
+# WSL and `bob` calls that; $env:BOB_WSL = '1' asks for it.
 # Usage (PowerShell):  irm https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'  # drawing the bar makes downloads many times slower in PowerShell 5
@@ -40,7 +40,9 @@ $native = $false
 if ($env:BOB_WSL -ne '1') {
     # The bob already installed stays unless the new one runs.
     $new = Join-Path $bin 'bob-new.exe'
-    if (Get-Bob 'bob-windows-x86_64.exe' $new) {
+    # The first one looks at the processor and ends at once without AVX2; the second one runs on every 64-bit one.
+    foreach ($name in 'bob-windows-x86_64.exe', 'bob-windows-x86_64-noavx.exe') {
+        if ($native -or -not (Get-Bob $name $new)) { continue }
         try { $v = (& $new version | Out-String).Trim() } catch { $v = '' }
         if ($LASTEXITCODE -eq 0 -and $v) {
             # A bob that is running can be renamed, not overwritten.
@@ -71,7 +73,10 @@ else {
     # Download on the Windows side, then copy into the WSL home folder.
     $tmp = Join-Path $env:TEMP ("bob-linux-x86_64-$([IO.Path]::GetRandomFileName())")
     try {
-        if (-not (Get-Bob 'bob-linux-x86_64' $tmp)) { throw 'Bob could not be downloaded.' }
+        $name = 'bob-linux-x86_64'
+        wsl.exe -e grep -qw avx2 /proc/cpuinfo
+        if ($LASTEXITCODE -eq 1) { $name += '-noavx' }
+        if (-not (Get-Bob $name $tmp)) { throw "Bob could not be downloaded ($name)." }
         $wslHome = (wsl.exe -e sh -c 'cd && pwd').Trim()
         if ($LASTEXITCODE -ne 0 -or -not $wslHome) { throw 'Could not find the home folder inside WSL.' }
         $wslTmp = (wsl.exe -e wslpath -a ($tmp -replace '\\', '/')).Trim()

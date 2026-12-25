@@ -265,6 +265,92 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: "tested-${{ runner.os }}", path: "${{ env.BOB }}", overwrite: true }
 
+  # The two programs for processors without AVX2 (tools/native/README.md). The machines here have it, so an emulator
+  # plays the old ones, for the Linux program; the one for Windows is the same code, and is looked through for newer
+  # instructions.
+  noavx-build:
+    needs: [linux, reference]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal --component rust-src --no-self-update --target x86_64-pc-windows-gnu --target x86_64-unknown-linux-musl
+      - run: command -v llvm-dlltool || { sudo apt-get update -qq && sudo apt-get install -y -qq llvm; }
+      - name: Multiply-add and rounding without the instructions for it
+        run: rustc -O --edition=2021 --test tools/native/sse2.rs -o "$RUNNER_TEMP/sse2" && "$RUNNER_TEMP/sse2"
+      - run: python3 tools/native/build.py linux-noavx
+      - run: python3 tools/native/build.py windows-noavx
+      - uses: actions/upload-artifact@v4
+        with: { name: noavx, path: "target/bob-*-noavx*", overwrite: true }
+
+  noavx:
+    needs: [linux, noavx-build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, name: linux, file: bob-linux-x86_64-noavx, python: python3 }
+          - { runner: windows-latest, name: windows, file: bob-windows-x86_64-noavx.exe, python: python }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      BOB: target/${{ matrix.file }}
+      PYTHONUTF8: 1
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: reference, path: target }
+      - uses: actions/download-artifact@v4
+        with: { name: noavx, path: target }
+      - name: Starts, with the version of the release, and renders
+        id: starts
+        run: |
+          chmod +x $BOB
+          $BOB version
+          [ "v$($BOB version | awk 'NR == 1 {print $2}' | tr -d '\r')" = "${{ needs.linux.outputs.tag }}" ]
+          $BOB eval examples/teapot.pipe --render target/teapot.png --size 640x480 --spp 64
+        timeout-minutes: 5
+      - name: Same results as the Linux file
+        if: ${{ !cancelled() && steps.starts.outcome == 'success' }}
+        run: ${{ matrix.python }} tools/native/compare.py check target/same.json
+        timeout-minutes: 10
+      - name: Names of files, encodings, patterns, exit codes, Ctrl+C
+        if: ${{ !cancelled() && steps.starts.outcome == 'success' }}
+        run: ${{ matrix.python }} tools/native/test_program.py -v
+        timeout-minutes: 5
+      - name: MCP server
+        if: ${{ !cancelled() && steps.starts.outcome == 'success' }}
+        run: BOB="$PWD/$BOB" ${{ matrix.python }} tools/mcp/test_mcp.py -v
+        timeout-minutes: 5
+      - name: No instruction in it that came after the first 64-bit processors
+        if: ${{ !cancelled() && steps.starts.outcome == 'success' && matrix.name == 'linux' }}
+        run: |
+          for f in target/bob-*-noavx*; do
+            objdump -d --no-show-raw-insn "$f" | awk '{print $2}' > target/words.txt
+            [ "$(wc -l < target/words.txt)" -gt 100000 ]
+            if grep -xE 'v[a-z0-9]+|round[sp][sd]|popcnt|lzcnt|p?blendv.*|pshufb|insertps|p(insr|extr)[bdq]|ptest|pmulld|mulx|andn' target/words.txt; then
+              exit 1
+            fi
+          done
+        timeout-minutes: 5
+      - name: On processors of 2011, 2008 and 2003, played by an emulator
+        if: ${{ !cancelled() && steps.starts.outcome == 'success' && matrix.name == 'linux' }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
+          for cpu in SandyBridge Nehalem Opteron_G1; do
+            printf '#!/bin/sh\nexec qemu-x86_64 -cpu %s %s "$@"\n' $cpu "$PWD/$BOB" > "$RUNNER_TEMP/$cpu"
+            chmod +x "$RUNNER_TEMP/$cpu"
+            BOB="$RUNNER_TEMP/$cpu" python3 tools/native/compare.py check target/same.json bench/cases/ "picture of examples/teapot"
+          done
+        timeout-minutes: 30
+      # Only a program that passed everything above gets here.
+      - uses: actions/upload-artifact@v4
+        with: { name: "tested-noavx-${{ matrix.name }}", path: "${{ env.BOB }}", overwrite: true }
+
   macos:
     needs: [linux, reference]
     strategy:
@@ -431,7 +517,7 @@ jobs:
 
   # The only job after the first that changes the release, but for the one of bob-fbx. It runs whatever became of the others, and only one at a time.
   attach:
-    needs: [linux, windows, macos, gpu]
+    needs: [linux, windows, noavx, macos, gpu]
     if: ${{ always() && needs.linux.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -490,7 +576,8 @@ jobs:
             echo "$list:"; cat "new/$list/$list"
             again gh release upload "$TAG" "new/$list/$list" --clobber
           }
-          sums SHA256SUMS bob-linux-x86_64 bob-windows-x86_64.exe bob-macos-arm64 bob-macos-x86_64
+          sums SHA256SUMS bob-linux-x86_64 bob-windows-x86_64.exe bob-macos-arm64 bob-macos-x86_64 \
+            bob-linux-x86_64-noavx bob-windows-x86_64-noavx.exe
           sums SHA256SUMS-gpu bob-gpu-linux-x86_64 bob-gpu-windows-x86_64.exe
           exit $missing
 

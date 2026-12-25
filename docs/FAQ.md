@@ -144,7 +144,9 @@ face topology.
 Yes, each with a program of its own that needs nothing beside it. The installers fetch it and check it
 against the release's SHA256SUMS.
 
-- **Linux x86-64:** the main program, the one that is proved.
+- **Linux x86-64:** the main program, the one that is proved. It needs a processor with AVX2.
+- **Older processors:** without AVX2 there are `bob-linux-x86_64-noavx` and `bob-windows-x86_64-noavx.exe`. The
+  installers take them by themselves. They are not proved.
 - **Windows:** `bob.exe`, for PowerShell, cmd and Git Bash. If it does not run on a machine, the installer
   puts the Linux program in WSL and `bob` calls that; `$env:BOB_WSL = '1'` asks for it.
 - **macOS:** one program for Apple Silicon, which renders with [Metal](../tools/metal/README.md) or on the
@@ -153,15 +155,19 @@ against the release's SHA256SUMS.
   OrbStack or Colima). `BOB_NATIVE=0` asks for Docker. On Apple Silicon that uses QEMU, because Docker's default
   Rosetta emulation gives wrong bevels and hangs on cuts ([#34](https://github.com/bndrwe/bob/issues/34)).
 
-The programs for Windows and macOS are the same sources compiled with rustc
+The programs for Windows, macOS and older processors are the same sources compiled with rustc
 ([tools/native](../tools/native/README.md)). They are not proved, and experimental until people have used them.
-GitHub's Windows machines and Macs test them for each release: a program is only put on it if it gives the same
+GitHub's machines test them for each release: a program is only put on it if it gives the same
 models as the Linux program, byte for byte, and passes the other tests. A separate [CPU build with Rattle](../tools/macos/README.md) exists for Apple Silicon.
 
 ## What are the system requirements?
 
 - One program of about 1.27 MB (1,265,737 bytes on Linux), no libraries to install and no extra data files.
-- On Intel and AMD, a processor with AVX2: from about 2013 on.
+- Any 64-bit processor from Intel or AMD, or Apple Silicon. The usual programs need AVX2, which most processors
+  since 2013 have, but not every Pentium, Celeron and Atom. For the others there are programs that end in `-noavx`:
+  the same models and pictures, but pictures take about twice as long as on the same machine with AVX2.
+  `bob-gpu`, `bob-fbx` and the program for Intel Macs have no such version.
+- On Windows, Windows 10 or later.
 - Modeling is light. On Bob's published benchmark set (4-core machine) peak memory
   was 1.91 MB on average, and 1.2 to 3.5 MB per part.
 - The release renderer is a CPU path tracer. It uses every core by default (`render(threads=)`

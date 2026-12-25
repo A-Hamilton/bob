@@ -23,7 +23,8 @@ WINDOWS = os.name == "nt"
 PWSH = os.environ.get("PWSH") or shutil.which("pwsh") or shutil.which("powershell")
 PROGRAM = '#!/bin/sh\n[ "$1" = version ] && echo "bob 9 %s"\n'
 BROKEN = "#!/bin/sh\nexit 9\n"
-FILES = ("bob-linux-x86_64", "bob-macos-arm64", "bob-macos-x86_64", "bob-windows-x86_64.exe")
+FILES = ("bob-linux-x86_64", "bob-macos-arm64", "bob-macos-x86_64", "bob-windows-x86_64.exe",
+         "bob-linux-x86_64-noavx", "bob-windows-x86_64-noavx.exe")
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -118,6 +119,18 @@ class Shell(Case):
             self.assertTrue((self.bin / name).exists(), name)
         self.assertTrue((self.dir / "home/.claude/skills/bob/SKILL.md").exists())
 
+    def test_linux_without_avx2(self):
+        for flags, name in (("flags\t\t: fpu sse2 fma avx2 bmi1 bmi2", FILES[0]), ("flags\t\t: fpu sse2 avx", FILES[4]),
+                            ("flags\t\t: fpu avx2x bmi1 bmi2 fma sse2", FILES[4]), ("", FILES[0])):
+            self.tool("sed", '#!/bin/sh\ncase "$*" in\n*/proc/cpuinfo) echo "%s" ;;\n*) exec %s "$@" ;;\nesac\n' % (flags, shutil.which("sed")))
+            self.install("Linux", "x86_64")
+            self.assertEqual(self.version(), "bob 9 " + name)
+        # A release without it says which file is missing, and what works stays.
+        self.tool("sed", '#!/bin/sh\ncase "$*" in\n*/proc/cpuinfo) echo "flags : fpu" ;;\n*) exec %s "$@" ;;\nesac\n' % shutil.which("sed"))
+        self.release("release", {FILES[0]: PROGRAM % "x"})
+        self.assertIn(FILES[4], self.install("Linux", "x86_64", ok=False))
+        self.assertEqual(self.version(), "bob 9 " + FILES[0])
+
     def test_mac_takes_its_own_program(self):
         for machine, name in (("arm64", "bob-macos-arm64"), ("x86_64", "bob-macos-x86_64")):
             self.install("Darwin", machine, docker=True)
@@ -193,8 +206,8 @@ class PowerShell(Case):
         script = self.dir / "install.ps1"
         script.write_text(("" if WINDOWS else STANDINS) + (ROOT / "tools/install.ps1").read_text(), encoding="utf-8")
         if wsl:  # answers what the installer asks WSL
-            self.tool("wsl.exe", '#!/bin/sh\nif [ "$1" = -e ]; then shift; fi\ncase "$*" in\nversion) echo "bob 9 wsl" ;;\n'
-                                 '*"cd && pwd"*) echo /home/x ;;\nwslpath*) echo /mnt/c/x ;;\nesac\nexit 0\n')
+            self.tool("wsl.exe", '#!/bin/sh\n[ "$2" = grep ] && exit ${NO_AVX2:-0}\n[ "$2" = cp ] && cp "$4" "$HOME/in-wsl"\nif [ "$1" = -e ]; then shift; fi\ncase "$*" in\nversion) echo "bob 9 wsl" ;;\n'
+                                 '*"cd && pwd"*) echo /home/x ;;\nwslpath*) echo "$3" ;;\nesac\nexit 0\n')
             more["PATH"] = str(self.dir / "tools") + os.pathsep + os.environ["PATH"]
         r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
                            env=self.env(**more), text=True, capture_output=True, timeout=180)
@@ -229,6 +242,16 @@ class PowerShell(Case):
                 p.communicate(b"b = box(1)\n")
                 self.assertEqual(p.returncode, 0)
 
+    @unittest.skipIf(WINDOWS, "this machine has AVX2")
+    def test_without_avx2(self):
+        # The usual program ends with an error there.
+        self.release("release", {FILES[3]: BROKEN, FILES[5]: PROGRAM % "noavx"})
+        self.assertIn("bob 9 noavx installed in", self.install())
+        self.assertIn("bob.exe", self.names())
+
+    def in_wsl(self):
+        return (self.dir / "home/in-wsl").read_text()
+
     @unittest.skipIf(WINDOWS, "WSL is made up here")
     def test_wsl_is_the_way_back(self):
         for programs, sums in (({FILES[0]: PROGRAM % "x"}, None), ({FILES[0]: PROGRAM % "x", FILES[3]: BROKEN}, None),
@@ -240,6 +263,9 @@ class PowerShell(Case):
             self.assertNotIn("bob.exe", self.names())
         self.release("release", {name: PROGRAM % name for name in FILES})
         self.assertIn("bob 9 wsl installed in", self.install(wsl=True, BOB_WSL="1"))
+        self.assertIn("bob 9 bob-linux-x86_64", self.in_wsl())
+        self.install(wsl=True, BOB_WSL="1", NO_AVX2="1")
+        self.assertIn("bob 9 bob-linux-x86_64-noavx", self.in_wsl())
         self.assertIn("bob 9 bob-windows-x86_64.exe installed in", self.install(wsl=True))
         self.assertIn("bob.exe", self.names())
 
