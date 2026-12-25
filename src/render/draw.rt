@@ -16,9 +16,6 @@ pub struct View {
     r: V3,
     u: V3,
     far: Real,
-    /// The middle.
-    cx: Real,
-    cy: Real,
     w: usize,
     h: usize,
     /// How far off what it sees still matters.
@@ -78,6 +75,12 @@ fn few(n: usize) -> usize {
 }
 
 impl View {
+    /// Its middle.
+    #[inline(always)]
+    fn mid(&self) -> (Real, Real) {
+        (self.w.f() * rl(0.5), self.h.f() * rl(0.5))
+    }
+
     /// Pixel and way ahead.
     #[inline(never)]
     fn see(&self, p: V3) -> V3 {
@@ -90,7 +93,8 @@ impl View {
     fn place(&self, p: &V3) -> V3 {
         let q = self.see(*p);
         let k = if self.far > rl(0.0) { rl(1.0) } else { 1.0 / q.z };
-        v3(self.cx + q.x * k, self.cy - q.y * k, (1.0 - q.z * self.far) * k)
+        let (cx, cy) = self.mid();
+        v3(cx + q.x * k, cy - q.y * k, (1.0 - q.z * self.far) * k)
     }
 
     /// Puts the corners c into q as x, y and 1 times how far off each is, 1 if nothing gets smaller, and then their
@@ -99,11 +103,12 @@ impl View {
     fn shape(&self, c: &[V3; 3], q: &mut [V3; 4]) -> (V3, V3) {
         let (mut lo, mut hi) = (V3::splat(rl(1e9)), V3::splat(rl(-1e9)));
         let mut deep = [rl(0.0); 3];
+        let (cx, cy) = self.mid();
         for (i, p) in c.iter().enumerate() {
             let p = self.see(*p);
             deep[i % 3] = 1.0 - p.z * self.far;
             let w = if self.far > rl(0.0) { rl(1.0) } else { p.z };
-            q[i % 4] = v3(self.cx * w + p.x, self.cy * w - p.y, w);
+            q[i % 4] = v3(cx * w + p.x, cy * w - p.y, w);
             let k = 1.0 / w;
             let p = q[i % 4].mul(k);
             (lo, hi) = if w > rl(1e-3) { (lo.min(v3(p.x, p.y, w)), hi.max(v3(p.x, p.y, w))) } else { (V3::splat(rl(-1e9)), v3(rl(1e9), rl(1e9), hi.z)) };
@@ -115,7 +120,8 @@ impl View {
     /// The ray through a point of the picture, 1 m ahead long.
     #[inline(always)]
     fn ray(&self, x: Real, y: Real) -> (V3, V3) {
-        let off = self.r.mul((x - self.cx) / self.r.len2()).sub(self.u.mul((y - self.cy) / self.u.len2()));
+        let (cx, cy) = self.mid();
+        let off = self.r.mul((x - cx) / self.r.len2()).sub(self.u.mul((y - cy) / self.u.len2()));
         if self.far > rl(0.0) { (self.o.add(off), self.f) } else { (self.o, self.f.add(off)) }
     }
 
@@ -125,7 +131,8 @@ impl View {
         let k = n.dot(p.sub(self.o));
         let (k, c) = if self.far > rl(0.0) { let q = n.dot(self.f) / self.far; (q, 1.0 - k / q) } else { (k, n.dot(self.f) / k) };
         let (x, y) = (n.dot(self.r) / self.r.len2() / k, -n.dot(self.u) / self.u.len2() / k);
-        v3(x, y, c - x * self.cx - y * self.cy)
+        let (cx, cy) = self.mid();
+        v3(x, y, c - x * cx - y * cy)
     }
 
     /// A square of n by n pixels along f, `size` to each side of its middle, 1 m ahead or, up to `deep` ahead,
@@ -134,7 +141,7 @@ impl View {
     fn map(o: &V3, f: &V3, size: Real, n: usize, deep: Real) -> View {
         let (r, u) = onb(*f);
         let k = n.f() * rl(0.5) / size;
-        View { o: *o, f: *f, r: r.mul(k), u: u.mul(k), far: if deep > rl(0.0) { 1.0 / deep } else { deep }, cx: n.f() * rl(0.5), cy: n.f() * rl(0.5), w: n, h: n, reach: rl(1e300) }
+        View { o: *o, f: *f, r: r.mul(k), u: u.mul(k), far: if deep > rl(0.0) { 1.0 / deep } else { deep }, w: n, h: n, reach: rl(1e300) }
     }
 }
 
@@ -292,7 +299,8 @@ pub struct Stage<'a> {
     /// Where all is.
     mid: V3,
     ball: Real,
-    /// The maps of the lamps, each followed by two smaller ones, which have no points if they are not needed.
+    /// The maps of the lamps; of each three, the second and third smaller ones, which have no points if they are
+    /// not needed.
     views: Vec<View>,
     maps: Rows,
     /// The first map and how many of each lamp, and then those of `dirs`.
@@ -542,65 +550,67 @@ impl<'a> Stage<'a> {
     /// metre that it is off. What is far off, and so has a wide shadow, the coarser maps tell.
     #[inline(never)]
     fn lit(&self, map: usize, p: &V3, ng: &V3, soft: Real) -> Real {
+        let v = self.views.at(map);
+        let z = v.place(p).z;
+        // Pixels to a metre there, and how much deeper a metre on is, for a metre off.
+        let (one, e) = if v.far > rl(0.0) { (rl(1.0), v.far) } else { (z, z) };
+        let size = v.r.len();
+        // From a little off the surface, as a curved one is flat between its corners.
+        let a = v.place(&p.on(ng, 1.5 / (size * one)));
+        // The depth that the surface itself has at each point round about.
+        let s = v.plane(p, ng);
         let (mut dark, mut had) = (rl(0.0), false);
         // From the coarsest on. `had` is whether a coarser one had what has a wide shadow.
         for n in 0..few(3) {
             let last = n == 2;
-            let n = map.wrapping_add(1).wrapping_mul(3).wrapping_sub(n.wrapping_add(1));
-            let (v, m) = (self.views.at(n), self.maps.at(n));
-            if v.w == 0 {
+            let n = 2usize.wrapping_sub(n);
+            let m = self.maps.at(map.wrapping_mul(3).wrapping_add(n));
+            if m.is_empty() {
                 continue;
             }
-            let mut a = v.place(p);
-            // Pixels to a metre there, and how much deeper a metre on is, for a metre off.
-            let (one, k, e) = if v.far > rl(0.0) { (rl(1.0), rl(1.0), v.far) } else { (a.z, a.z, a.z) };
-            let scale = v.r.len() * k;
-            if last {
-                // From a little off the surface, as a curved one is flat between its corners.
-                a = v.place(&p.on(ng, 1.5 / scale));
-            }
-            let end = v.cx * 2.0 - 4.5;
-            if !(fmax(a.z, v.far) > rl(0.0) && fmin(a.x, a.y) >= rl(4.5) && fmax(a.x, a.y) <= end) {
+            // How much coarser it is.
+            let c = rl([1.0, 0.25, 0.0625][n % 3]);
+            let row = v.w.wrapping_shr(n.u32_in().wrapping_mul(2));
+            let (x, y) = (a.x * c, a.y * c);
+            if !(fmax(a.z, v.far) > rl(0.0) && fmin(x, y) >= rl(4.5) && fmax(x, y) <= row.f() - rl(4.5)) {
                 if last {
                     return rl(-1.0);
                 }
                 continue;
             }
-            // The depth that the surface itself has at each point round about.
-            let s = v.plane(p, ng);
-            let k = 0.7 / v.r.len() * e;
-            let turn = |x: Real| clamp(x, k * -40.0, k * 40.0);
+            let k = 0.7 / (size * c) * e;
+            let turn = |x: Real| clamp(x / c, k * -40.0, k * 40.0);
             let (sx, sy) = (turn(s.x), turn(s.y));
             let k = if last { k * 2.0 } else { k + (sx.abs() + sy.abs()) * 0.6 };
-            let (x0, y0) = ((a.x - 3.5).floor(), (a.y - 3.5).floor());
+            let (x0, y0) = ((x - 3.5).floor(), (y - 3.5).floor());
             let all = |x: Real| f32x8::splat(x.to_f32());
             let low = |a: f32x8, b: f32x8| a.simd_lt(b).select(a, b);
             let high = |a: f32x8, b: f32x8| a.simd_gt(b).select(a, b);
             let ox = f32x8::from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]);
             let (zero, half) = (f32x8::splat(0.0), f32x8::splat(0.5));
-            let base = all(a.z + (x0 - a.x) * sx + (y0 - a.y) * sy) + ox * all(sx);
-            let mut from = y0.to_usize().wrapping_mul(v.w).wrapping_add(x0.to_usize());
-            let dx = (all(a.x - x0) - ox).abs();
+            let base = all(a.z + (x0 - x) * sx + (y0 - y) * sy) + ox * all(sx);
+            let mut from = y0.to_usize().wrapping_mul(row).wrapping_add(x0.to_usize());
+            let dx = (all(x - x0) - ox).abs();
             // How wide, in points, the shadow of what is one step of depth off is; and for which that is for this map.
-            let (wide, near) = (all(soft * scale / e), all(one));
+            let (wide, near) = (all(soft * size * c * one / e), all(one));
             let (least, most) = (all(rl(if last { 0.0 } else { 1.6 })), all(rl(if had { 7.5 } else { 1e9 })));
             // What only stands before the surface as that goes on into the ground, casts no shadow on it.
             let floor = all(if last { fmax(a.z, rl(0.0)) } else { rl(0.0) });
             let (mut sum, mut any) = (zero, zero);
-            let mut y = rl(0.5);
-            while y < rl(8.0) {
+            let mut i = rl(0.5);
+            while i < rl(8.0) {
                 let d = load(m, from);
-                from = from.wrapping_add(v.w);
-                let over = d - high(base + all(sy * y), floor);
+                from = from.wrapping_add(row);
+                let over = d - high(base + all(sy * i), floor);
                 any = high(any, over);
                 let w = over * wide / high(d, near);
                 let hit = over.simd_gt(all(k)) & w.simd_ge(least) & w.simd_lt(most);
                 if hit.any() {
                     let h = low(high(w, f32x8::splat(1.5)), f32x8::splat(7.0)) * half;
                     let share = |d: f32x8| high(low(h + half - d, f32x8::splat(1.0)), zero) / (h + h);
-                    sum = sum + hit.select(share(dx) * share(all((a.y - y0 - y).abs())), zero);
+                    sum = sum + hit.select(share(dx) * share(all((y - y0 - i).abs())), zero);
                 }
-                y += 1.0;
+                i += 1.0;
             }
             dark += f64::from(sum.reduce_sum());
             if dark >= rl(0.999) {
@@ -738,7 +748,7 @@ impl<'a> Stage<'a> {
             Job::Net(of) => one(self.knots(of, i)),
             Job::Side(sides) => self.sheet(sides.at(i / 2), (0, SIDE), 1, &self.solid, SOLID | 8, Vec::new(), &[]),
             Job::Maps => {
-                let v = self.views.at(i);
+                let v = self.views.at(i / 3);
                 let mut m = self.sheet(v, (0, v.h), 1, &self.solid, SOLID, Vec::new(), &[]);
                 *m.at_mut(1) = small(m.at(0), v.w);
                 let c = small(m.at(1), v.w / 4);
@@ -1265,7 +1275,7 @@ impl<'a> Stage<'a> {
         }
         sort_keys(&mut far);
         for k in 0..self.lamps.len().wrapping_add(WAYS) {
-            let from = self.views.len() / 3;
+            let from = self.views.len();
             // The ways are as suns, but with one map.
             let (kind, pos, dir, cone, much) = match self.lamps.get(k) {
                 Some(l) => (l.kind, l.pos, l.dir, l.cos_out, l.color.max_comp() * l.power),
@@ -1297,20 +1307,13 @@ impl<'a> Stage<'a> {
                     if sun && (way || i < 3) {
                         end = self.fit(&mut v, seen, *far.get(far.len().wrapping_mul(i) / 3).unwrap_or(&u64::MAX)) || way;
                     }
-                    for _ in 0..few(3) {
-                        self.views.put(v);
-                        v.w = if v.w < 128 { 0 } else { v.w / 4 };
-                        v.h = v.w;
-                        v.cx = v.cx * 0.25;
-                        v.cy = v.cx;
-                        (v.r, v.u) = (v.r.mul(rl(0.25)), v.u.mul(rl(0.25)));
-                    }
+                    self.views.put(v);
                 }
                 if end {
                     break;
                 }
             }
-            self.of.put((from, (self.views.len() / 3).wrapping_sub(from)));
+            self.of.put((from, self.views.len().wrapping_sub(from)));
         }
         discard(far);
     }
@@ -1354,7 +1357,7 @@ impl<'a> Stage<'a> {
             self.note(sides.at(side), k % SIDE, k / SIDE, ids.at(side.wrapping_mul(2).wrapping_add(1)).at(k).to_bits(), &mut seen);
         }
         self.aim(&seen);
-        let maps = par_rows(self.views.len(), 3, threads, &Work::Draw(self, Job::Maps));
+        let maps = par_rows(self.views.len().wrapping_mul(3), 3, threads, &Work::Draw(self, Job::Maps));
         swap(&mut self.maps, maps);
         // How light that is, and how much of the light on it comes from other such things.
         let rows = par_rows(TABLE, 1, threads, &Work::Draw(self, Job::Box(&sides, &ids)));
@@ -1375,6 +1378,25 @@ impl<'a> Stage<'a> {
         discard(seen);
         discard(sides);
     }
+
+    /// Draws pass 0 to 2 of `lists` over the picture `pic`.
+    #[inline(never)]
+    fn layer(&mut self, lists: &Vec<Vec<u32>>, front: &mut Rows, pic: &mut Rows, pass: usize, threads: usize) {
+        let layer = par_rows(lists.len().wrapping_mul(2), 2, threads, &Work::Draw(self, Job::Band(lists, front, pass)));
+        if pass == 0 {
+            self.light(&layer, threads);
+        }
+        swap(&mut self.net, Vec::new());
+        let net = par_rows(self.v.h.over(GRID).wrapping_add(5), 1, threads, &Work::Draw(self, Job::Net(&layer)));
+        swap(&mut self.net, net);
+        let rows = par_rows(self.v.h, 1, threads, &Work::Draw(self, Job::Paint(&layer, if pass == 0 { None } else { Some((front, pic)) })));
+        swap(pic, rows);
+        if pass == 0 {
+            swap(front, layer);
+        } else {
+            discard(layer);
+        }
+    }
 }
 
 /// Puts `to` in the place of `x`.
@@ -1389,7 +1411,7 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
     let k = rl(h.f()) * 0.5 / if cam.ortho { cam.ortho_h } else { cam.tan_half };
     let (mid, ball) = (lo.add(hi).mul(rl(0.5)), hi.to(lo) * 0.5 + 1e-3);
     let far = if cam.ortho { 0.25 / (mid.to(cam.pos) + ball) } else { rl(0.0) };
-    let v = View { o: cam.pos, f: cam.fwd, r: cam.right.mul(k), u: cam.up.mul(k), far, cx: rl(w.f()) * 0.5, cy: rl(h.f()) * 0.5, w, h, reach: rl(1e300) };
+    let v = View { o: cam.pos, f: cam.fwd, r: cam.right.mul(k), u: cam.up.mul(k), far, w, h, reach: rl(1e300) };
     let (mut kind, mut clear) = (Vec::new(), false);
     for m in c.mats {
         let thin = m.alpha < rl(1.0) || m.transmission > rl(0.0) && m.metallic < rl(1.0);
@@ -1401,24 +1423,8 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
     let lists = st.sort();
     let (mut front, mut pic): (Rows, Rows) = (Vec::new(), Vec::new());
     // What is solid, and then of glass, water and what is thin the two nearest layers, the farther first.
-    for pass in 0..few(3) {
-        let layer = par_rows(lists.len().wrapping_mul(2), 2, threads, &Work::Draw(&st, Job::Band(&lists, &front, pass)));
-        if pass == 0 {
-            st.light(&layer, threads);
-        }
-        swap(&mut st.net, Vec::new());
-        let net = par_rows(h.over(GRID).wrapping_add(5), 1, threads, &Work::Draw(&st, Job::Net(&layer)));
-        swap(&mut st.net, net);
-        let rows = par_rows(h, 1, threads, &Work::Draw(&st, Job::Paint(&layer, if pass == 0 { None } else { Some((&front, &pic)) })));
-        swap(&mut pic, rows);
-        if pass == 0 {
-            swap(&mut front, layer);
-            if !clear {
-                break;
-            }
-        } else {
-            discard(layer);
-        }
+    for pass in 0..few(if clear { 3 } else { 1 }) {
+        st.layer(&lists, &mut front, &mut pic, pass, threads);
     }
     discard(st);
     discard(lists);
