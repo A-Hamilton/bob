@@ -766,6 +766,33 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     write_frame(picture(it, src, o, k, n, fps, 0)?, o, k, n, fps, written)
 }
 
+/// Renders frames up to `end` of `n`, each the `next` that no thread has yet, and writes it when it
+/// is its `turn`. One that fails stops those after it.
+#[unconfined]
+#[inline(never)]
+fn some_frames(src: &str, o: &Opts, end: usize, n: usize, fps: usize, threads: usize, next: &AtomicUsize, turn: &AtomicUsize, held: Held) -> Result<(), Fail> {
+    let mut it = Interp::new();
+    it.held = held;
+    let mut r = Ok(());
+    while r.is_ok() {
+        let k = next.fetch_add(1, Ordering::Relaxed);
+        if k >= end {
+            break;
+        }
+        let img = picture(&mut it, src, o, k, n, fps, threads);
+        while turn.load(Ordering::Acquire) < k {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if turn.load(Ordering::Acquire) > k {
+            break;
+        }
+        r = img.and_then(|img| write_frame(img, o, k, n, fps, &mut Vec::new())).map(|s| discard(s));
+        turn.store(if r.is_ok() { k.up() } else { usize::MAX }, Ordering::Release);
+    }
+    discard(it);
+    r
+}
+
 /// The room in bytes that the frames rendered at a time may take together, more or less.
 const ROOM: usize = 1 << 30;
 
@@ -781,14 +808,13 @@ fn render_frames(it: &mut Interp, src: &str, o: &Opts, n: usize, fps: usize, col
     while k < n {
         let t = std::time::Instant::now();
         let img = picture(it, src, o, k, n, fps, 0)?;
-        let shared = img.shared;
+        let Held { shared, room, .. } = it.held;
         let alone = rl(t.elapsed().as_secs_f64()) - shared;
-        let size = img.w.times(img.h).times(400).plus(img.tris.times(600));
         stats = write_frame(img, o, k, n, fps, written)?;
         k = k.up();
         // The last frame is made here, for the report, as are those that are too few for all.
         let threads = it.scene.render.threads;
-        let many = threads.min(ROOM / size.max(1)).max(1);
+        let many = threads.min(ROOM / room.max(1)).max(1);
         let turns = n.minus(k).max(1).minus(1) / many;
         let end = k.plus(turns.times(many));
         let gain = turns.f64() * (many.f64() - 1.0) * alone;
@@ -798,40 +824,13 @@ fn render_frames(it: &mut Interp, src: &str, o: &Opts, n: usize, fps: usize, col
         let (next, turn, held) = (AtomicUsize::new(k), AtomicUsize::new(k), it.held);
         let (next, turn) = (&next, &turn);
         let each = threads.plus(many).minus(1) / many;
-        let failed: Vec<Result<(), Fail>> = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             let mut hs = Vec::new();
-            for _ in 0..many {
-                hs.put(scope.spawn_with_stack(1 << 23, move || {
-                    let mut it = Interp::new();
-                    it.held = held;
-                    loop {
-                        let k = next.fetch_add(1, Ordering::Relaxed);
-                        if k >= end {
-                            return Ok(());
-                        }
-                        let img = picture(&mut it, src, o, k, n, fps, each);
-                        loop {
-                            let now = turn.load(Ordering::Acquire);
-                            if now == k {
-                                break;
-                            }
-                            if now > n {
-                                return Ok(());
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                        // One that fails stops those after it.
-                        let done = img.and_then(|img| write_frame(img, o, k, n, fps, &mut Vec::new()));
-                        turn.store(if done.is_ok() { k.up() } else { usize::MAX }, Ordering::Release);
-                        done?;
-                    }
-                }));
+            while hs.len() < many {
+                hs.put(scope.spawn_with_stack(1 << 23, move || some_frames(src, o, end, n, fps, each, next, turn, held)));
             }
-            hs.into_iter().map(|hd| hd.join()).collect()
-        });
-        for r in failed {
-            r?;
-        }
+            hs.into_iter().map(|hd| hd.join()).fold(Ok(()), |a: Result<(), Fail>, b| a.and(b))
+        })?;
         k = end;
     }
     Ok(stats)
