@@ -51,6 +51,7 @@ def convert(name: str, source: str) -> str:
     elif name == "cli":
         # Rattle's write-failure handler takes a message and a source location.
         edit("core::panicking::abort_at(", "write_failed(", 2)
+        edit("film.into_inner().2", 'film.into_inner().expect("a frame panicked").2')
         source += '\nfn write_failed(msg: &str, _: &[u8]) -> ! { panic!("{msg}") }\n'
     elif name == "lang":
         edit("asked.span(", "asked.as_str().span(")
@@ -66,6 +67,8 @@ def convert(name: str, source: str) -> str:
         edit("(dyn Fn() + Sync + Unconditional)", "(dyn Fn() + Sync)")
         # Its locks can not be left broken by a panic, as the program ends with it.
         edit("use std::sync::Mutex;", "use lanes::Mutex;")
+        # rustc's frames are larger than Rattle's, and Windows gives its first thread 16 MB as well.
+        edit("scope.spawn_with_stack(1 << 23, move || f());", 'std::thread::Builder::new().stack_size(1 << 24).spawn_scoped(scope, move || f()).expect("cannot start a thread");')
     elif name == "text":
         edit("use std::simd::cmp::SimdPartialEq;", '#[path = "render/lanes.rs"]\nmod wide;')
         edit("use std::simd::u8x32;", "use wide::u8x32;")

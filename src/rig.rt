@@ -123,10 +123,8 @@ pub struct Bone {
     pub mv: V3,
     /// Whether bind() may use the bone.
     pub on: bool,
-    /// Worked out by `settle`: the motion from rest that the bone gives the points around it, and that
-    /// of the half bone between it and its parent.
+    /// Worked out by `settle`: the motion from rest that the bone gives the points around it.
     motion: Motion,
-    half: Motion,
 }
 
 /// A skeleton: its bones and their names, one word each.
@@ -173,7 +171,7 @@ impl Rig {
 
     /// Adds a bone, or changes bone `i`.
     pub fn set(&mut self, i: usize, head: V3, tail: V3, up: usize) {
-        let b = Bone { head, tail, up, q: Quat::one(), mv: V3::zero(), on: true, motion: Motion::NONE, half: Motion::NONE };
+        let b = Bone { head, tail, up, q: Quat::one(), mv: V3::zero(), on: true, motion: Motion::NONE };
         if i < self.bones.len() { *self.get_mut(i) = b } else { self.bones.put(b) }
     }
 
@@ -190,7 +188,7 @@ impl Rig {
             b.q = b.q.toward(y.q, k);
             b.mv = b.mv.lerp(y.mv, k);
         }
-        self.settle();
+        self.settle(0);
     }
 
     /// Shifts the pose by `p`.
@@ -218,18 +216,16 @@ impl Rig {
         cat!(if self.like == 2 { "mixamorig:" } else { "" }, l, w, r[side.min(2)])
     }
 
-    /// Works out where the pose takes every bone. Gives the first bone without a length.
+    /// Works out where the pose takes every bone from the i-th on, after a change to that one. Gives the
+    /// first bone without a length.
     #[inline(never)]
-    pub fn settle(&mut self) -> Option<usize> {
+    pub fn settle(&mut self, mut i: usize) -> Option<usize> {
         let mut bad = None;
-        let mut i = 0;
         while i < self.bones.len() {
             let up = self.get(i).up;
             let m = if up == ROOT { Motion::NONE } else { self.get(up).motion };
             let b = self.get_mut(i);
-            let j = m.moved(b.head.add(b.mv));
-            b.motion = m.q.mul(b.q).taking(b.head, j);
-            b.half = m.q.mul(b.q.half()).taking(b.head, j);
+            b.motion = m.q.mul(b.q).taking(b.head, m.moved(b.head.add(b.mv)));
             let l = b.tail.sub(b.head).len();
             if !(l > rl(1e-12) && l.is_finite()) && bad.is_none() {
                 bad = Some(i);
@@ -425,13 +421,19 @@ mod heat {
     pub fn bend(m: &mut Mesh, key: u64, rest: Arc<Vec<Rest>>, pose: Value) -> Arc<Bind> {
         let mut pose = pose;
         if let Value::Rig(rig) = &mut pose {
+            // For now the half bones between them and their parents come after the bones.
+            let n = rig.bones.len();
+            for i in 0..n {
+                rig.get_mut(i).on = true;
+                rig.bones.put(*rig.get(i));
+                let b = rig.get_mut(n.plus(i));
+                b.q = b.q.half();
+            }
+            rig.settle(n);
             for (o, r) in m.verts.iter_mut().zip(rest.iter()) {
                 *o = r.bent(rig);
             }
-            for b in rig.bones.iter_mut() {
-                calm();
-                b.on = true;
-            }
+            rig.bones.truncate(n);
         }
         let b = Arc::new(Bind { key, rest, rig: pose, mark: mark(&m.verts, 0) });
         m.drape(Some(b.clone()));
@@ -606,13 +608,10 @@ mod heat {
         /// pose moves nothing.
         #[inline(never)]
         fn bent(&self, rig: &Rig) -> V3 {
-            let n = rig.bones.len();
             let mut o = self.p;
             for (k, w) in self.s.some().iter().enumerate() {
                 if *w > rl(0.0) {
-                    let b = self.s.b[k % 4] as usize;
-                    let t = if b < n { &rig.bones.at(b).motion } else { &rig.bones.at(b.minus(n)).half };
-                    o = o.add(t.moved(self.p).sub(self.p).mul(*w));
+                    o = o.add(rig.bones.at(self.s.b[k % 4] as usize).motion.moved(self.p).sub(self.p).mul(*w));
                 }
             }
             o

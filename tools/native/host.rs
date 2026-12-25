@@ -78,7 +78,7 @@ mod system {
         std::thread::available_parallelism().map_or(4, |n| n.get())
     }
 
-    pub fn place(_: usize) {}
+    pub fn place() {}
 }
 
 /// The program is compiled for processors with AVX2, as Bob's Linux file is: every one from Intel since 2013 and
@@ -104,6 +104,7 @@ fn check_x86() {
 #[cfg(windows)]
 mod system {
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[repr(C)]
     struct Affinity {
@@ -117,6 +118,9 @@ mod system {
         fn GetActiveProcessorGroupCount() -> u16;
         fn GetActiveProcessorCount(group: u16) -> u32;
         fn GetCurrentThread() -> *mut c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GlobalMemoryStatusEx(to: *mut u64) -> i32;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, to: *mut usize, size: u32) -> i32;
         fn SetThreadGroupAffinity(thread: *mut c_void, to: *const Affinity, was: *mut Affinity) -> i32;
     }
 
@@ -132,8 +136,24 @@ mod system {
         if groups > 1 { all.max(here) } else { here }
     }
 
-    /// Puts the calling thread, the `k`th of its kind, in one of the groups, each taking as many as it has processors.
-    pub fn place(k: usize) {
+    /// The memory that is free, and the most that the program has had, in KB.
+    pub fn memory() -> (usize, usize) {
+        let mut all = [0u64; 8]; // MEMORYSTATUSEX: its size, then in bytes; the third is what is free
+        let mut own = [0usize; 9]; // PROCESS_MEMORY_COUNTERS: its size, then the most is the second
+        all[0] = 64;
+        own[0] = 72;
+        // SAFETY: both structures are as large as they say, and neither call keeps a pointer.
+        unsafe {
+            GlobalMemoryStatusEx(all.as_mut_ptr());
+            K32GetProcessMemoryInfo(GetCurrentProcess(), own.as_mut_ptr(), 72);
+        }
+        (all[2] as usize / 1024, own[1] / 1024)
+    }
+
+    /// Puts the calling thread in one of the groups, each taking as many as it has processors.
+    pub fn place() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let k = COUNT.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `to` lives through the call, which keeps no pointer.
         unsafe {
             let groups = GetActiveProcessorGroupCount();

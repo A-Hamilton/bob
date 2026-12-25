@@ -878,6 +878,8 @@ pub fn pierced(m: &Mesh) -> bool {
 /// The outside of a closed surface that passes through itself: its faces are cut where they cross,
 /// and only the pieces stay that have the solid behind them and none in front. What the surface
 /// runs around inside out, as where two offset walls have passed each other, is not solid.
+/// One face stays where two lie on each other.
+#[inline(never)]
 pub fn untangle(m: &Mesh) -> BoxMesh {
     let (lo, hi) = m.bbox();
     // The tolerances of local_polys.
@@ -904,13 +906,20 @@ pub fn untangle(m: &Mesh) -> BoxMesh {
                 crossing.put(&ps.far(j).0);
             }
         }
-        for f in split_local(p.clone(), &crossing, eps, seps) {
-            let c = centroid(&f);
+        let parts = split_local(p.clone(), &crossing, eps, seps);
+        for f in &parts {
+            let c = centroid(f);
             let d = f.n.mul(eps * 10.0);
-            if ray.wound(c.sub(d)) && !ray.wound(c.add(d)) {
-                out.put(f);
+            let mut keep = ray.wound(c.sub(d)) && !ray.wound(c.add(d));
+            for j in &near {
+                let q = &ps.at(*j as usize).0;
+                keep = keep && !((*j as usize) < i && (q.n.dot(c) - q.w).abs() < eps && pt_in_convex(c, &q.v, q.n, rl(0.0)));
+            }
+            if keep {
+                out.put(f.clone());
             }
         }
+        discard(parts);
         discard(crossing);
         i = i.up();
     }
@@ -942,17 +951,13 @@ fn classify(m: &Mesh, polys: &[(Poly, usize)], other_grid: &mut Grid, ray: &RayG
     discard(near);
     // Components of non-candidate faces share one inside/outside answer.
     let nv = m.verts.len();
-    let mut parent: Vec<usize> = iota(nv);
+    let mut parent = iota32(nv.u32());
     let mut fi = 0;
     while fi < m.faces.len() {
         if !(*face_cand.at(fi)) {
             let f = &m.faces[fi];
-            let r0 = find(&mut parent, (*f.at(0)) as usize);
             for v in f.iter().skip(1) {
-                let r = find(&mut parent, *v as usize);
-                if r != r0 {
-                    (*parent.at_mut(r)) = r0;
-                }
+                fuse(&mut parent, *v as usize, (*f.at(0)) as usize);
             }
         }
         fi = fi.up();
@@ -1076,9 +1081,43 @@ pub fn boolean_in(mut a: BoxMesh, b: &Mesh, op: Op) -> BoxMesh {
         return a;
     }
     let mut o = boolean_try(&a, b, op, true);
+    // Not closed: one of them can pass through itself, such as a join() of parts that overlap.
+    if !is_watertight(&o) && is_watertight(&a) && is_watertight(b) {
+        let mut clean = boolean_try(&untangle(&a), &untangle(b), op, false);
+        drop_dust(&mut clean);
+        if is_watertight(&clean) && !clean.faces.is_empty() {
+            discard(std::mem::replace(&mut o, clean));
+        }
+    }
     discard(a);
     drop_unused(&mut o);
     o
+}
+
+/// Takes away the pieces and the bubbles that have less than a millionth of the volume: where a
+/// surface passes through itself in a groove, as an offset thread does, it leaves some.
+#[inline(never)]
+fn drop_dust(m: &mut Mesh) {
+    let (vs, ts) = m.tri_mesh();
+    let mut of = shells_of(ts.as_flattened(), vs.len());
+    let mut size = filled(vs.len(), rl(0.0));
+    let (o, _) = m.bbox();
+    let mut all = rl(0.0);
+    for [a, b, c] in &ts {
+        let v = vs.at(*a as usize).sub(o).dot(vs.at(*b as usize).sub(o).cross(vs.at(*c as usize).sub(o)));
+        *size.at_mut(find(&mut of, *a as usize)) += v;
+        all += v;
+    }
+    for f in m.faces.iter_mut() {
+        if size.at(find(&mut of, *f.at(0) as usize)).abs() < 1e-6 * all {
+            f.clear();
+        }
+    }
+    discard(vs);
+    discard(ts);
+    discard(of);
+    discard(size);
+    drop_small(m);
 }
 
 /// boolean_near; new faces that do not close up are tried again with `sides`, where the tool ends
@@ -1117,7 +1156,12 @@ pub fn boolean_near(a: &mut Mesh, b: &Mesh, tools: &[&Mesh], op: Op, same: bool,
     let mut outer = filled(nv, false);
     let (mut p, ray) = near_split(a, tools, (blo, bhi), 1e-6 * scale, ahi.sub(alo).max(V3::splat(rl(1e-9))).len(), &mut outer, same).ok_or(false)?;
     p.verts = std::mem::take(&mut a.verts);
-    let polys = local_polys(&p, b, op, &ray, scale, false, sides, &mut false);
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    let mut ok = open_dir(&p.faces, &mut y);
+    let mut pairs = filled(y.len(), 0u64);
+    let was = pieces(&p.faces, nv, &y, &mut pairs);
+    // Near a whole piece `same_shape` fails: that happens to several tools, and seldom to one.
+    let polys = if tools.len() > 1 && distinct(&pairs) < was.1 { Vec::new() } else { local_polys(&p, b, op, &ray, scale, false, sides, &mut false) };
     a.verts = std::mem::take(&mut p.verts);
     discard(ray);
     // The corners of p on faces that stay go first in r, so that the weld keeps them in
@@ -1145,8 +1189,6 @@ pub fn boolean_near(a: &mut Mesh, b: &Mesh, tools: &[&Mesh], op: Op, same: bool,
     let d = if op == Op::Union { ahi.max(bhi).sub(alo.min(blo)) } else { ahi.sub(alo) };
     let eps = 1e-7 * d.len();
     let mut r = from_polys(polys, &a.mat, a.smooth, eps, sv);
-    let (mut x, mut y) = (Vec::new(), Vec::new());
-    let mut ok = open_dir(&p.faces, &mut y);
     if same {
         // The open edges of p must stay as they are.
         let mut at: Vec<u32> = filled32(nv, u32::MAX);
@@ -1168,7 +1210,6 @@ pub fn boolean_near(a: &mut Mesh, b: &Mesh, tools: &[&Mesh], op: Op, same: bool,
         fix_tjunctions(&mut r, eps);
     }
     let loose = drop_flat(&mut r, eps);
-    r.pivot = a.pivot.clone();
     // The seeds keep their index; the other corners fill the holes, then go at the end.
     let k = seed.len();
     // With `same`, cut into triangles too: those of two faces can have an edge in common.
@@ -1203,7 +1244,7 @@ pub fn boolean_near(a: &mut Mesh, b: &Mesh, tools: &[&Mesh], op: Op, same: bool,
     }
     discard(y);
     let closes = ok;
-    ok = ok && (!same || same_shape(&r.faces, &p.faces, n, &x));
+    ok = ok && (!same || same_shape(&r.faces, n, &x, was, &mut pairs));
     if ok {
         while a.verts.len() < n {
             a.verts.put(V3::zero());
@@ -1410,15 +1451,21 @@ fn open_dir(fs: &Vec<Vec<u32>>, o: &mut Vec<u64>) -> bool {
     true
 }
 
-/// Whether two sets of faces with the same open edges `x` have as many holes and tunnels, and
-/// join the same of those edges to one piece, with no piece apart from them.
-fn same_shape(a: &Vec<Vec<u32>>, b: &Vec<Vec<u32>>, nv: usize, x: &Vec<u64>) -> bool {
-    let mut pairs = x.clone();
-    let i = pieces(a, nv, x, &mut pairs);
-    let j = pieces(b, nv, x, &mut pairs);
-    // One piece of `a` to each of `b`: as many pairs as pieces.
-    sort_dedup(&mut pairs);
-    i == j && i.1 == pairs.len()
+/// Whether the faces `a` with the open edges `x` have as many holes and tunnels as others with the same,
+/// of which `pieces` gave `j` and `pairs`, and join the same of those edges to one piece, with no piece
+/// apart from them.
+fn same_shape(a: &Vec<Vec<u32>>, nv: usize, x: &Vec<u64>, j: (i64, usize), pairs: &mut Vec<u64>) -> bool {
+    let i = pieces(a, nv, x, pairs);
+    // One piece of `a` to each of the others: as many pairs as pieces.
+    i == j && i.1 == distinct(pairs)
+}
+
+/// How many different numbers `v` has.
+#[inline(never)]
+fn distinct(v: &Vec<u64>) -> usize {
+    let mut v = v.clone();
+    sort_dedup(&mut v);
+    v.len()
 }
 
 /// Twice the vertices less the edges plus the faces, but for the open edges, and the number of
@@ -1426,24 +1473,22 @@ fn same_shape(a: &Vec<Vec<u32>>, b: &Vec<Vec<u32>>, nv: usize, x: &Vec<u64>) -> 
 #[inline(never)]
 fn pieces(fs: &Vec<Vec<u32>>, nv: usize, x: &Vec<u64>, pairs: &mut Vec<u64>) -> (i64, usize) {
     let (mut chi, mut n) = (0i64, 0usize);
-    let mut p: Vec<usize> = filled(nv, usize::MAX);
+    let mut p = filled32(nv, u32::MAX);
     for f in fs {
         chi = chi.plus(2);
         let mut r = usize::MAX;
         for v in f {
             chi = chi.minus(1);
             let v = *v as usize;
-            if (*p.at(v)) == usize::MAX {
-                (*p.at_mut(v)) = v;
+            if (*p.at(v)) == u32::MAX {
+                (*p.at_mut(v)) = v.u32_in();
                 chi = chi.plus(2);
                 n = n.plus(1);
             }
-            let q = find(&mut p, v);
-            if r != usize::MAX && q != r {
-                (*p.at_mut(r)) = q;
+            if r != usize::MAX && fuse(&mut p, r, v) {
                 n = n.minus(1);
             }
-            r = q;
+            r = v;
         }
     }
     for (e, i) in x.iter().zip(pairs.iter_mut()) {
@@ -2470,14 +2515,7 @@ fn split_fans(m: &mut Mesh, radial: bool, eps: Real, orig: &mut Option<BoxMesh>)
         }
     }
     let nc = keys.len();
-    let mut parent: Vec<usize> = iota(nc);
-    fn unite(p: &mut Vec<usize>, a: usize, b: usize) {
-        let ra = crate::mesh::root(p, a);
-        let rb = crate::mesh::root(p, b);
-        if ra != rb {
-            (*p.at_mut(ra)) = rb;
-        }
-    }
+    let mut parent = iota32(nc.u32());
     // Corners grouped by undirected edge. Every edge must be balanced (as many
     // a->b as b->a); otherwise the mesh is open or inconsistently wound, and
     // not ours to fix. dcount[c]: how many corners run c's directed edge.
@@ -2589,7 +2627,7 @@ fn split_fans(m: &mut Mesh, radial: bool, eps: Real, orig: &mut Option<BoxMesh>)
     }
     discard(dcount);
     for (a, b) in &joins {
-        unite(&mut parent, *a, *b);
+        fuse(&mut parent, *a, *b);
     }
     discard(joins);
     // One vertex copy per (vertex, fan root), made in the order of the corners that first need it.
@@ -2668,7 +2706,7 @@ fn key_range(sk: &Vec<u64>, k: u64) -> (usize, usize) {
     (lo, hi)
 }
 
-fn pair_radial(m: &Mesh, dcount: &Vec<usize>, corners: &Vec<(usize, usize)>, parent: &mut Vec<usize>) {
+fn pair_radial(m: &Mesh, dcount: &Vec<usize>, corners: &Vec<(usize, usize)>, parent: &mut Vec<u32>) {
     let mut start: Vec<usize> = room(m.faces.len());
     let mut acc = 0usize;
     for f in &m.faces {
@@ -2755,11 +2793,7 @@ fn pair_radial(m: &Mesh, dcount: &Vec<usize>, corners: &Vec<(usize, usize)>, par
                 let mut y = gs.plus((gi.plus(1)).modulo((*m.faces.at(gf)).len()));
                 let mut s2 = 0;
                 while s2 < 2 {
-                    let rx = crate::mesh::root(parent, x);
-                    let ry = crate::mesh::root(parent, y);
-                    if rx != ry {
-                        (*parent.at_mut(rx)) = ry;
-                    }
+                    fuse(parent, x, y);
                     x = fs.plus((fi_.plus(1)).modulo((*m.faces.at(ff)).len()));
                     y = gs.plus(gi);
                     s2 = s2.plus(1);

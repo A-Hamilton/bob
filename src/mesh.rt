@@ -10,13 +10,63 @@ use crate::rig::Bind;
 use crate::text::{is, st};
 use std::sync::Arc;
 
-/// A picture read from a file, linear RGB, top row first.
-#[derive(Drop, Clone, Debug)]
+/// A picture read from a file, top row first.
+#[derive(Drop)]
 pub struct Img {
     pub w: usize,
     pub h: usize,
-    /// Row by row; smaller copies of the picture may follow (see `shrink`).
+    /// Row by row a byte each of red, green and blue, from the lowest up, which is all that a file has, and the
+    /// power of two that they go by, as in a Radiance file.
+    pub raw: Vec<u32>,
+    /// Smaller copies of the picture that may follow (see `shrink`), after as many `tones` as there are: what
+    /// each value of the first three is, in a file without the fourth.
     pub px: Vec<V3>,
+    pub tones: usize,
+    /// Its path, after a 1 or 0 for whether it has those and one for whether it is a colour.
+    pub of: String,
+}
+
+impl Img {
+    pub fn new(of: String) -> Img {
+        Img { w: 0, h: 0, raw: Vec::new(), px: Vec::new(), tones: 0, of }
+    }
+
+    /// Pixel `i` in linear light. The smaller copies count on from the picture.
+    #[inline(never)]
+    pub fn at(&self, i: usize) -> V3 {
+        // Past the smallest copy is the smallest.
+        let i = i.min(self.len().minus(1));
+        let Some(c) = self.raw.get(i) else { return *self.px.at(i.minus(self.raw.len()).plus(self.tones)) };
+        let e = (c >> 24) as u64;
+        let (r, g, b) = (*c & 255, (c >> 8) & 255, (c >> 16) & 255);
+        if self.tones > 0 {
+            let of = |k: u32| self.px.at(k as usize).x;
+            return v3(of(r), of(g), of(b));
+        }
+        v3(rl(r as f64), rl(g as f64), rl(b as f64)).mul(if e == 0 { rl(0.0) } else { rl(f64::from_bits(e.plus(887) << 52)) })
+    }
+
+    /// Between the four pixels about (x, y), neither below 0, of the copy that starts at `at`, which repeats.
+    #[inline(never)]
+    pub fn blend(&self, at: (usize, usize, usize), x: Real, y: Real) -> V3 {
+        let (s, i, j) = (x - x.floor(), x.to_usize(), y.to_usize());
+        let mut c = [V3::zero(); 4];
+        for k in 0..4 {
+            calm();
+            c[k] = self.pixel(&at, i.plus(k % 2), j.plus(k / 2));
+        }
+        c[0].lerp(c[1], s).lerp(c[2].lerp(c[3], s), y - y.floor())
+    }
+
+    #[inline(never)]
+    fn pixel(&self, at: &(usize, usize, usize), x: usize, y: usize) -> V3 {
+        self.at(at.0.plus(y.modulo(at.2).times(at.1)).plus(x.modulo(at.1)))
+    }
+
+    /// How many pixels there are, those of the smaller copies too.
+    pub fn len(&self) -> usize {
+        self.raw.len().plus(self.px.len()).minus(self.tones)
+    }
 }
 
 #[derive(Drop, Debug)]
@@ -359,6 +409,9 @@ impl Material {
 
 /// A mesh as it is passed around: one word to move.
 pub type BoxMesh = Box<Mesh>;
+
+/// A mesh that variables, parts and frames have in common. What changes it takes a copy first.
+pub type Shared = Arc<BoxMesh>;
 
 #[derive(Drop, Debug)]
 pub struct Mesh {
@@ -2448,12 +2501,11 @@ pub fn report(m: &Mesh) -> Report {
 /// The number of separate pieces: groups of faces joined through shared corners.
 #[inline(never)]
 pub fn shells(m: &Mesh) -> usize {
-    let mut p = iota(m.verts.len());
+    let mut p = iota32(m.verts.len().u32());
     let mut used = filled(m.verts.len(), false);
     for f in &m.faces {
         for v in f {
-            let (a, b) = (root(&mut p, *v as usize), root(&mut p, *f.at(0) as usize));
-            (*p.at_mut(a)) = b;
+            fuse(&mut p, *v as usize, *f.at(0) as usize);
             (*used.at_mut(*v as usize)) = true;
         }
     }
@@ -2574,15 +2626,12 @@ fn closed(tris: &Vec<[u32; 3]>, nverts: usize, counted: bool) -> bool {
 /// Which of `n` vertices hang together by the triangles `ts`, for `find`: each points to another of
 /// its piece, one of each piece to itself.
 #[inline(never)]
-pub fn shells_of(ts: &[u32], n: usize) -> Vec<usize> {
-    let mut parent = iota(n);
+pub fn shells_of(ts: &[u32], n: usize) -> Vec<u32> {
+    let mut parent = iota32(n.u32());
     let mut i = 1;
     while i < ts.len() {
         if i.modulo(3) > 0 {
-            let (a, b) = (root(&mut parent, *ts.at(i.minus(1)) as usize), root(&mut parent, *ts.at(i) as usize));
-            if a != b {
-                (*parent.at_mut(a)) = b;
-            }
+            fuse(&mut parent, *ts.at(i.minus(1)) as usize, *ts.at(i) as usize);
         }
         i = i.plus(1);
     }
@@ -2590,24 +2639,32 @@ pub fn shells_of(ts: &[u32], n: usize) -> Vec<usize> {
 }
 
 #[inline]
-pub fn root(p: &mut Vec<usize>, mut x: usize) -> usize {
-    while (*p.at(x)) != x {
-        let g = (*p.at((*p.at(x))));
+pub fn root(p: &mut Vec<u32>, mut x: usize) -> usize {
+    while (*p.at(x)) as usize != x {
+        let g = (*p.at((*p.at(x)) as usize));
         (*p.at_mut(x)) = g;
-        x = g;
+        x = g as usize;
     }
     x
 }
 
 /// `root` by a call, for where it isn't most of the work.
 #[inline(never)]
-pub fn find(p: &mut Vec<usize>, x: usize) -> usize {
+pub fn find(p: &mut Vec<u32>, x: usize) -> usize {
     root(p, x)
 }
 
 /// Puts two into one set of those in `p`, called by its first.
 #[inline(never)]
-pub fn unite(p: &mut Vec<usize>, a: usize, b: usize) {
+pub fn unite(p: &mut Vec<u32>, a: usize, b: usize) {
     let (a, b) = (find(p, a), find(p, b));
-    *p.at_mut(a.max(b)) = a.min(b);
+    *p.at_mut(a.max(b)) = a.min(b).u32_in();
+}
+
+/// Puts the set of `a` into that of `b`, called as it was. Gives whether they were two.
+#[inline(never)]
+pub fn fuse(p: &mut Vec<u32>, a: usize, b: usize) -> bool {
+    let (a, b) = (find(p, a), find(p, b));
+    *p.at_mut(a) = b.u32_in();
+    a != b
 }

@@ -815,7 +815,19 @@ struct Surf {
 }
 
 fn hash3(x: i64, y: i64, z: i64) -> Real {
-    let mut h = (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ z.wrapping_mul(83492791)).cast_unsigned();
+    let [x, y, z] = spread(x, y, z);
+    mix(x ^ y ^ z)
+}
+
+/// The three parts of what `mix` takes for a place.
+fn spread(x: i64, y: i64, z: i64) -> [i64; 3] {
+    [x.wrapping_mul(SPREAD[0]), y.wrapping_mul(SPREAD[1]), z.wrapping_mul(SPREAD[2])]
+}
+
+const SPREAD: [i64; 3] = [73856093, 19349663, 83492791];
+
+fn mix(h: i64) -> Real {
+    let mut h = h.cast_unsigned();
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51afd7ed558ccd);
     h ^= h >> 33;
@@ -842,15 +854,13 @@ pub fn value_noise(p: V3) -> (Real, V3) {
     let zi = p.z.floor();
     let (tx, ty, tz) = (p.x - xi, p.y - yi, p.z - zi);
     let (fx, fy, fz) = (smooth_t(tx), smooth_t(ty), smooth_t(tz));
-    let (x, y, z) = (xi.to_i64_in() as i64, yi.to_i64_in() as i64, zi.to_i64_in() as i64);
-    let c000 = hash3(x, y, z);
-    let c100 = hash3(x.plus(1), y, z);
-    let c010 = hash3(x, y.plus(1), z);
-    let c110 = hash3(x.plus(1), y.plus(1), z);
-    let c001 = hash3(x, y, z.plus(1));
-    let c101 = hash3(x.plus(1), y, z.plus(1));
-    let c011 = hash3(x, y.plus(1), z.plus(1));
-    let c111 = hash3(x.plus(1), y.plus(1), z.plus(1));
+    // `hash3` of the eight corners, with what they share worked out once.
+    let [x, y, z] = spread(xi.to_i64_in() as i64, yi.to_i64_in() as i64, zi.to_i64_in() as i64);
+    let x1 = x.wrapping_add(SPREAD[0]);
+    let (y1, z1) = (y.wrapping_add(SPREAD[1]), z.wrapping_add(SPREAD[2]));
+    let (a, b, c, d) = (y ^ z, y1 ^ z, y ^ z1, y1 ^ z1);
+    let (c000, c100, c010, c110) = (mix(x ^ a), mix(x1 ^ a), mix(x ^ b), mix(x1 ^ b));
+    let (c001, c101, c011, c111) = (mix(x ^ c), mix(x1 ^ c), mix(x ^ d), mix(x1 ^ d));
     let k1 = c100 - c000;
     let k2 = c010 - c000;
     let k3 = c001 - c000;
@@ -1382,7 +1392,7 @@ fn texel(im: &Img, u: Real, v: Real) -> V3 {
     let (w, h) = (rl(im.w.f64()), rl(im.h.f64()));
     let v = v * w / h;
     let (x, y) = ((u - u.floor()) * w, (v.floor() + 1.0 - v) * h);
-    bil(&im.px, im.w, im.h, x, y)
+    im.blend((0, im.w, im.h), clamp(x - 0.5, rl(0.0), w - 1.001), clamp(y - 0.5, rl(0.0), h - 1.001))
 }
 
 /// q turned by a fixed rotation, so noise lattices run off the axes of flat faces.
@@ -2011,7 +2021,7 @@ fn vexp(v: V3) -> V3 {
 #[inline(never)]
 fn sky(w: &World, d: V3) -> V3 {
     let z = d.z;
-    let glow = w.glow.mul((-fmax(z, rl(0.0)) / fmax(w.glow_height, rl(1e-3))).exp());
+    let glow = if w.glow == V3::zero() { w.glow } else { w.glow.mul((-fmax(z, rl(0.0)) / fmax(w.glow_height, rl(1e-3))).exp()) };
     if w.physical > rl(0.0) {
         // Single scattering: Rayleigh + Henyey-Greenstein Mie phase, lit by the sun as seen
         // through the air, fading as the sun sinks into the Earth's shadow.
@@ -2027,7 +2037,7 @@ fn sky(w: &World, d: V3) -> V3 {
         // Light scattered higher up crossed less air; a second, short path stands in for
         // multiple scattering, which keeps the sky blue as the sun sets.
         let k = 1.0 - clamp(z, rl(0.0), rl(1.0));
-        let ts = sky_tr(w, s.z, k * k * k * k).add(sky_tr(w, s.z, rl(0.15)).mul(rl(0.2)));
+        let ts = sky_tr(w, s.z, k * k * k * k).add(w.dusk);
         let c = v3(sc.x / bt.x, sc.y / bt.y, sc.z / bt.z).hadamard(V3::splat(rl(1.0)).sub(tv)).hadamard(ts).mul(4.0 * w.sun_strength * w.strength * smooth_step(rl(-0.12), rl(0.0), s.z));
         return c.lerp(w.bottom.mul(c.lum()), fmax(-z, rl(0.0)).sqrt()).add(glow);
     }
@@ -2086,7 +2096,7 @@ fn pick(sums: &Vec<Real>, near: &Vec<u32>, u: Real) -> usize {
 struct Env<'a> {
     w: usize,
     h: usize,
-    img: &'a [V3],
+    img: Option<&'a Img>,
     k: Real,
     rot: Real,
     cdf: Vec<Real>,
@@ -2096,23 +2106,23 @@ struct Env<'a> {
 impl<'a> Env<'a> {
     #[inline(never)]
     fn new(world: &World, img: Option<&'a Img>) -> Env<'a> {
-        let (w, h, px) = match img {
-            Some(i) => (i.w, i.h, i.px.as_slice()),
-            None => (1, 1, &[][..]),
-        };
-        let n = px.len().min(w.times(h));
-        let mut cdf = room(n);
-        let (mut tot, mut weight) = (rl(0.0), rl(0.0));
-        let mut i = 0;
-        while i < n {
-            if i.modulo(w) == 0 {
-                weight = (PI * (rl(i.over(w).f64()) + 0.5) / rl(h.f64())).sin();
+        let mut env = Env { w: 1, h: 1, img, k: world.strength, rot: deg(world.hdri_rot), cdf: Vec::new(), from: Vec::new() };
+        if let Some(g) = img {
+            let (w, h, n) = (g.w, g.h, g.raw.len());
+            (env.w, env.h) = (w, h);
+            let (mut tot, mut weight) = (rl(0.0), rl(0.0));
+            let mut i = 0;
+            while i < n {
+                if i.modulo(w) == 0 {
+                    weight = (PI * (rl(i.over(w).f64()) + 0.5) / rl(h.f64())).sin();
+                }
+                tot += fmax(g.at(i).lum(), rl(0.0)) * weight + 1e-9;
+                env.cdf.put(tot);
+                i = i.plus(1);
             }
-            tot += fmax((*px.at(i)).lum(), rl(0.0)) * weight + 1e-9;
-            cdf.put(tot);
-            i = i.plus(1);
         }
-        Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot), from: near(&cdf), cdf }
+        env.from = near(&env.cdf);
+        env
     }
 
     /// Direction of continuous pixel coordinates.
@@ -2130,13 +2140,8 @@ impl<'a> Env<'a> {
 
     #[inline(never)]
     fn le(&self, (fx, fy): (Real, Real)) -> V3 {
-        // Bilinear, wrapping around in x.
-        let (x0, y0) = ((fx - 0.5).floor(), clamp((fy - 0.5).floor(), rl(0.0), rl(self.h.minus(1).f64())));
-        let (tx, ty) = (fx - 0.5 - x0, clamp(fy - 0.5 - y0, rl(0.0), rl(1.0)));
-        let w = self.w.i64();
-        let at = |x: i64, y: Real| (*self.img.at(y.to_usize_in().min(self.h.minus(1)).times(self.w).plus(x.rem_euclid(w).usize())));
-        let xi = x0.to_i64_in();
-        at(xi, y0).lerp(at(xi.plus(1), y0), tx).lerp(at(xi, y0 + 1.0).lerp(at(xi.plus(1), y0 + 1.0), tx), ty).mul(self.k)
+        let Some(g) = self.img else { return V3::zero() };
+        g.blend((0, g.w, g.h), fx + g.w.f64() - 0.5, clamp(fy - 0.5, rl(0.0), rl(g.h.f64()) - 1.0)).mul(self.k)
     }
 
     /// Solid-angle density of `sample` for direction d.
@@ -2272,7 +2277,7 @@ impl<'a> Ctx<'a> {
         let at = if flying { &TriAttr { n0: V3::zero(), n1: V3::zero(), n2: V3::zero(), mat: 0, edge: 0 } } else { self.hair.attrs.at(s.on.0.minus(STRAND)) };
         Mat {
             // Lamps and the sun glint on a flake's many faces.
-            base: if flying { V3::splat(rl(if self.env.img.is_empty() { 2.5 } else { 1.0 })) } else { bright(at.n2.lerp(unpack(at.edge), s.on.1)) },
+            base: if flying { V3::splat(rl(if self.env.img.is_none() { 2.5 } else { 1.0 })) } else { bright(at.n2.lerp(unpack(at.edge), s.on.1)) },
             metallic: rl(0.0),
             rough: if flying { s.on.1 } else { self.mats.at(s.mat).roughness },
             transmission: rl(0.0),
@@ -2288,13 +2293,6 @@ impl<'a> Ctx<'a> {
             lam: if flying { 3 } else { 2 },
         }
     }
-}
-
-/// The direction that triangle t faces.
-#[inline(never)]
-fn facing(pos: &Vec<V3>, t: usize) -> V3 {
-    let [a, b, c] = three(pos, t.times(3));
-    across(b.sub(a), c.sub(a))
 }
 
 /// The direction that a triangle of sides e1 and e2 faces.
@@ -2612,7 +2610,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 if bounce == 0 {
                     far = rl(1e30);
                 }
-                let sk = if c.env.img.is_empty() {
+                let sk = if c.env.img.is_none() {
                     let sk = sky(c.world, d).mul(if c.world.sweep.z > rl(0.0) && blur > rl(0.0) { rl(0.5) } else { rl(1.0) });
                     l = acc(l, beta.hadamard(sk), bounce >= 2, c.clamp);
                     sk
@@ -2889,7 +2887,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             }
         }
         // One sample of the environment image.
-        if !c.env.img.is_empty() {
+        if !c.env.img.is_none() {
             let wi = c.env.sample(rng);
             if wi.dot(sng) > back {
                 let (f, of) = eval_opaque(&m, n, wo, wi);
@@ -3540,9 +3538,11 @@ pub fn srgb(x: Real) -> Real {
     }
 }
 
-/// All rows of a picture, spread over the threads.
-fn trace_rows(ctx: &Ctx, cam: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, threads: usize) -> Rows {
-    let row = |y: usize| vec![render_row(ctx, cam, seed, w, h, spp, aspect, y)];
+/// All rows of a picture, spread over the threads; or, if there `was` one, of `spp` samples a pixel, those with
+/// more, as many as `lack` tells times `by`.
+#[inline(never)]
+fn trace_rows(ctx: &Ctx, cam: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, threads: usize, was: Option<&Rows>, by: Real) -> Rows {
+    let row = |y: usize| vec![render_row(ctx, cam, seed, w, h, spp, aspect, y, was, by)];
     par_rows(h, 1, threads, &row)
 }
 
@@ -3553,7 +3553,7 @@ fn meter(ctx: &Ctx, cam: &Cam, seed: u64, aspect: Real, threads: usize) -> Real 
     let h = 30;
     let w = (rl(30.0) * aspect).to_usize().clamp(8, 80);
     let (mut sum, mut n) = (rl(0.0), rl(1e-9));
-    let rows = trace_rows(ctx, cam, seed, w, h, 4, aspect, threads);
+    let rows = trace_rows(ctx, cam, seed, w, h, 4, aspect, threads, None, rl(0.0));
     let mut i = 0;
     while i < w.times(h) {
         let v = pixel(rows.at(i / w), i % w, w).lum();
@@ -3609,7 +3609,7 @@ fn add_tris(sh: &Shaded, mi: u32, eb: u32, tris: &mut Vec<Tri>, attrs: &mut Vec<
     let mut k = 0;
     while k.plus(2) < sh.idx.len() {
         let (a, b, cc) = (k, k.plus(1), k.plus(2));
-        let (p0, p1, p2) = ((*sh.pos.at(a)), (*sh.pos.at(b)), (*sh.pos.at(cc)));
+        let (p0, p1, p2) = (sh.at(a), sh.at(b), sh.at(cc));
         *lo = lo.min(p0).min(p1).min(p2);
         *hi = hi.max(p0).max(p1).max(p2);
         tris.put(Tri { p0, e1: p1.sub(p0), e2: p2.sub(p0) });
@@ -3744,6 +3744,65 @@ fn by_day(m: &mut Material, sun: &Light) {
     }
 }
 
+/// How far three numbers, w apart, from i on in one row are from those from j on in another.
+#[inline(never)]
+fn gap(a: &Vec<f32>, i: usize, b: &Vec<f32>, j: usize, w: usize) -> Real {
+    pixel(a, i, w).sub(pixel(b, j, w)).len2()
+}
+
+/// Adds to `sum` the light and the noise of pixel i of row `a`, and one, each times how like pixel j of
+/// row `b` it is in albedo and normal, from 0 to 1.
+#[inline(never)]
+fn liken(a: &Vec<f32>, i: usize, b: &Vec<f32>, j: usize, w: usize, sum: &mut V3) {
+    let (p, q) = (w.times(4), w.times(8));
+    let far = 1.0 + 30.0 * (gap(a, i.plus(p), b, j.plus(p), w) + gap(a, i.plus(q), b, j.plus(q), w));
+    *sum = sum.add(v3(pixel(a, i, w).len(), pixel(a, i.plus(w.times(3)), w).x, rl(1.0)).mul(1.0 / (far * far)));
+}
+
+/// How much one more sample would do for each pixel of row y of a picture that has `some` a pixel: the
+/// noise there as the eye has it, by how many pixels around are like it for the denoiser to average. Adds
+/// to `sums` how many more bring the row to `spp`, fewer if it has little noise, and all that it gives.
+#[inline(never)]
+fn lack(t: &Rows, w: usize, some: usize, spp: usize, exp: Real, y: usize, sums: &mut V3) -> Vec<f32> {
+    let mut out = filled(w, 0.0f32);
+    let (some, spp) = (rl(some.f64()), rl(spp.f64()));
+    let mut x = 0;
+    while x < w {
+        let mut sum = V3::zero();
+        for k in 0..9 {
+            // The picture's edge counts twice.
+            let (i, j) = (x.plus(k % 3).max(1).min(w), y.plus(k / 3).max(1).min(t.len()));
+            liken(t.at(j.minus(1)), i.minus(1), t.at(y), x, w, &mut sum);
+        }
+        // The variance of one sample.
+        let v = sum.y * exp * exp * some / (sum.x * exp + sum.z * 0.05);
+        // Where all is noise, what differs from place to place is chance.
+        let k = (fmin(v, rl(0.07)) / sum.z).sqrt();
+        *out.at_mut(x) = k.to_f32();
+        // Fewer where little around is alike, as in fur, whose samples take longer.
+        *sums = sums.add(v3(fmin(v.sqrt() * (spp * 2.0 + 16.0), (spp - some) * (0.55 + sum.z / 25.0)), k, k));
+        x = x.plus(1);
+    }
+    out
+}
+
+/// A film's picture, which has few samples: some of them go all over, then the others where those leave the
+/// most noise, which is along edges.
+#[inline(never)]
+fn film_rows(ctx: &Ctx, cam: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, threads: usize) -> Rows {
+    let some = (spp / 4).max(3);
+    let rows = trace_rows(ctx, cam, seed, w, h, some, aspect, threads, None, rl(0.0));
+    // Every eighth row tells how many each is to get.
+    let (mut sum, mut y) = (V3::zero(), 0);
+    while y < h {
+        let _ = lack(&rows, w, some, spp, ctx.exp, y, &mut sum);
+        y = y.plus(8);
+    }
+    let out = trace_rows(ctx, cam, seed, w, h, some, aspect, threads, Some(&rows), sum.x / (sum.y + 1e-30));
+    discard(rows);
+    out
+}
+
 /// Adds the row `o` of the moments before to the row `r`, and scales the sum by `k`; the last time, the
 /// colours of a transparent picture by what the moments cover (`Ctx::part`).
 #[inline(never)]
@@ -3790,7 +3849,7 @@ fn at_rest(m: &Mesh, sh: &crate::export::Shaded, turns: bool) -> Vec<V3> {
             p = bind.map_or(*m.verts.at(i), |b| b.rest.at(i).p);
         } else {
             k = *sh.idx.at(i.minus(n)) as usize;
-            p = *sh.pos.at(i.minus(n));
+            p = sh.at(i.minus(n));
         }
         if k >= n || i < n {
             while x.len() <= k {
@@ -4079,6 +4138,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         let mut eb = u32::MAX;
         if mt.fx.x > rl(0.0) || mt.fur().is_some() {
             let nt = sh.idx.len() / 3;
+            let side = |t: usize| across(sh.at(t.times(3).plus(1)).sub(sh.at(t.times(3))), sh.at(t.times(3).plus(2)).sub(sh.at(t.times(3))));
             {
                 eb = (edges.len() / 3).u32_in();
                 let mut keys: Vec<u64> = room(nt.times(3));
@@ -4095,7 +4155,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
                 while j.plus(1) < ord.len() {
                     let (e1, e2) = ((*ord.at(j)), (*ord.at(j.plus(1))));
                     if (*keys.at(e1)) == (*keys.at(e2)) {
-                        let (n1, n2) = (facing(&sh.pos, e1 / 3), facing(&sh.pos, e2 / 3));
+                        let (n1, n2) = (side(e1 / 3), side(e2 / 3));
                         if n1.dot(n2) < cs {
                             (*edges.at_mut(base.plus(e1))) = n2;
                             (*edges.at_mut(base.plus(e2))) = n1;
@@ -4146,7 +4206,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     }
     let mut cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
     if rs.photo {
-        photograph(&mut cam, sc, &bvh, rl(w.f64_in()) / h.f64_in(), unit);
+        photograph(&mut cam, sc, &bvh, rl(w.f64()) / h.f64(), unit);
     }
     // Auto studio rig when nothing lights the scene, or on request.
     let mut world = sc.world.clone();
@@ -4201,6 +4261,8 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         }
         rlights.put(prep_light(&ws, true, 0));
     }
+    // The same for every ray through the air.
+    world.dusk = sky_tr(&world, world.sun_dir.z, rl(0.15)).mul(rl(0.2));
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let mut opaque: Vec<bool> = room(mats.len());
     for m in &mats {
@@ -4231,7 +4293,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     ctx.emit_near = near(&ctx.emit_cdf);
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
-    let aspect = rl(w.f64_in()) / h.f64_in();
+    let aspect = rl(w.f64()) / h.f64();
     if !rs.meter || rs.tonemap > 2 && rs.tonemap < 6 {
         held.gain = rl(1.0);
     } else if held.gain <= rl(0.0) {
@@ -4264,7 +4326,11 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         let ctx_ref = &ctx;
         let cam_ref = &cam;
         let seed = sc.render.seed.wrapping_add((moment as u64).wrapping_mul(0x5851_F42D_4C95_7F2D));
-        trace_rows(ctx_ref, cam_ref, seed, w, h, spp, aspect, threads)
+        if held.film && ctx.exp > rl(0.0) && spp > 3 && !rs.transparent && moment == 0 && last && ctx.fall.is_empty() {
+            film_rows(ctx_ref, cam_ref, seed, w, h, spp, aspect, threads)
+        } else {
+            trace_rows(ctx_ref, cam_ref, seed, w, h, spp, aspect, threads, None, rl(0.0))
+        }
     };
     for (r, o) in rows.iter_mut().zip(sum.iter()) {
         // The last makes it the mean of the moments.
@@ -4300,7 +4366,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         }
     }
     if h > 0 && rs.denoise && spp < 4096 {
-        rows = denoise(rows, w, h, threads);
+        rows = denoise(rows, w, h, spp, threads);
     }
     let mut color = room(w.times(h));
     for (y, r) in rows.iter_mut().enumerate() {
@@ -4352,6 +4418,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     discard(rows);
     discard(color);
     discard(alike);
+    held.shared = (t_dn - t_bvh) * 0.001;
     Image { w, h, rgb, a, stats }
 }
 
@@ -4568,6 +4635,7 @@ fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
 pub type Rows = Vec<Vec<f32>>;
 
 /// The three planes from `i`, `w` apart, as a V3.
+#[inline(never)]
 fn pixel(row: &Vec<f32>, i: usize, w: usize) -> V3 {
     let at = |k: usize| rl(f64::from(*row.at(i.plus(w.times(k)))));
     v3(at(0), at(1), at(2))
@@ -4667,7 +4735,17 @@ fn denoise_prep(t: &Rows, w: usize, h: usize, y: usize) -> Vec<f32> {
 /// they carry variances too. Light and albedo are filtered apart: colour is divided by the
 /// filtered albedo, so faint textures survive noise, plus 0.2, so dark paint doesn't raise it.
 #[inline(never)]
-fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
+fn denoise(mut t: Rows, w: usize, h: usize, spp: usize, threads: usize) -> Rows {
+    // Half of what the samples differ by in fur is the hairs, which should stay, and not noise.
+    let hair = fmin(0.5 + 1.0 / rl(spp.max(1).f64()), rl(1.0));
+    for r in t.iter_mut() {
+        for x in 0..w {
+            if *r.at(w.times(8).plus(x)) > 9.0 {
+                let v = r.at_mut(w.times(3).plus(x));
+                *v = (rl(f64::from(*v)) * hair).to_f32();
+            }
+        }
+    }
     let tr = &t;
     let f = |y: usize| vec![denoise_prep(tr, w, h, y)];
     let mut from = par_rows(h, 1, threads, &f);
@@ -4956,6 +5034,8 @@ struct Sum {
     an: V3,
     l2: V3,
     hits: usize,
+    /// How many it gets that others do not.
+    more: usize,
 }
 
 /// Adds the sample `s` of the pixel (x, y) of a picture of w by h.
@@ -4990,9 +5070,18 @@ fn sample(c: &Ctx, cam: &Cam, p: &mut Sum, (w, h, x, y): (usize, usize, usize, u
     }
 }
 
-/// One row of the image: colour, albedo and normal, each with its variance, then coverage.
+/// The sums that a mean from i on, of `n` samples, and its variance came from.
 #[inline(never)]
-fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, y: usize) -> Vec<f32> {
+fn undo(t: &Vec<f32>, i: usize, w: usize, n: Real, sum: &mut V3) -> Real {
+    let m = pixel(t, i, w);
+    *sum = m.mul(n);
+    (f64::from(*t.at(i.plus(w.times(3)))) * n + m.len2()) * n
+}
+
+/// One row of the image: colour, albedo and normal, each with its variance, then coverage. If there is an
+/// `old` one of `spp` samples, each pixel gets after them as many as its first list says, times `by`.
+#[inline(never)]
+fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, y: usize, was: Option<&Rows>, by: Real) -> Vec<f32> {
     let falls = !ctx_ref.fall.is_empty();
     let mut rc = filled(w.times(if falls { 20 } else if ctx_ref.clear { 13 } else { 12 }).plus(8), 0.0f32);
     let mut far = Vec::new();
@@ -5001,7 +5090,7 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
     let mut sums: Vec<Sum> = room(w);
     while sums.len() < w {
         let at = (y.times(w).plus(sums.len())) as u64;
-        sums.put(Sum { rng: Rng::new(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ at, at.plus(1)), acc: V3::zero(), aa: V3::zero(), an: V3::zero(), l2: V3::zero(), hits: 0 });
+        sums.put(Sum { rng: Rng::new(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ at, at.plus(1) ^ u64::from(was.is_some()) << 40), acc: V3::zero(), aa: V3::zero(), an: V3::zero(), l2: V3::zero(), hits: 0, more: 0 });
     }
     // First a quarter of the samples, or half of a few. Where these differ little, in a block and those beside
     // it, that is enough, or half of them is. By its own alone, a block that missed the light would stop too early.
@@ -5009,7 +5098,24 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
     let n = w.plus(BLOCK).minus(1) / BLOCK;
     let mut done = filled(n, 0usize);
     let mut rough = filled(n, rl(0.0));
-    let (mut goal, mut least) = (if falls || spp < ctx_ref.few || ctx_ref.exp <= rl(0.0) { spp } else if spp < 16 { spp.up() / 2 } else { spp / 4 }, rl(-1.0));
+    let (mut goal, mut least) = (if falls || spp < ctx_ref.few || ctx_ref.exp <= rl(0.0) { spp } else if spp < 16 { spp.up() / 2 } else { spp / 4 }, rl(-1e30));
+    if let Some(t) = was {
+        goal = spp;
+        done = filled(n, spp);
+        let more = lack(t, w, spp, 0, ctx_ref.exp, y, &mut V3::zero());
+        let mut rest = rl(0.5);
+        let was = t.at(y);
+        for (x, p) in sums.iter_mut().enumerate() {
+            let k = rl(spp.f64());
+            p.l2 = v3(undo(was, x, w, k, &mut p.acc), undo(was, x.plus(w.times(4)), w, k, &mut p.aa), undo(was, x.plus(w.times(8)), w, k, &mut p.an));
+            p.hits = spp;
+            // What a pixel does not get in whole samples goes to the next.
+            rest += fmin(by * f64::from(*more.at(x)), k * 12.0);
+            while rest >= rl(1.0) {
+                (rest, p.more) = (rest - 1.0, p.more.up());
+            }
+        }
+    }
     loop {
         let k = ctx_ref.exp / goal.f64_in();
         let mut b = 0;
@@ -5021,7 +5127,7 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
                 let mut sum = rl(0.0);
                 for (i, p) in sums.span_mut(from, to).iter_mut().enumerate() {
                     let mut s = *done.at(b);
-                    while s < goal {
+                    while s < goal.plus(p.more) {
                         sample(ctx_ref, cam_ref, p, (w, h, from.plus(i), y), aspect, s, &mut st, &mut far);
                         s = s.plus(1);
                     }
@@ -5047,9 +5153,7 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
         let part = rl(p.hits.f64_in()) / (*done.at(x / BLOCK)).f64_in();
         let c = if ctx_ref.part { part } else { rl(1.0) };
         let mut put = |k: usize, m: V3, v: Real| set_pixel(&mut rc, x.plus(w.times(k)), w, m.mul(inv).mul(c), v * c * c);
-        // Half of what the samples differ by in fur is the hairs, which should stay, and not noise.
-        let hair = if p.an.x * inv > rl(9.0) { fmin(0.5 + inv, rl(1.0)) } else { rl(1.0) };
-        put(0, p.acc, of(p.l2.x, p.acc) * hair);
+        put(0, p.acc, of(p.l2.x, p.acc));
         put(4, p.aa, of(p.l2.y, p.aa));
         put(8, p.an, of(p.l2.z, p.an));
         if ctx_ref.clear {
@@ -5063,10 +5167,11 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
 }
 
 /// Runs f on every band of `n` rows of 0..h, given its first; each thread takes the next not yet
-/// started (so a slow or descheduled thread holds up no one). Returns the rows in order. One
+/// started (so a slow or descheduled thread holds up no one). Returns the rows in order. The stacks
+/// have room for scripts, which may call themselves. One
 /// non-generic helper keeps the binary small.
 #[inline(never)]
-fn par_rows(h: usize, n: usize, threads: usize, f: &(dyn Fn(usize) -> Rows + Sync + Unconditional)) -> Rows {
+pub fn par_rows(h: usize, n: usize, threads: usize, f: &(dyn Fn(usize) -> Rows + Sync + Unconditional)) -> Rows {
     let next = AtomicUsize::new(0);
     let out: Mutex<Rows> = Mutex::new(vec![Vec::new(); h]);
     crew(threads, &|| {
@@ -5092,7 +5197,7 @@ fn crew(threads: usize, f: &(dyn Fn() + Sync + Unconditional)) {
     std::thread::scope(|scope| {
         let mut t = 0;
         while t < threads {
-            scope.spawn(move || f());
+            scope.spawn_with_stack(1 << 23, move || f());
             t = t.up();
         }
     });

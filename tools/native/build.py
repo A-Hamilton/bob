@@ -71,10 +71,10 @@ def host(work):
     edit(work / "cli.rs",
          ("String::from_utf8(b)", "crate::host::text(b)"),
          ("""match std::thread::available_parallelism() {
-            Ok(n) => n.get(),
-            Err(_) => 4,
-        };""", "crate::host::cores();"))
-    edit(work / "render.rs", ("scope.spawn(move || f());", "scope.spawn(move || {\n                crate::host::place(t);\n                f()\n            });"))
+        Ok(n) => n.get(),
+        Err(_) => 4,
+    }""", "crate::host::cores()"))
+    edit(work / "render.rs", ("spawn_scoped(scope, move || f())", "spawn_scoped(scope, move || {\n                crate::host::place();\n                f()\n            })"))
 
 
 def words(work):
@@ -88,7 +88,9 @@ def windows(work):
          ("b'/' => (lo, hi)", "b'/' | b'\\\\' => (lo, hi)"),
          ("b'.' | b'/')", "b'.' | b'/' | b'\\\\')"),
          ("after(path, b'/')", "path.split(['/', '\\\\']).last().unwrap_or(\"\")"),
-         ("for a in std::env::args() {", "for a in crate::host::args() {"))
+         ("for a in std::env::args() {", "for a in crate::host::args() {"),
+         ('memory("/proc/meminfo", "MemAvailable:")', "crate::host::memory().0"),
+         ('memory("/proc/self/status", "VmHWM:")', "crate::host::memory().1"))
 
 
 def mingw(sysroot, target):

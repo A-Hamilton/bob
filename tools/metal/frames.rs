@@ -1,5 +1,6 @@
 use crate::text::Fail;
-use super::{prepare_frame, render_frame, render_image, write_frame, Interp, Opts, Scene};
+use super::{picture, prepare_frame, render_frames, render_image, write_frame, Interp, Opts, Scene};
+use crate::math::Real;
 use std::mem;
 use std::sync::mpsc::sync_channel;
 use std::thread;
@@ -10,16 +11,17 @@ pub(super) fn run(
     o: &Opts,
     n: usize,
     fps: usize,
+    cold: Real,
     written: &mut Vec<String>,
 ) -> Result<String, Fail> {
-    if o.renders.is_empty() {
-        return Ok(String::new());
+    if !o.metal {
+        return render_frames(it, src, o, n, fps, cold, written);
     }
     // The moments of motion blur are added up on the CPU, one after the other.
-    if n == 1 || !o.metal || it.scene.render.shutter.0 > 0.0 {
+    if n == 1 || it.scene.render.shutter.0 > 0.0 {
         let mut stats = String::new();
         for k in 0..n {
-            stats = render_frame(it, src, o, k, n, fps, written)?;
+            stats = write_frame(picture(it, src, o, k, n, fps)?, o, k, n, fps, written)?;
         }
         return Ok(stats);
     }
