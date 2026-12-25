@@ -1452,12 +1452,24 @@ fn onb(n: V3) -> (V3, V3) {
     (v3(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x), v3(b, sign + n.y * n.y * a, -n.y))
 }
 
+/// The point `u` of the way round a circle of radius r: from the nearest quarter on, by the first terms of the
+/// series for sine and cosine.
+#[inline(never)]
+fn circle(u: Real, r: Real) -> (Real, Real) {
+    let q = (u * 4.0 + 0.5).to_usize_in();
+    let x = (u * 4.0 - q.f64_in()) * (PI * 0.5);
+    let s = x * x;
+    let c = r * (1.0 - s * (0.5 - s * (1.0 / 24.0 - s * (1.0 / 720.0 - s * (1.0 / 40320.0)))));
+    let d = r * x * (1.0 - s * (1.0 / 6.0 - s * (1.0 / 120.0 - s * (1.0 / 5040.0 - s * (1.0 / 362880.0)))));
+    let (c, d) = if q % 2 == 0 { (c, d) } else { (-d, c) };
+    if q % 4 < 2 { (c, d) } else { (-c, -d) }
+}
+
 #[inline(never)]
 fn cosine_sample(n: V3, r1: Real, r2: Real) -> V3 {
-    let phi = 2.0 * PI * r1;
-    let r = r2.sqrt();
+    let (x, y) = circle(r1, r2.sqrt());
     let (t, b) = onb(n);
-    t.mul(r * phi.cos()).add(b.mul(r * phi.sin())).add(n.mul((1.0 - r2).sqrt())).norm_in()
+    t.mul(x).add(b.mul(y)).add(n.mul((1.0 - r2).sqrt())).norm_in()
 }
 
 fn ggx_d(nh: Real, a: Real) -> Real {
@@ -1646,11 +1658,9 @@ fn ggx_sample_vndf(n: V3, tb: (V3, V3), wo: V3, a: Real, ay: Real, u1: Real, u2:
     let l2 = vh.x * vh.x + vh.y * vh.y;
     let t1 = if l2 > rl(0.0) { v3(-vh.y, vh.x, rl(0.0)).mul(1.0 / l2.sqrt()) } else { vf(1.0, 0.0, 0.0) };
     let t2 = vh.cross(t1);
-    let r = u1.sqrt();
-    let phi = 2.0 * PI * u2;
-    let p1 = r * phi.cos();
+    let (p1, y) = circle(u2, u1.sqrt());
     let s = 0.5 * (1.0 + vh.z);
-    let p2 = (1.0 - s) * (1.0 - p1 * p1).max(rl(0.0)).sqrt() + s * r * phi.sin();
+    let p2 = (1.0 - s) * (1.0 - p1 * p1).max(rl(0.0)).sqrt() + s * y;
     let nh = t1.mul(p1).add(t2.mul(p2)).add(vh.mul((1.0 - p1 * p1 - p2 * p2).max(rl(0.0)).sqrt()));
     let ne = v3(a * nh.x, ay * nh.y, fmax(nh.z, rl(0.0))).norm_in();
     t.mul(ne.x).add(b.mul(ne.y)).add(n.mul(ne.z)).norm_in()
@@ -1696,11 +1706,11 @@ fn strand(m: &Mat, wo: V3, wi: V3, rng: Option<&mut Rng>) -> (V3, V3) {
     if m.lam > 2 {
         // In the air: some of the light goes all round, some on ahead.
         let Some(rng) = rng else { return (m.base.mul(ahead(-wi.dot(wo), m.rough)), wi) };
-        let (u, v, turn) = (rng.f(), rng.f(), 2.0 * PI * rng.f());
+        let (u, v, turn) = (rng.f(), rng.f(), rng.f());
         let c = if u < m.rough { let s = (1.0 - HG * HG) / (1.0 - HG + 2.0 * HG * v); (1.0 + HG * HG - s * s) / (2.0 * HG) } else { 2.0 * v - 1.0 };
         let (t, b) = onb(wo);
-        let r = fmax(1.0 - c * c, rl(0.0)).sqrt();
-        return (V3::splat(rl(1.0)), t.mul(r * turn.cos()).add(b.mul(r * turn.sin())).sub(wo.mul(c)));
+        let (x, y) = circle(turn, fmax(1.0 - c * c, rl(0.0)).sqrt());
+        return (V3::splat(rl(1.0)), t.mul(x).add(b.mul(y)).sub(wo.mul(c)));
     }
     let (c, one) = (m.base, rl(1.0));
     // Along the strand, across it to the viewer, and across both.
@@ -1731,7 +1741,7 @@ fn strand(m: &Mat, wo: V3, wi: V3, rng: Option<&mut Rng>) -> (V3, V3) {
         let (u, v) = (rng.f(), rng.f());
         let (si, phi) = if p > 2 {
             // Even round the point met, as from a rough cylinder.
-            (u.sqrt() * (2.0 * PI * rng.f()).cos(), 2.0 * (2.0 * v - 1.0).asin() - go)
+            (circle(rng.f(), u.sqrt()).0, 2.0 * (2.0 * v - 1.0).asin() - go)
         } else {
             let (s, w, turn) = of(p);
             let bell = |u: Real, w: Real| w * (u / (1.0 - u) + 1e-9).ln();
@@ -1868,9 +1878,8 @@ fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
     if l.kind == L_SUN {
         // Uniform cone around -dir; radiance / pdf = color * strength.
         let z = 1.0 - rng.f() * (1.0 - l.cos_max);
-        let st = (1.0 - z * z).max(rl(0.0)).sqrt();
-        let phi = 2.0 * PI * rng.f();
-        let wi = l.t.mul(st * phi.cos()).add(l.b.mul(st * phi.sin())).sub(l.dir.mul(z)).norm_in();
+        let (x, y) = circle(rng.f(), (1.0 - z * z).max(rl(0.0)).sqrt());
+        let wi = l.t.mul(x).add(l.b.mul(y)).sub(l.dir.mul(z)).norm_in();
         let omega = 2.0 * PI * (1.0 - l.cos_max);
         let pdf = if omega > rl(1e-9) { 1.0 / omega } else { rl(0.0) };
         return Some(LightSample { wi, dist: rl(1e30), radiance: l.color.mul(l.power), pdf });
@@ -1897,9 +1906,8 @@ fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
     let mut c = l.pos;
     if l.radius > rl(0.0) {
         let u = rng.f() * 2.0 - 1.0;
-        let phi = 2.0 * PI * rng.f();
-        let st = (1.0 - u * u).max(rl(0.0)).sqrt();
-        c = c.add(v3(st * phi.cos(), st * phi.sin(), u).mul(l.radius));
+        let (x, y) = circle(rng.f(), (1.0 - u * u).max(rl(0.0)).sqrt());
+        c = c.add(v3(x, y, u).mul(l.radius));
     }
     let d = c.sub(p);
     let dist2 = fmax(d.len2(), rl(1e-8));
@@ -2500,8 +2508,8 @@ fn walk(c: &Ctx, raw: &Material, alb: V3, p: V3, ng: V3, n: V3, wo: V3, ior: Rea
         w = w.hadamard(sig_s.hadamard(tr)).mul(3.0 / (pd.x + pd.y + pd.z + 1e-300));
         o = o.add(d.mul(t));
         let z = 1.0 - 2.0 * rng.f();
-        let (r, phi) = (fmax(1.0 - z * z, rl(0.0)).sqrt(), 2.0 * PI * rng.f());
-        d = v3(r * phi.cos(), r * phi.sin(), z);
+        let (x, y) = circle(rng.f(), fmax(1.0 - z * z, rl(0.0)).sqrt());
+        d = v3(x, y, z);
         i += 1;
     }
     None
@@ -4959,8 +4967,8 @@ fn sample(c: &Ctx, cam: &Cam, p: &mut Sum, (w, h, x, y): (usize, usize, usize, u
     if cam.aperture > rl(0.0) && !cam.ortho {
         let fp = cam.pos.add(d.mul(cam.focus / d.dot(cam.fwd)));
         let r = cam.aperture * 0.5 * rng.f().sqrt();
-        let phi = 2.0 * PI * rng.f();
-        o = cam.pos.add(cam.right.mul(r * phi.cos())).add(cam.up.mul(r * phi.sin()));
+        let (x, y) = circle(rng.f(), r);
+        o = cam.pos.add(cam.right.mul(x)).add(cam.up.mul(y));
         d = fp.sub(o).norm();
     }
     let (l, a, n, fur, z) = trace(c, o, d, rng, st);
