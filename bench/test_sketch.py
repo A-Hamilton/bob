@@ -110,6 +110,35 @@ def volume(expr):
     return p["volume"]
 
 
+# A point a hair off a side must not change what an offset makes of the outline, at any scale.
+def pairs(rows):
+    text = "".join("%s%d = extrude2d([%s] | offset2d(%.17g, join=%s), 0, 1)\n" % (n, i, ", ".join("(%.17g, %.17g)" % p for p in ps), d, join)
+                   for i, (plain, bent, d, join) in enumerate(rows) for n, ps in (("a", plain), ("b", bent)))
+    j = run('units("m")\n%sprint(%s)' % (text, ", ".join("volume(%s%d)" % (n, i) for i in range(len(rows)) for n in "ab")))
+    check(j["ok"], j.get("error"))
+    v = [float(x) for x in j["log"][-1].split()] if j["ok"] else []
+    for i, (a, b, row) in enumerate(zip(v[::2], v[1::2], rows)):
+        pa, pb = j["parts"]["a%d" % i], j["parts"]["b%d" % i]
+        same = pb["watertight"] and pa.get("components") == pb.get("components")
+        check(same and abs(a - b) < 2e-3 * a, "a bent side: %s: areas %g and %g, pieces %s and %s" % (row, a, b, pa.get("components", 1), pb.get("components", 1)))
+
+
+strip, corner = [(0, 0), (0.05, 0), (0.05, 1), (0, 1)], [(-1.516, -0.191), (-1.497, -0.16), (-1.486, -0.142), (-0.783, 0.14)]
+bent = []
+for scale in (0.001, 0.1, 1, 30, 1000):
+    for join in ("miter", "round"):
+        for plain, more in ((strip, [strip[0], (0.025, 0.00001)] + strip[1:]), (corner, corner[:1] + [(-1.5065, -0.1755)] + corner[1:])):
+            bent.append([[(x * scale, y * scale) for x, y in ps] for ps in (plain, more)] + [0.13 * scale, join])
+r = random.Random(3)
+for i in range(200):
+    n, scale = r.randint(4, 9), 10 ** r.uniform(-3, 3)
+    ps = [(q * math.cos(t), q * math.sin(t)) for t in (2 * math.pi * k / n for k in range(n)) for q in [scale * r.uniform(0.7, 1.4)]]
+    k, f, e = r.randrange(n), r.uniform(0.1, 0.9), r.choice([1e-7, 1e-6, 1e-5, 1e-4, -1e-5])
+    (x, y), (u, v) = ps[k], ps[(k + 1) % n]
+    more = ps[:k + 1] + [(x + (u - x) * f - (v - y) * e, y + (v - y) * f + (u - x) * e)] + ps[k + 1:]
+    bent.append([ps, more, scale * r.choice([0.01, 0.13, 0.5, -0.13]), r.choice(["miter", "round"])])
+pairs(bent)
+
 for seed in range(int(sys.argv[1]) if len(sys.argv) > 1 else 60):
     r = random.Random(seed)
     a, b = "(%s%s)" % (loop(r), grown(r)), "(%s%s)" % (loop(r), grown(r))

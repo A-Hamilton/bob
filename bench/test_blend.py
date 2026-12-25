@@ -98,5 +98,11 @@ for seed in range(int(sys.argv[1]) if len(sys.argv) > 1 else 20):
     j = run(s)
     check(j["parts"]["c"]["watertight"] and j["parts"]["c"]["volume"] > 0 if j["ok"] else "smooth" in j["error"], "seed %d: %s: %s" % (seed, s, j.get("error", "leaks")))
 
+# A voxel size finer than it can be is said, as remesh does.
+for op in ("add", "cut", "intersect"):
+    for size, fine in ((0, False), (0.05, False), (0.001, True)):
+        j = run("a = box(1) | smooth_%s(sphere(0.6), 0.1, voxel_size=%g, at=(0.5, 0, 0.5))" % (op, size))
+        check(j["ok"] and ("voxel_size is too fine" in " ".join(j.get("warnings", []))) == fine, "smooth_%s, voxel_size %g: %s" % (op, size, j.get("warnings")))
+
 print("ok" if not bad else "%d failed" % bad)
 sys.exit(1 if bad else 0)

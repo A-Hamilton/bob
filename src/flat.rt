@@ -64,18 +64,29 @@ fn side(a: V3, b: V3, p: V3) -> Real {
     b.sub(a).cross(p.sub(a)).z
 }
 
-/// Whether p is inside the result. `ends` are the sides, the first `own` those of `b`.
+/// Whether it is inside the result on the left of the piece from u to v, and on its right. `ends` are
+/// the sides, the first `own` those of `b`. The piece is part of those numbered in `on`. The others
+/// pass its middle on one side, however near: a point beside it could be beyond the next one.
 #[inline(never)]
-fn inside(ends: &Vec<(V3, V3)>, own: usize, rule: u8, p: V3) -> bool {
-    let (mut wa, mut wb) = (0i32, 0i32);
+fn inside(ends: &Vec<(V3, V3)>, own: usize, rule: u8, u: V3, v: V3, on: &[u64]) -> (bool, bool) {
+    let (m, d) = (u.lerp(v, rl(0.5)), v.sub(u));
+    // How often the loops of `a` and of `b` go round the left, then the right.
+    let mut n = [0i32; 4];
     for (j, (a, b)) in ends.iter().enumerate() {
-        let up = b.y > p.y;
-        if (a.y > p.y) != up && (side(*a, *b, p) > rl(0.0)) == up {
-            let w = if j < own { &mut wb } else { &mut wa };
-            *w = w.plus(if up { 1 } else { -1 });
+        let up = b.sub(m).dot(d) > rl(0.0);
+        if (a.sub(m).dot(d) > rl(0.0)) != up {
+            let w = if up { 1 } else { -1 };
+            let k = if j < own { 1 } else { 0 };
+            let on = on.iter().any(|x| *x == j as u64);
+            if on || (side(*a, *b, m) > rl(0.0)) == up {
+                n[k] = n[k].plus(w);
+                if !on {
+                    n[k + 2] = n[k + 2].plus(w);
+                }
+            }
         }
     }
-    within(rule, wa, wb)
+    (within(rule, n[0], n[1]), within(rule, n[2], n[3]))
 }
 
 /// How far along the way from a to b (0 to 1) x is, or -1 if it is farther than `eps` from it.
@@ -95,11 +106,11 @@ pub fn region(a: &Loops, b: &Loops, rule: u8) -> Loops {
     let eps = size * 1e-8;
     let mut pts: Vec<V3> = Vec::new();
     let mut ids = PGrid::for_weld(eps, ends.len());
-    // The outline, each piece once, as the numbers of the points it goes from and to.
-    let mut keys: Vec<u64> = Vec::new();
+    // The pieces the points cut the sides in, as the numbers of their ends, and the side of each.
+    let mut cuts: Vec<u64> = Vec::new();
+    let mut whose: Vec<u64> = Vec::new();
     for (i, (p, q)) in ends.iter().enumerate() {
         let (p, q) = (*p, *q);
-        let d = q.sub(p);
         // The points on this side: how far along, and their numbers.
         let (mut far, mut on) = (Vec::new(), Vec::new());
         for (j, (r, s)) in ends.iter().enumerate() {
@@ -128,26 +139,42 @@ pub fn region(a: &Loops, b: &Loops, rule: u8) -> Loops {
                 on.put(ids.join(p.lerp(q, t), eps, &mut pts));
             }
         }
-        // A little to the left.
-        let left = v3(-d.y, d.x, rl(0.0)).norm().mul(eps * 4.0);
         let order = sort_order(&far);
         for k in 1..order.len() {
             let (u, v) = (*on.far(*order.far(k.minus(1))), *on.far(*order.far(k)));
             if u == v {
                 continue;
             }
-            let m = pts.at(u as usize).lerp(*pts.at(v as usize), rl(0.5));
-            let one = inside(&ends, own, rule, m.add(left));
-            if one != inside(&ends, own, rule, m.sub(left)) {
-                keys.put(if one { pkey(u, v) } else { pkey(v, u) });
-            }
+            cuts.put(pkey(u.min(v), u.max(v)));
+            whose.put(i as u64);
         }
         discard(order);
         discard(far);
         discard(on);
     }
-    discard(ends);
     discard(ids);
+    let order = sort_order(&cuts);
+    // The outline, each piece once, as the numbers of the points it goes from and to.
+    let mut keys: Vec<u64> = Vec::new();
+    let mut on: Vec<u64> = Vec::new();
+    for k in 0..order.len() {
+        let c = *cuts.far(*order.far(k));
+        on.put(*whose.far(*order.far(k)));
+        if k.up() < order.len() && *cuts.far(*order.far(k.up())) == c {
+            continue;
+        }
+        let (u, v) = (c >> 32, c & 0xffff_ffff);
+        let (l, r) = inside(&ends, own, rule, *pts.far(u as usize), *pts.far(v as usize), &on);
+        if l != r {
+            keys.put(if l { c } else { v << 32 | u });
+        }
+        on.clear();
+    }
+    discard(on);
+    discard(order);
+    discard(whose);
+    discard(cuts);
+    discard(ends);
     sort_dedup(&mut keys);
     // Round from piece to piece; where several meet, along the edge of the same inside.
     let mut res = Vec::new();
