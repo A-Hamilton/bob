@@ -64,16 +64,24 @@ struct Quad {
     was: [u32; 4],
 }
 
+/// Up to eight pieces of strands of a leaf as lanes, in single precision: p0 from that of the first of all, e1,
+/// the radius and how much that grows; and the index of the first. Unused lanes are 0, which no ray meets.
+#[derive(Clone, Copy)]
+struct Lock {
+    p: [f32x8; 8],
+    base: u32,
+}
+
 #[derive(Drop)]
 struct Bvh {
     wides: Vec<Wide>,
     quads: Vec<Quad>,
+    locks: Vec<Lock>,
+    /// Pieces of strands, too, go from p0 along e1, with the radius e2.x and how much that grows, e2.y. Their
+    /// attributes are the way of the strand at both ends, n0 and n1, its colour at the first, n2, and at the
+    /// second, `edge` (see `pack`).
     tris: Vec<Tri>,
     attrs: Vec<TriAttr>,
-    /// Whether the triangles are pieces of strands: from p0 along e1, with the radius e2.x and how much
-    /// that grows, e2.y. Their attributes are the way of the strand at both ends, n0 and n1, its colour
-    /// at the first, n2, and at the second, `edge` (see `pack`).
-    hair: bool,
 }
 
 /// Where the pattern of a piece lies: its centre, its half height, the way its grain runs, and the
@@ -219,23 +227,24 @@ fn meet(qd: &Quad, o: V3, d: V3, tbest: Real, at: &mut [f64x4; 3]) -> u64 {
 /// The same for pieces of strands, which are ribbons that face the ray: where along the piece the ray
 /// meets it, how far off its axis (-1 to 1, which side as `strand` has it) and t. A strand does not
 /// stop a ray that starts on it.
-#[inline(never)]
-fn touch(qd: &Quad, o: V3, d: V3, tbest: Real, at: &mut [f64x4; 3]) -> u64 {
-    let p = &qd.p;
-    let (dx, dy, dz) = (f64x4::splat(d.x.get()), f64x4::splat(d.y.get()), f64x4::splat(d.z.get()));
-    let (zero, one) = (f64x4::splat(0.0), f64x4::splat(1.0));
-    let (wx, wy, wz) = (f64x4::splat(o.x.get()) - p[0], f64x4::splat(o.y.get()) - p[1], f64x4::splat(o.z.get()) - p[2]);
+#[inline(always)]
+fn touch(p: &[f32x8; 8], o: [f32x8; 3], d: [f32x8; 3], tbest: f32, at: &mut [f32x8; 3]) -> u64 {
+    let ([ox, oy, oz], [dx, dy, dz]) = (o, d);
+    let (zero, one) = (f32x8::splat(0.0), f32x8::splat(1.0));
+    let (wx, wy, wz) = (ox - p[0], oy - p[1], oz - p[2]);
     // Where the two lines are closest.
     let b = dx * p[3] + dy * p[4] + dz * p[5];
     let c = p[3] * p[3] + p[4] * p[4] + p[5] * p[5];
     let f = dx * wx + dy * wy + dz * wz;
     let e = p[3] * wx + p[4] * wy + p[5] * wz;
-    let s = low(high((e - b * f) / (c - b * b), zero), one);
+    let s = (e - b * f) / (c - b * b);
+    let s = s.simd_gt(zero).select(s, zero);
+    let s = s.simd_lt(one).select(s, one);
     let tt = s * b - f;
     let (qx, qy, qz) = (wx + dx * tt - p[3] * s, wy + dy * tt - p[4] * s, wz + dz * tt - p[5] * s);
     let r = p[6] + p[7] * s;
     let q2 = qx * qx + qy * qy + qz * qz;
-    let ok = q2.simd_lt(r * r) & tt.simd_gt(r + r) & tt.simd_lt(f64x4::splat(tbest.get()));
+    let ok = q2.simd_lt(r * r) & tt.simd_gt(r + r) & tt.simd_lt(f32x8::splat(tbest));
     let bits = ok.to_bitmask();
     if bits == 0 {
         return 0;
@@ -245,6 +254,33 @@ fn touch(qd: &Quad, o: V3, d: V3, tbest: Real, at: &mut [f64x4; 3]) -> u64 {
     let h = side.simd_gt(zero).select(zero - h, h);
     *at = [s, h, tt];
     bits
+}
+
+/// Each leaf's pieces of strands by eight, with one at the end that has none, and the first eight of each node.
+fn locks(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Lock>, Vec<u32>) {
+    let mut out: Vec<Lock> = room(tris.len() / 4);
+    let mut first = room(nodes.len());
+    let mid = tris.first().map_or(V3::zero(), |t| t.p0);
+    for nd in nodes.iter().chain(Some(&Node { lo: mid, hi: mid, start: 0, count: 0 })) {
+        first.put(out.len().u32_in());
+        let mut k = nd.start as usize;
+        let end = k.plus(nd.count as usize);
+        while k < end || first.len() > nodes.len() && out.len() == *first.at(nodes.len()) as usize {
+            let mut p = [[0.0f32; 8]; 8];
+            let mut j = 0;
+            while j < 8 && k.plus(j) < end {
+                let t = tris.at(k.plus(j));
+                let a = t.p0.sub(mid);
+                for (i, x) in [a.x, a.y, a.z, t.e1.x, t.e1.y, t.e1.z, t.e2.x, t.e2.y].iter().enumerate() {
+                    p[i % 8][j % 8] = x.to_f32();
+                }
+                j = j.up();
+            }
+            out.put(Lock { p: p.map(f32x8::from_array), base: k.u32_in() });
+            k = k.plus(8);
+        }
+    }
+    (out, first)
 }
 
 /// Component c of p0, e1, e2 (in that order) of four triangles, as lanes.
@@ -359,6 +395,7 @@ impl Bvh {
         // Boxes and counts of the bins of each axis, and boxes of each bin with those after it.
         // Vectors, as the compiler unrolls loops over an array of known length.
         const B: usize = 12;
+        let most = if hair { 8 } else { 4 };
         let mut bins = filled(B * 3, none());
         let mut counts = filled(B * 3, 0usize);
         let mut tail = filled(B, none());
@@ -371,7 +408,7 @@ impl Bvh {
         while let Some((ni, s, e, deep, (clo, chi))) = stack.pop() {
             let nd = nodes.at_mut(ni);
             let count = e.minus(s);
-            if count <= 4 {
+            if count <= most {
                 nd.start = s.u32_in();
                 nd.count = count.u32_in();
                 continue;
@@ -480,10 +517,16 @@ impl Bvh {
             i += 1;
         }
         discard(q);
-        let (quads, first) = quads(&nodes, &tris, &idx);
+        let (mut qs, mut ls) = (Vec::new(), Vec::new());
+        let first;
+        if hair {
+            (ls, first) = locks(&nodes, &tris);
+        } else {
+            (qs, first) = quads(&nodes, &tris, &idx);
+        }
         idx = Vec::new();
-        let wides = widen(&nodes, &first, quads.len().minus(1).u32_in());
-        Bvh { wides, quads, tris, attrs, hair }
+        let wides = widen(&nodes, &first, qs.len().max(ls.len()).minus(1).u32_in());
+        Bvh { wides, quads: qs, locks: ls, tris, attrs }
     }
 
     /// Closest hit; with `opaque`, an any-hit query that returns a hit on an
@@ -507,7 +550,7 @@ impl Bvh {
                 let (mut g, mut left) = ((c >> 5) as usize, (c & 31) as usize);
                 while left > 0 {
                     let qd = &(*self.quads.at(g));
-                    let mut bits = if self.hair { touch(qd, o, d, tbest, &mut at) } else { meet(qd, o, d, tbest, &mut at) };
+                    let mut bits = meet(qd, o, d, tbest, &mut at);
                     if bits != 0 {
                         let (ua, va, ta) = (at[0].to_array(), at[1].to_array(), at[2].to_array());
                         while bits != 0 {
@@ -534,13 +577,6 @@ impl Bvh {
                                             best = Some(Hit { t: tt, u, v, tri: k });
                                         }
                                     }
-                                    Some(_) if self.hair => {
-                                        // Light goes on through a strand, and takes on its colour.
-                                        *tr = tr.hadamard(bright(unpack(self.attrs.at(k).edge)).mul(rl(THROUGH)));
-                                        if tr.max_comp() < rl(1e-2) {
-                                            return Some(Hit { t: tt, u, v, tri: k });
-                                        }
-                                    }
                                     Some((opaque, mats)) => {
                                         let mi = (*self.attrs.at(k)).mat as usize;
                                         if (*opaque.at(mi)) {
@@ -562,6 +598,58 @@ impl Bvh {
                 if ray.sp == 0 {
                     return best;
                 }
+            }
+        }
+    }
+
+    /// `traverse` for strands. Light goes on through one, and takes on its colour.
+    #[inline(never)]
+    fn strands(&self, o: V3, d: V3, tmax: Real, shadow: bool, tr: &mut V3, stack: &mut Stack) -> Option<Hit> {
+        let mut ray = Ray::new(o, d, tmax);
+        stack[0] = (0, -1.0);
+        let all = |v: V3| [f32x8::splat(v.x.to_f32()), f32x8::splat(v.y.to_f32()), f32x8::splat(v.z.to_f32())];
+        let (from, to) = (all(o.sub(self.tris.at(0).p0)), all(d));
+        let mut at = [f32x8::splat(0.0); 3];
+        let mut best: Option<Hit> = None;
+        let mut near = tmax.to_f32();
+        loop {
+            let c = self.leaf(&mut ray, stack);
+            if c == 0 {
+                return best;
+            }
+            let (mut g, mut left) = ((c >> 5) as usize, (c & 31) as usize);
+            while left > 0 {
+                let q = &(*self.locks.at(g));
+                let mut bits = touch(&q.p, from, to, near, &mut at);
+                if bits != 0 {
+                    let (ua, va, ta) = (at[0].to_array(), at[1].to_array(), at[2].to_array());
+                    while bits != 0 {
+                        let j = bits.trailing_zeros() as usize;
+                        bits &= bits.wrapping_sub(1);
+                        let t = ta[j % 8];
+                        let hit = Hit { t: rl(f64::from(t)), u: rl(f64::from(ua[j % 8])), v: rl(f64::from(va[j % 8])), tri: (q.base as usize).plus(j) };
+                        if shadow {
+                            *tr = tr.hadamard(bright(unpack(self.attrs.at(hit.tri).edge)).mul(rl(THROUGH)));
+                            // Of what is left when that is little, some goes on as if it were more, and the rest ends.
+                            let left = tr.max_comp() * 2.0;
+                            if left < rl(1.0) {
+                                if rl(f64::from(hash32(t.to_bits()))) * 2.3283064365386963e-10 >= left {
+                                    return Some(hit);
+                                }
+                                *tr = tr.mul(1.0 / left);
+                            }
+                        } else if t < near {
+                            near = t;
+                            ray.best = hit.t;
+                            best = Some(hit);
+                        }
+                    }
+                }
+                left = left.minus(left.min(8));
+                g = g.plus(1);
+            }
+            if ray.sp == 0 {
+                return best;
             }
         }
     }
@@ -2212,7 +2300,7 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
         best_t = h.t;
         surf = Some(Surf { p, n, ng: ngf, front, mat: at.mat as usize, on: (h.tri, h.u, h.v) });
     }
-    if let Some(h) = if c.hair.tris.is_empty() { None } else { c.hair.traverse(o, d, best_t, None, &mut dummy, st) } {
+    if let Some(h) = if c.hair.tris.is_empty() { None } else { c.hair.strands(o, d, best_t, false, &mut dummy, st) } {
         // The way of the strand is the normal ng, and n faces the ray.
         let (t, at) = (c.hair.tris.at(h.tri), c.hair.attrs.at(h.tri));
         let ng = at.n0.lerp(at.n1, h.u).norm();
@@ -2252,7 +2340,7 @@ fn shadow(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> V3 {
         }
     }
     let mut tr = V3::splat(rl(1.0));
-    if c.bvh.traverse(o, d, tmax, Some((c.opaque, c.mats)), &mut tr, st).is_some() || !c.hair.tris.is_empty() && c.hair.traverse(o, d, tmax, Some((c.opaque, c.mats)), &mut tr, st).is_some() {
+    if c.bvh.traverse(o, d, tmax, Some((c.opaque, c.mats)), &mut tr, st).is_some() || !c.hair.tris.is_empty() && c.hair.strands(o, d, tmax, true, &mut tr, st).is_some() {
         return V3::zero();
     }
     tr
