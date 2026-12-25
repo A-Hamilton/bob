@@ -1145,7 +1145,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs
     }
     if m.rough_var > rl(0.0) {
         // Smudges a few cm across with finer streaks inside, on a lattice off the axes.
-        rough += m.rough_var * 0.3 * smooth_step(rl(0.3), rl(0.85), fbm(turn(pw.sub(tex.0)).mul(rl(30.0)), 5));
+        rough += m.rough_var * 0.3 * smooth_step(rl(0.3), rl(0.85), if fp > rl(0.1) { rl(0.515) } else { fbm(turn(pw.sub(tex.0)).mul(rl(30.0)), 5) });
     }
     let mut coat = m.clearcoat;
     if m.ti != [0; 5] {
@@ -1339,7 +1339,11 @@ fn tri(imgs: &Vec<Img>, i: usize, p: V3, off: V3, n: V3, s: Real, uv: &[V3; 3]) 
     if uv[0].z > rl(0.0) {
         return sheet(im, uv, off);
     }
-    let p = p.add(off.mul(s / im.w.f64_in())).mul(1.0 / s);
+    let p = p.mul(1.0 / s);
+    // Scattered light sees each picture at 31 x 31 places only, which stay in the processor's cache.
+    let q = p.mul(rl(31.0));
+    let p = if uv[0].z < rl(0.0) { v3(q.x.floor(), q.y.floor(), q.z.floor()).mul(rl(1.0 / 31.0)) } else { p };
+    let p = p.add(off.mul(rl(1.0) / im.w.f64_in()));
     let a = n.hadamard(n);
     let a = a.hadamard(a);
     let mut c = V3::zero();
@@ -1416,11 +1420,12 @@ fn finish(m: &Material, p: V3, at: &Place, fp: Real, base: V3, rough: Real, n: V
 /// from 4 mm to 1 mm on a lattice turned off the axes (no square cells on flat faces), tilts the
 /// normal a little, fading once a pixel's footprint `fp` covers it (no moire far away).
 fn wear(w: Real, q: V3, fp: Real, base: V3, rough: Real, n: V3) -> (V3, Real, V3) {
-    let sm = fbm(q.mul(rl(25.0)).add(vf(3.1, 7.7, 1.3)), 4);
-    let g = fbm_d(turn(q).mul(rl(250.0)), 3).1;
-    let g = unturn(g);
-    let gt = g.sub(n.mul(g.dot(n)));
-    (base.mul(1.0 - 0.12 * w * sm), rough + w * 0.25 * smooth_step(rl(0.4), rl(0.8), sm), n.sub(gt.mul(w * 0.02 * clamp(1.0 - fp * 500.0, rl(0.0), rl(1.0)))).norm())
+    // From afar, or in light scattered from it, neither the marks nor the scratches can be told apart:
+    // the marks count with the noise that gives their mean roughness.
+    let sm = if fp > rl(0.1) { rl(0.534) } else { fbm(q.mul(rl(25.0)).add(vf(3.1, 7.7, 1.3)), 4) };
+    let near = w * 0.02 * (1.0 - fp * 500.0);
+    let gt = if near > rl(0.0) { unturn(fbm_d(turn(q).mul(rl(250.0)), 3).1).mul(near) } else { V3::zero() };
+    (base.mul(1.0 - 0.12 * w * sm), rough + w * 0.25 * smooth_step(rl(0.4), rl(0.8), sm), n.sub(gt.sub(n.mul(gt.dot(n)))).norm())
 }
 
 #[inline(never)]
@@ -2190,6 +2195,9 @@ impl<'a> Ctx<'a> {
     #[inline(never)]
     fn material(&self, mat: usize, p: V3, n: V3, on: (usize, Real, Real), d: V3, fp: Real, pix: Real) -> (Mat, V3) {
         let (m, tex, mut uv) = (self.mats.at(mat), self.tex.at(mat), self.uv(mat, on, pix));
+        if uv[0].z <= rl(0.0) && fp > pix * 2.0 {
+            uv[0].z = rl(-1.0);
+        }
         if m.rest == 0 {
             return eval_material(m, p, n, tex, d, fp, self.imgs, &uv);
         }
