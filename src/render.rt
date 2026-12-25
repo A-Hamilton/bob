@@ -381,6 +381,7 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
     // Of the bins of each axis: the box, how many are in it, and the box with those after it.
     // A vector, as the compiler unrolls loops over an array of known length.
     const B: usize = 12;
+    const MANY: usize = 1 << 14;
     let mut bins = filled(B * 3, (none(), 0usize, none()));
     let mut nodes: Vec<Node> = Vec::with_capacity(boxes.len());
     // Work stack: the node it is the second of, start, end, how deep it is, and the boxes as in `at`.
@@ -399,18 +400,25 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
         // Binned SAH. Along an axis without length all are in the first bin.
         let (size, zero) = (-simd_swizzle!(mids, [4, 5, 6, 7, 0, 1, 2, 3]) - mids, f32x8::splat(0.0));
         let scale = size.simd_gt(f32x8::splat(1e-12)).select(f32x8::splat(B as f32) / size, zero);
-        let place = |b: Bin| ((middle(b) - mids) * scale).to_array();
+        // Its bin and 2048, whose last twelve bits are the fraction.
+        let place = |b: Bin| ((middle(b) - mids) * scale + f32x8::splat(2048.0)).to_array();
         for b in bins.iter_mut() {
             *b = (none(), 0, none());
         }
-        for bx in (&*boxes).span(s, e) {
-            let at = place(*bx);
+        // Of very many, some tell enough.
+        let step = (count / MANY).plus(1);
+        let mut i = s;
+        while i < e {
+            let bx = *(&*boxes).at(i);
+            let at = place(bx);
+            i = i.plus(step);
             for axis in [0, 1, 2] {
-                let b = rl(f64::from(at[axis % 8])).to_usize_in().min(B - 1).plus(axis.times(B));
+                let b = ((at[axis % 8].to_bits() >> 12 & 15) as usize).min(B - 1).plus(axis.times(B));
                 let b = bins.at_mut(b);
-                (b.0, b.1) = (both(b.0, *bx), b.1.plus(1));
+                (b.0, b.1) = (both(b.0, bx), b.1.plus(1));
             }
         }
+        let seen = (count.minus(1) / step).plus(1);
         let mut best_cost = rl(1e300);
         let (mut best_axis, mut best_split) = (0usize, 0.0f32);
         let mut axis = 0usize;
@@ -432,9 +440,9 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
                 let (one, more, _) = *bins.at(b.minus(1));
                 some = some.plus(more);
                 // Past an empty bin the parts are those of the split before.
-                if more > 0 && some < count {
+                if more > 0 && some < seen {
                     all = both(all, one);
-                    let cost = area(ends(all)) * (some.f64_in()) + area(ends(bins.at(b).2)) * (count.minus(some).f64_in());
+                    let cost = area(ends(all)) * (some.f64_in()) + area(ends(bins.at(b).2)) * (seen.minus(some).f64_in());
                     if cost < best_cost {
                         best_cost = cost;
                         (best_axis, best_split) = (axis, split as f32);
@@ -455,7 +463,7 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
         while mid < b {
             let bx = *(&*boxes).at(mid);
             // As its bin is below the split.
-            let k = if half > 0 { mid.minus(s) >= half } else { place(bx)[best_axis % 8] >= best_split } as usize;
+            let k = if half > 0 { mid.minus(s) >= half } else { place(bx)[best_axis % 8] >= best_split + 2048.0 } as usize;
             let at = &mut sides[k % 2];
             *at = (both(at.0, bx), both(at.1, middle(bx)));
             if k == 0 {
