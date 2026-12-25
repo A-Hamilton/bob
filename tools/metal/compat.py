@@ -57,12 +57,15 @@ def convert(name: str, source: str) -> str:
     elif name == "render":
         # Bob 1.0 uses portable SIMD, still unstable in rustc. Keep stable Rust installs working.
         edit("use std::simd::cmp::SimdPartialOrd;", "mod lanes;")
-        edit("use std::simd::{f32x8, f64x2, f64x4, Select};", "use lanes::{f32x8, f64x2, f64x4};")
+        edit("use std::simd::{f32x8, f64x2, f64x4, simd_swizzle, Select};", "use lanes::{f32x8, f64x2, f64x4};")
+        source = re.sub(r"simd_swizzle!\((\w+), ", r"lanes::swizzle(\1, ", source)
         edit("use std::simd::num::SimdFloat;", "")
         edit("use std::simd::StdFloat;", "")
         edit("(dyn Fn() -> Real + Unconditional)", "dyn Fn() -> Real")
         edit("Rows + Sync + Unconditional", "Rows + Sync")
-        edit("hd.join()", 'hd.join().expect("render worker panicked")')
+        edit("(dyn Fn() + Sync + Unconditional)", "(dyn Fn() + Sync)")
+        # Its locks can not be left broken by a panic, as the program ends with it.
+        edit("use std::sync::Mutex;", "use lanes::Mutex;")
     elif name == "text":
         edit("use std::simd::cmp::SimdPartialEq;", '#[path = "render/lanes.rs"]\nmod wide;')
         edit("use std::simd::u8x32;", "use wide::u8x32;")

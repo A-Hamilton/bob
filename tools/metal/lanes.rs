@@ -48,6 +48,20 @@ impl<const N: usize> Mask<N> {
     }
 }
 
+/// The lanes of `a` in the order of `at`.
+pub(super) fn swizzle<const N: usize, T: Copy>(a: Lanes<N, T>, at: [usize; N]) -> Lanes<N, T> {
+    Lanes(at.map(|i| a.0[i]))
+}
+
+/// A lock as Rattle has it: nothing is left locked by a thread that panicked.
+pub(super) struct Mutex<T>(std::sync::Mutex<T>);
+
+impl<T> Mutex<T> {
+    pub(super) fn new(x: T) -> Self { Self(std::sync::Mutex::new(x)) }
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, T> { self.0.lock().unwrap() }
+    pub(super) fn into_inner(self) -> T { self.0.into_inner().unwrap() }
+}
+
 macro_rules! binary {
     ($ty:ident, $trait:ident, $method:ident, $op:tt) => {
         impl<const N: usize, T: Copy + $trait<Output = T>> $trait for $ty<N, T> {
@@ -82,7 +96,7 @@ impl<const N: usize> BitAnd for Mask<N> {
     fn bitand(self, b: Self) -> Self { Self(from_fn(|i| self.0[i] & b.0[i])) }
 }
 
-impl<const N: usize> Neg for Lanes<N> {
+impl<const N: usize, T: Neg<Output = T>> Neg for Lanes<N, T> {
     type Output = Self;
     fn neg(self) -> Self { Self(self.0.map(|v| -v)) }
 }

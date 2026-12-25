@@ -74,7 +74,7 @@ def host(work):
             Ok(n) => n.get(),
             Err(_) => 4,
         };""", "crate::host::cores();"))
-    edit(work / "render.rs", ("scope.spawn(move || {\n", "scope.spawn(move || {\n                crate::host::place(t);\n"))
+    edit(work / "render.rs", ("scope.spawn(move || f());", "scope.spawn(move || {\n                crate::host::place(t);\n                f()\n            });"))
 
 
 def words(work):

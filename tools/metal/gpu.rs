@@ -227,7 +227,7 @@ pub(super) fn render(
         .emit_tri
         .iter()
         .enumerate()
-        .map(|(i, &tri)| Emitter { tri, cdf: ctx.emit_cdf[i].to_f32(), lum: ctx.emit_lum[i].to_f32(), pad: 0.0 })
+        .map(|(i, &tri)| Emitter { tri, cdf: ctx.emit_cdf[i].to_f32(), lum: { let m = &ctx.mats[bvh.attrs[tri as usize].mat as usize]; m.emissive.mul(m.emission_strength).lum().to_f32() }, pad: 0.0 })
         .collect();
     let mut images = Vec::new();
     let mut pixels = Vec::new();
