@@ -3373,9 +3373,11 @@ pub fn srgb(x: Real) -> Real {
     }
 }
 
-/// All rows of a picture, spread over the threads.
-fn trace_rows(ctx: &Ctx, cam: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, threads: usize) -> Rows {
-    let row = |y: usize| vec![render_row(ctx, cam, seed, w, h, spp, aspect, y)];
+/// All rows of a picture, spread over the threads; or, if there `was` one, of `spp` samples a pixel, those with
+/// more, as many as `lack` tells times `by`.
+#[inline(never)]
+fn trace_rows(ctx: &Ctx, cam: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, threads: usize, was: Option<&Rows>, by: Real) -> Rows {
+    let row = |y: usize| vec![render_row(ctx, cam, seed, w, h, spp, aspect, y, was, by)];
     par_rows(h, 1, threads, &row)
 }
 
@@ -3386,7 +3388,7 @@ fn meter(ctx: &Ctx, cam: &Cam, seed: u64, aspect: Real, threads: usize) -> Real 
     let h = 30;
     let w = (rl(30.0) * aspect).to_usize().clamp(8, 80);
     let (mut sum, mut n) = (rl(0.0), rl(1e-9));
-    let rows = trace_rows(ctx, cam, seed, w, h, 4, aspect, threads);
+    let rows = trace_rows(ctx, cam, seed, w, h, 4, aspect, threads, None, rl(0.0));
     let mut i = 0;
     while i < w.times(h) {
         let v = pixel(rows.at(i / w), i % w, w).lum();
@@ -3574,6 +3576,64 @@ fn by_day(m: &mut Material, sun: &Light) {
     if m.sk == SH_WINDOWS {
         m.emission_strength = m.emission_strength / fmax(1.0 - 8.0 * sun.dir.z * sun.power * sun.color.lum(), rl(1.0));
     }
+}
+
+/// How far three numbers, w apart, from i on in one row are from those from j on in another.
+#[inline(never)]
+fn gap(a: &Vec<f32>, i: usize, b: &Vec<f32>, j: usize, w: usize) -> Real {
+    pixel(a, i, w).sub(pixel(b, j, w)).len2()
+}
+
+/// Adds to `sum` the light and the noise of pixel i of row `a`, and one, each times how like pixel j of
+/// row `b` it is in albedo and normal, from 0 to 1.
+#[inline(never)]
+fn liken(a: &Vec<f32>, i: usize, b: &Vec<f32>, j: usize, w: usize, sum: &mut V3) {
+    let (p, q) = (w.times(4), w.times(8));
+    let far = 1.0 + 30.0 * (gap(a, i.plus(p), b, j.plus(p), w) + gap(a, i.plus(q), b, j.plus(q), w));
+    *sum = sum.add(v3(pixel(a, i, w).len(), pixel(a, i.plus(w.times(3)), w).x, rl(1.0)).mul(1.0 / (far * far)));
+}
+
+/// How much one more sample would do for each pixel of row y of a picture that has `some` a pixel: the
+/// noise there as the eye has it, by how many pixels around are like it for the denoiser to average. Adds
+/// to `sums` how many more bring the row to `spp`, fewer if it has little noise, and all that it gives.
+#[inline(never)]
+fn lack(t: &Rows, w: usize, some: usize, spp: usize, exp: Real, y: usize, sums: &mut V3) -> Vec<f32> {
+    let mut out = filled(w, 0.0f32);
+    let (some, spp) = (rl(some.f64()), rl(spp.f64()));
+    let mut x = 0;
+    while x < w {
+        let mut sum = V3::zero();
+        for k in 0..9 {
+            // The picture's edge counts twice.
+            let (i, j) = (x.plus(k % 3).max(1).min(w), y.plus(k / 3).max(1).min(t.len()));
+            liken(t.at(j.minus(1)), i.minus(1), t.at(y), x, w, &mut sum);
+        }
+        // The variance of one sample.
+        let v = sum.y * exp * exp * some / (sum.x * exp + sum.z * 0.05);
+        // Where all is noise, what differs from place to place is chance.
+        let k = (fmin(v, rl(0.07)) / sum.z).sqrt();
+        *out.at_mut(x) = k.to_f32();
+        *sums = sums.add(v3(fmin(v.sqrt() * (spp * 2.0 + 24.0), spp - some), k, rl(0.0)));
+        x = x.plus(1);
+    }
+    out
+}
+
+/// A film's picture, which has few samples: some of them go all over, then the others where those leave the
+/// most noise, which is along edges.
+#[inline(never)]
+fn film_rows(ctx: &Ctx, cam: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, threads: usize) -> Rows {
+    let some = (spp / 4).max(3);
+    let rows = trace_rows(ctx, cam, seed, w, h, some, aspect, threads, None, rl(0.0));
+    // Every eighth row tells how many each is to get.
+    let (mut sum, mut y) = (V3::zero(), 0);
+    while y < h {
+        let _ = lack(&rows, w, some, spp, ctx.exp, y, &mut sum);
+        y = y.plus(8);
+    }
+    let out = trace_rows(ctx, cam, seed, w, h, some, aspect, threads, Some(&rows), sum.x / (sum.y + 1e-30));
+    discard(rows);
+    out
 }
 
 /// Adds the row `o` of the moments before to the row `r`, and scales the sum by `k`; the last time, the
@@ -4076,7 +4136,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     }
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
-    let aspect = rl(w.f64_in()) / h.f64_in();
+    let aspect = rl(w.f64()) / h.f64();
     if !rs.meter || rs.tonemap > 2 && rs.tonemap < 6 {
         held.gain = rl(1.0);
     } else if held.gain <= rl(0.0) {
@@ -4109,7 +4169,11 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         let ctx_ref = &ctx;
         let cam_ref = &cam;
         let seed = sc.render.seed.wrapping_add((moment as u64).wrapping_mul(0x5851_F42D_4C95_7F2D));
-        trace_rows(ctx_ref, cam_ref, seed, w, h, spp, aspect, threads)
+        if held.film && ctx.exp > rl(0.0) && spp > 3 && !rs.transparent && moment == 0 && last && ctx.fall.is_empty() {
+            film_rows(ctx_ref, cam_ref, seed, w, h, spp, aspect, threads)
+        } else {
+            trace_rows(ctx_ref, cam_ref, seed, w, h, spp, aspect, threads, None, rl(0.0))
+        }
     };
     for (r, o) in rows.iter_mut().zip(sum.iter()) {
         // The last makes it the mean of the moments.
@@ -4414,6 +4478,7 @@ fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
 pub type Rows = Vec<Vec<f32>>;
 
 /// The three planes from `i`, `w` apart, as a V3.
+#[inline(never)]
 fn pixel(row: &Vec<f32>, i: usize, w: usize) -> V3 {
     let at = |k: usize| rl(f64::from(*row.at(i.plus(w.times(k)))));
     v3(at(0), at(1), at(2))
@@ -4774,6 +4839,8 @@ struct Sum {
     l2: V3,
     hits: usize,
     furry: usize,
+    /// How many it gets that others do not.
+    more: usize,
 }
 
 /// Adds the sample `s` of the pixel (x, y) of a picture of w by h.
@@ -4809,14 +4876,25 @@ fn sample(c: &Ctx, cam: &Cam, p: &mut Sum, (w, h, x, y): (usize, usize, usize, u
     }
 }
 
-/// One row of the image: colour, albedo and normal, each with its variance, then coverage.
+/// The sums that a mean from i on, of `n` samples, and its variance came from.
 #[inline(never)]
-fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, y: usize) -> Vec<f32> {
+fn undo(t: &Vec<f32>, i: usize, w: usize, n: Real, sum: &mut V3) -> Real {
+    let m = pixel(t, i, w);
+    *sum = m.mul(n);
+    (f64::from(*t.at(i.plus(w.times(3)))) * n + m.len2()) * n
+}
+
+/// One row of the image: colour, albedo and normal, each with its variance, then coverage. If there is an
+/// `old` one of `spp` samples, each pixel gets after them as many as its first list says, times `by`.
+#[inline(never)]
+fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, y: usize, was: Option<&Rows>, by: Real) -> Vec<f32> {
     let falls = !ctx_ref.fall.is_empty();
     let mut rc = filled(w.times(if falls { 20 } else if ctx_ref.clear { 13 } else { 12 }).plus(8), 0.0f32);
     let mut far = Vec::new();
     // BVH traversal stack, set up once per row.
     let mut st: Stack = [(0, 0.0); STACK];
+    let more = was.map_or(Vec::new(), |t| lack(t, w, spp, 0, ctx_ref.exp, y, &mut V3::zero()));
+    let mut rest = rl(0.5);
     let mut from = 0;
     while from < w {
         let to = from.plus(BLOCK).min(w);
@@ -4824,17 +4902,32 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
         let mut x = from;
         while x < to {
             let at = (y.times(w).plus(x)) as u64;
-            let _ = sums.push_within_capacity(Sum { rng: Rng::new(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ at, at.plus(1)), acc: V3::zero(), aa: V3::zero(), an: V3::zero(), l2: V3::zero(), hits: 0, furry: 0 });
+            let _ = sums.push_within_capacity(Sum { rng: Rng::new(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ at, at.plus(1) ^ u64::from(was.is_some()) << 40), acc: V3::zero(), aa: V3::zero(), an: V3::zero(), l2: V3::zero(), hits: 0, furry: 0, more: 0 });
             x = x.plus(1);
         }
         // First a quarter of the samples. Where these differ little that is enough, or half of them is.
         let (mut n, mut goal, mut least) = (0usize, if falls || spp < 16 || ctx_ref.exp <= rl(0.0) { spp } else { spp / 4 }, rl(0.003));
+        if let Some(t) = was {
+            let was = t.at(y);
+            (n, goal) = (spp, spp);
+            for (i, p) in sums.iter_mut().enumerate() {
+                let x = from.plus(i);
+                let k = rl(spp.f64());
+                p.l2 = v3(undo(was, x, w, k, &mut p.acc), undo(was, x.plus(w.times(4)), w, k, &mut p.aa), undo(was, x.plus(w.times(8)), w, k, &mut p.an));
+                p.hits = spp;
+                // What a pixel does not get in whole samples goes to the next.
+                rest += fmin(by * f64::from(*more.at(x)), k * 12.0);
+                while rest >= rl(1.0) {
+                    (rest, p.more) = (rest - 1.0, p.more.up());
+                }
+            }
+        }
         loop {
             let k = ctx_ref.exp / goal.f64_in();
             let mut rough = rl(0.0);
             for (i, p) in sums.iter_mut().enumerate() {
                 let mut s = n;
-                while s < goal {
+                while s < goal.plus(p.more) {
                     sample(ctx_ref, cam_ref, p, (w, h, from.plus(i), y), aspect, s, &mut st, &mut far);
                     s = s.plus(1);
                 }
