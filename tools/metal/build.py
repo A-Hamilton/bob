@@ -34,8 +34,8 @@ def prepare(work):
              ('metal  {} (ray tracing)', 'metal  {}'),
              ('"--gpu" => o.metal = true,', '"--gpu" => o.metal = auto::ask(),'),
              ('"metal" | "gpu" => true,', '"metal" | "gpu" => auto::ask(),'),
-             ("    let img = render::render(sc, &all, o.metal, since, start, sum, moment, last, held).map_err(fail)?;\n",
-              "    let mut on = |metal| render::render(sc, &all, metal, since, start, sum, moment, last, held).map_err(fail);\n"
+             ("    let img = render::render(sc, &all, o.metal, clock(), start, sum, moment, last, held).map_err(fail)?;\n",
+              "    let mut on = |metal| render::render(sc, &all, metal, clock(), start, sum, moment, last, held).map_err(fail);\n"
               "    let metal = o.metal && auto::metal(sc);\n"
               "    let img = match on(metal) {\n        Err(e) if metal && auto::instead(&e) => on(false)?,\n        image => image?,\n    };\n")]
     for old, new in edits:
