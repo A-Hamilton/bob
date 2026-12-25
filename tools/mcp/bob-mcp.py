@@ -65,9 +65,9 @@ TOOLS = [
     {
         "name": "eval",
         "description": "Run a script: warnings, then a line per part (see Check in spec; WT=NO leaks; like copies as one, name_0..9). "
-        "path (.pipe) keeps the script: next time send only path, and edits [[old, new], ...] to change it. "
+        "path (.pipe) keeps the script: then send only path, and edits [[old, new], ...]. "
         f"out: files to write ({' '.join(MESH_EXTS)}), the last part or all with scene=true. "
-        "Many models in one call: scripts {name: script} and/or sets [{var: value}, ...] (new values for "
+        "Many models: scripts {name: script} and/or sets [{var: value}, ...] (new values for "
         "top-level var = ...); writes out_dir/<name>[_k].<ext>, a JSON line each.",
         "inputSchema": {
             "type": "object",
@@ -85,7 +85,7 @@ TOOLS = [
     },
     {
         "name": "render",
-        "description": "Render a script (or path, edits) to out (.png .gif .y4m) and show the PNG. preview: small. "
+        "description": "Render script (or path, edits) to out (.png .gif .y4m) and show the PNG. preview: small. "
         "fast: drawn, not ray traced, if the user wants it fast or a video draft (tell them); not for final or photoreal. "
         "show: width sent back (512; 0: none). frames>1 animates.",
         "inputSchema": {
@@ -106,7 +106,7 @@ TOOLS = [
     },
     {
         "name": "live_preview",
-        "description": "Link to a live 3D view of path (.pipe) for the user, new on every save. "
+        "description": "Link to a live view of path (.pipe) for the user, new on every save. "
         "script: write it to path first. lan: also a phone link. fast: drawn pictures.",
         "inputSchema": {
             "type": "object",
