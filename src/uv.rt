@@ -362,7 +362,7 @@ pub fn inflate(b: &[u8], size: usize) -> Vec<u8> {
 
 /// A PNG picture of 8 or 16 bits a channel, not interlaced, without its alpha. `srgb` turns its values
 /// from sRGB into linear light.
-pub fn decode_png(b: &[u8], srgb: bool) -> Option<(usize, usize, Vec<V3>)> {
+pub fn decode_png(b: &[u8], srgb: bool, im: &mut Img) -> bool {
     let (w, h, kind, size) = (be(b, 16), be(b, 20), byte(b, 25), byte(b, 24) / 8);
     let ch = byte(b"\x01\x00\x03\x01\x02\x00\x04", kind);
     let bpp = ch.times(size);
@@ -381,7 +381,6 @@ pub fn decode_png(b: &[u8], srgb: bool) -> Option<(usize, usize, Vec<V3>)> {
         i = i.plus(n).plus(4);
     }
     let mut d = inflate(&z, row.saturating_mul(h));
-    let mut px = Vec::new();
     // At the end is a sum of all the data.
     if bpp > 0 && byte(b, 24) == size.times(8) && size < 3 && byte(b, 28) == 0 && w > 0 && h > 0 && d.len() == row.saturating_mul(h) && adler(&d) as usize == be(&z, z.len().saturating_sub(4)) {
         unfilter(&mut d, row, bpp);
@@ -389,18 +388,24 @@ pub fn decode_png(b: &[u8], srgb: bool) -> Option<(usize, usize, Vec<V3>)> {
         for i in 0..w.times(h) {
             let at = row.times(i.over(w)).up().plus(i.modulo(w).times(bpp));
             let c = if kind == 3 { rgb(b, pal.plus(byte(&d, at).times(3)), 1) } else { rgb(&d, at, k) };
-            px.put(if srgb { crate::lang::lin(c) } else { c });
+            im.raw.put(c);
         }
     }
     discard(d);
     discard(z);
-    if px.is_empty() { None } else { Some((w, h, px)) }
+    for i in 0..256 {
+        let c = V3::splat(rl(i.f64()) / 255.0);
+        im.px.put(if srgb { crate::lang::lin(c) } else { c });
+    }
+    im.tones = 256;
+    (im.w, im.h) = (w, h);
+    !im.raw.is_empty()
 }
 
 /// The colour whose parts are `k` bytes apart from `at` on.
-fn rgb(x: &[u8], at: usize, k: usize) -> V3 {
-    let c = |i: usize| rl(byte(x, at.plus(k.times(i))).f64()) / 255.0;
-    v3(c(0), c(1), c(2))
+fn rgb(x: &[u8], at: usize, k: usize) -> u32 {
+    let c = |i: usize| (byte(x, at.plus(k.times(i))) & 255) as u32;
+    c(0) | c(1) << 8 | c(2) << 16
 }
 
 /// Undoes the filters of rows of `row` bytes, the first of which says which.
@@ -448,7 +453,7 @@ pub fn sheet(im: &Img, uv: &[V3; 3], off: V3) -> V3 {
     let (u, v) = (uv[0].x + off.dot(uv[1]) / w, uv[0].y + off.dot(uv[2]) / h);
     let mut n = uv[0].z * fmax(w, h);
     let mut at = (0usize, im.w, im.h);
-    while n >= rl(2.0) && at.0 < im.px.len() {
+    while n >= rl(2.0) && at.0 < im.len() {
         at = smaller(at);
         n = n * 0.5;
     }
@@ -460,13 +465,5 @@ pub fn sheet(im: &Img, uv: &[V3; 3], off: V3) -> V3 {
 fn around(im: &Img, at: (usize, usize, usize), u: Real, v: Real) -> V3 {
     let (w, h) = (rl(at.1.f64()), rl(at.2.f64()));
     let (x, y) = ((u - u.floor()) * w + w - 0.5, (v.floor() + 1.0 - v) * h + h - 0.5);
-    let (s, x1, y1) = (x - x.floor(), x + 1.0, y + 1.0);
-    pixel(im, at, x, y).lerp(pixel(im, at, x1, y), s).lerp(pixel(im, at, x, y1).lerp(pixel(im, at, x1, y1), s), y - y.floor())
-}
-
-#[inline(never)]
-fn pixel(im: &Img, (at, w, h): (usize, usize, usize), x: Real, y: Real) -> V3 {
-    let i = at.plus(y.to_usize().modulo(h).times(w)).plus(x.to_usize().modulo(w));
-    // Past the smallest copy is the smallest.
-    get(&im.px, i.min(im.px.len().saturating_sub(1)))
+    im.blend(at, x, y)
 }

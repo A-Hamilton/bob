@@ -1284,7 +1284,7 @@ fn texel(im: &Img, u: Real, v: Real) -> V3 {
     let (w, h) = (rl(im.w.f64()), rl(im.h.f64()));
     let v = v * w / h;
     let (x, y) = ((u - u.floor()) * w, (v.floor() + 1.0 - v) * h);
-    bil(&im.px, im.w, im.h, x, y)
+    im.blend((0, im.w, im.h), clamp(x - 0.5, rl(0.0), w - 1.001), clamp(y - 0.5, rl(0.0), h - 1.001))
 }
 
 /// q turned by a fixed rotation, so noise lattices run off the axes of flat faces.
@@ -1948,7 +1948,7 @@ fn sky(w: &World, d: V3) -> V3 {
 struct Env<'a> {
     w: usize,
     h: usize,
-    img: &'a [V3],
+    img: Option<&'a Img>,
     k: Real,
     rot: Real,
     cdf: Vec<Real>,
@@ -1957,23 +1957,22 @@ struct Env<'a> {
 impl<'a> Env<'a> {
     #[inline(never)]
     fn new(world: &World, img: Option<&'a Img>) -> Env<'a> {
-        let (w, h, px) = match img {
-            Some(i) => (i.w, i.h, i.px.as_slice()),
-            None => (1, 1, &[][..]),
-        };
-        let n = px.len().min(w.times(h));
-        let mut cdf = room(n);
-        let (mut tot, mut weight) = (rl(0.0), rl(0.0));
-        let mut i = 0;
-        while i < n {
-            if i.modulo(w) == 0 {
-                weight = (PI * (rl(i.over(w).f64()) + 0.5) / rl(h.f64())).sin();
+        let mut env = Env { w: 1, h: 1, img, k: world.strength, rot: deg(world.hdri_rot), cdf: Vec::new() };
+        if let Some(g) = img {
+            let (w, h, n) = (g.w, g.h, g.raw.len());
+            (env.w, env.h) = (w, h);
+            let (mut tot, mut weight) = (rl(0.0), rl(0.0));
+            let mut i = 0;
+            while i < n {
+                if i.modulo(w) == 0 {
+                    weight = (PI * (rl(i.over(w).f64()) + 0.5) / rl(h.f64())).sin();
+                }
+                tot += fmax(g.at(i).lum(), rl(0.0)) * weight + 1e-9;
+                env.cdf.put(tot);
+                i = i.plus(1);
             }
-            tot += fmax((*px.at(i)).lum(), rl(0.0)) * weight + 1e-9;
-            cdf.put(tot);
-            i = i.plus(1);
         }
-        Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot), cdf }
+        env
     }
 
     /// Direction of continuous pixel coordinates.
@@ -1991,13 +1990,8 @@ impl<'a> Env<'a> {
 
     #[inline(never)]
     fn le(&self, (fx, fy): (Real, Real)) -> V3 {
-        // Bilinear, wrapping around in x.
-        let (x0, y0) = ((fx - 0.5).floor(), clamp((fy - 0.5).floor(), rl(0.0), rl(self.h.minus(1).f64())));
-        let (tx, ty) = (fx - 0.5 - x0, clamp(fy - 0.5 - y0, rl(0.0), rl(1.0)));
-        let w = self.w.i64();
-        let at = |x: i64, y: Real| (*self.img.at(y.to_usize_in().min(self.h.minus(1)).times(self.w).plus(x.rem_euclid(w).usize())));
-        let xi = x0.to_i64_in();
-        at(xi, y0).lerp(at(xi.plus(1), y0), tx).lerp(at(xi, y0 + 1.0).lerp(at(xi.plus(1), y0 + 1.0), tx), ty).mul(self.k)
+        let Some(g) = self.img else { return V3::zero() };
+        g.blend((0, g.w, g.h), fx + g.w.f64() - 0.5, clamp(fy - 0.5, rl(0.0), rl(g.h.f64()) - 1.0)).mul(self.k)
     }
 
     /// Solid-angle density of `sample` for direction d.
@@ -2141,7 +2135,7 @@ impl<'a> Ctx<'a> {
         let at = if flying { &TriAttr { n0: V3::zero(), n1: V3::zero(), n2: V3::zero(), mat: 0, edge: 0 } } else { self.hair.attrs.at(s.on.0.minus(STRAND)) };
         Mat {
             // Lamps and the sun glint on a flake's many faces.
-            base: if flying { V3::splat(rl(if self.env.img.is_empty() { 2.5 } else { 1.0 })) } else { bright(at.n2.lerp(unpack(at.edge), s.on.1)) },
+            base: if flying { V3::splat(rl(if self.env.img.is_none() { 2.5 } else { 1.0 })) } else { bright(at.n2.lerp(unpack(at.edge), s.on.1)) },
             metallic: rl(0.0),
             rough: if flying { s.on.1 } else { self.mats.at(s.mat).roughness },
             transmission: rl(0.0),
@@ -2462,7 +2456,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 if bounce == 0 {
                     far = rl(1e30);
                 }
-                let sk = if c.env.img.is_empty() {
+                let sk = if c.env.img.is_none() {
                     let sk = sky(c.world, d).mul(if c.world.sweep.z > rl(0.0) && blur > rl(0.0) { rl(0.5) } else { rl(1.0) });
                     l = acc(l, beta.hadamard(sk), bounce >= 2, c.clamp);
                     sk
@@ -2734,7 +2728,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             }
         }
         // One sample of the environment image.
-        if !c.env.img.is_empty() {
+        if !c.env.img.is_none() {
             let wi = c.env.sample(rng);
             if wi.dot(sng) > back {
                 let (f, of) = eval_opaque(&m, n, wo, wi);

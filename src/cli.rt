@@ -552,13 +552,12 @@ fn load_images(sc: &mut Scene) -> Result<(), Fail> {
     for (i, f) in sc.tex.iter().enumerate() {
         if !f.is_empty() {
             let d = read_bytes("can't read the picture ", f)?;
-            let png = d.starts_with(b"\x89PNG");
             let color = |m: &Material| m.ti[0] as usize == i.up();
-            let got = if png { decode_png(&d, sc.parts.iter().any(|p| color(&p.1.mat)) || color(&sc.render.ground_mat)) } else { decode_hdr(&d) };
-            let Some((w, h, px)) = got else {
+            let color = sc.parts.iter().any(|p| color(&p.1.mat)) || color(&sc.render.ground_mat);
+            let mut im = Img { w: 0, h: 0, raw: Vec::new(), px: Vec::new(), tones: 0 };
+            if !(if d.starts_with(b"\x89PNG") { decode_png(&d, color, &mut im) } else { decode_hdr(&d, &mut im) }) {
                 return Err(words!(m!("can't read the picture "), f, m!(": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)")));
-            };
-            let mut im = Img { w, h, px };
+            }
             if small {
                 shrink(&mut im);
             }
@@ -569,7 +568,7 @@ fn load_images(sc: &mut Scene) -> Result<(), Fail> {
 }
 
 /// Radiance .hdr (run-length or flat scanlines), in linear light.
-fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
+fn decode_hdr(b: &[u8], im: &mut Img) -> bool {
     let g = |i: usize| byte(b, i);
     let mut i = 2usize;
     // The resolution line follows the blank line that ends the header.
@@ -594,14 +593,14 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
     let (w, h) = (nums[1], nums[0]);
     // Run-length data packs at most 16 pixels a byte, so a bigger size is a corrupt header.
     if g(0) != 35 || w.min(h) < 2 || w.times(h) > b.len().times(16) {
-        return None;
+        return false;
     }
-    let mut px: Vec<V3> = room(w.times(h));
+    (im.w, im.h, im.raw) = (w, h, room(w.times(h)));
     // One scanline, channel by channel.
-    let mut sl = filled(w.times(4), 0usize);
-    while px.len() < w.times(h) {
+    let mut sl = filled(w.times(4), 0u8);
+    while im.raw.len() < w.times(h) {
         if i > b.len() {
-            return None;
+            return false;
         }
         let mut j = 0;
         if g(i) != 2 || g(i.plus(1)) != 2 || g(i.plus(2)) > 127 {
@@ -609,11 +608,11 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
             let mut x = 0;
             while x < w {
                 if i.plus(4) > b.len() || (g(i) == 1 && g(i.plus(1)) == 1 && g(i.plus(2)) == 1) {
-                    return None;
+                    return false;
                 }
                 let mut k = 0;
                 while k < 4 {
-                    *sl.at_mut(w.times(k).plus(x)) = g(i);
+                    *sl.at_mut(w.times(k).plus(x)) = g(i) as u8;
                     i = i.plus(1);
                     k += 1;
                 }
@@ -629,7 +628,7 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
             let run = c > 128;
             let mut n = if run { c - 128 } else { c };
             while n > 0 && j < sl.len() {
-                *sl.at_mut(j) = g(i);
+                *sl.at_mut(j) = g(i) as u8;
                 if !run {
                     i = i.plus(1);
                 }
@@ -642,14 +641,13 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
         }
         let mut x = 0;
         while x < w {
-            let e = (*sl.at(w.times(3).plus(x)));
-            let f = if e == 0 { rl(0.0) } else { rl(f64::from_bits((e.min(255) as u64 + 887) << 52)) };
-            px.put(v3(f * (*sl.at(x)).f64(), f * (*sl.at(w.plus(x))).f64(), f * (*sl.at(w.times(2).plus(x))).f64()));
+            let c = |k: usize| *sl.at(w.times(k).plus(x)) as u32;
+            im.raw.put(c(0) | c(1) << 8 | c(2) << 16 | c(3) << 24);
             x += 1;
         }
     }
     discard(sl);
-    Some((w, h, px))
+    true
 }
 
 /// Evaluates the script again for the time `at` (in frames) if `again`, and gets its scene ready to
