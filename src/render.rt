@@ -240,17 +240,20 @@ fn locks(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Lock>, Vec<u32>) {
         let mut k = nd.start as usize;
         let end = k.plus(nd.count as usize);
         while k < end {
-            let mut p = [[0.0f32; 8]; 8];
-            let mut j = 0;
-            while j < 8 && k.plus(j) < end {
-                let t = tris.at(k.plus(j));
-                let a = t.p0.sub(mid);
-                for (i, x) in [a.x, a.y, a.z, t.e1.x, t.e1.y, t.e1.z, t.e2.x, t.e2.y].iter().enumerate() {
-                    p[i % 8][j % 8] = x.to_f32();
+            let mut p = [f32x8::splat(0.0); 8];
+            let mut c = 0;
+            while c < 8 {
+                let mut a = [0.0f32; 8];
+                let mut j = 0;
+                while j < 8 && k.plus(j) < end {
+                    let t = tris.at(k.plus(j));
+                    a[j] = (if c < 3 { t.p0.sub(mid) } else if c < 6 { t.e1 } else { t.e2 }).axis(c % 3).to_f32();
+                    j = j.up();
                 }
-                j = j.up();
+                p[c] = f32x8::from_array(a);
+                c = c.up();
             }
-            out.put(Lock { p: p.map(f32x8::from_array), base: k.u32_in() });
+            out.put(Lock { p, base: k.u32_in() });
             k = k.plus(8);
         }
     }
@@ -2022,6 +2025,37 @@ fn sky(w: &World, d: V3) -> V3 {
     c.hadamard(vf(0.12, 0.09, 0.07).lerp(vf(2.2, 2.15, 2.1), t * t * t)).mul(0.2 + 1.6 * v * v)
 }
 
+/// Where in a table of rising sums each 65536th of the last one is reached.
+#[inline(never)]
+fn near(sums: &Vec<Real>) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while out.len() <= 65536 && !sums.is_empty() {
+        while i.up() < sums.len() && *sums.at(i) < *sums.at(sums.len().minus(1)) * (out.len().f64_in() / 65536.0) {
+            i = i.up();
+        }
+        out.put(i.u32_in());
+    }
+    out
+}
+
+/// The first of rising sums that is not below the share u of the last, found from the table `near`.
+#[inline(never)]
+fn pick(sums: &Vec<Real>, near: &Vec<u32>, u: Real) -> usize {
+    let k = (u * 65536.0).to_usize();
+    let u = u * *sums.at(sums.len().minus(1));
+    let (mut lo, mut hi) = (*near.at(k) as usize, *near.at(k.plus(1)) as usize);
+    while lo < hi {
+        let mid = (lo.plus(hi)) / 2;
+        if *sums.at(mid) < u {
+            lo = mid.up();
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 /// An equirectangular HDR image lighting the scene (Blender's mapping), importance-sampled by
 /// luminance times the pixel's solid angle; without one, the procedural sky.
 #[derive(Drop)]
@@ -2032,6 +2066,7 @@ struct Env<'a> {
     k: Real,
     rot: Real,
     cdf: Vec<Real>,
+    from: Vec<u32>,
 }
 
 impl<'a> Env<'a> {
@@ -2053,7 +2088,7 @@ impl<'a> Env<'a> {
             cdf.put(tot);
             i = i.plus(1);
         }
-        Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot), cdf }
+        Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot), from: near(&cdf), cdf }
     }
 
     /// Direction of continuous pixel coordinates.
@@ -2090,16 +2125,7 @@ impl<'a> Env<'a> {
 
     #[inline(never)]
     fn sample(&self, rng: &mut Rng) -> V3 {
-        let u = rng.f() * (*self.cdf.at(self.cdf.len().minus(1)));
-        let (mut lo, mut hi) = (0usize, self.cdf.len().minus(1));
-        while lo < hi {
-            let mid = (lo.plus(hi)) / 2;
-            if (*self.cdf.at(mid)) < u {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
+        let lo = pick(&self.cdf, &self.from, rng.f());
         self.dir(rng.f() + lo.modulo(self.w).f64(), rng.f() + lo.over(self.w).f64())
     }
 
@@ -2369,16 +2395,7 @@ fn shadow(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> V3 {
 /// (direction, distance, radiance, solid-angle pdf).
 #[inline(never)]
 fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)> {
-    let u = rng.f() * c.emit_total;
-    // The first of the cumulative power table that is not below u, from about where that is.
-    let n = c.emit_cdf.len();
-    let mut lo = *c.emit_near.at((u / c.emit_total * n.f64_in()).to_usize_in().min(n.minus(1))) as usize;
-    while lo > 0 && *c.emit_cdf.at(lo.minus(1)) >= u {
-        lo = lo.minus(1);
-    }
-    while lo.plus(1) < n && *c.emit_cdf.at(lo) < u {
-        lo = lo.plus(1);
-    }
+    let lo = pick(&c.emit_cdf, &c.emit_near, rng.f());
     let k = (*c.emit_tri.at(lo)) as usize;
     let t = &(*c.bvh.tris.at(k));
     let le = (*c.emit_le.at(lo));
@@ -4181,15 +4198,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         }
         k = k.plus(1);
     }
-    let (mut k, n) = (0usize, ctx.emit_cdf.len());
-    while k < n {
-        let i = ctx.emit_near.len();
-        if i < n && *ctx.emit_cdf.at(k) * n.f64_in() >= i.f64_in() * ctx.emit_total {
-            ctx.emit_near.put(k.u32_in());
-        } else {
-            k = k.plus(1);
-        }
-    }
+    ctx.emit_near = near(&ctx.emit_cdf);
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
     let aspect = rl(w.f64_in()) / h.f64_in();
