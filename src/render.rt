@@ -4573,24 +4573,30 @@ fn set_pixel(row: &mut Vec<f32>, i: usize, w: usize, c: V3, v: Real) {
 
 /// Eight lanes from `i` of `v`.
 #[inline(always)]
-fn load(v: &Vec<f32>, i: usize) -> f32x8 {
+fn load(v: &[f32], i: usize) -> f32x8 {
     match v.get(i..i.plus(8)) {
         Some([a, b, c, d, e, f, g, h]) => f32x8::from_array([*a, *b, *c, *d, *e, *f, *g, *h]),
         _ => f32x8::splat(0.0),
     }
 }
 
-/// The same of three planes of `n`.
 #[inline(always)]
-fn load3(v: &Vec<f32>, i: usize, n: usize) -> [f32x8; 3] {
-    [load(v, i), load(v, i.plus(n)), load(v, i.plus(n.times(2)))]
-}
-
-#[inline(always)]
-fn store(v: &mut Vec<f32>, i: usize, x: f32x8) {
+fn store(v: &mut [f32], i: usize, x: f32x8) {
     if let Some(to) = v.get_mut(i..i.plus(8)) {
         to.copy_from_slice(&x.to_array());
     }
+}
+
+/// `n` values from `i` on.
+#[inline(never)]
+fn cut<'a>(v: &'a Vec<f32>, i: usize, n: usize) -> &'a [f32] {
+    v.span(i, i.plus(n))
+}
+
+/// The same of four planes `w` apart.
+#[inline(always)]
+fn four<'a>(v: &'a Vec<f32>, i: usize, w: usize, n: usize) -> [&'a [f32]; 4] {
+    [0, 1, 2, 3].map(|k: usize| cut(v, i.plus(w.times(k)), n))
 }
 
 /// What the denoiser takes for row y of `t`: each pixel's colour, then its variances (colour,
@@ -4742,130 +4748,154 @@ fn denoise_pass(cur: &Rows, base: usize, t: &Rows, w: usize, h: usize, step: usi
     par_rows(h, BAND, threads, &f)
 }
 
-/// Rows filtered together, which share their patches' distances.
-const BAND: usize = 8;
+/// Rows filtered together. Two pixels are as far from each other as the other way round, so that is worked out
+/// once where a band has both.
+const BAND: usize = 32;
 
-/// How much farther apart four pairs of values are than their noise explains: the squared
-/// distance less the noise's share of it, over `k` times the noise, plus `rel` times the
-/// values' size and `least`.
-#[inline(always)]
-fn apart(p: [f32x8; 3], q: [f32x8; 3], vp: f32x8, vq: f32x8, k: f32, rel: f32, least: f32) -> f32x8 {
-    let dot = |a: [f32x8; 3], b: [f32x8; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let e = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
-    let v = vp + vq;
-    (dot(e, e) - vp - vp.simd_lt(vq).select(vp, vq)) / (f32x8::splat(k) * v + f32x8::splat(rel) * (dot(p, p) + dot(q, q)) + f32x8::splat(least))
+/// How much farther apart than their noise explains the values are that `p` has from `i` and `q` from `j` on:
+/// each in three planes `w` apart, with the variance in a fourth. It is the squared distance less the noise's
+/// share of it, over `k` times the noise, plus `rel` times the values' size and `least`. More of that share is
+/// the noise of the one that asks, so with `rel`, `to` has it as `p` sees it and `other` as `q` does. Without,
+/// `to` takes the mean, or `keep` times what it has if that is more.
+#[inline(never)]
+fn apart(to: &mut [f32], other: &mut [f32], p: &Vec<f32>, i: usize, q: &Vec<f32>, j: usize, w: usize, [k, rel, least, keep]: [f32; 4]) {
+    let n = to.len();
+    let (p, q) = (four(p, i, w, n), four(q, j, w, n));
+    // That all are `n` long is seen here, so not looked at again for each lane.
+    let (p, q) = (p.each_ref().map(|v| v.span(0, n)), q.each_ref().map(|v| v.span(0, n)));
+    let mut x = 0;
+    while x < n {
+        let (vp, vq) = (load(p[3], x), load(q[3], x));
+        let v = vp + vq;
+        let (mut d, mut size) = (f32x8::splat(0.0) - vp.simd_lt(vq).select(vp, vq), f32x8::splat(0.0));
+        for (p, q) in [(p[0], q[0]), (p[1], q[1]), (p[2], q[2])] {
+            let (p, q) = (load(p, x), load(q, x));
+            d = d + (p - q) * (p - q);
+            if rel > 0.0 {
+                size = size + p * p + q * q;
+            }
+        }
+        let much = f32x8::splat(1.0) / (f32x8::splat(k) * v + f32x8::splat(rel) * size + f32x8::splat(least));
+        if rel > 0.0 {
+            store(to, x, (d - vp) * much);
+            store(other, x, (d - vq) * much);
+        } else {
+            let was = load(to, x) * f32x8::splat(keep);
+            let d = (d - f32x8::splat(0.5) * v) * much;
+            store(to, x, d.simd_gt(was).select(d, was));
+        }
+        x = x.plus(8);
+    }
+}
+
+/// Adds to a row of `sums`, from `o` on in each of its planes, `part` apart, what `count` pixels take from as many
+/// others: the four planes `v` has from `i` on, `w` apart, and the weights. Those are `most` times exp(-distance),
+/// nearly, but 0 from 4 on and at most `most`. The distance is the mean of three by three in `d`, where the rows
+/// start at `rows`, or as surfaces, `far`, if that is more. Where the colour, which `p` has from `j` on, is still
+/// mostly noise, surfaces count for less: a lone pixel on a corner would find none like it.
+#[inline(never)]
+fn take(sums: &mut Vec<f32>, o: usize, part: usize, count: usize, d: &Vec<f32>, rows: [usize; 3], far: &[f32], p: &Vec<f32>, j: usize, v: &Vec<f32>, i: usize, w: usize, most: f32) {
+    let (zero, one) = (f32x8::splat(0.0), f32x8::splat(1.0));
+    let max = |a: f32x8, b: f32x8| a.simd_gt(b).select(a, b);
+    let mut x = 0;
+    while x < count {
+        let mut m = zero;
+        for o in rows {
+            let o = o.plus(x);
+            m = m + load(d, o) + load(d, o.plus(1)) + load(d, o.plus(2));
+        }
+        let mut size = f32x8::splat(1e-4);
+        for k in [0, 1, 2] {
+            let c = load(p, j.plus(x).plus(w.times(k)));
+            size = size + c * c;
+        }
+        let noise = load(p, j.plus(x).plus(w.times(3)));
+        let far = load(far, x) * ((size + f32x8::splat(2.0) * noise) / (size + f32x8::splat(5.0) * noise));
+        let f = max(one - f32x8::splat(0.25) * max(far, m * f32x8::splat(1.0 / 9.0)), zero);
+        let f = f * f;
+        // Lanes past the last count for nothing.
+        let left = f32x8::splat(rl(count.minus(x).f64_in()).to_f32());
+        let g = left.simd_gt(f32x8::from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])).select(f * f * f32x8::splat(most), zero);
+        let (mut i, mut o, mut k) = (i.plus(x), o.plus(x), 0);
+        while k < 5 {
+            let c = if k < 3 { load(v, i) * g } else if k == 3 { load(v, i) * g * g } else { g };
+            let c = load(sums, o) + c;
+            store(sums, o, c);
+            (i, o) = (i.plus(w), o.plus(part));
+            k += 1;
+        }
+        x = x.plus(8);
+    }
 }
 
 /// BAND rows from y0 of one pass.
 #[inline(never)]
 fn denoise_band(cur: &Rows, base: usize, t: &Rows, w: usize, h: usize, y0: usize, step: usize) -> Rows {
-    let kernel = [0.0625f32, 0.25, 0.375, 0.25, 0.0625];
-    let (w3, w4) = (base.plus(w.times(3)), w.times(4));
+    let kernel = [0.375f32, 0.25, 0.0625];
+    let w4 = w.times(4);
     let y1 = y0.plus(BAND).min(h);
     // Rows of the band's own images are `wide` apart, so that lanes past a row's end stay off
     // the next: weighted sums of three channels and of the variance, then of the weights.
     let wide = w.plus(10);
     let part = y1.minus(y0).times(wide);
-    let mut sums = filled(part.times(5).plus(8), 0.0f32);
-    // Colour distances of the band's rows and one more on each side.
-    let mut dist = filled(part.plus(wide.times(2)), 0.0f32);
-    // Their sums over three rows, from element 1 on.
-    let mut col = filled(wide, 0.0f32);
-    let back = step.times(2);
-    let (zero, one) = (f32x8::splat(0.0), f32x8::splat(1.0));
-    let most = |a: f32x8, b: f32x8| a.simd_gt(b).select(a, b);
-    let mut tap = 0usize;
-    while tap < 25 {
-        // Pixel (x, y) meets (x + ox - back, y + oy - back), for x from lo to hi, y from top to end.
-        let (ox, oy) = ((tap % 5).times(step), (tap / 5).times(step));
-        let ky = f32x8::splat(kernel[tap % 5]) * f32x8::splat(kernel[tap / 5]);
-        let own = tap == 12;
-        tap += 1;
+    let mut sums = filled(part.times(5), 0.0f32);
+    // Colour distances of three rows for each tap, each as both see them. The first and the last count twice.
+    let mut dist = [filled(wide.times(39), 0.0f32), filled(wide.times(39), 0.0f32)];
+    // How far a row's pixels are from those they meet as surfaces.
+    let mut far = filled(wide, 0.0f32);
+    // The taps are 5 by 5 around the pixel, without the corners, which count next to nothing. Those before the
+    // middle one are the others the other way round. All of a row before the next, as its pixels are near at
+    // hand then.
+    let mut each = y0.max(step.times(2)).minus(step.times(2)).times(25);
+    while each < y1.times(25) {
+        // Pixel (x, y) meets (x + ox - back, y + down), for x from lo to hi, y up to end.
+        let (y, tap) = (each / 25, each % 25);
+        each = each.plus(1);
+        let (ox, oy, back) = ((tap % 5).times(step), (tap / 5).times(step), step.times(2));
+        let down = oy.max(back).minus(back);
+        let part_of = *kernel.at((tap % 5).abs_diff(2)) * *kernel.at((tap / 5).abs_diff(2));
         let (lo, hi) = (back.max(ox).minus(ox), w.plus(back).max(ox).minus(ox).min(w));
-        let (top, end) = (back.max(oy).minus(oy), h.plus(back).max(oy).minus(oy).min(h));
-        if lo >= hi {
+        let start = y0.max(down).minus(down);
+        if tap < 12 || part_of < 0.005 || lo >= hi || y < start || y.plus(down) >= h {
             continue;
         }
-        let first = y0.max(1).minus(1).max(top);
-        let last = y1.plus(1).min(end);
-        // A pixel is no distance from itself.
-        let mut y = if own { last } else { first };
-        while y < last {
-            let (p, q) = (cur.at(y), cur.at(y.plus(oy).minus(back)));
-            let to = y.plus(1).minus(y0).times(wide);
-            let mut x = lo;
-            while x < hi {
-                let (i, j) = (x, x.plus(ox).minus(back));
-                let d = apart(load3(p, base.plus(i), w), load3(q, base.plus(j), w), load(p, w3.plus(i)), load(q, w3.plus(j)), 0.5, 2e-4, 3e-6);
-                store(&mut dist, to.plus(x), d);
-                x = x.plus(8);
+        let end = h.minus(down);
+        // Whole lanes; a row has room for those past its end.
+        let (count, to) = (hi.minus(lo), lo.plus(ox).minus(back));
+        let n = (count.plus(7) / 8).times(8);
+        let line = |y: usize| (tap.minus(12).times(3).plus(y % 3)).times(wide);
+        let first = start.max(1).minus(1);
+        let mut next = if y == start { first } else { y.plus(1) };
+        while next < y.plus(2).min(end) {
+            let o = line(next).plus(1);
+            let [a, b] = &mut dist;
+            apart(a.span_mut(o, o.plus(n)), b.span_mut(o, o.plus(n)), cur.at(next), base.plus(lo), cur.at(next.plus(down)), base.plus(to), w, [0.5, 2e-4, 3e-6, 0.0]);
+            for d in [a, b] {
+                *d.at_mut(o.minus(1)) = *d.at(o);
+                *d.at_mut(o.plus(count)) = *d.at(o.plus(count).minus(1));
             }
-            y = y.plus(1);
+            next = next.plus(1);
         }
-        y = y0.max(top);
-        while y < y1.min(end) {
-            // Each distance becomes the mean over the 3x3 patch; the frame's edge counts twice.
-            let (from, to) = (y.max(first.plus(1)).minus(1), y.plus(2).min(last));
-            let mut x = lo;
-            while x < hi {
-                let mut s = zero;
-                let mut p = from;
-                while p < to {
-                    s = s + load(&dist, p.plus(1).minus(y0).times(wide).plus(x));
-                    p = p.plus(1);
-                }
-                store(&mut col, x.plus(1), s);
-                x = x.plus(8);
+        let z = y.plus(down);
+        // Albedo from plane 4, normal from 8, each before its variance. Normals may differ more, so that
+        // curved surfaces are averaged over enough pixels.
+        let g = far.span_mut(0, n);
+        let (p, q) = (t.at(y), t.at(z));
+        apart(g, &mut [], p, w4.plus(lo), q, w4.plus(to), w, [1.2, 0.0, 0.006, 0.0]);
+        apart(g, &mut [], p, w4.times(2).plus(lo), q, w4.times(2).plus(to), w, [1.2, 0.0, 0.036, 1.0]);
+        // Each takes from the other, by the mean distance of the 3x3 pixels around both; the middle one is its
+        // own other.
+        let rows = [y.max(first.plus(1)).minus(1), y, y.plus(1).min(end.minus(1))].map(line);
+        let pair = [(y, lo, z, to), (z, to, y, lo)];
+        let mut side = if tap == 12 { 1 } else { 0 };
+        while side < 2 {
+            let (y, lo, z, to) = pair[side % 2];
+            let d = dist.at(side % 2);
+            side += 1;
+            if y >= y0 && y < y1 {
+                take(&mut sums, y.minus(y0).times(wide).plus(lo), part, count, d, rows, &far, cur.at(y), base.plus(lo), cur.at(z), base.plus(to), w, part_of);
             }
-            (*col.at_mut(lo)) = (*col.at(lo.plus(1)));
-            (*col.at_mut(hi.plus(1))) = (*col.at(hi));
-            // Lanes from hi on may meet the next plane, past the row's end: too far apart to count.
-            store(&mut col, hi.plus(2), f32x8::splat(1e9));
-            let z = y.plus(oy).minus(back);
-            let (p, q, tp, tq) = (cur.at(y), cur.at(z), t.at(y), t.at(z));
-            let row = y.minus(y0).times(wide);
-            let mean = one / f32x8::splat(rl(to.minus(from).times(3).f64_in()).to_f32());
-            x = lo;
-            while x < hi {
-                let (i, j) = (x, x.plus(ox).minus(back));
-                let m = (load(&col, x) + load(&col, x.plus(1)) + load(&col, x.plus(2))) * mean;
-                let mut g = ky;
-                if !own {
-                    // Albedo from plane 4, normal from 8, each before its variance. Normals may
-                    // differ more, so that curved surfaces are averaged over enough pixels.
-                    let mut s = zero;
-                    for (k, least) in [(w4, 0.006f32), (w4.times(2), 0.036)] {
-                        let (i, j) = (i.plus(k), j.plus(k));
-                        s = most(s, apart(load3(tp, i, w), load3(tq, j, w), load(tp, i.plus(w.times(3))), load(tq, j.plus(w.times(3))), 1.2, 0.0, least));
-                    }
-                    // Where colour is still mostly noise, surfaces count for less: a lone pixel on
-                    // a corner would find none like it.
-                    let c = load3(p, base.plus(i), w);
-                    let l = f32x8::splat(1e-4) + c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
-                    let s = s * (l / (l + f32x8::splat(5.0) * load(p, w3.plus(i))));
-                    // Near exp(-distance), but 0 from 4 on and at most 1.
-                    let f = most(one - f32x8::splat(0.25) * most(s, m), zero);
-                    let f = f * f;
-                    g = f * f * ky;
-                }
-                let c = load3(q, base.plus(j), w);
-                let mut o = row.plus(x);
-                for v in [c[0] * g, c[1] * g, c[2] * g, load(q, w3.plus(j)) * g * g, g] {
-                    let t = load(&sums, o) + v;
-                    store(&mut sums, o, t);
-                    o = o.plus(part);
-                }
-                x = x.plus(8);
-            }
-            y = y.plus(1);
         }
-    }
-    let mut x = 0;
-    while x < part {
-        let o = x.plus(part.times(4));
-        let r = one / most(load(&sums, o), f32x8::splat(1e-30));
-        store(&mut sums, o, r);
-        x = x.plus(8);
     }
     let mut out = room(BAND);
     let mut y = y0;
@@ -4877,13 +4907,13 @@ fn denoise_band(cur: &Rows, base: usize, t: &Rows, w: usize, h: usize, y0: usize
             let mut x = 0;
             while x < w {
                 let o = y.minus(y0).times(wide).plus(x);
-                let r = load(&sums, o.plus(part.times(4)));
+                let r = f32x8::splat(1.0) / (load(&sums, o.plus(part.times(4))) + f32x8::splat(1e-30));
                 let mut v = load(&sums, o.plus(part.times(k))) * r;
                 if k == 3 {
                     // Neighbours averaged before share noise, so less of it goes than the
                     // weights say.
                     v = v * r;
-                    v = (v * (v * load(cur.at(y), w3.plus(x))).sqrt()).sqrt();
+                    v = (v * (v * load(cur.at(y), base.plus(w.times(3)).plus(x))).sqrt()).sqrt();
                 }
                 store(&mut row, w.times(k).plus(x), v);
                 x = x.plus(8);
