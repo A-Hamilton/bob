@@ -173,6 +173,8 @@ class FirstTry(unittest.TestCase):
             for i in range(3):
                 self.assertAlmostEqual(box[1][i] - box[0][i], 0.01, delta=0.002)
                 self.assertAlmostEqual(box[2][i] - box[0][i], -0.01, delta=0.002)
+        for top in ("true", "false"):
+            self.quiet(f"a = sphere(1) | remesh(0.05) | shell(0.03, open_top={top})")
         self.warned("a = box(1) + box(0.5, at=(0.6,0.1,0.5)) | remesh(0.05) | offset(0.42)", "remesh() after it")
 
     def test_hints(self):
