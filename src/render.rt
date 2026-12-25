@@ -18,6 +18,8 @@ use std::simd::{f32x8, f64x2, f64x4, simd_swizzle, Select};
 use std::simd::num::SimdFloat;
 use std::simd::StdFloat;
 
+mod draw;
+
 // ------------------------------------------------------------------ geometry
 
 #[derive(Clone, Copy)]
@@ -1797,7 +1799,7 @@ fn power_heuristic(a: Real, b: Real) -> Real {
 // ------------------------------------------------------------------ lights
 
 /// Render-time light with precomputed sampling constants.
-#[derive(Drop)]
+#[derive(Clone, Copy)]
 struct RLight {
     kind: u8,
     pos: V3,
@@ -2269,6 +2271,55 @@ impl<'a> Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
+    /// The surface that a ray from o along d met at h, or the strand.
+    #[inline(never)]
+    fn met(&self, h: &Hit, o: V3, d: V3, strand: bool) -> Surf {
+        let c = self;
+        if strand {
+            // The way of the strand is the normal ng, and n faces the ray.
+            let (t, at) = (c.hair.tris.at(h.tri), c.hair.attrs.at(h.tri));
+            let ng = at.n0.lerp(at.n1, h.u).norm();
+            return Surf { p: t.p0.add(t.e1.mul(h.u)), n: ng.mul(ng.dot(d)).sub(d).norm_in(), ng, front: false, mat: at.mat as usize, on: (h.tri.plus(STRAND), h.u, h.v) };
+        }
+        let t = &(*c.bvh.tris.at(h.tri));
+        let at = &(*c.bvh.attrs.at(h.tri));
+        let p = o.add(d.mul(h.t));
+        let w = 1.0 - h.u - h.v;
+        let ng = t.e1.cross(t.e2).norm_in();
+        let mut n = at.n0.mul(w).add(at.n1.mul(h.u)).add(at.n2.mul(h.v)).norm_in();
+        if at.edge != u32::MAX {
+            // Rounded edges: within `round` of a hard edge the normal turns toward the
+            // neighbouring face's, reaching the mean of the two on the edge itself.
+            let r = (*c.mats.at(at.mat as usize)).fx.x;
+            let a2 = t.e1.cross(t.e2).len();
+            let bs = [w, h.u, h.v];
+            let ls = [t.e2.sub(t.e1).len(), t.e2.len(), t.e1.len()];
+            let mut k = 0;
+            while k < 3 {
+                let nb = (*c.edges.at((at.edge as usize).times(3).plus(k)));
+                let dd = bs[k] * a2 / fmax(ls[k], rl(1e-30));
+                if dd < r && nb.len2() > rl(0.0) {
+                    let s = 0.5 - 0.5 * dd / r;
+                    n = n.mul(1.0 - s).add(nb.mul(s));
+                }
+                k += 1;
+            }
+            n = n.norm_in();
+        }
+        let front = ng.dot(d) < rl(0.0);
+        let ngf = if front { ng } else { ng.neg() };
+        if n.dot(ngf) < rl(0.0) {
+            n = n.neg();
+        }
+        // A shading normal turned away from the viewer (silhouettes of rounded or smooth
+        // surfaces) would shade black: tilt it back just past perpendicular.
+        let cv = -n.dot(d);
+        if cv < rl(0.02) {
+            n = n.sub(d.mul(0.02 - cv)).norm_in();
+        }
+        Surf { p, n, ng: ngf, front, mat: at.mat as usize, on: (h.tri, h.u, h.v) }
+    }
+
     /// What the strand hit at `s` is made of.
     #[inline(never)]
     fn hair(&self, s: &Surf) -> Mat {
@@ -2324,51 +2375,12 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
     let mut surf: Option<Surf> = None;
     let mut dummy = V3::zero();
     if let Some(h) = c.bvh.traverse(o, d, tmax, None, &mut dummy, st) {
-        let t = &(*c.bvh.tris.at(h.tri));
-        let at = &(*c.bvh.attrs.at(h.tri));
-        let p = o.add(d.mul(h.t));
-        let w = 1.0 - h.u - h.v;
-        let ng = t.e1.cross(t.e2).norm_in();
-        let mut n = at.n0.mul(w).add(at.n1.mul(h.u)).add(at.n2.mul(h.v)).norm_in();
-        if at.edge != u32::MAX {
-            // Rounded edges: within `round` of a hard edge the normal turns toward the
-            // neighbouring face's, reaching the mean of the two on the edge itself.
-            let r = (*c.mats.at(at.mat as usize)).fx.x;
-            let a2 = t.e1.cross(t.e2).len();
-            let bs = [w, h.u, h.v];
-            let ls = [t.e2.sub(t.e1).len(), t.e2.len(), t.e1.len()];
-            let mut k = 0;
-            while k < 3 {
-                let nb = (*c.edges.at((at.edge as usize).times(3).plus(k)));
-                let dd = bs[k] * a2 / fmax(ls[k], rl(1e-30));
-                if dd < r && nb.len2() > rl(0.0) {
-                    let s = 0.5 - 0.5 * dd / r;
-                    n = n.mul(1.0 - s).add(nb.mul(s));
-                }
-                k += 1;
-            }
-            n = n.norm_in();
-        }
-        let front = ng.dot(d) < rl(0.0);
-        let ngf = if front { ng } else { ng.neg() };
-        if n.dot(ngf) < rl(0.0) {
-            n = n.neg();
-        }
-        // A shading normal turned away from the viewer (silhouettes of rounded or smooth
-        // surfaces) would shade black: tilt it back just past perpendicular.
-        let cv = -n.dot(d);
-        if cv < rl(0.02) {
-            n = n.sub(d.mul(0.02 - cv)).norm_in();
-        }
         best_t = h.t;
-        surf = Some(Surf { p, n, ng: ngf, front, mat: at.mat as usize, on: (h.tri, h.u, h.v) });
+        surf = Some(c.met(&h, o, d, false));
     }
     if let Some(h) = if c.hair.tris.is_empty() { None } else { c.hair.strands(o, d, best_t, false, &mut dummy, st) } {
-        // The way of the strand is the normal ng, and n faces the ray.
-        let (t, at) = (c.hair.tris.at(h.tri), c.hair.attrs.at(h.tri));
-        let ng = at.n0.lerp(at.n1, h.u).norm();
         best_t = h.t;
-        surf = Some(Surf { p: t.p0.add(t.e1.mul(h.u)), n: ng.mul(ng.dot(d)).sub(d).norm_in(), ng, front: false, mat: at.mat as usize, on: (h.tri.plus(STRAND), h.u, h.v) });
+        surf = Some(c.met(&h, o, d, true));
     }
     if let Some((gz, gm)) = c.ground {
         if d.z.abs() > rl(1e-12) {
@@ -4080,7 +4092,7 @@ fn grow(c: &mut Ctx, cam: &Cam, threads: usize) {
         }
         i = i.plus(1);
     }
-    c.hair = Bvh::build(tris, attrs, true, threads);
+    c.hair = if c.bvh.wides.is_empty() { Bvh { wides: Vec::new(), quads: Vec::new(), locks: Vec::new(), tris, attrs } } else { Bvh::build(tris, attrs, true, threads) };
 }
 
 /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
@@ -4183,7 +4195,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     }
     (lo, hi) = (held.lo, held.hi);
     let ntris = tris.len();
-    let bvh = Bvh::build(tris, attrs, false, rs.threads);
+    let bvh = if rs.fast { Bvh { wides: Vec::new(), quads: Vec::new(), locks: Vec::new(), tris, attrs } } else { Bvh::build(tris, attrs, false, rs.threads) };
     let t_bvh = clock() - t_start;
     let plain = (V3::zero(), rl(1.0), AXES[0], AXES[2]);
     let ground = if rs.ground && !rs.transparent {
@@ -4202,7 +4214,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         tex.put(plain);
     }
     let mut cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
-    if rs.photo {
+    if rs.photo && !rs.fast {
         photograph(&mut cam, sc, &bvh, rl(w.f64()) / h.f64(), unit);
     }
     // Auto studio rig when nothing lights the scene, or on request.
@@ -4292,11 +4304,20 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
     let aspect = rl(w.f64()) / h.f64();
+    let drawn = if rs.fast { draw::draw(&ctx, &cam, w, h, lo, hi, threads) } else { Vec::new() };
     if !rs.meter || rs.tonemap > 2 && rs.tonemap < 6 {
         held.gain = rl(1.0);
     } else if held.gain <= rl(0.0) {
         // Too much light by far would wash the colours out.
-        let lev = meter(&ctx, &cam, rs.seed, aspect, threads);
+        let lev = if rs.fast {
+            let mut sum = rl(0.0);
+            for c in &drawn {
+                sum += fmin(c.lum(), rl(4.0));
+            }
+            sum / rl(drawn.len().f64())
+        } else {
+            meter(&ctx, &cam, rs.seed, aspect, threads)
+        };
         // The studio's own lights are set for the part, and lamps in it may be too weak; elsewhere the
         // dark is taken as meant.
         let (low, top) = if !studio { (0.0, 0.4) } else if own { (0.2, 0.4) } else if rs.photo { (0.27, 0.27) } else { (0.45, 0.45) };
@@ -4304,7 +4325,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     }
     let exp = (rl(2.0).powf(rs.exposure) * held.gain).get();
     ctx.part = rs.transparent && !(last && moment == 0);
-    if sc.air.much > rl(0.0) {
+    if sc.air.much > rl(0.0) && !rs.fast {
         // A quarter of a frame's time, for rain half, or the part of it that this moment is.
         let open = if rs.shutter > rl(0.0) { rs.shutter } else { rl(if sc.air.rain { 0.5 } else { 0.25 }) } / sc.air.fps;
         let n = (sc.air.much * if sc.air.rain { 200.0 } else { 600.0 }).to_usize().min(100000);
@@ -4324,7 +4345,9 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         let ctx_ref = &ctx;
         let cam_ref = &cam;
         let seed = sc.render.seed.wrapping_add((moment as u64).wrapping_mul(0x5851_F42D_4C95_7F2D));
-        if held.film && ctx.exp > rl(0.0) && spp > SOME && !rs.transparent && moment == 0 && last && ctx.fall.is_empty() {
+        if rs.fast {
+            Vec::new()
+        } else if held.film && ctx.exp > rl(0.0) && spp > SOME && !rs.transparent && moment == 0 && last && ctx.fall.is_empty() {
             film_rows(ctx_ref, cam_ref, seed, w, h, spp, aspect, threads)
         } else {
             trace_rows(ctx_ref, cam_ref, seed, w, h, spp, aspect, threads, None, rl(0.0))
@@ -4363,10 +4386,10 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
             fall.put(q);
         }
     }
-    if h > 0 && rs.denoise && spp < 4096 {
+    if h > 0 && rs.denoise && spp < 4096 && !rs.fast {
         rows = denoise(rows, w, h, spp, threads);
     }
-    let mut color = room(w.times(h));
+    let mut color = drawn;
     for (y, r) in rows.iter_mut().enumerate() {
         // Each row is freed once it is copied, so the frame is never held twice.
         let r = std::mem::take(r);
