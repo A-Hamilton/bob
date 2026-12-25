@@ -2333,6 +2333,20 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
     }
 }
 
+/// Light that could add no more than `l` to the picture is looked for at random where that is hardly
+/// visible, and then counts for more: how much more, or 0 if it is not.
+#[inline(never)]
+fn worth(c: &Ctx, l: V3, rng: &mut Rng) -> Real {
+    let much = l.max_comp() * c.exp * 40.0;
+    if much >= rl(1.0) || c.exp <= rl(0.0) {
+        rl(1.0)
+    } else if rl(rng.next_u32() as f64) * 2.3283064365386963e-10 < much {
+        1.0 / much
+    } else {
+        rl(0.0)
+    }
+}
+
 /// Shadow ray that lets light through transmissive and cut-out surfaces
 /// (a cheap caustic approximation for glass): returns the transmittance.
 fn shadow(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> V3 {
@@ -2806,11 +2820,16 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 if f.max_comp() <= rl(0.0) {
                     continue;
                 }
-                let tr = shadow(c, po, ls.wi, ls.dist, st);
+                let v = beta.hadamard(f).hadamard(ls.radiance);
+                let more = if bounce > 0 || fur { worth(c, v.mul(many), rng) } else { rl(1.0) };
+                if more <= rl(0.0) {
+                    continue;
+                }
+                let tr = shadow(c, po, ls.wi, ls.dist, st).mul(more);
                 if tr.max_comp() > rl(0.0) {
                     let w = if ls.pdf > rl(0.0) { power_heuristic(ls.pdf, pdf_opaque(&m, n, wo, ls.wi, lp, of)) } else { rl(1.0) };
                     let w = if few { w * many } else { w };
-                    let v = beta.hadamard(f).hadamard(ls.radiance).hadamard(tr).mul(w);
+                    let v = v.hadamard(tr).mul(w);
                     // One in place of many counts for them only after the limit.
                     l = if picks < all { l.add(acc(V3::zero(), v, bounce >= 1, c.clamp).mul(many)) } else { acc(l, v, bounce >= 1, c.clamp) };
                 }
@@ -2837,10 +2856,12 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             if let Some((wi, dist, le, lpdf)) = sample_emitter(c, sp, rng) {
                 let (f, of) = if wi.dot(sng) > back { eval_opaque(&m, n, wo, wi) } else { (V3::zero(), (n, rl(0.0))) };
                 if f.max_comp() > rl(0.0) {
-                    let tr = shadow(c, po, wi, dist, st);
+                    let v = beta.hadamard(f).hadamard(le).mul(1.0 / lpdf);
+                    let more = if bounce > 0 { worth(c, v, rng) } else { rl(1.0) };
+                    let tr = if more > rl(0.0) { shadow(c, po, wi, dist, st).mul(more) } else { V3::zero() };
                     if tr.max_comp() > rl(0.0) {
                         let w = power_heuristic(lpdf, pdf_opaque(&m, n, wo, wi, lp, of));
-                        l = acc(l, beta.hadamard(f).hadamard(le).hadamard(tr).mul(w / lpdf), bounce >= 1, c.clamp);
+                        l = acc(l, v.hadamard(tr).mul(w), bounce >= 1, c.clamp);
                     }
                 }
             }
@@ -2889,7 +2910,8 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         d = wi;
         bounce += 1;
         if bounce > 3 {
-            let q = clamp(beta.max_comp(), rl(0.05), rl(0.95));
+            // In a white room the light that such paths still bring is worth their time; not so in fur.
+            let q = clamp(beta.max_comp() * if fur { 1.0 } else { 2.0 }, rl(0.05), rl(0.95));
             if rng.f() > q {
                 break;
             }
