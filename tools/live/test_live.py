@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -64,6 +65,42 @@ class Page(unittest.TestCase):
         self.assertEqual(live.camera_aspect(glb({"cameras": [{"perspective": {"aspectRatio": 1.25}}]})), 1.25)
         for broken in (b"", b"not a glb at all, but long enough", glb({}), glb({"cameras": []})):
             self.assertEqual(live.camera_aspect(broken), 1.5)
+
+    @unittest.skipIf(live.mcp.WINDOWS, "Windows has no SIGTERM to catch")
+    def test_a_signal_stops_the_export(self):
+        """A stand-in for bob that builds at once and then traces for a minute: SIGTERM in either step
+        ends bob too and leaves no page."""
+        for slow in ("--out", "--render"):
+            with self.subTest(slow=slow), tempfile.TemporaryDirectory() as d:
+                script, out, bob, pid = (os.path.join(d, n) for n in ("mug.pipe", "mug.html", "bob", "pid"))
+                with open(script, "w") as f:
+                    f.write("mug = cyl(0.4, 1, z0=0)\n")
+                with open(bob, "w") as f:
+                    f.write(
+                        "#!%s\nimport os, sys, time\na = sys.argv\nsys.stdin.read()\n"
+                        "if %r in a:\n    open(%r, 'w').write(str(os.getpid()))\n    time.sleep(60)\n"
+                        "open(a[a.index('--out') + 1], 'wb').write(b'glTF')\nprint('{\"ok\": true}')\n" % (sys.executable, slow, pid)
+                    )
+                os.chmod(bob, 0o755)
+                run = subprocess.Popen(
+                    [sys.executable, LIVE, script, "--page", out, "--cwd", d], env=dict(os.environ, BOB=bob),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                )
+                try:
+                    until = time.monotonic() + 10
+                    while not (os.path.exists(pid) and os.path.getsize(pid)) and time.monotonic() < until:
+                        time.sleep(0.02)
+                    with open(pid) as f:
+                        child = int(f.read())
+                    run.terminate()
+                    err = run.communicate(timeout=10)[1]
+                finally:
+                    run.kill()
+                self.assertEqual(run.returncode, 1, err)
+                self.assertIn(b"no page was written", err)
+                self.assertFalse(os.path.exists(out))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child, 0)
 
     def test_command(self):
         if live.mcp.find_bob()[0] is None:

@@ -428,25 +428,48 @@ def standalone(page, name, state, model, picture):
     return page
 
 
-def write_page(preview, page, out, picture=True):
+def write_page(preview, page, out, picture=True, stop=None):
+    """Writes the page, or raises mcp.Cancelled and writes nothing once stop is set."""
+    done = threading.Event()
+    if stop:
+        def until_stopped():
+            while not done.is_set():
+                if stop.is_set():  # again on the next round, for a bob that started just after
+                    preview.close()
+                done.wait(POLL)
+
+        threading.Thread(target=until_stopped, daemon=True).start()
+    try:
+        data = page_data(preview, page, picture)
+    finally:
+        done.set()
+    if stop and stop.is_set():
+        raise mcp.Cancelled()
+    with open(out, "wb") as f:
+        f.write(data)
+    return len(data)
+
+
+def page_data(preview, page, picture):
     with open(preview.script, "r", encoding="utf-8", errors="replace") as f:
         src = f.read()
     preview.job = Run()
     preview.build(preview.job, src)
+    if preview.closing:
+        raise mcp.Cancelled()
     error = preview.state.get("error")
     if error:
         raise mcp.ToolError("\n".join(x for x in (error["message"], error["source"]) if x))
     if picture:
         preview.render({"aspect": camera_aspect(preview.model), "fine": True})
         with preview.cond:
-            preview.cond.wait_for(lambda: preview.state["render"]["status"] != "busy")
+            preview.cond.wait_for(lambda: preview.closing or preview.state["render"]["status"] != "busy")
+        if preview.closing:
+            raise mcp.Cancelled()
         if preview.state["render"]["status"] == "error":
             raise mcp.ToolError("the picture failed: " + preview.state["render"]["error"])
     name = os.path.splitext(os.path.basename(preview.script))[0]
-    data = standalone(page, name, preview.state, preview.model, preview.picture)
-    with open(out, "wb") as f:
-        f.write(data)
-    return len(data)
+    return standalone(page, name, preview.state, preview.model, preview.picture)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -775,7 +798,9 @@ def main():
     try:
         if a.page:
             try:
-                size = write_page(preview, page, a.page, not a.no_picture)
+                size = write_page(preview, page, a.page, not a.no_picture, stop)
+            except mcp.Cancelled:
+                sys.exit("stopped: no page was written")
             except (mcp.ToolError, OSError) as e:
                 sys.exit("no page was written: %s" % e)
             print(json.dumps({"page": os.path.abspath(a.page), "bytes": size}) if a.json else "%s, %.1f MB" % (a.page, size / 1e6))
