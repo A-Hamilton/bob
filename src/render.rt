@@ -245,10 +245,10 @@ fn part(tris: &Vec<Tri>, k: usize, c: usize, mid: V3) -> Real {
 /// Each leaf's pieces of strands by eight, after one that has none, and the first eight of each node.
 #[inline(never)]
 fn locks(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Lock>, Vec<u32>) {
-    let mut out: Vec<Lock> = Vec::with_capacity(tris.len() / 4);
+    // The first has none.
+    let mut out = vec![Lock { p: [f32x8::splat(0.0); 8], base: 0 }];
     let mut first = room(nodes.len());
     let mid = tris.first().map_or(V3::zero(), |t| t.p0);
-    out.put(Lock { p: [f32x8::splat(0.0); 8], base: 0 });
     for nd in nodes {
         first.put(out.len().u32_in());
         let mut k = nd.start as usize;
@@ -266,7 +266,7 @@ fn locks(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Lock>, Vec<u32>) {
                 l.p[c] = f32x8::from_array(a);
                 c = c.up();
             }
-            out.put(l);
+            out.push(l);
             k = k.plus(8);
         }
     }
@@ -276,9 +276,9 @@ fn locks(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Lock>, Vec<u32>) {
 /// Each leaf's triangles in quads, after one that has none, and the first quad of each node.
 #[inline(never)]
 fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>, idx: &Vec<u32>) -> (Vec<Quad>, Vec<u32>) {
-    let mut qs: Vec<Quad> = Vec::with_capacity(tris.len() / 2);
+    let mut qs: Vec<Quad> = Vec::with_capacity(nodes.len().plus(tris.len() / 4).up());
     let mut first = room(nodes.len());
-    qs.put(Quad { p: [f64x4::splat(0.0); 9], base: 0, was: [0; 4] });
+    let _ = qs.push_within_capacity(Quad { p: [f64x4::splat(0.0); 9], base: 0, was: [0; 4] });
     for nd in nodes {
         first.put(qs.len().u32_in());
         let mut k = nd.start as usize;
@@ -297,7 +297,7 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>, idx: &Vec<u32>) -> (Vec<Quad>, Vec<
                 q.p[c] = f64x4::from_array(a);
                 c = c.up();
             }
-            qs.put(q);
+            let _ = qs.push_within_capacity(q);
             k = k.plus(4);
         }
     }
@@ -471,19 +471,19 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
             // The two sides at the same time.
             let at = mid.min(boxes.len());
             let (b1, b2) = boxes.split_at_mut(at);
-            let jobs = Mutex::new(vec![(0, b1, from, sides[0]), (1, b2, from.plus(mid), sides[1])]);
-            let done = Mutex::new([Vec::new(), Vec::new()]);
+            let jobs = [(b1, from, sides[0], Vec::new()), (b2, from.plus(mid), sides[1], Vec::new())].map(Mutex::new);
+            let next = AtomicUsize::new(0);
             crew(2, &|| {
-                let job = jobs.lock().pop();
-                if let Some((k, b, from, at)) = job {
-                    let some = split(b, from, deep, at, most, fork / 2);
-                    done.lock()[k % 2] = some;
-                }
+                let mut job = jobs[next.fetch_add(1, Ordering::Relaxed) % 2].lock();
+                let (from, at) = (job.1, job.2);
+                job.3 = split(&mut *job.0, from, deep, at, most, fork / 2);
             });
-            let sides = done.into_inner();
+            let sides = jobs.map(|job| job.into_inner().3);
             nodes.at_mut(0).start = sides[0].len().plus(1).u32_in();
-            for nd in sides.iter().flatten() {
-                nodes.put(*nd);
+            for side in sides {
+                for nd in side {
+                    nodes.put(nd);
+                }
             }
             return nodes;
         }
@@ -508,14 +508,15 @@ impl Bvh {
             let (r, c) = if hair { (t.e2.x, t.p0) } else { (rl(0.0), t.p0.add(t.e2)) };
             let b = both(both(boxed(t.p0, r, n), boxed(t.p0.add(t.e1), r, n)), boxed(c, r, n));
             (all, mids) = (both(all, b), both(mids, middle(b)));
-            boxes.put(b);
+            let _ = boxes.push_within_capacity(b);
         }
         let nodes = split(&mut boxes, 0, 0, (all, mids), if hair { 8 } else { 4 }, if threads > 1 { threads.times(2) } else { 1 });
         let mut idx = room(n);
         for b in &boxes {
             idx.put(b.to_array()[3].to_bits() ^ 0x4000_0000);
         }
-            // Into the order of the tree, in place: round each circle of those that take the place of the next. The
+        drop(boxes);
+        // Into the order of the tree, in place: round each circle of those that take the place of the next. The
         // top bit marks the ones done.
         for i in 0..n {
             let (t, a) = (*tris.at(i), *attrs.at(i));
