@@ -1,7 +1,7 @@
 // The command line: `bob eval`, `bob render`, `bob check` and the rest.
 
 use std::io::Read;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::lang::*;
 use crate::math::*;
@@ -538,9 +538,9 @@ fn numbered(path: &str, k: usize) -> String {
 
 
 /// Reads the pictures the scene names (paths from the working directory): the textures, then
-/// the environment. `old` has the names of others and those pictures, to take from.
+/// the environment. Those that are among the `old` ones are taken from there.
 #[unconfined]
-fn load_images(sc: &mut Scene, mut old: (Vec<String>, Vec<Img>)) -> Result<(), Fail> {
+fn load_images(sc: &mut Scene, old: &mut Vec<Img>) -> Result<(), Fail> {
     if !sc.images.is_empty() {
         return Ok(());
     }
@@ -554,9 +554,9 @@ fn load_images(sc: &mut Scene, mut old: (Vec<String>, Vec<Img>)) -> Result<(), F
         if !f.is_empty() {
             let color = |m: &Material| m.ti[0] as usize == i.up();
             let color = sc.parts.iter().any(|p| color(&p.1.mat)) || color(&sc.render.ground_mat);
-            let kind = [small, color];
-            if let Some((_, im)) = old.0.iter().zip(old.1.iter_mut()).find(|(n, im)| is(n, f) && im.kind == kind && !im.px.is_empty()) {
-                sc.images.push(Img { w: im.w, h: im.h, px: std::mem::take(&mut im.px), kind });
+            let of = cat!(usize::from(small).times(2).plus(usize::from(color)), f);
+            if let Some(j) = old.iter().position(|im| is(&im.of, &of)) {
+                sc.images.push(old.swap_remove(j));
                 continue;
             }
             let d = read_bytes("can't read the picture ", f)?;
@@ -564,7 +564,7 @@ fn load_images(sc: &mut Scene, mut old: (Vec<String>, Vec<Img>)) -> Result<(), F
             let Some((w, h, px)) = got else {
                 return Err(words!(m!("can't read the picture "), f, m!(": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)")));
             };
-            let mut im = Img { w, h, px, kind };
+            let mut im = Img { w, h, px, of };
             if small {
                 shrink(&mut im);
             }
@@ -658,22 +658,32 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
     Some((w, h, px))
 }
 
+/// How many threads can run at a time.
+#[unconfined]
+#[inline(never)]
+fn cores() -> usize {
+    match std::thread::available_parallelism() {
+        Ok(n) => n.get(),
+        Err(_) => 4,
+    }
+}
+
 /// Evaluates the script again for the time `at` (in frames) if `again`, and gets its scene ready to
 /// render: the threads, the limits and the pictures it uses.
 #[unconfined]
 fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: usize, again: bool) -> Result<(), Fail> {
-    let mut old = (Vec::new(), Vec::new());
+    let mut old = Vec::new();
     if again {
         // Pictures take long to read: those that the frame before had too are taken from it.
-        old = (std::mem::take(&mut it.scene.tex), std::mem::take(&mut it.scene.images));
+        old = std::mem::take(&mut it.scene.images);
         eval_loaded(it, src, o, at, n, fps).map_err(|e| words!(w!("frame "), at.to_usize(), w!(": "), e))?;
     }
     let sc = &mut it.scene;
+    if it.held.threads > 0 {
+        sc.render.threads = it.held.threads;
+    }
     if sc.render.threads == 0 {
-        sc.render.threads = match std::thread::available_parallelism() {
-            Ok(n) => n.get(),
-            Err(_) => 4,
-        };
+        sc.render.threads = cores();
     }
     sc.render.threads = sc.render.threads.min(256);
     if sc.render.width.saturating_mul(sc.render.height) > 1 << 25 {
@@ -682,7 +692,9 @@ fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: 
     if sc.render.spp > 1 << 16 {
         return Err(m!("render: spp is at most 65536").fail());
     }
-    load_images(sc, old)
+    let r = load_images(sc, &mut old);
+    discard(old);
+    r
 }
 
 /// Renders the scene as one of the moments of a frame, which `sum` adds up until the `last`.
@@ -710,15 +722,12 @@ fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, las
     Ok(render::render(sc, &all, &|| rl(start.elapsed().as_secs_f64()) * 1000.0, sum, moment, last, held))
 }
 
-/// Renders frame `k` of `n` (evaluating the script again for it when there are several), with
-/// `threads` if not 0.
+/// Renders frame `k` of `n` (evaluating the script again for it when there are several).
 #[unconfined]
 #[inline(never)]
-fn picture(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, threads: usize) -> Result<render::Image, Fail> {
+fn picture(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize) -> Result<render::Image, Fail> {
+    let t = std::time::Instant::now();
     prepare_frame(it, src, o, rl(k.f64()), n, fps, n > 1)?;
-    if threads > 0 {
-        it.scene.render.threads = threads;
-    }
     // With shutter=, the frame is the mean of moments spread over the time that the shutter is open.
     let open = it.scene.render.shutter.min(rl(1.0));
     let moments = if open > rl(0.0) { (it.scene.render.spp / 2).max(1).min(32) } else { 1 };
@@ -732,9 +741,6 @@ fn picture(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize,
             prepare_frame(it, src, o, at, n, fps, true)?;
             let sc = &mut it.scene;
             let r = &mut sc.render;
-            if threads > 0 {
-                r.threads = threads;
-            }
             // What falls crosses the air for its part of the time.
             r.shutter = open / moments.f64();
             // One picture: its size, its samples, and whether it snows, stay as at its start.
@@ -747,88 +753,86 @@ fn picture(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize,
         j = j.plus(1);
         let img = render_image(&it.scene, o, &mut sum, j.minus(1), j == moments, &mut it.held)?;
         if j == moments {
+            it.held.alone = rl(t.elapsed().as_secs_f64()) - it.held.shared;
             return Ok(img);
         }
         discard(img);
     }
 }
 
-/// Renders frame `k` of `n` and writes it to every picture and video the command line names; gives
-/// the render's statistics.
-#[unconfined]
-#[inline(never)]
-fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, Fail> {
-    write_frame(picture(it, src, o, k, n, fps, 0)?, o, k, n, fps, written)
-}
+/// What the threads that make the frames of a film share: the frame to write next, the files written
+/// so far, the statistics of the last picture and what went wrong.
+type Film<'a> = (usize, &'a mut Vec<String>, Result<String, Fail>);
 
-/// Renders frames up to `end` of `n`, each the `next` that no thread has yet, and writes it when it
-/// is its `turn`. One that fails stops those after it.
+/// Renders every `step`th frame from `k` on, up to `end` of `n`, and writes each when it is its turn.
+/// One that fails stops those after it.
 #[unconfined]
 #[inline(never)]
-fn some_frames(src: &str, o: &Opts, end: usize, n: usize, fps: usize, threads: usize, next: &AtomicUsize, turn: &AtomicUsize, held: Held) -> Result<(), Fail> {
-    let mut it = Interp::new();
-    it.held = held;
-    let mut r = Ok(());
-    while r.is_ok() {
-        let k = next.fetch_add(1, Ordering::Relaxed);
-        if k >= end {
-            break;
-        }
-        let img = picture(&mut it, src, o, k, n, fps, threads);
-        while turn.load(Ordering::Acquire) < k {
+fn some_frames(it: &mut Interp, src: &str, o: &Opts, mut k: usize, end: usize, step: usize, n: usize, fps: usize, film: &Mutex<Film>) {
+    while k < end {
+        let img = picture(it, src, o, k, n, fps);
+        loop {
+            if let Ok(mut film) = film.try_lock() {
+                if film.2.is_err() {
+                    return;
+                }
+                if film.0 == k {
+                    film.0 = k.up();
+                    film.2 = img.and_then(|img| write_frame(img, o, k, n, fps, film.1));
+                    break;
+                }
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        if turn.load(Ordering::Acquire) > k {
-            break;
-        }
-        r = img.and_then(|img| write_frame(img, o, k, n, fps, &mut Vec::new())).map(|s| discard(s));
-        turn.store(if r.is_ok() { k.up() } else { usize::MAX }, Ordering::Release);
+        k = k.plus(step);
     }
-    discard(it);
-    r
 }
 
-/// The room in bytes that the frames rendered at a time may take together, more or less.
-const ROOM: usize = 1 << 30;
+/// The number, of kilobytes, after `key` in a file where Linux tells of memory. 0 elsewhere.
+#[unconfined]
+#[inline(never)]
+fn memory(file: &str, key: &str) -> usize {
+    let d = std::fs::read_to_string(file).unwrap_or_default();
+    let mut i = find(&d, key, 0).map_or(d.len(), |i| i.plus(key.len()));
+    parse_i64(word(&d, &mut i)).unwrap_or(0).max(0) as usize
+}
+
+/// Renders frames `k` up to `end` of `n`, `many` at a time, each with an interpreter of its own.
+#[unconfined]
+#[inline(never)]
+fn by_all(src: &str, o: &Opts, k: usize, end: usize, many: usize, n: usize, fps: usize, film: &Mutex<Film>, held: Held) {
+    let work = |j: usize| {
+        let mut it = Interp::new();
+        it.held = held;
+        some_frames(&mut it, src, o, k.plus(j), end, many, n, fps, film);
+        discard(it);
+        Vec::new()
+    };
+    discard(render::par_rows(many, 1, many, &work));
+}
 
 /// Renders all `n` frames. Most of the work on a frame is shared by the threads, but not running the
-/// script and building the scene. Where that takes long, each of several threads makes frames of its
-/// own, with an interpreter of its own, and they write them in turn. `cold` is how many seconds the
-/// first run of the script took, which each has to do again.
+/// script and building the scene. Where that takes long, each of several threads makes every so many
+/// frames. `cold` is how many seconds the first run of the script
+/// took, which each has to do again. Gives the statistics of the last.
 #[unconfined]
 #[inline(never)]
 fn render_frames(it: &mut Interp, src: &str, o: &Opts, n: usize, fps: usize, cold: Real, written: &mut Vec<String>) -> Result<String, Fail> {
-    let mut k = 0;
-    let mut stats = String::new();
-    while k < n {
-        let t = std::time::Instant::now();
-        let img = picture(it, src, o, k, n, fps, 0)?;
-        let Held { shared, room, .. } = it.held;
-        let alone = rl(t.elapsed().as_secs_f64()) - shared;
-        stats = write_frame(img, o, k, n, fps, written)?;
-        k = k.up();
-        // The last frame is made here, for the report, as are those that are too few for all.
-        let threads = it.scene.render.threads;
-        let many = threads.min(ROOM / room.max(1)).max(1);
-        let turns = n.minus(k).max(1).minus(1) / many;
-        let end = k.plus(turns.times(many));
-        let gain = turns.f64() * (many.f64() - 1.0) * alone;
-        if k != 2 || gain < cold + 0.05 * turns.f64() * many.f64() * (alone + shared) {
-            continue;
-        }
-        let (next, turn, held) = (AtomicUsize::new(k), AtomicUsize::new(k), it.held);
-        let (next, turn) = (&next, &turn);
-        let each = threads.plus(many).minus(1) / many;
-        std::thread::scope(|scope| {
-            let mut hs = Vec::new();
-            while hs.len() < many {
-                hs.put(scope.spawn_with_stack(1 << 23, move || some_frames(src, o, end, n, fps, each, next, turn, held)));
-            }
-            hs.into_iter().map(|hd| hd.join()).fold(Ok(()), |a: Result<(), Fail>, b| a.and(b))
-        })?;
+    let film = Mutex::new((0, written, Ok(String::new())));
+    // The second frame tells: the first has more to do. The last is made here too, for the report.
+    let (mut k, end) = (n.min(2), n.minus(1));
+    some_frames(it, src, o, 0, k, 1, n, fps, &film);
+    let (left, all, mut held) = (rl(end.max(k).minus(k).f64()), it.scene.render.threads, it.held);
+    // Each needs as much memory as this one has had, and all together a quarter of what is free over 1 GB.
+    let free = memory("/proc/meminfo", "MemAvailable:").max(1 << 20).minus(1 << 20) / 4;
+    let many = all.min(cores()).min((free / memory("/proc/self/status", "VmHWM:").max(1)).up());
+    if left * (1.0 - 1.0 / many.f64()) * held.alone > cold + left * held.shared * 0.05 {
+        held.threads = all.plus(many).minus(1) / many;
+        by_all(src, o, k, end, many, n, fps, &film, held);
         k = end;
     }
-    Ok(stats)
+    some_frames(it, src, o, k, n, 1, n, fps, &film);
+    film.into_inner().2
 }
 
 /// Writes the picture of frame `k` to every file the command line names; gives its statistics.
@@ -1128,7 +1132,7 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
             export::obj(&picked(&it.scene, &chosen))
         } else if to == 2 {
             if it.scene.uv_maps() {
-                load_images(&mut it.scene, (Vec::new(), Vec::new()))?;
+                load_images(&mut it.scene, &mut Vec::new())?;
             }
             animated(&mut it, &chosen, src, o, n, fps)?
         } else if to < 99 {
