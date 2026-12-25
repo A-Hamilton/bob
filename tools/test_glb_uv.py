@@ -92,6 +92,16 @@ class UvTests(unittest.TestCase):
         _, uvs = uvs_of(self.dst)
         self.assertEqual(uvs[1], (3.0, -0.5))
 
+    def test_tiles_of_a_script_in_millimetres(self):
+        tiny_glb(self.src, tscale=0.5)
+        doc, binary = read_glb(self.src)
+        doc['nodes'].append({'name': 'units', 'scale': [0.001] * 3, 'children': [0]})
+        doc['scenes'][0]['nodes'] = [1]
+        write_glb(self.src, doc, binary)
+        main([self.src, self.dst])
+        for got, want in zip(uvs_of(self.dst)[1][1], (3.0, -0.5)):
+            self.assertAlmostEqual(got, want, places=5)
+
     def test_nodes_place_the_projection(self):
         tiny_glb(self.src)
         doc, binary = read_glb(self.src)

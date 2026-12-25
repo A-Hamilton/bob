@@ -1316,15 +1316,16 @@ def import_bob(context, filepath, rebuild_materials=True, use_camera=True, impor
         cam_h = (hints or {}).get("camera", {})
         ap = cam_h.get("aperture", 0)
         if isinstance(ap, (int, float)) and ap > 0:
-            # Bob's aperture is the lens diameter in metres.
+            # Bob's aperture is the lens diameter in the script's unit, which the node "units" scales to metres.
+            metres = next((n["scale"][0] for n in gl.get("nodes", []) if n.get("name") == "units" and "scale" in n), 1.0)
             cd = cams[0].data
             cd.dof.use_dof = True
-            cd.dof.aperture_fstop = cd.lens / 1000.0 / ap
+            cd.dof.aperture_fstop = cd.lens / 1000.0 / (ap * metres)
             fo = cam_h.get("focus", 0)
             if not (isinstance(fo, (int, float)) and fo > 0) and isinstance(cam_h.get("look"), tuple):
                 fo = (Vector(cam_h["look"]) - cams[0].location).length
             if isinstance(fo, (int, float)) and fo > 0:
-                cd.dof.focus_distance = fo
+                cd.dof.focus_distance = fo * metres
         ar = (gl.get("cameras") or [{}])[0].get("perspective", {}).get("aspectRatio")
         size = (hints or {}).get("render", {}).get("size")
         if isinstance(size, tuple) and len(size) == 2 and all(isinstance(v, (int, float)) for v in size):
