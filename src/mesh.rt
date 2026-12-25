@@ -600,14 +600,46 @@ impl Mesh {
     /// Triangulates every face. Convex faces with collinear (T-junction)
     /// vertices are fanned from an added centroid so no triangle is degenerate.
     pub fn tri_mesh(&self) -> (Vec<V3>, Vec<[u32; 3]>) {
-        self.triangulate(false)
+        self.triangulate(false, false)
     }
 
     pub fn stl_mesh(&self) -> (Vec<V3>, Vec<[u32; 3]>) {
-        self.triangulate(true)
+        self.triangulate(true, false)
     }
 
-    fn triangulate(&self, stl: bool) -> (Vec<V3>, Vec<[u32; 3]>) {
+    /// tri_mesh with triangles as even as can be, and no more of them than the faces need.
+    #[inline(never)]
+    pub fn even_mesh(&self) -> (Vec<V3>, Vec<[u32; 3]>) {
+        let (vs, mut ts) = self.triangulate(false, true);
+        // Those of quads are good if they are not flat, others if not thinner than those in a circle of
+        // 100. Worked on is what has a corner of a face with one that is.
+        let mut near = filled(vs.len(), false);
+        let (mut i, mut any) = (0, false);
+        for f in &self.faces {
+            let mut good = f.len() > 3;
+            for _ in 2..f.len() {
+                if let (Some(t), true) = (ts.get(i), good) {
+                    let [a, b, c] = t.map(|i| *vs.at(i as usize));
+                    if angle(a, b, c).1 < fmax(a.sub(b).len2(), c.sub(a).len2()) * if f.len() > 4 { 0.015 } else { 1e-6 } {
+                        good = false;
+                        any = true;
+                        for v in f {
+                            calm();
+                            *near.at_mut(*v as usize) = true;
+                        }
+                    }
+                }
+                i = i.up();
+            }
+        }
+        if any {
+            even(&vs, &mut ts, &mut near);
+        }
+        discard(near);
+        (vs, ts)
+    }
+
+    fn triangulate(&self, stl: bool, lean: bool) -> (Vec<V3>, Vec<[u32; 3]>) {
         let mut stored = Mesh::new();
         let mut verts = self.verts.clone();
         let mut out = Vec::new();
@@ -632,7 +664,19 @@ impl Mesh {
             let start = out.len();
             let n = self.face_normal(f);
             let (convex, collinear) = convexity_in(self, f, n);
-            if convex && !collinear {
+            if convex && lean {
+                // Halved again and again: on a circle that is as even as can be.
+                let mut todo = vec![(0, f.len().minus(1))];
+                while let Some((i, j)) = todo.pop() {
+                    let k = i.plus(j) / 2;
+                    if k > i {
+                        out.put([*f.at(i), *f.at(k), *f.at(j)]);
+                        todo.put((i, k));
+                        todo.put((k, j));
+                    }
+                }
+                discard(todo);
+            } else if convex && !collinear {
                 let mut i = 1;
                 while i.plus(1) < f.len() {
                     out.put([(*f.at(0)), (*f.at(i)), (*f.at(i.plus(1)))]);
@@ -1018,6 +1062,270 @@ impl Ears {
         }
         out
     }
+}
+
+/// The triangles of a mesh: half-edge h goes from corner h % 3 of triangle h / 3 to the next.
+#[derive(Drop)]
+struct Flats<'a> {
+    vs: &'a Vec<V3>,
+    /// The corner each half-edge starts at.
+    of: Vec<u32>,
+    /// The half-edge back, or NONE.
+    twin: Vec<u32>,
+    /// The unit normal of each triangle, or zero if it is flat, with its corners in line.
+    up: Vec<V3>,
+}
+
+/// No half-edge.
+const NONE: u32 = u32::MAX;
+
+/// The half-edge after h in its triangle.
+#[inline(never)]
+pub fn next(h: u32) -> u32 {
+    if h % 3 == 2 { h.minus(2) } else { h.up() }
+}
+
+/// The cosine and the sine of the angle at c between a and b, both times the lengths of the sides.
+#[inline(never)]
+fn angle(c: V3, a: V3, b: V3) -> (Real, Real) {
+    let (a, b) = (a.sub(c), b.sub(c));
+    (a.dot(b), a.cross(b).len())
+}
+
+impl Flats<'_> {
+    #[inline(never)]
+    fn at(&self, h: u32) -> V3 {
+        *self.vs.at(*self.of.at(h as usize) as usize)
+    }
+
+    /// The normal of the triangle of half-edge h, as long as twice its area, with p for the corner it
+    /// starts at.
+    #[inline(never)]
+    fn wide(&self, h: u32, p: V3) -> V3 {
+        let a = next(h);
+        self.at(a).sub(p).cross(self.at(next(a)).sub(p))
+    }
+
+    /// Whether the triangles of h and g are in one plane.
+    #[inline(never)]
+    fn level(&self, h: u32, g: u32) -> bool {
+        self.up.at(h as usize / 3).dot(*self.up.at(g as usize / 3)) > rl(1.0 - 1e-11)
+    }
+
+    #[inline(never)]
+    fn join(&mut self, x: u32, y: u32) {
+        for (x, y) in [(x, y), (y, x)] {
+            calm();
+            if x != NONE {
+                *self.twin.at_mut(x as usize) = y;
+            }
+        }
+    }
+
+    /// Finds the half-edge back of each.
+    #[inline(never)]
+    fn link(&mut self) {
+        let n = self.of.len();
+        let mut tab = filled32(n.times(2).next_power_of_two(), NONE);
+        let mask = tab.len().minus(1);
+        for h in 0..n.u32() {
+            let (a, b) = (*self.of.at(h as usize), *self.of.at(next(h) as usize));
+            for (a, b, back) in [(a, b, false), (b, a, true)] {
+                calm();
+                let mut i = (pkey(a, b).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
+                let mut g = *tab.at(i);
+                while g != NONE && (*self.of.at(g as usize) != a || *self.of.at(next(g) as usize) != b) {
+                    i = i.up() & mask;
+                    g = *tab.at(i);
+                }
+                if !back {
+                    *tab.at_mut(i) = h;
+                } else if g != NONE && a != b && *self.twin.at(g as usize) == NONE {
+                    self.join(g, h);
+                }
+            }
+        }
+        discard(tab);
+    }
+
+    /// Puts the half-edges from the point where g starts in `out`, in turn; false if there is a gap.
+    #[inline(never)]
+    fn fan(&self, g: u32, out: &mut Vec<u32>) -> bool {
+        out.clear();
+        let mut h = g;
+        while h != NONE {
+            out.put(h);
+            h = *self.twin.at(next(next(h)) as usize);
+            if h == g {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Lets the point that half-edge fan[0] starts at, in a flat stretch or on an edge between two, join
+    /// one beside it. `fan` are all half-edges from there, in turn.
+    #[inline(never)]
+    fn drop(&mut self, fan: &Vec<u32>) {
+        let p = self.at(*fan.at(0));
+        // The ends of the edge, if there is one.
+        let mut ends = [p; 2];
+        let mut n = 0;
+        for h in fan {
+            if !self.level(*h, *self.twin.at(*h as usize)) {
+                ends[n % 2] = self.at(next(*h));
+                n = n.up();
+            }
+        }
+        let (x, y) = angle(p, ends[0], ends[1]);
+        if fan.len() < 3 || n > 0 && (n != 2 || y > rl(-1e-7) * x) {
+            return;
+        }
+        for h in fan {
+            let h = *h;
+            let g = *self.twin.at(h as usize);
+            let w = self.at(next(h));
+            // All other triangles stay ones that face the same way.
+            if (n == 0 || !self.level(h, g)) && fan.iter().all(|f| *f == h || *f == next(g) || {
+                self.wide(*f, w).norm().dot(*self.up.at(*f as usize / 3)) > rl(0.5)
+            }) {
+                let to = *self.of.at(next(h) as usize);
+                for f in fan {
+                    calm();
+                    *self.of.at_mut(*f as usize) = to;
+                }
+                for h in [h, g] {
+                    calm();
+                    let (a, b) = (next(h), next(next(h)));
+                    let (x, y) = (*self.twin.at(a as usize), *self.twin.at(b as usize));
+                    self.join(x, y);
+                    // This triangle is gone.
+                    for h in [h, a, b] {
+                        calm();
+                        *self.of.at_mut(h as usize) = NONE;
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    /// Turns the edges in `todo` until none wants to.
+    #[inline(never)]
+    fn settle(&mut self, todo: &mut Vec<u32>) {
+        let mut left = self.of.len().times(16);
+        while let Some(h) = todo.pop() {
+            if left > 0 {
+                left = left.minus(1);
+                self.turn(h, todo);
+            }
+        }
+    }
+
+    /// Turns the edge h between two triangles in a plane if they are more even with the other diagonal;
+    /// then the four sides around go to `todo`.
+    #[inline(never)]
+    fn turn(&mut self, h: u32, todo: &mut Vec<u32>) {
+        let g = *self.twin.at(h as usize);
+        if g == NONE || *self.of.at(h as usize) == NONE {
+            return;
+        }
+        // One that is flat goes with any.
+        let (p, q) = (*self.up.at(h as usize / 3), *self.up.at(g as usize / 3));
+        if !self.level(h, g) && p != V3::zero() && q != V3::zero() {
+            return;
+        }
+        // Triangles a b c and b a d.
+        let (h1, g1) = (next(h), next(g));
+        let (h2, g2) = (next(h1), next(g1));
+        let (a, b, c, d) = (self.at(h), self.at(g), self.at(h2), self.at(g2));
+        let m = if p == V3::zero() { q } else { p };
+        let ((s, x), (t, y)) = (angle(c, a, b), angle(d, a, b));
+        // The sine of both angles together: less than 0 if they are over 180 degrees.
+        let (s, t) = (s * y, t * x);
+        let e = rl(1e-6) * (s.abs() + t.abs() + x * y);
+        if s + t > e {
+            return;
+        }
+        // Both new triangles are ones.
+        let k = c.to(d);
+        if (s + t < -e || k < a.to(b) * (1.0 - 1e-6)) && fmin(self.wide(h, d).dot(m), self.wide(g, c).dot(m)) > rl(1e-9) * k * k {
+            // That becomes a d c and b c d: h and g go to d and c, h1 and g1 lie between.
+            *self.up.at_mut(h as usize / 3) = m;
+            *self.up.at_mut(g as usize / 3) = m;
+            let (x, y) = (*self.twin.at(g1 as usize), *self.twin.at(h1 as usize));
+            *self.of.at_mut(h1 as usize) = *self.of.at(g2 as usize);
+            *self.of.at_mut(g1 as usize) = *self.of.at(h2 as usize);
+            self.join(h, x);
+            self.join(g, y);
+            self.join(h1, g1);
+            for h in [h, h2, g, g2] {
+                calm();
+                todo.put(h);
+            }
+        }
+    }
+}
+
+/// Leaves out the points in flat stretches of a mesh and on its straight edges, and turns the
+/// diagonals there until the triangles are as even as can be (Delaunay's, by Lawson's flips); of two
+/// alike, as all on a circle are, the shorter one is taken. The surface stays as it is. Only triangles
+/// with a corner that is `near` change.
+#[inline(never)]
+fn even(vs: &Vec<V3>, ts: &mut Vec<[u32; 3]>, near: &mut Vec<bool>) {
+    let mut m = Flats { vs, of: Vec::new(), twin: Vec::new(), up: Vec::new() };
+    let mut out = room(ts.len());
+    let mut todo = Vec::new();
+    for t in &*ts {
+        if t.iter().any(|v| *near.at(*v as usize)) {
+            let [a, b, c] = t.map(|i| *vs.at(i as usize));
+            let (x, y) = angle(a, b, c);
+            let mut up = V3::zero();
+            let flat = y <= rl(1e-6) * (x.abs() + y);
+            if !flat {
+                up = b.sub(a).cross(c.sub(a)).norm();
+            }
+            m.up.put(up);
+            for v in t {
+                calm();
+                if flat {
+                    todo.put(m.of.len().u32());
+                }
+                m.of.put(*v);
+            }
+        } else {
+            out.put(*t);
+        }
+    }
+    let n = m.of.len();
+    m.twin = filled32(n, NONE);
+    m.link();
+    // First only the flat triangles go, then points, and what is left is made even.
+    m.settle(&mut todo);
+    for h in 0..n.u32() {
+        let v = *m.of.at(h as usize) as usize;
+        if v != NONE as usize && *near.at(v) {
+            *near.at_mut(v) = false;
+            if m.fan(h, &mut todo) {
+                m.drop(&todo);
+            }
+        }
+    }
+    todo.clear();
+    for h in 0..n.u32() {
+        if h < *m.twin.at(h as usize) {
+            todo.put(h);
+        }
+    }
+    m.settle(&mut todo);
+    discard(todo);
+    for t in m.of.chunks(3) {
+        if *t.at(0) != NONE {
+            out.put([*t.at(0), *t.at(1), *t.at(2)]);
+        }
+    }
+    discard(std::mem::replace(ts, out));
+    discard(m);
 }
 
 #[inline(never)]
@@ -1534,6 +1842,14 @@ pub fn make_icosphere(r: Real, subdiv: usize) -> BoxMesh {
 /// Prism from a 2D polygon (counter-clockwise), between z0 and z1.
 #[inline(never)]
 pub fn extrude2d(pts: &Vec<(Real, Real)>, z0: Real, z1: Real) -> BoxMesh {
+    // A point given twice in a row would be a side without a direction.
+    let mut own = room(pts.len());
+    for i in 0..pts.len() {
+        if pts[i] != pts[(i + 1) % pts.len()] {
+            own.put(pts[i]);
+        }
+    }
+    let pts = &own;
     // Bottom below top whichever order they come in, or the solid is inside out.
     let (z0, z1) = (fmin(z0, z1), fmax(z0, z1));
     let mut m = Mesh::new();

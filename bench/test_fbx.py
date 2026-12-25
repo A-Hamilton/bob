@@ -258,15 +258,21 @@ render(frames=4, fps=4, size=(480,480))'''
 
     def test_triangulated_face_centre_follows_the_shape(self):
         # A polygon with two collinear edges needs an extra point in Bob's
-        # triangulation. Its delta is the mean over the entire original ring.
+        # triangulation if it has UVs. Its delta is the mean over the entire original ring.
         (self.folder / "flat.obj").write_text(
             "v 0 0 0\nv 1 0 0\nv 2 0 0\nv 2 2 0\nv 0 2 0\nf 1 2 3 4 5\n")
-        doc = self.export('w=1\nx=load("flat.obj") | scale(w,1,1)', "--shape", "w=2")
+        doc = self.export('w=1\nx=load("flat.obj") | unwrap() | scale(w,1,1)', "--shape", "w=2")
         mesh, = doc.get("Geometry", "Mesh")
         shape, = doc.get("Geometry", "Shape")
         self.assertEqual(mesh.value("Vertices")[-3:], (100, 80, 0))
         self.assertEqual(shape.value("Indexes"), (1, 2, 3, 5))
         self.assertEqual(shape.value("Vertices")[-3:], (100, 0, 0))
+        # Without UVs its triangles are made even, and have only its own points.
+        doc = self.export('w=1\nx=load("flat.obj") | scale(w,1,1)', "--shape", "w=2")
+        mesh, = doc.get("Geometry", "Mesh")
+        shape, = doc.get("Geometry", "Shape")
+        self.assertEqual(len(mesh.value("Vertices")), 15)
+        self.assertEqual(shape.value("Indexes"), (1, 2, 3))
 
     def test_two_clips_and_skin(self):
         doc = self.export('clips(a=1,b=0.5,once=["a","b"])\n' + RIG, "--fps", "8",
