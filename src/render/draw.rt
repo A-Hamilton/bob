@@ -424,6 +424,12 @@ fn toward(m: &RLight, p: &V3) -> (V3, Real) {
     (q.norm_in(), fmax(q.len(), rl(1e-4)))
 }
 
+/// The way to side i of a box.
+#[inline(never)]
+fn axis(i: usize) -> V3 {
+    AXES[i / 2 % 3].mul(rl(if i % 2 > 0 { -1.0 } else { 1.0 }))
+}
+
 /// Which of the first n of `ways` is nearest to w.
 #[inline(never)]
 fn nearest(ways: &[f32x4], n: usize, w: f32x4) -> usize {
@@ -784,9 +790,9 @@ impl<'a> Stage<'a> {
             if id > 0 {
                 let (x, y) = (rl(x.f()) + 0.5, rl(y.f()) + 0.5);
                 let (d, t, f) = self.hit(v, x, y, id);
-                let mut a = [0.0f32; 64];
-                self.near(x, y, &f, &f.n, &d, t, &mut a);
-                to.copy_from_slice(&a);
+                if let Ok(a) = to.try_into() {
+                    self.near(x, y, &f, &f.n, &d, t, a);
+                }
             }
         }
         row
@@ -971,7 +977,7 @@ impl<'a> Stage<'a> {
         let (o, d) = v.ray(x, y);
         let d = d.norm();
         if id == 0 || id == GROUND {
-            let (gz, mat) = c.ground.unwrap_or((rl(0.0), 0));
+            let (gz, mat) = if let Some(g) = c.ground { g } else { (rl(0.0), 0) };
             let t = if id == 0 { rl(1e30) } else { (gz - o.z) / d.z };
             let front = d.z < rl(0.0);
             let n = v3(rl(0.0), rl(0.0), rl(if front { 1.0 } else { -1.0 }));
@@ -1033,7 +1039,7 @@ impl<'a> Stage<'a> {
             }
             // Dirt, where little of the sky gets.
             let k = part(c.mats.at(s.mat).fx.z * num(&a, SHUT));
-            m.base = m.base.hadamard(vf(1.0, 1.0, 1.0).blend(&vf(0.3, 0.26, 0.2), k));
+            m.base = m.base.hadamard(vf(1.0, 1.0, 1.0).sub(vf(0.7, 0.74, 0.8).mul(k)));
             m.rough += (1.0 - m.rough) * k;
             l = self.shade(&s, &m, &n, &d.neg(), &a);
             if let Some(u) = under {
@@ -1085,7 +1091,7 @@ impl<'a> Stage<'a> {
             let thick = clamp(deep / v.f.dot(*d) - t, rl(0.0), b.x.abs() * 2.0 / fmax(b.y, rl(1e-30)));
             let c = n.dot(*d);
             // What is behind is moved by as much as the light is bent.
-            let q = v.see(n.add(v.o)).mul(thick * (1.0 - 1.0 / m.ior) / fmax(deep, rl(1e-6)) * 0.5);
+            let q = v.see(v.o.on(n, thick * (1.0 - 1.0 / m.ior) / fmax(deep, rl(1e-6)) * 0.5));
             let (px, py) = (fmax(x.floor() - q.x, rl(0.0)), fmax(y.floor() + q.y, rl(0.0)));
             let mut g = f32x4::splat(0.0);
             for k in 0..few(4) {
@@ -1290,15 +1296,15 @@ impl<'a> Stage<'a> {
             let (sun, way) = (kind == L_SUN, k >= self.lamps.len());
             let mut i = if if way { self.c.ground.is_some() && dir.z >= rl(0.0) } else { k >= LAMPS } { 6 } else if way { 5 } else { 0 };
             while i < 6 {
-                let mut a = AXES[i / 2].mul(rl(if i % 2 > 0 { -1.0 } else { 1.0 }));
+                let mut a = axis(i);
                 let (mut o, mut size, mut n, mut end) = (pos, rl(1.05), if way { 256 } else { 1024 }, true);
                 if sun {
                     // Of the nearest third of what is seen, of two thirds and of all.
                     (o, a, size) = (mid.sub(dir.mul(ball)), dir, ball * 1.08);
-                } else if off > ball * 1.05 {
-                    (a, size) = (to.mul(1.0 / off), ball * 1.02 / (off * off - ball * ball).sqrt());
-                } else if kind == L_SPOT && cone >= rl(0.4) {
-                    (a, size) = (dir, (1.0 / (cone * cone) - 1.0).sqrt() * 1.05);
+                } else if off > ball * 1.05 || kind == L_SPOT && cone >= rl(0.4) {
+                    let far = off > ball * 1.05;
+                    let c = if far { (1.0 - ball * ball / (off * off)).sqrt() } else { cone };
+                    (a, size) = (if far { to.mul(1.0 / off) } else { dir }, (1.0 / (c * c) - 1.0).sqrt() * 1.05);
                 } else {
                     (n, end) = (512, false);
                 }
@@ -1352,7 +1358,7 @@ impl<'a> Stage<'a> {
         let from = v.o.on(&v.f, if seen.is_empty() { rl(0.0) } else { near * 0.8 });
         let mut sides = Vec::new();
         for k in 0..few(6) {
-            sides.put(View::map(&from, &AXES[k / 2 % 3].mul(rl(if k % 2 > 0 { -1.0 } else { 1.0 })), rl(1.0), SIDE, rl(0.0)));
+            sides.put(View::map(&from, &axis(k), rl(1.0), SIDE, rl(0.0)));
         }
         let ids = par_rows(12, 2, threads, &Work::Draw(self, Job::Side(&sides)));
         for i in 0..6 * SIDE * SIDE {
