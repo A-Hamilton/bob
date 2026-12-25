@@ -27,15 +27,15 @@ pub fn devices() -> String {
 
 /// Bob's `render`. If nobody asked for a card, one that fails leaves this picture and the rest to the CPU.
 #[allow(clippy::too_many_arguments)]
-pub fn render(sc: &Scene, parts: &Vec<&Mesh>, gpu: bool, clock: &dyn Fn() -> Real, sum: &mut Rows, moment: usize, last: bool, held: &mut Held) -> Result<Image, String> {
+pub fn render(sc: &Scene, parts: &Vec<&Mesh>, gpu: bool, clock: fn(std::time::Instant) -> Real, start: std::time::Instant, sum: &mut Rows, moment: usize, last: bool, held: &mut Held) -> Result<Image, String> {
     static LOST: AtomicBool = AtomicBool::new(false);
     let gpu = gpu && !LOST.load(Ordering::Relaxed);
-    let image = super::render_on(sc, parts, gpu, clock, sum, moment, last, held);
+    let image = super::render_on(sc, parts, gpu, clock, start, sum, moment, last, held);
     match image {
         Err(e) if gpu && moment == 0 && !ASKED.load(Ordering::Relaxed) => {
             LOST.store(true, Ordering::Relaxed);
             eprintln!("note: rendering on the CPU, because the GPU did not\n  {e}");
-            super::render_on(sc, parts, false, clock, sum, moment, last, held)
+            super::render_on(sc, parts, false, clock, start, sum, moment, last, held)
         }
         image => image,
     }
