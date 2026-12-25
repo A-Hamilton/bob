@@ -339,7 +339,6 @@ type Near = [f32; 64];
 const AT: usize = 4;
 const SKY: usize = 8;
 const SHUT: usize = 12;
-const OPEN: usize = 13;
 const OFF: usize = 14;
 const FREE: usize = 16;
 const LIT: usize = FREE + WAYS;
@@ -588,7 +587,7 @@ impl<'a> Stage<'a> {
             let k = 0.7 / (size * c) * e;
             let turn = |x: Real| clamp(x / c, k * -40.0, k * 40.0);
             let (sx, sy) = (turn(s.x), turn(s.y));
-            let k = if last { k * 2.0 } else { k + (sx.abs() + sy.abs()) * 0.6 };
+            let k = if last { k * 0.5 } else { k + (sx.abs() + sy.abs()) * 0.6 };
             let (x0, y0) = ((x - 3.5).floor(), (y - 3.5).floor());
             let all = |x: Real| f32x8::splat(x.to_f32());
             let low = |a: f32x8, b: f32x8| a.simd_lt(b).select(a, b);
@@ -667,7 +666,7 @@ impl<'a> Stage<'a> {
     #[inline(never)]
     fn around(&self, p: &V3, n: &V3, ng: &V3, a: &mut Near) {
         let (n4, g4) = (four(n), four(ng));
-        let (mut open, mut shut, mut off) = (rl(0.0), rl(0.0), rl(0.0));
+        let (mut shut, mut off) = (rl(0.0), rl(0.0));
         let (mut e, mut hid) = (f32x4::splat(0.0), f32x4::splat(0.0));
         for k in 0..few(WAYS) {
             let w = *self.dirs.at(k);
@@ -684,7 +683,6 @@ impl<'a> Stage<'a> {
             // What is hidden for the most part is so altogether.
             free = smooth_t(free);
             *a.at_mut(FREE.wrapping_add(k)) = free.to_f32();
-            open += free / 32.0;
             if c > rl(0.0) {
                 e = e + *self.dirs.at(k.wrapping_add(WAYS)) * all(c * free);
                 hid = hid + *self.dirs.at(k.wrapping_add(2 * WAYS)) * all(c * (1.0 - free));
@@ -695,8 +693,9 @@ impl<'a> Stage<'a> {
             *a.at_mut(LIT.wrapping_add(k)) = self.free(k, p, ng, m).to_f32();
         }
         // Where things are all round, little light gets to them as well.
-        set(a, SKY, e + hid * all(1.0 - 0.5 * shut * shut));
-        (a[SHUT], a[OPEN], a[OFF]) = (shut.to_f32(), open.to_f32(), off.to_f32());
+        let s = if self.table.len() > 4 * TABLE { part((0.95 - shut) * 6.0) } else { rl(1.0) };
+        set(a, SKY, e * all(s) + hid * all(1.0 - 0.5 * shut * shut) + all(times(hid, all(rl(0.12))) * (1.0 - s)));
+        (a[SHUT], a[OFF]) = (shut.to_f32(), off.to_f32());
     }
 
     /// The same from the points of the net about the pixel (x, y), where p faces n and is d off: from those that are
@@ -728,6 +727,9 @@ impl<'a> Stage<'a> {
                     all = all + q * f32x8::splat((w[k % 4] / sum).to_f32());
                     lo = q.simd_lt(lo).select(q, lo);
                     hi = q.simd_gt(hi).select(q, hi);
+                } else {
+                    // Near an edge the lamps are looked at again.
+                    hi = f32x8::splat(1e6);
                 }
             }
             store(a, b.wrapping_mul(8), (hi - lo).simd_gt(f32x8::splat(if b >= 6 { 0.12 } else { 1e9 })).select(f32x8::splat(-1.0), all));
@@ -819,22 +821,17 @@ impl<'a> Stage<'a> {
     /// What a mirror facing ng at p shows along r.
     #[inline(never)]
     fn mirror(&self, a: &Near, p: &V3, ng: &V3, r: &V3, rough: Real) -> f32x4 {
-        let mut open = num(a, OPEN);
         let r4 = four(r);
-        if rough < rl(0.45) {
-            let (mut sum, mut all) = (rl(0.0), rl(1e-9));
-            let dirs = &self.dirs[..];
-            for k in 0..few(WAYS) {
-                let c = times(r4, *dirs.at(k)) - 0.8;
-                if c > rl(0.0) {
-                    sum += c * c * num(a, FREE.wrapping_add(k));
-                    all += c * c;
-                }
+        let (mut sum, mut n) = (rl(0.0), rl(1e-9));
+        for k in 0..few(WAYS) {
+            let c = times(r4, *self.dirs.at(k)) - 0.8;
+            if c > rl(0.0) {
+                sum += c * c * num(a, FREE.wrapping_add(k));
+                n += c * c;
             }
-            open += (sum / all - open) * smooth_step(rl(0.45), rl(0.35), rough);
         }
-        // A window that is a small part of what is about is not for all of it.
-        let open = if rough < rl(0.6) { smooth_t(smooth_t(fmin(open, rl(1.0)))) } else { open };
+        // Little of a window gets to what is shut in, and what is seen of it is for the most part something else.
+        let open = smooth_step(rl(0.4), rl(0.9), sum / n) * smooth_step(rl(0.95), rl(0.75), num(a, SHUT));
         let open = if self.c.ground.is_some() { open * smooth_step(rl(-0.3) * rough - 0.01, rl(0.3) * rough + 0.01, r.z) } else { open };
         // The rougher it is, the more it mirrors just what lights it.
         let dull = smooth_step(rl(0.3), rl(0.6), rough);
@@ -931,7 +928,7 @@ impl<'a> Stage<'a> {
     #[inline(never)]
     fn shade(&self, s: &Surf, m: &Mat, n: &V3, wo: &V3, a: &Near) -> f32x4 {
         // Not all of an edge is seen as flat as its last point.
-        let nv = fmax(n.dot(*wo), rl(0.2));
+        let nv = fmax(n.dot(*wo), num(a, SHUT) * num(a, SHUT) * 0.4 + 0.2);
         let fw = (1.0 - nv).pow5();
         let (base, one) = (four(&m.base), f32x4::splat(1.0));
         // Lazarov's fit of what a rough mirror sends back in all.
@@ -950,7 +947,7 @@ impl<'a> Stage<'a> {
         } else {
             let r = wo.neg().on(n, 2.0 * nv).norm();
             l = dull * e + (e * all(m.sheen * 0.25 * fw) + shine * self.mirror(a, &s.p, &s.ng, &r, m.rough)) * all(1.0 - coat);
-            if coat > rl(0.0) {
+            if m.clearcoat > rl(0.0) {
                 l = l + self.mirror(a, &s.p, &s.ng, &r, rl(0.05)) * all(coat);
             }
         }
@@ -1266,7 +1263,6 @@ impl<'a> Stage<'a> {
         let mut k = rl(1.0);
         while k * 0.8 > half {
             k = k * 0.8;
-            calm();
         }
         let snap = |a: Real, b: Real| ((a + b) * 0.5 / (k * 16.0) + 0.5).floor() * (k * 16.0);
         v.o = v.o.on(&v.r, snap(a.x, b.x) / v.r.dot(v.r)).on(&v.u, snap(a.y, b.y) / v.u.dot(v.u));
