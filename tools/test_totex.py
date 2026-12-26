@@ -145,19 +145,34 @@ class TextureTests(unittest.TestCase):
                         got += n
         self.assertEqual(pos, len(body))
 
-    def test_max_keeps_short_horizontal_textures_in_proportion(self):
+    def test_max_keeps_strips_in_proportion(self):
         for size, want in [((128, 8), (32, 2)), ((128, 16), (32, 4)),
-                           ((128, 2), (32, 2)), ((8, 128), (8, 32))]:
+                           ((128, 2), (32, 2)), ((8, 128), (2, 32)),
+                           ((28, 128), (7, 32)), ((32, 128), (8, 32))]:
             with self.subTest(size=size):
                 im = Image.new("RGB", size, "red")
                 im.paste("blue", (0, im.height // 2, im.width, im.height))
-                self.assertEqual(self.convert(im, "--max", "32"),
-                                 self.convert(im.resize(want, Image.LANCZOS)))
+                result = self.convert(im, "--max", "32")
+                self.assertEqual(result[:2], want)
+                self.assertEqual(result, self.convert(im.resize(want, Image.LANCZOS)))
 
-    def test_main_fixes_sides_too_small_for_radiance(self):
-        w, h, body = self.convert(Image.new("RGB", (4, 1), (255, 255, 255)))
-        self.assertEqual((w, h), (8, 2))
-        self.assertEqual(body[:4], bytes((2, 2, 0, 8)))
+    def test_narrow_scanlines_are_flat_rgbe(self):
+        for width in range(2, 8):
+            with self.subTest(width=width):
+                im = Image.new("RGB", (width, 2), "black")
+                im.putpixel((0, 0), (4, 4, 255))
+                im.putpixel((width - 1, 1), (255, 0, 0))
+                w, h, body = self.convert(im, "--linear")
+                self.assertEqual((w, h), im.size)
+                self.assertEqual(body, bytes((2, 2, 128, 129)) + bytes(4 * (2 * w - 2))
+                                 + bytes((128, 0, 0, 129)))
+
+    def test_bob_minimum_dimensions(self):
+        im = Image.new("RGB", (4, 1), "white")
+        self.assertEqual(self.convert(im), (4, 2, bytes((128, 128, 128, 129)) * 8))
+        self.assertEqual(self.convert(im, "--max", "2")[:2], (2, 2))
+        with self.assertRaisesRegex(SystemExit, "at least 2"):
+            self.convert(im, "--max", "1")
 
     def test_main_refuses_a_width_radiance_cannot_encode(self):
         with tempfile.TemporaryDirectory() as d:
