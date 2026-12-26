@@ -67,8 +67,8 @@ TOOLS = [
         "description": "Run a script: warnings, then a line per part (see Check in spec; WT=NO leaks; like copies as one, name_0..9). "
         "path (.pipe) keeps the script: then send only path, and edits [[old, new], ...]. "
         f"out: files to write ({' '.join(MESH_EXTS)}), the last part or all with scene=true. "
-        "Many models: scripts {name: script} and/or sets [{var: value}, ...] (new values for "
-        "top-level var = ...); writes out_dir/<name>[_k].<ext>, a JSON line each.",
+        "Many models: scripts {name: script} and/or sets [{var: value}, ...] (new "
+        "top-level values); writes out_dir/<name>[_k].<ext> (glb), a JSON line each.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -78,7 +78,7 @@ TOOLS = [
                 "scripts": {"type": "object", "additionalProperties": STRING},
                 "sets": {"type": "array", "items": {"type": ["object", "string"]}},
                 "out_dir": STRING,
-                "ext": {**STRINGS, "description": "default [\"glb\"]"},
+                "ext": STRINGS,
                 "cwd": STRING,
             },
         },
@@ -86,8 +86,8 @@ TOOLS = [
     {
         "name": "render",
         "description": "Render script (or path, edits) to out (.png .gif .y4m) and show the PNG. preview: small. "
-        "fast: drawn, not ray traced, if the user wants it fast or a video draft (tell them); not for final or photoreal. "
-        "show: width sent back (512; 0: none). frames>1 animates.",
+        "fast: drawn, not ray traced, if the user wants it fast or a draft (tell them); not for photoreal. "
+        "size: WxH. show: width sent back (512; 0: none). frames>1 animates.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -95,7 +95,7 @@ TOOLS = [
                 "out": STRING,
                 "preview": BOOLEAN,
                 "fast": BOOLEAN,
-                "size": {"type": "string", "description": "WxH"},
+                "size": STRING,
                 "spp": {"type": "integer"},
                 "frames": {"type": "integer"},
                 "show": {"type": "integer"},
@@ -107,7 +107,7 @@ TOOLS = [
     {
         "name": "live_preview",
         "description": "Link to a live view of path (.pipe) for the user, new on every save. "
-        "script: write it to path first. lan: also a phone link. fast: drawn pictures.",
+        "script: write it to path first. lan: also a phone link. fast: drawn.",
         "inputSchema": {
             "type": "object",
             "properties": {"path": STRING, "script": STRING, "lan": BOOLEAN, "fast": BOOLEAN, "stop": BOOLEAN, "cwd": STRING},
@@ -126,7 +126,7 @@ TOOLS = [
 if FBX:
     evaluation = next(tool for tool in TOOLS if tool["name"] == "eval")
     evaluation["inputSchema"]["properties"]["shapes"] = {
-        "type": "object", "description": 'FBX blend shapes from individual parameter overrides, e.g. {"blink": 1}'
+        "type": "object", "description": "for .fbx: {blink: 1}"
     }
 
 
