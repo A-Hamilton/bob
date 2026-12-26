@@ -4,12 +4,12 @@ Bob 1.3.1
 - **Fewer tokens:** an agent that follows Bob's own guide needs about 25 % fewer tokens than with 1.3 over ten typical jobs. `bob spec gear` explains one name instead of a whole topic, and through MCP a script is sent once and after that only its changes.
 - **Cleaner models:** flat faces with holes and curved cuts get even triangles instead of long thin fans, and often far fewer: a pipe flange went from 6,722 to 2,922, a set of gears from 12,400 to 6,552.
 - **Better bevels:** `bevel` after `inset` leaves no small pieces at the corners, and one cut that fails no longer costs the other edges their bevel.
-- **Faster pictures:** renders take about 20 % less time on average over 15 test scenes, with less noise.
-- **Faster video:** animations render about 1.2 to 2.8 times as fast in our tests, depending on the scene, with less flicker in most.
+- **Faster pictures:** renders take about 17 % less time on average over 15 test scenes, with less noise.
+- **Faster video:** animations take about 14 % less time on average over 8 test scenes, with less flicker in most. The best of them renders 1.5 times as fast.
 - **Cleaner fur:** the colored specks in shaded fur are gone.
 - **Less memory:** scenes with many parts or photo textures need up to three quarters less memory to render, and characters and trees build faster.
 - **View as a page:** `bob-live scene.pipe --page scene.html` saves your model as one file to open and turn around in any browser. You can send the file to others too.
-- **Faster:** gears, arches, simplified meshes and bent or twisted parts build faster. Parts with many gears take less than half the time, bent and twisted parts about a third.
+- **Faster:** gears, arches, simplified meshes and bent or twisted parts build faster. Gears take about half the time, bent and twisted parts about a third.
 - **Better bends:** `deform` makes far fewer triangles and is closer to the exact shape when it bends or twists.
 - **Closed parts:** spheres with many overlapping cuts could end up with one open edge. They are now closed.
 - **Sections:** `section()` at the height of a flat face that was cut gives the right area.
@@ -25,4 +25,4 @@ Bob 1.3.1
 
 Thanks to Rene Leonhardt, sep-zxy, eyverop, Simon Driescher, santoshtanugula and JaytheEternal for fixes, ideas and reports.
 
-The proved program for 64-bit Linux is `bob-linux-x86_64` (1,273,929 bytes). Install: see the [README](https://github.com/bndrwe/bob#readme).
+The proved program for 64-bit Linux is `bob-linux-x86_64` (1,273,785 bytes). Install: see the [README](https://github.com/bndrwe/bob#readme).
