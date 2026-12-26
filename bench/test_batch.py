@@ -104,7 +104,11 @@ def test_linked_outputs(d):
         out = tempfile.mkdtemp(dir=d)
         a, b = (os.path.join(out, n + ".png") for n in ("one", "two"))
         open(a, "w").close()
-        os.link(a, b)
+        try:
+            os.link(a, b)
+        except OSError as e:
+            print("skip batch: cannot create a hard link here:", e)
+            return
         code, lines, _ = bob("eval", "--out-dir", out, "--ext", "png", *(os.path.join(d, n + ".pipe") for n in (first, second, "three")))
         rows = list(map(json.loads, lines.splitlines()))
         with open(a, "rb") as f:
@@ -157,8 +161,7 @@ def main():
     try:
         test_frame_collision(d)
         test_frame_case(d)
-        if os.name != "nt":  # there only another spelling is found
-            test_linked_outputs(d)
+        test_linked_outputs(d)
         test_partial_sequence(d)
         test_repeated_output(d)
         # Every case (passing and failing) and example, in one batch and one by one.
