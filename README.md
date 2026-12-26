@@ -29,7 +29,7 @@ line](#how-to-use-it). If you want to support future work on Bob,
   `mat("windows")` puts lit rooms behind the glass of a whole street of houses.
 - **Moving characters:** skeletons, walk cycles, hair and straps that swing, and GLB files with
   named clips for game engines.
-- **Made for agents:** the core language fits on one screen (`bob spec`, about 1,100 tokens), the
+- **Made for agents:** the core language fits on one screen (`bob spec`, about 1,200 tokens), the
   rest comes a name at a time (`bob spec gear`), and every part comes back with compact checks an agent can read (closed solid, holes, volume, size,
   parts that almost touch), so it can see and fix its own mistakes. Errors give the line, the
   column and the fix, and `--preview` checks a scene without a full render. Through MCP a
