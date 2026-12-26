@@ -25,6 +25,7 @@ cull back faces of open or thin parts.
 usage: glb_uv.py IN.glb OUT.glb [--scale METRES] [--double-sided]
 """
 import argparse
+from array import array
 import json
 import math
 import struct
@@ -169,11 +170,43 @@ def placed(m, pos, nrm):
     """Positions and normals in the scene; normals by the cofactors, right for uneven scales too."""
     if m == IDENTITY:
         return pos, nrm
-    a, b, c = m[0:3], m[4:7], m[8:11]
-    cross = lambda p, q: (p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0])
-    ca, cb, cc = cross(b, c), cross(c, a), cross(a, b)
-    return ([tuple(a[k] * x + b[k] * y + c[k] * z + m[12 + k] for k in range(3)) for x, y, z in pos],
-            [tuple(ca[k] * x + cb[k] * y + cc[k] * z for k in range(3)) for x, y, z in nrm])
+    a0, a1, a2 = m[0], m[1], m[2]
+    b0, b1, b2 = m[4], m[5], m[6]
+    c0, c1, c2 = m[8], m[9], m[10]
+    t0, t1, t2 = m[12], m[13], m[14]
+    ca0, ca1, ca2 = b1 * c2 - b2 * c1, b2 * c0 - b0 * c2, b0 * c1 - b1 * c0
+    cb0, cb1, cb2 = c1 * a2 - c2 * a1, c2 * a0 - c0 * a2, c0 * a1 - c1 * a0
+    cc0, cc1, cc2 = a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0
+    return (
+        [(a0 * x + b0 * y + c0 * z + t0, a1 * x + b1 * y + c1 * z + t1, a2 * x + b2 * y + c2 * z + t2) for x, y, z in pos],
+        [(ca0 * x + cb0 * y + cc0 * z, ca1 * x + cb1 * y + cc1 * z, ca2 * x + cb2 * y + cc2 * z) for x, y, z in nrm],
+    )
+
+
+def _pack_box_uvs(pos, nrm, scale):
+    """Pack box-projected UVs (glTF y-up -> Bob z-up, dominant face, v flipped) and return (raw, count, mins, maxs)."""
+    flat = []
+    append = flat.append
+    for (px, py, pz), (nx, ny, nz) in zip(pos, nrm):
+        ax = -nx if nx < 0 else nx
+        ay = -nz if nz < 0 else nz
+        az = -ny if ny < 0 else ny
+        if ax >= ay and ax >= az:
+            u, v = -pz, py
+        elif ay >= az:
+            u, v = px, py
+        else:
+            u, v = px, -pz
+        append(u / scale)
+        append(-v / scale)
+    count = len(flat) // 2
+    if sys.byteorder == 'little':
+        uvs = array('f', flat)
+        raw = uvs.tobytes()
+        return raw, count, [min(uvs[0::2]), min(uvs[1::2])], [max(uvs[0::2]), max(uvs[1::2])]
+    raw = struct.pack(f'<{len(flat)}f', *flat)
+    uvs = list(struct.iter_unpack('<2f', raw))
+    return raw, count, [min(u for u, _ in uvs), min(v for _, v in uvs)], [max(u for u, _ in uvs), max(v for _, v in uvs)]
 
 
 def add_uvs(doc, binary, scale=1.0, double_sided=False):
@@ -194,19 +227,22 @@ def add_uvs(doc, binary, scale=1.0, double_sided=False):
             packed = []
             for prim, (pos, nrm) in zip(wanting, data):
                 s = material_scale(doc, prim.get('material'), scale)
-                packed.append(b''.join(struct.pack('<2f', *box_uv(bob_axes(p), bob_axes(n), s)) for p, n in zip(*placed(m, pos, nrm))))
-            made.setdefault(tuple(packed), []).extend(nodes)
-        for k, (packed, nodes) in enumerate(made.items()):
+                p_out, n_out = placed(m, pos, nrm)
+                packed.append(_pack_box_uvs(p_out, n_out, s))
+            key = tuple(item[0] for item in packed)
+            if key in made:
+                made[key][1].extend(nodes)
+            else:
+                made[key] = (packed, list(nodes))
+        for k, (packed, nodes) in enumerate(made.values()):
             own = [dict(prim, attributes=dict(prim['attributes'])) for prim in mesh['primitives']] if k else None
-            for i, raw in zip(at, packed):
+            for i, (raw, count, lo, hi) in zip(at, packed):
                 binary.extend(b'\0' * (-len(binary) % 4))
-                uvs = list(struct.iter_unpack('<2f', raw))
                 doc.setdefault('bufferViews', []).append({'buffer': 0, 'byteOffset': len(binary), 'byteLength': len(raw), 'target': 34962})
                 binary.extend(raw)
                 doc.setdefault('accessors', []).append({
-                    'bufferView': len(doc['bufferViews']) - 1, 'componentType': FLOAT, 'count': len(uvs), 'type': 'VEC2',
-                    'min': [min(u for u, _ in uvs), min(v for _, v in uvs)],
-                    'max': [max(u for u, _ in uvs), max(v for _, v in uvs)]})
+                    'bufferView': len(doc['bufferViews']) - 1, 'componentType': FLOAT, 'count': count, 'type': 'VEC2',
+                    'min': lo, 'max': hi})
                 target = own[i] if own else mesh['primitives'][i]
                 target['attributes']['TEXCOORD_0'] = len(doc['accessors']) - 1
                 done += 1

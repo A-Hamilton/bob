@@ -31,10 +31,10 @@ def alone(doc):
     roots = Counter(i for scene in doc.get('scenes', []) for i in scene.get('nodes', []))
     moved = {c['target'].get('node') for a in doc.get('animations', []) for c in a['channels']}
     bones = {j for s in doc.get('skins', []) for j in s['joints']}
-    uses = [n.get('mesh') for n in nodes]
+    uses = Counter(n['mesh'] for n in nodes if 'mesh' in n)
     out = {}
     for i, node in enumerate(nodes):
-        if 'mesh' not in node or roots[i] > 1 or i in moved | bones or node.keys() & {'skin', 'children', 'weights'} or uses.count(node['mesh']) > 1:
+        if 'mesh' not in node or roots[i] > 1 or i in moved | bones or node.keys() & {'skin', 'children', 'weights'} or uses[node['mesh']] > 1:
             continue
         mesh, m = doc['meshes'][node['mesh']], node_matrix(node)
         prim = mesh['primitives'][0]
@@ -52,7 +52,8 @@ def join(doc, binary, nodes, prims):
         order += [len(pos) + k for k, in numbers(doc, binary, prim['indices'])]
         p, n = placed(node_matrix(doc['nodes'][i]), *(numbers(doc, binary, prim['attributes'][a]) for a in ('POSITION', 'NORMAL')))
         pos += p
-        nrm += [tuple(x / (math.hypot(*v) or 1) for x in v) for v in n]
+        hypot = math.hypot
+        nrm += [((x / d, y / d, z / d) if (d := hypot(x, y, z)) else (x, y, z)) for x, y, z in n]
         for name, index in prim['attributes'].items():
             if name not in ('POSITION', 'NORMAL'):
                 others.setdefault(name, []).extend(items(doc, binary, index))
