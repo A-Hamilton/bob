@@ -205,8 +205,9 @@ def prepare(work, windows):
           "    c.hair = if c.bvh.quads.is_empty() {\n        Bvh { wides: Vec::new(), quads: Vec::new(), locks: Vec::new(), tris, attrs }\n"
           "    } else {\n        Bvh::build(tris, attrs, true, threads)\n    };"))
     edit(work / "cli.rs",
+         ("fn path_key(path: &str)", "pub(crate) fn path_key(path: &str)"),
          ("    let nset = o.sets.len();\n    let mut r = Ok(());\n",
-          "    if o.metal && exts.iter().any(|e| e == \"png\") {\n        if let Some(r) = render::halves(&scripts, vs.len(), &exts) {\n            return r.map_err(fail);\n        }\n    }\n"
+          "    if o.metal && exts.iter().any(|e| e == \"png\") {\n        if let Some(r) = render::halves(&scripts, vs.len(), &exts, &o.out_dir) {\n            return r.map_err(fail);\n        }\n    }\n"
           "    let nset = o.sets.len();\n    let mut r = Ok(());\n"),
          ("Opts { metal: true,", "Opts { metal: render::wanted(),"),
          ('                    "metal" | "gpu" => true,\n                    "cpu" => false,\n                    _ => return Err(fail(st("--device expects metal or cpu"))),',
