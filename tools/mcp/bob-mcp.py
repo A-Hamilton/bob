@@ -506,7 +506,7 @@ def png_shrink(w, h, ch, rows, k):
                         acc = [0] * (ow - 1)
                         for r in band:
                             for j in range(kx):
-                                acc = map(add, acc, r[j * 4 + c : full_w : step])
+                                acc = list(map(add, acc, r[j * 4 + c : full_w : step]))
                     line[c:out_full:4] = (
                         bytes(map(lut.__getitem__, acc))
                         if lut is not None
@@ -524,11 +524,10 @@ def png_shrink(w, h, ch, rows, k):
                 for r in band:
                     for j in range(0, step, 4):
                         aj = r[j + 3 : full_w : step]
-                        sa = map(add, sa, aj)
-                        sr = map(add, sr, map(mul, r[j : full_w : step], aj))
-                        sg = map(add, sg, map(mul, r[j + 1 : full_w : step], aj))
-                        sb = map(add, sb, map(mul, r[j + 2 : full_w : step], aj))
-                sa = list(sa)
+                        sa = list(map(add, sa, aj))
+                        sr = list(map(add, sr, map(mul, r[j : full_w : step], aj)))
+                        sg = list(map(add, sg, map(mul, r[j + 1 : full_w : step], aj)))
+                        sb = list(map(add, sb, map(mul, r[j + 2 : full_w : step], aj)))
                 line[0:out_full:4] = bytes((v + (a >> 1)) // a if a else 0 for v, a in zip(sr, sa))
                 line[1:out_full:4] = bytes((v + (a >> 1)) // a if a else 0 for v, a in zip(sg, sa))
                 line[2:out_full:4] = bytes((v + (a >> 1)) // a if a else 0 for v, a in zip(sb, sa))
@@ -564,7 +563,7 @@ def png_shrink(w, h, ch, rows, k):
                         acc = [0] * (ow - 1)
                         for r in band:
                             for j in range(kx):
-                                acc = map(add, acc, r[j * ch + c : full_w : step])
+                                acc = list(map(add, acc, r[j * ch + c : full_w : step]))
                     line[c:out_full:ch] = (
                         bytes(map(lut.__getitem__, acc))
                         if lut is not None
