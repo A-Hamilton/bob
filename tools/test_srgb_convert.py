@@ -72,6 +72,26 @@ class SrgbConvertTests(unittest.TestCase):
             self.assertIn("colour part 'r'", warnings[0])
         self.assertEqual(convert("color(a, 0.5, 0, 0.25)", "a.pipe"), ("color(a, 0.735, 0, 0.537)", []))
 
+    def test_named_arguments_do_not_shift_the_positional_channels(self):
+        for call in (
+            "box(1) | color(alpha=0.125, 0.5, 0.25, 0.75)",
+            "color(box(1), 0.5, opacity=0.125, 0.25, 0.75)",
+            "box(1) | color(0.5, 0.25, a=0.125, b=0.75)",
+            "color(g=0.25, box(1), b=0.75, r=0.5, alpha=0.125)",
+            "color(part=box(1), b=0.75, alpha=0.125, g=0.25, r=0.5)",
+            "box(1) | color(r=0.5 g=0.25 b=0.75 alpha=0.125)",
+            "box(1) | color(# (ignored,)\r\n b = 0.75, g= # green\r\n 0.25, r=0.5)",
+        ):
+            with self.subTest(call):
+                want = call.replace("0.5", "0.735").replace("0.25", "0.537").replace("0.75", "0.881")
+                self.assertEqual(convert(call, "a.pipe"), (want, []))
+
+    def test_named_channel_expressions_and_alpha_stay_intact(self):
+        call = "box(1) | color(alpha=0.25, r=pick('g=0.5, b=0.5'), g=0.5, b=0.5 * k)"
+        out, warnings = convert(call, "a.pipe")
+        self.assertEqual(out, call.replace(", g=0.5,", ", g=0.735,"))
+        self.assertEqual(len(warnings), 2)
+
     def test_a_colour_from_an_expression_is_left_with_a_warning(self):
         kw, op = "is not plain numbers", "is not called with three plain numbers"
         for call, what in (
