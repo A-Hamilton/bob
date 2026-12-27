@@ -245,20 +245,26 @@ fn be(b: &[u8], i: usize) -> usize {
     (0..4usize).fold(0usize, |n, k| n.times(256).plus(byte(b, i.plus(k))))
 }
 
+/// Adds the `n` bytes of `b` from `i` on, if they are all there.
+#[inline(never)]
+fn some(out: &mut Vec<u8>, b: &[u8], i: usize, n: usize) {
+    add(out, b.get(i..i.plus(n)).unwrap_or(&[]));
+}
+
 /// `n` bits of `b` from bit `i` on, the first the lowest.
 #[inline(never)]
 fn bits(b: &[u8], i: &mut usize, n: usize) -> usize {
-    let v = some(b, *i, n);
+    let v = low(look(b, *i), n);
     *i = i.plus(n);
     v
 }
 
-#[inline(always)]
-fn some(b: &[u8], i: usize, n: usize) -> usize {
-    (look(b, i) & (1u64 << (n & 63)).wrapping_sub(1)) as usize
+/// The `n` lowest bits.
+fn low(x: u64, n: usize) -> usize {
+    (x & (1u64 << (n & 63)).wrapping_sub(1)) as usize
 }
 
-/// The bits of `b` from bit `i` on, 33 or more. There are zeros after the end.
+/// The bits of `b` from bit `i` on, 57 or more. There are zeros after the end.
 #[inline(always)]
 fn look(b: &[u8], i: usize) -> u64 {
     let from = i / 8;
@@ -271,7 +277,9 @@ fn look(b: &[u8], i: usize) -> u64 {
 #[cold]
 #[inline(never)]
 fn last(b: &[u8], i: usize) -> u64 {
-    (0..5usize).fold(0, |v, k| v | (byte(b, i.plus(k)) as u64) << (k * 8))
+    // `be` has zeros there.
+    let four = |i: usize| (be(b, i) as u32).swap_bytes() as u64;
+    four(i) | four(i.plus(4)) << 32
 }
 
 /// Adds a Huffman code to `out`, whose symbols have the lengths `lens`: how many symbols have each
@@ -328,7 +336,7 @@ fn table(c: &[u32], at: usize, quick: &mut Vec<u32>) {
             let mut k = (code.reverse_bits() >> (32 - l)) as usize;
             while k < 2048 {
                 *quick.at_mut(first.plus(k)) = e;
-                k += 1 << l;
+                k = k.wrapping_add(1 << l);
             }
             (code, from) = (code.wrapping_add(1), from.plus(1));
         }
@@ -336,48 +344,66 @@ fn table(c: &[u32], at: usize, quick: &mut Vec<u32>) {
     }
 }
 
-/// The next symbol of `b`, by the 2048 from `quick[n]` on or by the code at `c[at]`, and the bit after it.
-#[inline(always)]
-fn next(quick: &[u32], n: usize, c: &[u32], at: usize, b: &[u8], i: usize) -> (usize, usize) {
-    let e = pick(quick, n | look(b, i) as usize & 2047);
-    if e == 0 {
-        let mut i = i;
-        return (symbol(c, at, b, &mut i), i);
-    }
-    (e >> 4, i.wrapping_add(e & 15))
-}
-
 /// Unpacks the symbols of a block from bit `i` on into `out`, by the codes at `c[0]` and `c[far]`. Gives the bit after
 /// them.
 #[inline(never)]
 fn block(b: &[u8], mut i: usize, c: &[u32], far: usize, quick: &[u32], size: usize, out: &mut Vec<u8>) -> usize {
-    while out.len() < size && i / 8 <= b.len() {
-        let mut s;
-        (s, i) = next(quick, 0, c, 0, b, i);
-        if s < 256 {
-            out.push((s & 255) as u8);
-            continue;
+    // `out` is longer than what is in it, by more than a symbol can add.
+    let (mut zero, mut n) = (filled(1024, 0u8), out.len());
+    while n < size && i / 8 <= b.len() {
+        while out.len() < n.wrapping_add(300) {
+            add(out, &zero);
         }
-        if s == 256 || s > 285 {
-            break;
-        }
-        s = s.wrapping_sub(257);
-        let n = extra(s, 4);
-        let end = out.len().wrapping_add(LBASE.get(s).map_or(0, |x| *x as usize)).wrapping_add(some(b, i, n));
-        (s, i) = next(quick, 2048, c, far, b, i.wrapping_add(n));
-        let n = extra(s, 2);
-        let back = DBASE.get(s).map_or(999, |x| *x as usize).wrapping_add(some(b, i, n));
-        i = i.wrapping_add(n);
-        while out.len() < end {
-            // Eight at a time, and what is too much goes again.
-            let from = out.len().wrapping_sub(back);
-            match out.get(from..).and_then(|x| x.first_chunk::<8>().copied()) {
-                Some(x) if back > 7 => out.extend_from_slice(&x),
-                _ => out.push((byte(out, from) & 255) as u8),
+        // A length and how far back it is take 48 bits at most.
+        let mut w = look(b, i);
+        let mut end = 0;
+        for k in 0..2usize {
+            // Which symbol comes next, by the 2048 of its code or, where it has more bits, by the code.
+            let e = pick(quick, k << 11 | w as usize & 2047);
+            let (mut s, mut used) = (e >> 4, e & 15);
+            if e == 0 {
+                let mut j = i;
+                s = symbol(c, if k > 0 { far } else { 0 }, b, &mut j);
+                used = j.wrapping_sub(i);
             }
+            w >>= used & 63;
+            i = i.wrapping_add(used);
+            if k == 0 && s < 256 {
+                if let Some(x) = out.get_mut(n) {
+                    *x = (s & 255) as u8;
+                }
+                n = n.wrapping_add(1);
+                break;
+            }
+            if k == 0 && (s == 256 || s > 285) {
+                out.truncate(n);
+                free!(zero);
+                return i;
+            }
+            let s = if k == 0 { s.wrapping_sub(257) } else { s };
+            let used = extra(s, if k == 0 { 4 } else { 2 });
+            let v = low(w, used);
+            w >>= used & 63;
+            i = i.wrapping_add(used);
+            if k == 0 {
+                end = LBASE.get(s).map_or(0, |x| *x as usize).wrapping_add(n).wrapping_add(v);
+                continue;
+            }
+            let back = DBASE.get(s).map_or(999, |x| *x as usize).wrapping_add(v);
+            // Eight at a time where they are all there, and what is too much is written over.
+            let step = if back > 7 { 8 } else { 1 };
+            while n < end {
+                let x = out.get(n.wrapping_sub(back)..).and_then(|x| x.first_chunk::<8>()).map_or([0; 8], |x| *x);
+                if let Some(y) = out.get_mut(n..).and_then(|x| x.first_chunk_mut::<8>()) {
+                    *y = x;
+                }
+                n = n.wrapping_add(step);
+            }
+            n = end;
         }
-        out.truncate(end);
     }
+    out.truncate(n);
+    free!(zero);
     i
 }
 
@@ -386,7 +412,7 @@ fn block(b: &[u8], mut i: usize, c: &[u32], far: usize, quick: &[u32], size: usi
 pub fn inflate(b: &[u8], size: usize) -> Vec<u8> {
     let (mut out, mut lens, mut c, mut quick) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // Nothing is packed closer than 1032 to 1. What there is no room for comes to its end by itself.
-    let _ = out.try_reserve_exact(size.min(b.len().saturating_mul(1032)).saturating_add(8));
+    let _ = out.try_reserve_exact(size.min(b.len().saturating_mul(1032)).saturating_add(2048));
     let mut i = 16usize;
     let more = |i: usize, out: &Vec<u8>| out.len() < size && i / 8 <= b.len();
     while more(i, &out) {
@@ -394,8 +420,7 @@ pub fn inflate(b: &[u8], size: usize) -> Vec<u8> {
         if kind == 0 {
             i = i.plus(7) / 8 * 8;
             let n = bits(b, &mut i, 32) & 65535;
-            let from = i / 8;
-            add(&mut out, b.span(from, from.plus(n)));
+            some(&mut out, b, i / 8, n);
             i = i.plus(n.times(8));
             continue;
         }
@@ -455,7 +480,7 @@ pub fn decode_png(b: &[u8], srgb: bool, im: &mut Img) -> bool {
         let (n, tag) = (be(b, i), be(b, i.plus(4)));
         i = i.plus(8);
         if tag == 0x49444154 {
-            add(&mut z, b.span(i, i.plus(n)));
+            some(&mut z, b, i, n);
         } else if tag == 0x504c5445 {
             pal = i;
         }
@@ -531,11 +556,10 @@ pub fn shrink(im: &mut Img) {
     while from.1.max(from.2) > 1 {
         let to = smaller(from);
         // Between four pixels, a lookup gives their mean: for each column which two of a row, and how far from one to the other.
-        let (mut cols, mut row) = (Vec::new(), Vec::new());
+        let (mut cols, mut row) = (Vec::new(), room(to.1.times(2)));
         for x in 0..to.1 {
             cols.put(between(x, to.1, from.1));
         }
-        row.reserve(to.1.times(2));
         for y in 0..to.2 {
             let (j, t) = between(y, to.2, from.2);
             row.clear();
