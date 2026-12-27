@@ -1,13 +1,15 @@
 // Blend shapes. Use Bob's control point order, never weld across a UV seam
 // or a pair of vertices that happen to coincide in the neutral shape.
 use crate::anim::Moved;
-use crate::at::At;
+use crate::at::{At, AtMut};
 use crate::conv::{Strict, ToF64, ToU32};
+use crate::export::Shaded;
 use crate::fbx_anim::{curve, curve_node};
 use crate::fbx_bin::File;
 use crate::lang::Clip;
 use crate::math::*;
 use crate::mesh::Mesh;
+use crate::render::{frame, on, turned};
 use crate::text::{is, Piece};
 
 #[derive(Drop)]
@@ -15,6 +17,32 @@ struct Shape {
     name: String,
     offsets: Vec<(u32, V3)>,
     hash: u64,
+}
+
+/// One run of vertices in a tube, including pieces split off by colour.
+#[derive(Clone, Copy)]
+pub struct Root {
+    pub first: usize,
+    pub triangle: usize,
+    pub uv: (Real, Real),
+}
+
+impl Shape {
+    fn centres(&self, fans: &Vec<(u32, Vec<usize>)>) -> Vec<(u32, V3)> {
+        let mut extra = Vec::new();
+        for (k, ring) in fans {
+            let mut sum = V3::zero();
+            for j in ring {
+                if let Ok(index) = self.offsets.binary_search_by_key(&j.u32(), |pair| pair.0) {
+                    sum = sum.add(self.offsets.at(index).1);
+                }
+            }
+            if sum.len2() > rl(0.0) {
+                extra.put((*k, sum.mul(rl(1.0) / ring.len().f64())));
+            }
+        }
+        extra
+    }
 }
 
 #[derive(Drop)]
@@ -159,6 +187,56 @@ impl Track {
         self.add(name, delta, animated, limit)
     }
 
+    /// Move each root on its original triangle and turn the whole strand with
+    /// that triangle. Never resample density, colours or topology on a target.
+    pub fn coat(&self, sh: &Shaded, n: usize, roots: &Vec<Root>, mesh: &Mesh, limit: &mut usize) -> Result<Track, String> {
+        let fans = crate::fbx::centres(sh, n);
+        let mut track = Track::new();
+        let mut mapping = vec![0usize];
+        for shape in &self.shapes {
+            let mut offsets = filled(sh.pos.len(), V3::zero());
+            for (i, d) in shape.offsets.iter().chain(shape.centres(&fans).iter()) {
+                *offsets.at_mut(*i as usize) = *d;
+            }
+            let mut delta = Vec::new();
+            for (i, root) in roots.iter().enumerate() {
+                let at = root.triangle.times(3);
+                let ids = [at, at.up(), at.plus(2)];
+                let d = ids.map(|j| *offsets.at(*sh.idx.at(j) as usize));
+                if d == [V3::zero(); 3] {
+                    continue;
+                }
+                let p = ids.map(|j| sh.at(j));
+                let edges = |t: [V3; 3]| (t[1].sub(t[0]), t[2].sub(t[0]));
+                let (a, b) = edges(p);
+                let (u, v) = edges(d);
+                let (x, y) = (a.add(u), b.add(v));
+                if x.cross(y).len2() == rl(0.0) {
+                    return Err(cat!("FBX: a triangle with fur collapses in ", &shape.name, ". Keep the surface non-degenerate"));
+                }
+                let (from, to) = (frame(a, b), frame(x, y));
+                let origin = on(&p, root.uv.0, root.uv.1);
+                let shift = on(&d, root.uv.0, root.uv.1);
+                let end = roots.get(i.up()).map_or(mesh.verts.len(), |r| r.first);
+                for j in root.first..end {
+                    let r = mesh.verts.at(j).sub(origin);
+                    let change = shift.add(turned(r, &from, &to).sub(r));
+                    if change.len2() > rl(1e-24) {
+                        delta.put((j.u32(), change));
+                    }
+                }
+            }
+            // A colour may have no strands on the affected triangles.
+            let moved = !delta.is_empty();
+            track.add(shape.name.clone(), delta, false, limit)?;
+            mapping.put(if moved { track.shapes.len() } else { 0 });
+        }
+        for key in &self.frames {
+            track.frames.put(*mapping.at(*key));
+        }
+        Ok(track)
+    }
+
     pub fn write(&self, f: &mut File, geo: u64, cm: Real, spans: &Vec<Clip>, layers: &Vec<u64>, fps: usize, fans: &Vec<(u32, Vec<usize>)>) {
         if self.shapes.is_empty() {
             return;
@@ -187,18 +265,7 @@ impl Track {
             let a = f.object("Geometry", id, &shape.name, "Shape");
             f.integer("Version", 100);
             // Centroids introduced by triangulation follow their original polygon.
-            let mut extra = Vec::new();
-            for (k, ring) in fans {
-                let mut sum = V3::zero();
-                for j in ring {
-                    if let Ok(index) = shape.offsets.binary_search_by_key(&j.u32(), |pair| pair.0) {
-                        sum = sum.add(shape.offsets.at(index).1);
-                    }
-                }
-                if sum.len2() > rl(0.0) {
-                    extra.put((*k, sum.mul(rl(1.0) / ring.len().f64())));
-                }
-            }
+            let extra = shape.centres(fans);
             let n = shape.offsets.len().plus(extra.len());
             let indices = f.array("Indexes", b'i', n);
             for list in [&shape.offsets, &extra] {

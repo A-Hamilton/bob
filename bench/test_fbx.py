@@ -429,6 +429,61 @@ light("point",at=(0,1,2),power=2+amount)'''
         shared = [[c[1] for c in doc.links if c[0] == "OO" and c[2] == models[n].args[0]] for n in ("cube_0", "cube_1")]
         self.assertEqual(*shared)
 
+    def test_fur_turns_with_a_shape_even_across_colours(self):
+        source = '''angle=0
+ball=sphere(0.1,segs=16) | rot(0,0,angle) | fur(length=0.02,export=100,tip=(1,0,0))'''
+        doc = self.export(source, "--shape", "angle=90")
+        meshes = doc.get("Geometry", "Mesh")
+        self.assertGreater(len(meshes), 2)
+        for mesh, shape in zip(meshes, doc.get("Geometry", "Shape"), strict=True):
+            self.assertEqual(shape.label, "angle")
+            v = mesh.value("Vertices")
+            delta = shape.value("Vertices")
+            for j, i in enumerate(shape.value("Indexes")):
+                x, y, z = v[3*i:3*i+3]
+                dx, dy, dz = delta[3*j:3*j+3]
+                self.assertAlmostEqual(x+dx, -y)
+                self.assertAlmostEqual(y+dy, x)
+                self.assertAlmostEqual(dz, 0)
+            if ".fur" in mesh.label:
+                self.assertEqual(len(delta), len(v))
+
+    def test_fur_only_moves_on_deformed_triangles(self):
+        source = '''coat=join(box(0.1),box(0.1)|move(0.2,0,t*0.1)) | fur(length=0.02,export=100,jitter=0)
+render(frames=4,fps=4)'''
+        doc = self.export(source)
+        _, coat = doc.get("Geometry", "Mesh")
+        x = coat.value("Vertices")[::3]
+        moved = tuple(i for i, p in enumerate(x) if p > 10)
+        self.assertTrue(0 < len(moved) < len(x))
+        shapes = doc.get("Geometry", "Shape")
+        self.assertEqual(len(shapes), 8)
+        for frame, shape in enumerate(shapes[4:], 1):
+            self.assertEqual(shape.value("Indexes"), moved)
+            for z in shape.value("Vertices")[2::3]:
+                self.assertAlmostEqual(z, 2.5*frame)
+        self.assertEqual(len(doc.get("AnimationCurve")), 8)
+
+    def test_fur_shapes_before_skinning(self):
+        source = '''offset=0
+rig=skeleton([("arm",(0,0,0),(0,0,0.2))])
+leg=cyl(0.03,0.2,z0=0,segs=16) | move(offset,0,t*0.01) | fur(length=0.02,export=100) | bind(pose(rig,arm=60*t))
+render(frames=3,fps=3)'''
+        doc = self.export(source, "--shape", "offset=0.05")
+        self.assertEqual(len(doc.get("Deformer", "Skin")), 2)
+        self.assertEqual([s.label for s in doc.get("Geometry", "Shape")],
+                         ["frame_1","frame_2","frame_3","offset"]*2)
+        for dx in doc.get("Geometry", "Shape")[-1].value("Vertices")[::3]:
+            self.assertAlmostEqual(dx, 5)
+
+    def test_fur_rejects_collapsed_shape_before_writing(self):
+        self.path.write_bytes(b"keep")
+        source = '''w=1
+x=box(1)|deform(lattice,corners=[(0,0,0),(w,0,0),(0,1,0),(w,1,0),(0,0,1),(w,0,1),(0,1,1),(w,1,1)])|fur(export=100)'''
+        result = self.run_bob(source, "--shape", "w=0", "--out", self.path, ok=False)
+        self.assertIn("collapses", result.stdout + result.stderr)
+        self.assertEqual(self.path.read_bytes(), b"keep")
+
     def test_errors_leave_existing_file_intact(self):
         self.path.write_bytes(b"keep")
         for src, args in [('x=box(1) | mat(texture="missing.png")', []),

@@ -107,7 +107,7 @@ fn fbx_variants(sc: &Scene, chosen: &Vec<usize>, src: &str, o: &Opts, takes: &Ve
         for (i, j) in chosen.iter().enumerate() {
             let t = takes.at(i);
             if !is(&sc.parts.at(*j).0, &t.name) {
-                // Strands of fur stay as they are.
+                // Transfer the completed track to the strands once, below.
                 continue;
             }
             let base = if t.poses.is_empty() { &*sc.parts.at(*j).1 } else { &*t.rest };
@@ -156,16 +156,17 @@ fn fbx_film(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize,
             let end = f.up() == span.n && f > 0;
             rec.sample(&scene, now, k);
             for (i, t) in takes.iter_mut().enumerate() {
-                // Strands of fur move as the part that they are named after.
+                // Fur inherits the finished path, including any switch to shapes.
+                if chosen.get(i).is_some_and(|j| scene.parts.at(*j).1.mat.rest > 0) {
+                    continue;
+                }
                 let part = now.part(&t.name);
-                let own = chosen.get(i).map_or(true, |j| is(&scene.parts.at(*j).0, &t.name));
                 if !t.rest.verts.is_empty() {
-                    if let (Some(track), true) = (rec.shapes.get_mut(i), own) {
+                    if let Some(track) = rec.shapes.get_mut(i) {
                         track.skin_sample(&t.rest, part, end, &mut rec.limit)?;
                     }
                 } else if t.path.len() == k && (named || span.n > 1) {
                     let m = match chosen.get(i) {
-                        Some(_) if !own => part.and_then(|now| crate::anim::motion(&scene.part(&t.name)?.verts, &now.verts)),
                         Some(j) => rec.shapes.at_mut(i).sample(&scene.parts.at(*j).1, part, &t.path, end, &mut rec.limit)?,
                         None => Some(export::seen(&now.camera)),
                     };
@@ -175,7 +176,12 @@ fn fbx_film(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize,
                             t.path.put(m);
                         }
                         None if end => t.path.put(*t.path.at(k.minus(1))),
-                        None => put!(still, ' ', chosen.get(i).map_or(t.name.as_str(), |j| scene.parts.at(*j).0.as_str())),
+                        None => {
+                            put!(still, ' ', &t.name);
+                            if chosen.get(i.up()).is_some_and(|j| scene.parts.at(*j).1.mat.rest > 0) {
+                                put!(still, " (including its fur)");
+                            }
+                        }
                     }
                 }
             }
@@ -212,7 +218,7 @@ fn fbx_film(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize,
 /// The FBX of the chosen parts, with one take or all named clips.
 #[unconfined]
 #[inline(never)]
-fn fbx_file(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<Vec<u8>, Fail> {
+fn fbx_file(it: &mut Interp, chosen: &Vec<usize>, roots: &Vec<Vec<crate::fbx_shape::Root>>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<Vec<u8>, Fail> {
     let told = it.scene.warn.len();
     let (mut takes, mut spans) = film(it, chosen, src, o, n, fps)?;
     // What it says of stills is for GLB.
@@ -226,6 +232,30 @@ fn fbx_file(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize,
     let mut rec = crate::fbx::Recording::new(true, chosen.len());
     fbx_film(it, chosen, src, o, n, fps, &mut takes, &spans, &mut rec)?;
     fbx_variants(&it.scene, chosen, src, o, &takes, &mut rec)?;
+    let mut runs = roots.iter();
+    let mut owner = 0;
+    let mut surface = None;
+    for (i, j) in chosen.iter().enumerate() {
+        let part = &it.scene.parts.at(*j).1;
+        if part.mat.rest == 0 {
+            owner = i;
+            surface = None;
+            continue;
+        }
+        let Some(run) = runs.next() else { return Err(fail(st("FBX: missing strand roots"))) };
+        takes.at_mut(i).path = takes.at(owner).path.clone();
+        let track = rec.shapes.at(owner);
+        if track.has_shapes() {
+            let rest = |index: usize| -> &Mesh {
+                let t = takes.at(index);
+                if t.poses.is_empty() { &it.scene.parts.at(*chosen.at(index)).1 } else { &t.rest }
+            };
+            let base = rest(owner);
+            let sh = surface.get_or_insert_with(|| export::shade(base));
+            let coat = track.coat(sh, base.verts.len(), run, rest(i), &mut rec.limit)?;
+            *rec.shapes.at_mut(i) = coat;
+        }
+    }
     let images = fbx_images(&it.scene, chosen)?;
     let data = crate::fbx::write(&picked(&it.scene, chosen), &it.scene, &takes, &mut spans, &rec, fps, &images)?;
     for c in &spans {
