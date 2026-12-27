@@ -67,7 +67,7 @@ def convert(name: str, source: str) -> str:
         start = source.index("    use std::os::{fd::AsRawFd, linux::fstat")
         edit(source[start:source.index("    let name = if there {", start)], PLACE)
         edit("film.into_inner().2", 'film.into_inner().expect("a frame panicked").2')
-        edit("bad.into_inner().1", 'bad.into_inner().expect("a reader panicked").1')
+        edit("all.into_inner().2", 'all.into_inner().expect("a reader panicked").2')
         source = source.replace(".lock()", ".lock().unwrap()")
         source += '\nfn write_failed(msg: &str, _: &[u8]) -> ! { panic!("{msg}") }\n'
     elif name == "lang":
@@ -83,7 +83,7 @@ def convert(name: str, source: str) -> str:
         edit("(dyn Fn(std::time::Instant) -> Real + Unconditional)", "dyn Fn(std::time::Instant) -> Real")
         edit("(dyn Fn() + Sync + Unconditional)", "(dyn Fn() + Sync)")
         # Its locks can not be left broken by a panic, as the program ends with it.
-        edit("use std::sync::Mutex;", "use lanes::Mutex;")
+        edit("use std::sync::{Arc, Mutex};", "use std::sync::Arc;\nuse lanes::Mutex;")
         # rustc's frames are larger than Rattle's, and Windows gives its first thread 16 MB as well.
         edit("scope.spawn_with_stack(1 << 23, move || f());", 'std::thread::Builder::new().stack_size(1 << 24).spawn_scoped(scope, move || f()).expect("cannot start a thread");')
     elif name == "draw":
