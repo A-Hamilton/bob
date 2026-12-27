@@ -42,7 +42,7 @@ def glb(doc):
 class Startup(unittest.TestCase):
     def test_named_files_watches_all_loaded_asset_formats(self):
         src = """
-a = load("mesh.glb")
+a = load("mesh#1.glb")
 b = load('alt.GLTF')
 c = load("part.3mf")
 d = load("scan.ply")
@@ -50,12 +50,13 @@ e = load("shape.off")
 f = load("old.obj")
 g = load("print.stl")
 h = box(1) | mat(texture="albedo.png", bump_tex="bump.HDR")
-# ignore unrelated strings
+i = "shared.pipe"
+# don't watch commented assets like "ignored.glb" or 'ignored.png'
 note = "readme.md"
 """
         self.assertEqual(
             live.named_files(src),
-            ["albedo.png", "alt.GLTF", "bump.HDR", "mesh.glb", "old.obj", "part.3mf", "print.stl", "scan.ply", "shape.off"],
+            ["albedo.png", "alt.GLTF", "bump.HDR", "mesh#1.glb", "old.obj", "part.3mf", "print.stl", "scan.ply", "shape.off", "shared.pipe"],
         )
 
     def test_a_script_run_from_another_folder_is_another_preview(self):
