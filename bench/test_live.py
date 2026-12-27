@@ -263,6 +263,15 @@ class Updates(Case):
         os.remove(v.script)
         self.assertIn("not there", v.until(lambda s: s["status"] == "error")["error"]["message"])
 
+    def test_loaded_glb_rebuilds_on_save(self):
+        v = self.live('m = load("m.glb")\n')
+        v.until(lambda s: s["status"] == "error")
+        mesh = os.path.join(v.dir, "m.glb")
+        subprocess.run([BOB, "eval", "-", "--out", mesh], input="p = box(1)\n", text=True, check=True, capture_output=True)
+        v.until(lambda s: s["rev"] == 1)
+        subprocess.run([BOB, "eval", "-", "--out", mesh], input="p = sphere(1)\n", text=True, check=True, capture_output=True)
+        self.assertGreater(v.until(lambda s: s["rev"] == 2)["parts"]["m"]["faces"], 12)
+
     @unittest.skipIf(os.name == "nt", "needs a shell script as bob")
     def test_slow_save_is_one_update(self):
         v = self.live(TWO)

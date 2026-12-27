@@ -129,6 +129,7 @@ def hints(src):
 
 def named_files(src):
     """Files the script loads: watched too, so saving a mesh or picture updates the view."""
+    src = re.sub("(%s)|#[^\n]*" % STRING, lambda m: m.group(1) or "", src)
     found = [a or b for a, b in re.findall(r"\"([^\"\n]{1,400})\"|'([^'\n]{1,400})'", src)]
     return sorted({f for f in found if re.search(r"\.(stl|obj|ply|off|3mf|glb|gltf|hdr|png|pipe)$", f, re.I)})
 
