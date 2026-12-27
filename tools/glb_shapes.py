@@ -262,6 +262,9 @@ def add_shapes(doc, binary, versions, least=1e-6):
                     p, n = placed(m, p, n)
                     turn = math.copysign(1, sum(map(mul, m[:3], (m[5] * m[10] - m[6] * m[9], m[6] * m[8] - m[4] * m[10], m[4] * m[9] - m[5] * m[8]))))
                     n = [(x / d, y / d, z / d) for x, y, z in n for d in (turn * math.hypot(x, y, z) or 1,)]
+                # A blink usually leaves the rest of the character exactly still.
+                if least >= 0 and len(pos) % 3 == 0 and pos == p:
+                    continue
                 pair = partners(pos, p)
                 if pair is None:
                     raise ValueError(f'{shape}: the mesh of {name} is not the same ({len(p) // 3} triangles, was {len(pos) // 3}), so its points have no partners')
