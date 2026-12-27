@@ -303,7 +303,7 @@ def check(path):
         if 'rotation' in nd:
             if (not isinstance(rot, list) or len(rot) != 4
                     or not all(_is_num(c) for c in rot)
-                    or abs(math.sqrt(sum(c * c for c in rot)) - 1) > 1e-5):
+                    or abs(math.hypot(*rot) - 1) > 1e-5):
                 errs.append('node %d rotation not unit' % i)
                 rot = [0, 0, 0, 1]
         nde = nd.get('extensions') if isinstance(nd.get('extensions'), dict) else {}
