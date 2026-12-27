@@ -1945,7 +1945,7 @@ struct LightSample {
     pdf: Real,     // solid-angle pdf, 0 for delta lights (no MIS)
 }
 
-#[inline(always)]
+#[inline(never)]
 fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
     if l.kind == L_SUN {
         // Uniform cone around -dir; radiance / pdf = color * strength.
@@ -4367,17 +4367,23 @@ fn grow(c: &mut Ctx, cam: &Cam, threads: usize, much: Real, out: &mut Hair) {
 
 /// `clock` gives the milliseconds since `start`, for the timings in `Image::stats`. Rendering does no IO of
 /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock. `sum` holds the
-/// rows of the moments of a frame before this one; the image is empty until the `last`.
+/// rows of the moments of a frame before this one, and what the last was made from; the image is empty until the `last`.
 /// `held` is what the pictures of a film share, filled in by the first. If it has `strands`, `hair` gets those for a
 /// file (see `grow`), and the picture is none to keep.
 #[inline(never)]
-pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant) -> Real + Unconditional), start: std::time::Instant, sum: &mut Rows, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Image {
+pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant) -> Real + Unconditional), start: std::time::Instant, sum: &mut Past, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Image {
     let rs = &sc.render;
     let w = if rs.width < 8 { 8 } else { rs.width };
     let h = if rs.height < 8 { 8 } else { rs.height };
     let threads = rs.threads.max(1);
     let clock = || clock(start);
     let t_start = clock();
+    let unit = unit_mm(&sc.units) * 0.001;
+    // What the last moment was made from does for this one too, if the parts are the same.
+    let key = if last && moment == 0 { 0 } else { shape(parts, v3(unit, rs.round, rl(if rs.photo { 1.0 } else { 0.0 }))) };
+    let was = sum.1.take().filter(|m| key > 0 && m.key == key);
+    let none = Vec::new();
+    let parts = if was.is_some() { &none } else { parts };
     // Build geometry.
     let mut est = 0usize;
     for m in parts {
@@ -4396,7 +4402,6 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     let mut hi = V3::splat(rl(-1e300));
     // Per triangle edge of parts with rounded edges: the neighbour's face normal across a hard edge.
     let mut edges: Vec<V3> = Vec::new();
-    let unit = unit_mm(&sc.units) * 0.001;
     for m in parts {
         let sh = shade(m);
         let mut mt = (*m.mat).clone();
@@ -4434,20 +4439,35 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
         lo = V3::splat(rl(-1.0));
         hi = V3::splat(rl(1.0));
     }
+    // The ground, and flakes and drops, have the last ones.
+    let plain = (V3::zero(), rl(1.0), AXES[0], AXES[2]);
+    tex.put(plain);
+    tex.put(plain);
+    let mut made = if let Some(m) = was {
+        m
+    } else {
+        let bvh = Bvh::build(tris, attrs, false, if rs.fast { 0 } else { threads });
+        Box::new(Made { key, bvh, mats, tex, edges })
+    };
+    let mut mats = Vec::new();
+    if last {
+        std::mem::swap(&mut mats, &mut made.mats);
+    }
+    for m in &made.mats {
+        mats.put(m.clone());
+    }
     if held.hi.x < held.lo.x {
         (held.lo, held.hi) = (lo, hi);
     }
     (lo, hi) = (held.lo, held.hi);
-    let ntris = tris.len();
-    let bvh = Bvh::build(tris, attrs, false, if rs.fast { 0 } else { threads });
+    let bvh = &made.bvh;
+    let ntris = bvh.tris.len();
     let t_bvh = clock() - t_start;
-    let plain = (V3::zero(), rl(1.0), AXES[0], AXES[2]);
     let ground = if rs.ground && !rs.transparent {
         mats.put(rs.ground_mat.clone());
         if let Some(m) = mats.last_mut() {
             m.fit(rl(1.0) / unit, unit);
         }
-        tex.put(plain);
         Some((lo.z, mats.len() - 1))
     } else {
         None
@@ -4455,12 +4475,11 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     if sc.air.much > rl(0.0) {
         // Flakes and drops have the last one.
         mats.put(Material::default_mat());
-        tex.put(plain);
     }
     let aspect = rl(w.f64()) / h.f64();
     let mut cam = frame_camera(sc, &bvh.tris, lo, hi, aspect);
     if rs.photo && !rs.fast {
-        photograph(&mut cam, sc, &bvh, aspect, unit);
+        photograph(&mut cam, sc, bvh, aspect, unit);
     }
     // Auto studio rig when nothing lights the scene, or on request.
     let mut world = World { hdri: String::new(), ..sc.world };
@@ -4525,7 +4544,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     }
     // Light crosses a glass of water through six surfaces or more before it reaches a lamp.
     let bounces = if rs.deep && mats.iter().any(|m| m.transmission > rl(0.5)) { 12 } else { rs.bounces };
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_cdf: Vec::new(), emit_near: Vec::new(), exp: rl(1.0), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent, part: false, hair: Bvh::build(Vec::new(), Vec::new(), true, 1), air: Air { unit, ..sc.air }, fall: Vec::new(), spots: Vec::new(), known: 0 };
+    let mut ctx = Ctx { bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &made.tex, emit_tri: Vec::new(), emit_cdf: Vec::new(), emit_near: Vec::new(), exp: rl(1.0), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &made.edges, imgs: &sc.images, clear: rs.transparent, part: false, hair: Bvh::build(Vec::new(), Vec::new(), true, 1), air: Air { unit, ..sc.air }, fall: Vec::new(), spots: Vec::new(), known: 0 };
     if sc.furry() {
         grow(&mut ctx, &cam, if rs.fast { 0 } else { threads }, held.strands, hair);
     }
@@ -4581,16 +4600,18 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
         };
         renew(&mut rows, traced);
     }
-    for (r, o) in rows.iter_mut().zip(sum.iter()) {
+    for (r, o) in rows.iter_mut().zip(sum.0.iter()) {
         // The last makes it the mean of the moments.
         blend(r, o, w, if last { rl(1.0) / moment.plus(1).f64() } else { rl(1.0) });
     }
     if !last {
-        std::mem::swap(sum, &mut rows);
+        std::mem::swap(&mut sum.0, &mut rows);
         rows.clear();
+        sum.1 = Some(made);
+    } else {
+        let_go(made);
     }
-    let_go(bvh);
-    free!(edges, opaque);
+    free!(opaque);
     let t_trace = clock() - t_start;
     let spp = spp.times(moment.plus(1));
     let h = if last { h } else { 0 };
@@ -4880,6 +4901,66 @@ fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
 /// past the end. A render has 12: colour and its variance, albedo and its, normal and its (see
 /// `render_row`), then coverage if transparent.
 pub type Rows = Vec<Vec<f32>>;
+
+/// The sums of the moments of a frame so far, and what the last of them was made from.
+pub type Past = (Rows, Option<Box<Made>>);
+
+/// The parts of a scene ready to render, for the next moment of a frame to use if they are the same: their `shape`,
+/// their tree and materials, and the rest of what `Ctx` has. The box round them is in `Held` by then.
+#[derive(Drop)]
+pub struct Made {
+    key: u64,
+    bvh: Bvh,
+    mats: Vec<Material>,
+    tex: Vec<Place>,
+    edges: Vec<V3>,
+}
+
+/// `h` with a number mixed in.
+#[inline(never)]
+fn stir(h: u64, x: u64) -> u64 {
+    (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
+}
+
+/// `h` with a vector mixed in.
+#[inline(never)]
+fn stirred(h: u64, v: &V3) -> u64 {
+    crate::rig::mix(h, *v)
+}
+
+/// A number for all that parts are but their names, and `h`. 0: it cannot tell, as of a coat or what bind() bent.
+/// A new field of a material goes here too.
+#[inline(never)]
+fn shape(parts: &Vec<&Mesh>, h: V3) -> u64 {
+    let mut h = crate::rig::mix(1, h);
+    for p in parts {
+        let m = &p.mat;
+        if m.bind().is_some() || m.fur().is_some() {
+            return 0;
+        }
+        h = crate::rig::mark(&p.verts, h);
+        for f in &p.faces {
+            calm();
+            for i in f {
+                h = stir(h, u64::from(*i));
+            }
+            h = !h;
+        }
+        let [a, b, c, d, e] = m.ti;
+        h ^= u64::from_le_bytes([a, b, c, d, e, m.sk, m.fin, m.brush]);
+        let more = [
+            v3(m.alpha, m.metallic, m.roughness), v3(m.emission_strength, m.transmission, m.ior), v3(m.depth, m.clearcoat, m.sheen), v3(m.shader_scale, m.bump, m.snow),
+            v3(m.lit, m.aniso, m.rough_var), v3(m.fin_k, m.vary, m.tscale), v3(m.sss, p.smooth, rl(0.0)),
+        ];
+        tally(&mut h, V3::zero(), &more);
+        tally(&mut h, V3::zero(), &m.axes());
+        h = stirred(stirred(stirred(stirred(h, &m.color), &m.color2), &m.emissive), &m.fx);
+        h = stirred(stirred(stirred(h, &m.edge), &m.sss_radius), &m.sss_color);
+        tally(&mut h, V3::zero(), m.uv());
+    }
+    h | 1
+}
+
 
 /// The three planes from `i`, `w` apart, as a V3.
 #[inline(never)]

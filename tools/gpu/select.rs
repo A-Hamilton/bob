@@ -1,7 +1,7 @@
 //! Which renderer a scene gets: the cards, the choice on the command line, and what still needs the CPU.
 use super::bridge;
 use crate::process;
-use super::{Hair, Held, Image, Mesh, Real, Rows, Scene};
+use super::{Hair, Held, Image, Mesh, Past, Real, Scene};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Without a flag, a GPU renders if there is one.
@@ -27,7 +27,7 @@ pub fn devices() -> String {
 
 /// Bob's `render`. If nobody asked for a card, one that fails leaves this picture and the rest to the CPU.
 #[allow(clippy::too_many_arguments)]
-pub fn render(sc: &Scene, parts: &Vec<&Mesh>, gpu: bool, clock: &dyn Fn(std::time::Instant) -> Real, start: std::time::Instant, sum: &mut Rows, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Result<Image, String> {
+pub fn render(sc: &Scene, parts: &Vec<&Mesh>, gpu: bool, clock: &dyn Fn(std::time::Instant) -> Real, start: std::time::Instant, sum: &mut Past, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Result<Image, String> {
     static LOST: AtomicBool = AtomicBool::new(false);
     let gpu = gpu && !LOST.load(Ordering::Relaxed);
     let image = super::render_on(sc, parts, gpu, clock, start, sum, moment, last, held, hair);
