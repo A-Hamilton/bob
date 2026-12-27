@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from glb_shapes import add_shapes, items, main, mesh_spots, numbers, partners, vectors
 from glb_uv import add_uvs, placed, read_glb, write_glb
@@ -114,6 +115,18 @@ class Shapes(unittest.TestCase):
             self.assertEqual((doc['accessors'], doc['bufferViews'], binary), ([], [], b''))
             vectors(doc, binary, [(0, 0, 3.4e38)], bounds=bounds)
             self.assertEqual(binary, struct.pack('<3f', 0, 0, 3.4e38))
+
+    def test_blink_skips_correspondence_on_unchanged_body(self):
+        body = sheet(flat)[0]
+        def character(eye):
+            return glb([('body', body), ('eyes', sheet(eye)[0])])
+
+        doc, binary = character(flat)
+        with patch('glb_shapes.partners', wraps=partners) as match:
+            result = add_shapes(doc, binary, [('blink', *character(slope))])
+        self.assertEqual(result, {'eyes': ['blink']})
+        self.assertTrue(all(a != b for (a, b), _ in match.call_args_list))
+        self.assertNotIn('targets', doc['meshes'][0]['primitives'][0])
 
     def test_same_mesh_name_with_different_shapes(self):
         def pair(a, b):
