@@ -91,8 +91,6 @@ def words(work):
 def windows(work):
     """Folders of Windows end in a backslash as well, and patterns such as *.pipe are left to the program."""
     edit(work / "cli.rs",
-         ("b'/' => (lo, hi)", "b'/' | b'\\\\' => (lo, hi)"),
-         ("b'.' | b'/')", "b'.' | b'/' | b'\\\\')"),
          ("after(path, b'/')", "path.split(['/', '\\\\']).last().unwrap_or(\"\")"),
          ("for a in std::env::args() {", "for a in crate::host::args() {"),
          # Two spellings of a file that is there: its full path has the one on the disk.
