@@ -9,7 +9,7 @@ use crate::math::*;
 use crate::mesh::*;
 use crate::num::parse_f64;
 use crate::uv::{self, byte, decode_png, shrink};
-use crate::text::{fail, Fail, Words, find, has, is, parse_i64, parse_usize, st, after, ends, nth, starts, word, Fixed, Piece, Quoted, Sep, lower, which};
+use crate::text::{fail, Fail, Words, find, has, is, among, parse_i64, parse_usize, st, after, ends, nth, starts, word, Fixed, Piece, Quoted, Sep, lower, which};
 use crate::{coat, export, files, merge, read, render};
 use crate::conv::{Strict, ToF64, ToUsize};
 use crate::at::cold::{At, AtMut, StrSpan};
@@ -54,46 +54,15 @@ struct Opts {
     units: [String; 2],
 }
 
-/// ASCII lowercase of a byte.
-fn ascii_lower(c: u8) -> u8 {
-    if c >= b'A' && c <= b'Z' {
-        c + 32
-    } else {
-        c
-    }
-}
-
-/// Whether `path` ends with `suffix`, ignoring ASCII case.
-#[inline(never)]
-fn ends_with_ci(path: &str, suffix: &str) -> bool {
-    let p = path.as_bytes();
-    let s = suffix.as_bytes();
-    let n = s.len();
-    if p.len() < n {
-        return false;
-    }
-    let off = p.len().minus(n);
-    for i in 0..n {
-        if ascii_lower(*p.at(off.plus(i))) != ascii_lower(*s.at(i)) {
-            return false;
-        }
-    }
-    true
-}
-
 /// The formats that Bob reads, those that only load() has first, and writes.
 const READS: &str = "stl obj ply off 3mf glb gltf";
+const PICTURES: &str = "y4m gif png";
 const WRITES: &str = "stl obj glb 3mf step stp ply off amf dae x3d wrl usda usdz svg";
 
 /// Which of `list` the name of a file ends in, or `usize::MAX`.
 #[inline(never)]
 fn kind(path: &str, list: &str) -> usize {
-    let b = path.as_bytes();
-    let mut i = b.len();
-    while i > 0 && *b.at(i.minus(1)) != b'.' {
-        i = i.minus(1);
-    }
-    if i == 0 { usize::MAX } else { which(&lower(path.span(i, b.len())), list) }
+    if has(path, ".") { which(&lower(after(path, b'.')), list) } else { usize::MAX }
 }
 
 /// `reading PATH: ERROR` or `writing PATH: ERROR`.
@@ -191,7 +160,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, Fail> {
             /* --visibility */ 7 => o.visibility = true,
             /* --strict --no-strict */ 8 | 9 => o.strict = k == 8,
             /* --out -o --draw */ 10..=12 => {
-                if ends_with_ci(&v, ".png") || ends_with_ci(&v, ".gif") || ends_with_ci(&v, ".y4m") {
+                if kind(&v, PICTURES) < 99 {
                     once(&mut o.renders, v);
                 } else {
                     o.outs.put(v);
@@ -199,11 +168,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, Fail> {
             }
             /* --render */ 13 => {
                 // A PNG by one of these names would not open. Others, as f.png.tmp, are fine.
-                let mut k = v.len();
-                while k > 0 && *v.as_bytes().at(k.minus(1)) != b'.' {
-                    k = k.minus(1);
-                }
-                if crate::text::among(v.as_str().span(k, v.len()), "jpg jpeg webp exr hdr tif tiff bmp avif mp4 mov webm mkv avi JPG MP4") {
+                if among(after(&v, b'.'), "jpg jpeg webp exr hdr tif tiff bmp avif mp4 mov webm mkv avi JPG MP4") {
                     return Err(words!(m!("--render writes .png, .gif or .y4m (for a video: ffmpeg -i f.y4m f.mp4), not "), v));
                 }
                 once(&mut o.renders, v);
@@ -516,13 +481,8 @@ pub fn set_var(prog: &mut Vec<Stmt>, s: &str) -> Result<(), Fail> {
 /// `out.png` as `out_0007.png` for frame 7.
 #[inline(never)]
 fn numbered(path: &str, k: usize) -> String {
-    // Its last dot, if that isn't the one of a folder.
-    let b = path.as_bytes();
-    let mut i = b.len();
-    while i > 0 && !matches!(b.at(i.minus(1)), b'.' | b'/') {
-        i = i.minus(1);
-    }
-    i = if i > 0 && *b.at(i.minus(1)) == b'.' { i.minus(1) } else { b.len() };
+    let b = base(path);
+    let i = path.len().minus(b.len()).plus(dot(b));
     let d = cat!(k.plus(10000));
     cat!(path.span(0, i), '_', d.as_str().span(1, 5), path.span(i, path.len()))
 }
@@ -864,9 +824,10 @@ fn write_frame(img: render::Image, o: &Opts, k: usize, n: usize, fps: usize, wri
     for path in &o.renders {
         let (w, h, px) = (img.w, img.h, &img.rgb);
         let mut f = st(path);
-        let d = if ends_with_ci(path, ".y4m") {
+        let to = kind(path, PICTURES);
+        let d = if to == 0 {
             export::y4m(w, h, fps, px, k == 0)
-        } else if ends_with_ci(path, ".gif") {
+        } else if to == 1 {
             let mut d = export::gif(w, h, fps, px, k);
             if k.up() == n {
                 d.put(0x3b);
@@ -1151,7 +1112,7 @@ fn allowed(o: &Opts, n: usize, fps: usize, past: &Vec<u64>) -> Result<(), Fail> 
     let (mut i, mut k) = (0, 0);
     while i < m.plus(o.renders.len()) {
         let path = if i < m { o.outs.at(i) } else { o.renders.at(i.minus(m)) };
-        let many = n > 1 && ends_with_ci(path, ".png");
+        let many = n > 1 && kind(path, "png") == 0;
         let mut f = if many { numbered(path, k) } else { st(path) };
         let key = path_key(&f);
         if past.iter().any(|p| *p == key) {
@@ -1261,7 +1222,7 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
     let mut log = std::mem::take(&mut it.scene.log);
     let sc = &it.scene;
     let mut warns = if o.quiet { found } else { warnings(sc, found) };
-    if sc.has_coat_map() && o.outs.iter().any(|p| ends_with_ci(p, ".glb")) {
+    if sc.has_coat_map() && o.outs.iter().any(|p| kind(p, "glb") == 0) {
         warns.put(cat!(m!("GLB export omits clearcoat_tex")));
     }
     if !o.outs.is_empty() && picked(sc, &chosen).iter().any(|p| p.1.mat.fur().map_or(false, |f| f.num[7] <= rl(0.0))) {
@@ -1466,6 +1427,13 @@ fn base(path: &str) -> &str {
     after(path, b'/')
 }
 
+/// Where the last dot of a file's name is, or the name's length.
+#[inline(never)]
+fn dot(b: &str) -> usize {
+    let e = after(b, b'.').len();
+    if e < b.len() { b.len().minus(e.plus(1)) } else { e }
+}
+
 /// The bytes of the file at `path`.
 #[unconfined]
 #[inline(never)]
@@ -1526,8 +1494,7 @@ fn load_file(path: String) -> Result<read::Loaded, Fail> {
     // A file of one mesh has it by the name of the file.
     if k < 4 {
         let b = base(&f.path);
-        let e = after(b, b'.').len();
-        let b = b.span(0, if e < b.len() { b.len().minus(e.plus(1)) } else { e });
+        let b = b.span(0, dot(b));
         f.bad = f.bad || k > 1 && m.faces.is_empty();
         f.parts.put((st(b), m));
     }
@@ -1693,23 +1660,15 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
     let mut r = Ok(());
     for s in &scripts {
         // The file name without its folder and extension.
-        let b = s.as_bytes();
-        let (mut lo, mut hi, mut i) = (0, b.len(), 0);
-        while i < b.len() {
-            match *b.at(i) {
-                b'/' => (lo, hi) = (i.plus(1), b.len()),
-                b'.' if i > lo => hi = i,
-                _ => {}
-            }
-            i += 1;
-        }
+        let b = base(s);
+        let b = b.span(0, if dot(b) > 0 { dot(b) } else { b.len() });
         // Read once: a script from standard input serves every variant.
         let src = read_script(s, &o.units);
         let mut k = 0;
         while k == 0 || k < vs.len() {
             let mut tag = String::new();
             if batch {
-                let mut name = st(s.get(lo..hi).unwrap_or("bob"));
+                let mut name = st(b);
                 renew(&mut tag, cat!(w!("\"script\":"), Quoted(s, true), ','));
                 o.json = true;
                 o.quiet = false;
@@ -1726,7 +1685,7 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
                 for e in &exts {
                     calm();
                     let p = if o.out_dir.is_empty() { cat!(name, '.', e) } else { cat!(o.out_dir, '/', name, '.', e) };
-                    if w!("png").is(e) || w!("gif").is(e) || w!("y4m").is(e) { o.renders.put(p) } else { o.outs.put(p) }
+                    if among(e, PICTURES) { o.renders.put(p) } else { o.outs.put(p) }
                 }
                 free!(name);
             }
@@ -1774,13 +1733,9 @@ fn real_main(args: &Vec<String>) -> Result<(), Fail> {
     }
     match which(args[1].as_str(), "eval render spec version --version -V inspect help --help -h convert") {
         /* eval render convert */ 0 | 1 | 10 => {
-            let mut i = 2;
-            while i < args.len() {
-                if w!("--help").is(&args[i]) || w!("-h").is(&args[i]) {
-                    say_line(&usage());
-                    return Ok(());
-                }
-                i += 1;
+            if args.iter().skip(2).any(|a| among(a, "--help -h")) {
+                say_line(&usage());
+                return Ok(());
             }
             let mut o = parse_opts(args, 2)?;
             if w!("convert").is(&args[1]) {
@@ -1836,11 +1791,7 @@ pub fn run() {
     match real_main(&args) {
         Ok(()) => {}
         Err(e) => {
-            let mut json = false;
-            for a in &args {
-                json = json || w!("--json").is(a) || w!("--full").is(a);
-            }
-            if json {
+            if args.iter().any(|a| among(a, "--json --full")) {
                 say_error("", &e);
             } else if !e.is_empty() {
                 complain(&e);
