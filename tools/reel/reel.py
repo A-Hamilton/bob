@@ -289,14 +289,22 @@ class Reel:
 
     def measure(self, shot, binary):
         argv = shot.get("args", ["eval", "--json"]) + ([self.path(shot["script"])] if shot.get("script") else [])
+
+        def run(**kw):
+            r, dt = self.run_bob(binary, argv, **kw)
+            if r.returncode != 0:
+                msg = (r.stderr or "").strip()[-300:]
+                raise RuntimeError("bob exited %d" % r.returncode + (": " + msg if msg else ""))
+            return r, dt
+
         metric = shot.get("metric", "time")
         if metric == "time":
             best = None
             for _ in range(shot.get("repeats", self.mode["repeats"])):
-                r, dt = self.run_bob(binary, argv, timeout=shot.get("timeout", 300))
+                _, dt = run(timeout=shot.get("timeout", 300))
                 best = dt if best is None else min(best, dt)
             return best, fmt_time(best)
-        r, _ = self.run_bob(binary, argv)
+        r, _ = run()
         out = r.stdout
         if metric == "bytes":
             n = len(out.encode())

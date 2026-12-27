@@ -1,8 +1,10 @@
 """Run with python tools/reel/test_reel.py. reel runs on POSIX; on Windows the symlink
 test needs a privilege, so it is skipped there."""
 import os
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import reel
 
@@ -21,6 +23,17 @@ class BinLinkTest(unittest.TestCase):
             # Same file name, so the same PATH folder, but `bob` must now be the new one.
             self.assertEqual(a, b)
             self.assertEqual(os.readlink(os.path.join(b, "bob")), os.path.abspath(new))
+
+
+class MeasureTest(unittest.TestCase):
+    @patch("reel.subprocess.run")
+    def test_a_failed_run_is_not_a_measurement(self, run):
+        r = reel.Reel.__new__(reel.Reel)
+        r.base, r.mode = ".", reel.SETTINGS["quick"]
+        run.return_value = subprocess.CompletedProcess([], 1, "", "bad script")
+        for metric in ("time", "bytes", "tokens"):
+            with self.subTest(metric=metric), self.assertRaisesRegex(RuntimeError, "1.*bad script"):
+                r.measure({"metric": metric}, "bob")
 
 
 if __name__ == "__main__":
