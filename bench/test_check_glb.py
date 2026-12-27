@@ -255,6 +255,19 @@ class CheckGlbTest(unittest.TestCase):
         self.assertIn('node 0 rotation not unit', errs)
         self.assertTrue(any('indices accessor must be unsigned integer SCALAR' in e for e in errs))
 
+    def test_invalid_position_count_with_indices(self):
+        doc = json.loads(json.dumps(MINIMAL))
+        data = POS + bytes([0, 1, 2])
+        doc['buffers'][0]['byteLength'] = len(data)
+        doc['bufferViews'].append({'buffer': 0, 'byteOffset': len(POS), 'byteLength': 3})
+        doc['accessors'].append({'bufferView': 1, 'componentType': 5121, 'count': 3, 'type': 'SCALAR'})
+        doc['meshes'][0]['primitives'][0]['indices'] = 1
+        for count in (None, '3', False, 0):
+            with self.subTest(count=count):
+                doc['accessors'][0]['count'] = count
+                errs, _ = self.check_bytes(glb(doc, data))
+                self.assertEqual(errs, ['accessor 0 count < 1'])
+
     def test_non_vec3_normal_accessor_is_reported(self):
         doc = json.loads(json.dumps(MINIMAL))
         data = POS + struct.pack('<6f', 0, 1, 0, 1, 0, 1)
