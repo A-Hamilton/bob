@@ -137,6 +137,16 @@ class Shapes(unittest.TestCase):
         self.assertNotEqual(grid[:6], other[:6])
         self.assertEqual([other[c] for c in partners(base, new)], grid)
 
+    def test_partners_retry_a_flipped_quad_at_the_centre_of_a_fan(self):
+        # Point 0 is shared by the flipped quad and every triangle in the fan.
+        # Only the last turn of the quad puts it back at the centre.
+        fan = [p for i in range(3, 259) for p in (0, i, i + 1)]
+        base = [0, 1, 2, 0, 2, 3] + fan
+        new = [1, 2, 3, 1, 3, 0] + fan
+        self.assertEqual(partners(base, new), [5, 0, 1, 5, 1, 2] + list(range(6, len(base))))
+        new[-3] = -1
+        self.assertIsNone(partners(base, new))
+
     def test_another_mesh_has_no_partners(self):
         base = sheet(flat)[0]
         self.assertIsNone(partners(base, sheet(flat, 5)[0]))

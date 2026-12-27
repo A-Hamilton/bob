@@ -137,10 +137,16 @@ def partners(base, version):
                     yield [(3 * q + i, ring[(at + turn) % 4]) for i, at in enumerate((0, 1, 2, 0, 2, 3))]
 
     def follow(seed, first):
-        went, mine, todo = {}, {}, [seed]
+        went, mine, todo = {}, {}, [iter((seed,))]
+        # The stack visits the last neighbour first. Once visited, a triangle
+        # stays in mine for this attempt, so each point can resume one scan.
+        scans = {}
         while todo:
-            t = todo.pop()
-            if t in mine:
+            for t in todo[-1]:
+                if t not in mine:
+                    break
+            else:
+                todo.pop()
                 continue
             for way in [first] if not mine else ways(t):
                 if all(went.get(base[c], version[d]) == version[d] for c, d in way) and not any(c // 3 in mine for c, _ in way):
@@ -148,9 +154,12 @@ def partners(base, version):
             else:
                 return None
             for c, d in way:
-                went[base[c]] = version[d]
+                p = base[c]
+                went[p] = version[d]
                 mine.setdefault(c // 3, []).append(d)
-                todo.extend(n for n in around[base[c]] if n not in mine)
+                if p not in scans:
+                    scans[p] = reversed(around[p])
+                todo.append(scans[p])
         return mine
 
     out = {}
