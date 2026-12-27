@@ -31,7 +31,7 @@ from operator import mul, sub
 import struct
 import sys
 
-from glb_uv import FLOAT, IDENTITY, node_matrix, packed_numbers, placed, read_glb, times, write_glb
+from glb_uv import FLOAT, IDENTITY, floats32, node_matrix, packed_numbers, placed, read_glb, times, write_glb
 
 SIZES = {5120: ('b', 1), 5121: ('B', 1), 5122: ('h', 2), 5123: ('H', 2), 5125: ('I', 4), FLOAT: ('f', 4)}
 PARTS = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}
@@ -75,10 +75,13 @@ def append(doc, binary, raw, target=34962):
 def vectors(doc, binary, values, bounds=False):
     """A new accessor of 3D vectors. Returns its number."""
     raw = struct.pack(f'<{len(values) * 3}f', *chain.from_iterable(values))
+    values32 = floats32(raw)
+    if not all(map(math.isfinite, values32)):
+        raise ValueError('value outside the finite float32 range')
     acc = {'bufferView': append(doc, binary, raw), 'componentType': FLOAT, 'count': len(values), 'type': 'VEC3'}
     if bounds:
-        kept = struct.unpack(f'<{len(values) * 3}f', raw)
-        acc.update(min=[min(kept[k::3]) for k in range(3)], max=[max(kept[k::3]) for k in range(3)])
+        cols = [values32[k::3] for k in range(3)]
+        acc.update(min=list(map(min, cols)), max=list(map(max, cols)))
     doc['accessors'].append(acc)
     return len(doc['accessors']) - 1
 

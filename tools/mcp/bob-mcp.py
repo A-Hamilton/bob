@@ -386,6 +386,7 @@ def png_read(data):
     raw = zlib.decompress(b"".join(idat))
     stride = w * ch
     low, high = (int.from_bytes(b * stride, "little") for b in (b"\x7f", b"\x80"))
+    mask = low + high
     rows, prev = [], bytes(stride)
     for y in range(h):
         f = raw[y * (stride + 1)]
@@ -396,18 +397,19 @@ def png_read(data):
             # The whole row as one number: add it to itself, moved on by 1, 2, 4, ... pixels.
             x, by = int.from_bytes(line, "little"), 8 * ch
             while by < 8 * stride:
-                t = x << by & low + high
+                t = x << by & mask
                 x = (x & low) + (t & low) ^ (x ^ t) & high  # no carry from one byte to the next
                 by *= 2
             cur = x.to_bytes(stride, "little")
+        elif f == 2:
+            x, t = int.from_bytes(line, "little"), int.from_bytes(prev, "little")
+            cur = ((x & low) + (t & low) ^ (x ^ t) & high).to_bytes(stride, "little")
         else:
             cur = bytearray(line)
             for i in range(stride):
                 a = cur[i - ch] if i >= ch else 0
                 b = prev[i]
-                if f == 2:
-                    cur[i] = (cur[i] + b) & 255
-                elif f == 3:
+                if f == 3:
                     cur[i] = (cur[i] + ((a + b) >> 1)) & 255
                 else:
                     c = prev[i - ch] if i >= ch else 0
@@ -443,9 +445,22 @@ def png_shrink(w, h, ch, rows, k):
     def divide(sums, by, half):
         return bytes(map(floordiv, map(add, sums, half), by))
 
+    pairs = ch == 4 and kx == ky == 2 and w % 2 == 0
+    if pairs:
+        opaque_row = b"\xff" * w
+        lo, bias = (int.from_bytes(b * ow, "little") for b in (b"\xff\0", b"\x02\0"))
+        pair_row = bytearray(opaque_row * 2)
     out = []
     for oy in range(oh):
         band = rows[oy * ky : h if oy == oh - 1 else (oy + 1) * ky]
+        if pairs and len(band) == 2 and all(r[3::4] == opaque_row for r in band):
+            # One 16-bit sum per box, rounded to the nearest byte.
+            for c in range(3):
+                a, b = (int.from_bytes(r[c::4], "little") for r in band)
+                s = (a & lo) + (a >> 8 & lo) + (b & lo) + (b >> 8 & lo)
+                pair_row[c::4] = ((s + bias) >> 2).to_bytes(w, "little")[::2]
+            out.append(bytes(pair_row))
+            continue
         by = [kx * len(band)] * (ow - 1) + [(w - last_x) * len(band)]
         half = [n >> 1 for n in by]
         alpha = [r[3::4] for r in band] if ch == 4 else []
