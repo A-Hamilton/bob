@@ -130,7 +130,7 @@ def hints(src):
 def named_files(src):
     """Files the script loads: watched too, so saving a mesh or picture updates the view."""
     found = [a or b for a, b in re.findall(r"\"([^\"\n]{1,400})\"|'([^'\n]{1,400})'", src)]
-    return sorted({f for f in found if re.search(r"\.(obj|stl|hdr|pipe)$", f, re.I)})
+    return sorted({f for f in found if re.search(r"\.(stl|obj|ply|off|3mf|glb|gltf|hdr|png|pipe)$", f, re.I)})
 
 
 def stamp(path):
