@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BOB = os.path.abspath(os.environ.get("BOB", os.path.join(ROOT, "bazel-bin", "bob")))
@@ -45,6 +46,60 @@ def report(line):
     for k in ("elapsed_ms", "written", "script", "set"):
         j.pop(k, None)
     return j
+
+
+def test_files_that_scripts_share(d):
+    # What one script has read serves the next. A model that has been written to in between, and a picture that
+    # could not be read, do not.
+    def png(name, rows, cut=False):
+        z = zlib.compress(b"".join(b"\0" + r for r in rows), 0)
+        part = lambda tag, b: struct.pack(">I", len(b)) + tag + b + struct.pack(">I", zlib.crc32(tag + b))
+        head = struct.pack(">IIBBBBB", len(rows[0]) // 3, len(rows), 8, 2, 0, 0, 0)
+        z = part(b"IDAT", z[:20] if cut else z)
+        with open(os.path.join(d, name), "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", head) + z + part(b"IEND", b""))
+
+    png("red.png", [bytes([200, 9, 9, 9, 200, 9] * 8)] * 16)
+    png("cut.png", [bytes([200, 9, 9, 9, 200, 9] * 8)] * 16, True)
+    end = "camera((3,-4,3),(0,0,0))\nrender(size=(24,16),spp=2)\n"
+    made = os.path.join(d, "s", "made.obj")
+    scripts = {
+        "made": 'p = box(1) | mat("m",texture="red.png")\n' + end,
+        "one": f'p = load("{made}") | mat("m",texture="red.png")\n' + end,
+        "bad": 'p = box(1) | mat("m",texture="cut.png")\n' + end,
+        "bad2": 'p = box(1) | mat("m",texture="cut.png")\n' + end,
+        "two": f'p = load("{made}") | scale(1.5) | mat("m",texture="red.png")\n' + end,
+    }
+    paths = []
+    for name, text in scripts.items():
+        paths.append(os.path.join(d, name + ".pipe"))
+        with open(paths[-1], "w") as f:
+            f.write(text)
+    for out in ("s", "t"):
+        os.mkdir(os.path.join(d, out))
+    eval_ = ["eval", "--ext", "obj", "--ext", "png", "--out-dir"]
+
+    def run(out, *paths):
+        r = subprocess.run([BOB, *eval_, out, *paths], capture_output=True, text=True, cwd=d, timeout=300)
+        return [json.loads(x) for x in r.stdout.splitlines()] or [r.stderr]
+
+    run(os.path.join(d, "s"), paths[0])
+    together = run(os.path.join(d, "t"), *paths[1:])
+    alone = [run(os.path.join(d, "s"), p)[0] for p in paths[1:]]
+    check(len(together) == 4 and [r["ok"] for r in together] == [True, False, False, True]
+          and "cut.png" in together[2]["error"], "batch: a picture that is cut short is an error each time")
+    same = all(open(os.path.join(d, "s", f), "rb").read() == open(os.path.join(d, "t", f), "rb").read()
+               for f in ("one.png", "one.obj", "two.png", "two.obj"))
+    check(same and "cut.png" in str(alone[1]), "batch: files that scripts share give the same as runs of their own")
+    with open(paths[0], "w") as f:
+        f.write("p = box(3)\n")
+    third = os.path.join(d, "third.pipe")
+    with open(third, "w") as f:
+        f.write(f'p = load("{made}")\n')
+    for name in ("one", "two"):
+        os.remove(os.path.join(d, "s", name + ".obj"))
+    size = [r["parts"]["p"]["bbox_max"][0] for r in run(os.path.join(d, "s"), paths[1], paths[0], third)]
+    check(size == [0.5, 1.5, 1.5], "batch: a model that the batch wrote anew is read again")
 
 
 def test_frame_collision(d):
@@ -155,6 +210,7 @@ def test_partial_sequence(d):
 def main():
     d = tempfile.mkdtemp(prefix="bob_batch_test_")
     try:
+        test_files_that_scripts_share(d)
         test_frame_collision(d)
         test_frame_case(d)
         if os.name != "nt":  # there only another spelling is found
