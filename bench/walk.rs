@@ -47,7 +47,7 @@ mod walk {
         let (mut best, mut near, mut met) = (None, (u64::MAX, u32::MAX, u32::MAX), 0);
         for q in b.quads.iter() {
             let mut at = [f64x4::splat(0.0); 4];
-            let bits = meet(q, o, d, tmax, &mut at);
+            let bits = meet(q, &o, &d, tmax, &mut at);
             for j in 0..4 {
                 if bits >> j & 1 == 0 {
                     continue;
@@ -132,13 +132,13 @@ mod walk {
             let (o, d) = (v(from), v(d).norm_in());
             let tmax = if i % 7 == 6 { rl(size * dice.next() * 2.0) } else { rl(1e30) };
             let (want, count) = all(&b, o, d, tmax);
-            let got = b.traverse(o, d, tmax, None, &mut V3::zero(), &mut st).map(|h| (h.t.get(), b.attrs[h.tri].edge));
+            let got = b.traverse(&o, &d, tmax, None, &mut V3::zero(), &mut st).map(|h| (h.t.get(), b.attrs[h.tri].edge));
             assert_eq!(got, want, "{name}: ray {i} from {from:?} along {:?} to {tmax:?}", [d.x.get(), d.y.get(), d.z.get()]);
             // Shadows: any opaque triangle stops the light, and each that lets half through halves it.
             let mut tr = V3::splat(rl(1.0));
-            let dark = b.traverse(o, d, tmax, Some((&vec![true; 3], &mats)), &mut tr, &mut st).is_some();
+            let dark = b.traverse(&o, &d, tmax, Some((&vec![true; 3], &mats)), &mut tr, &mut st).is_some();
             assert_eq!(dark, count > 0, "{name}: shadow ray {i} from {from:?}");
-            let dark = b.traverse(o, d, tmax, Some((&vec![false; 3], &mats)), &mut tr, &mut st).is_some();
+            let dark = b.traverse(&o, &d, tmax, Some((&vec![false; 3], &mats)), &mut tr, &mut st).is_some();
             assert_eq!((dark, if dark { 0.0 } else { tr.x.get() }), (count > 9, if count > 9 { 0.0 } else { 0.5f64.powi(count) }), "{name}: half shadow of ray {i} from {from:?}");
             met += want.is_some() as usize;
         }
@@ -216,7 +216,7 @@ mod walk {
             for a in 0..6 {
                 let mut x = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
                 x[a] = bad;
-                let _ = b.traverse(v([x[0], x[1], x[2]]), v([x[3], x[4], x[5]]), rl(1e30), None, &mut V3::zero(), &mut st);
+                let _ = b.traverse(&v([x[0], x[1], x[2]]), &v([x[3], x[4], x[5]]), rl(1e30), None, &mut V3::zero(), &mut st);
             }
         }
         for (name, n, rays, some) in met {
