@@ -589,11 +589,13 @@ fn grow(items: &mut [Space], first: usize, depth: u32, tasks: usize, nodes: &mut
     nodes.push(Node { boxes: [[0.0; 4]; 4] });
     let (l, r) = items.split_at_mut(mid);
     let (a, b) = if tasks > 1 && n > 1 << 14 {
+        // A small outlying object can leave almost all the work on one side.
+        let right = ((tasks * r.len() + n / 2) / n).clamp(1, tasks - 1);
         let mut more = Vec::new();
         let (a, mut b) = std::thread::scope(|s| {
             let more = &mut more;
-            let t = s.spawn(move || grow(r, first + mid, depth - 1, tasks / 2, more));
-            let a = grow(l, first, depth - 1, tasks - tasks / 2, nodes);
+            let t = s.spawn(move || grow(r, first + mid, depth - 1, right, more));
+            let a = grow(l, first, depth - 1, tasks - right, nodes);
             (a, t.join().expect("tree builder panicked"))
         });
         let shift = |c: u32| if c >> 31 == 0 { c + nodes.len() as u32 } else { c };
