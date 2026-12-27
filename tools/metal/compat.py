@@ -23,7 +23,9 @@ def translate(work: Path) -> None:
 
 # rustc has no fstat: its own way to ask for the disk and the number of a file.
 PLACE = """    use std::os::unix::fs::MetadataExt;
-    let stat = std::fs::metadata(path).map_or(vec![], |m| [m.dev(), m.ino()].map(u64::to_ne_bytes).concat());
+    let stat = std::fs::metadata(path).map_or(vec![], |m| {
+        [m.dev(), m.ino(), m.len(), m.mtime() as u64, m.mtime_nsec() as u64, m.ctime() as u64, m.ctime_nsec() as u64].map(u64::to_ne_bytes).concat()
+    });
     let there = !stat.is_empty();
 """
 
@@ -45,7 +47,7 @@ def convert(name: str, source: str) -> str:
     if name != "render":
         source = source.replace(" + Unconditional)", ")")
     # Unstable in rustc. The room is there, so it is the same as push.
-    source = re.sub(r"let _ = (\w+)\.push_within_capacity\(", r"\1.push(", source)
+    source = re.sub(r"let _ = ([\w.]+)\.push_within_capacity\(", r"\1.push(", source)
     source = re.sub(r"^( *)(while .+) && (\w+)\.push_within_capacity\((\w+)\)\.is_ok\(\) \{$", r"\1\2 {\n\1    \3.push(\4);", source, flags=re.M)
     if name in ("main", "kernel"):
         edit('#![targets("x86_64-linux")]', "")
@@ -65,6 +67,8 @@ def convert(name: str, source: str) -> str:
         start = source.index("    use std::os::{fd::AsRawFd, linux::fstat")
         edit(source[start:source.index("    let name = if there {", start)], PLACE)
         edit("film.into_inner().2", 'film.into_inner().expect("a frame panicked").2')
+        edit("bad.into_inner().1", 'bad.into_inner().expect("a reader panicked").1')
+        source = source.replace(".lock()", ".lock().unwrap()")
         source += '\nfn write_failed(msg: &str, _: &[u8]) -> ! { panic!("{msg}") }\n'
     elif name == "lang":
         edit("asked.span(", "asked.as_str().span(")

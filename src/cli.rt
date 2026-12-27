@@ -467,7 +467,8 @@ fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usize) 
     }
     it.time = [f, rl(n.f64()), rl(fps.f64())];
     // Parts are kept if the script is going to run again: a clip has its frames or names in it.
-    it.keep = (n > 1 || has(src, "frames") || has(src, "clips")) && !(o.outs.is_empty() && o.renders.is_empty()) && !o.sets.iter().any(|s| has(s, "\n"));
+    it.keep = (n > 1 || has(src, "frames") || has(src, "clips") || has(src, "shutter")) && !(o.outs.is_empty() && o.renders.is_empty()) && !o.sets.iter().any(|s| has(s, "\n"));
+    it.set = u32::from(!o.sets.is_empty());
     let mut prog = it.parsed(src, usize::MAX, &o.sets)?;
     it.run(&prog)?;
     it.forget();
@@ -546,20 +547,87 @@ fn load_images(sc: &mut Scene, old: &mut Vec<Img>) -> Result<(), Fail> {
             let color = |m: &Material| m.ti[0] as usize == i.up();
             let color = sc.parts.iter().any(|p| color(&p.1.mat)) || color(&sc.render.ground_mat);
             let of = cat!(usize::from(small).times(2).plus(usize::from(color)), f);
-            if let Some(j) = old.iter().position(|im| is(&im.of, &of)) {
-                sc.images.put(old.swap_remove(j));
-                continue;
-            }
-            let d = read_bytes("can't read the picture ", f)?;
-            let mut im = Img::new(of);
-            if !(if d.starts_with(b"\x89PNG") { decode_png(&d, color, &mut im) } else { decode_hdr(&d, &mut im) }) {
-                return Err(words!(m!("can't read the picture "), f, m!(": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)")));
-            }
-            if small {
-                shrink(&mut im);
-            }
-            sc.images.put(im);
+            let j = old.iter().position(|im| is(&im.of, &of));
+            sc.images.put(j.map_or_else(|| Img::new(of), |j| old.swap_remove(j)));
         }
+    }
+    // What is left makes room.
+    old.clear();
+    read_images(&mut sc.images, if sc.render.threads > 0 { sc.render.threads } else { cores() })
+}
+
+/// Reads those of `ims` that are not there yet, several at a time.
+#[unconfined]
+#[inline(never)]
+fn read_images(ims: &mut Vec<Img>, threads: usize) -> Result<(), Fail> {
+    let n = ims.len();
+    let all = Mutex::new(ims);
+    each(n, threads, &|i| {
+        let mut im = Img::new(String::new());
+        change(&all, i, &mut im);
+        let r = if im.w == 0 { read_image(&mut im) } else { Ok(()) };
+        change(&all, i, &mut im);
+        r
+    })
+}
+
+/// Changes `im` for number `i` of `all`.
+#[inline(never)]
+fn change(all: &Mutex<&mut Vec<Img>>, i: usize, im: &mut Img) {
+    std::mem::swap(im, all.lock().at_mut(i));
+}
+
+/// Reads the files that the script asked for, each with its line, several at a time.
+#[unconfined]
+#[inline(never)]
+fn read_files(wanted: &Vec<(String, usize)>, assets: &mut Vec<read::Loaded>, threads: usize) -> Result<(), Fail> {
+    let all = Mutex::new(assets);
+    each(wanted.len(), threads, &|i| {
+        let (path, line) = wanted.at(i);
+        let f = load_file(st(path)).map_err(|e| words!(w!("line "), line, w!(": "), e))?;
+        all.lock().put(f);
+        Ok(())
+    })
+}
+
+/// Does `f` for each number below `n`, several at a time. Gives the first error, by the numbers.
+#[unconfined]
+#[inline(never)]
+fn each(n: usize, threads: usize, f: &(dyn Fn(usize) -> Result<(), Fail> + Sync + Unconditional)) -> Result<(), Fail> {
+    let next = AtomicUsize::new(0);
+    let bad = Mutex::new((usize::MAX, Ok(())));
+    render::crew(threads.min(n), &|| {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            if let Err(e) = f(i) {
+                let mut bad = bad.lock();
+                if i < bad.0 {
+                    *bad = (i, Err(e));
+                }
+            }
+        }
+    });
+    bad.into_inner().1
+}
+
+/// Reads the picture that `im.of` names.
+#[unconfined]
+#[inline(never)]
+fn read_image(im: &mut Img) -> Result<(), Fail> {
+    let how = byte(im.of.as_bytes(), 0);
+    let mut f = st(im.path());
+    let key = path_key(&f, true);
+    let mut d = read_bytes("can't read the picture ", &f)?;
+    if !(if d.starts_with(b"\x89PNG") { decode_png(&d, how & 1 == 1, im) } else { decode_hdr(&d, im) }) {
+        return Err(words!(m!("can't read the picture "), f, m!(": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)")));
+    }
+    im.key = key;
+    free!(d, f);
+    if how & 2 == 2 {
+        shrink(im);
     }
     Ok(())
 }
@@ -657,10 +725,9 @@ fn cores() -> usize {
 /// render: the threads, the limits and the pictures it uses.
 #[unconfined]
 fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: usize, again: bool) -> Result<(), Fail> {
-    let mut old = Vec::new();
     if again {
         // Pictures take long to read: those that the frame before had too are taken from it.
-        old = std::mem::take(&mut it.scene.images);
+        it.old = std::mem::take(&mut it.scene.images);
         eval_loaded(it, src, o, at, n, fps).map_err(|e| words!(w!("frame "), at.to_usize(), w!(": "), e))?;
     }
     let sc = &mut it.scene;
@@ -677,7 +744,7 @@ fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: 
     if sc.render.spp > 1 << 16 {
         return Err(m!("render: spp is at most 65536").fail());
     }
-    load_images(sc, &mut old)
+    load_images(sc, &mut it.old)
 }
 
 /// Milliseconds since `start`.
@@ -1124,10 +1191,11 @@ fn left_out(sc: &mut Scene, chosen: &Vec<usize>) {
 }
 
 /// A number for a file, the same for two of them once in 10^19: of its place on the disk once it is
-/// there, as two paths can lead to it, else of its path.
+/// there, as two paths can lead to it, else of its path. With `all` it is another one once the file has
+/// been written to.
 #[unconfined]
 #[inline(never)]
-fn path_key(path: &str) -> u64 {
+fn path_key(path: &str, all: bool) -> u64 {
     use std::os::{fd::AsRawFd, linux::fstat, unix::fs::OpenOptionsExt};
     let mut stat = [0u8; 144];
     // Opened only for its place (O_PATH), which needs no right to read it and does not wait at a pipe.
@@ -1135,8 +1203,10 @@ fn path_key(path: &str) -> u64 {
         Ok(f) => fstat(f.as_raw_fd().cast_unsigned(), &mut stat) == 0,
         Err(_) => false,
     };
+    // When it was last read says nothing.
+    stat[72..88].fill(0);
     // The disk and the number of the file on it come first.
-    let name = if there { &stat[..16] } else { path.as_bytes() };
+    let name = if there { &stat[..if all { stat.len() } else { 16 }] } else { path.as_bytes() };
     name.iter().fold(5381, |h: u64, b| (h ^ *b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29))
 }
 
@@ -1153,7 +1223,7 @@ fn allowed(o: &Opts, n: usize, fps: usize, past: &Vec<u64>) -> Result<(), Fail> 
         let path = if i < m { o.outs.at(i) } else { o.renders.at(i.minus(m)) };
         let many = n > 1 && ends_with_ci(path, ".png");
         let mut f = if many { numbered(path, k) } else { st(path) };
-        let key = path_key(&f);
+        let key = path_key(&f, false);
         if past.iter().any(|p| *p == key) {
             return Err(words!(m!("batch already wrote "), f));
         }
@@ -1166,17 +1236,43 @@ fn allowed(o: &Opts, n: usize, fps: usize, past: &Vec<u64>) -> Result<(), Fail> 
     Ok(())
 }
 
-/// Runs the script `src` read from `o.script`. `tag` goes first in its JSON line (a batch names the
-/// script there). `past` has the keys of the files that the batch has written.
+/// Whether the script `src` names the file that had this key, and that is still as it was.
 #[unconfined]
 #[inline(never)]
-fn cmd_eval(o: &Opts, src: &Result<String, Fail>, tag: &str, past: &mut Vec<u64>) -> Result<(), Fail> {
-    let mut it = Interp::new();
+fn again(src: &str, path: &str, key: u64) -> bool {
+    has(src, path) && path_key(path, true) == key
+}
+
+/// Runs the script `src` read from `o.script`. `tag` goes first in its JSON line (a batch names the
+/// script there). `past` has the keys of the files that the batch has written, and `it` ran the script before: of what
+/// that has read, what this one names too need not be read again.
+#[unconfined]
+#[inline(never)]
+fn cmd_eval(o: &Opts, src: &Result<String, Fail>, tag: &str, past: &mut Vec<u64>, it: &mut Interp) -> Result<(), Fail> {
+    let mut was = Interp::new();
+    std::mem::swap(&mut was, it);
+    if let Ok(s) = src {
+        while let Some(f) = was.assets.pop() {
+            if again(s, &f.path, f.key) {
+                it.assets.put(f);
+            } else {
+                let_go(f);
+            }
+        }
+        while let Some(im) = was.scene.images.pop() {
+            if again(s, im.path(), im.key) {
+                it.old.put(im);
+            } else {
+                let_go(im);
+            }
+        }
+    }
+    let_go(was);
     let (mut chosen, mut written) = (Vec::new(), Vec::new());
-    let r = eval_with(&mut it, &mut chosen, &mut written, o, src, tag, past);
+    let r = eval_with(it, &mut chosen, &mut written, o, src, tag, past);
     // Also those of a film that stopped halfway.
     for f in &written {
-        past.put(path_key(f));
+        past.put(path_key(f, false));
     }
     // Here, and not at each of the places where that returns.
     free!(chosen, written);
@@ -1441,7 +1537,10 @@ fn line_face(line: &str, n: usize, k: usize) -> Vec<u32> {
         let (mut from, mut end) = (0, 0);
         for n in 0..k.plus(1) {
             from = if n > 0 { end.plus(1) } else { 0 };
-            end = find(tok, "/", from).unwrap_or(tok.len());
+            end = from;
+            while tok.as_bytes().get(end).is_some_and(|b| *b != b'/') {
+                end = end.plus(1);
+            }
         }
         if let Some(i) = tok.get(from..end).and_then(parse_i64) {
             let idx = if i < 0 { i.saturating_add(n.min(u32::MAX as usize) as i64) } else { i - 1 };
@@ -1493,7 +1592,10 @@ fn load_gltf(data: &Vec<u8>, f: &mut read::Loaded) {
         }
         let mut p = cat!(f.path.as_str().span(0, f.path.len().minus(base(&f.path).len())), name);
         match read_bytes("reading ", &p) {
-            Ok(b) => *d = b,
+            Ok(b) => {
+                f.key = 0;
+                *d = b;
+            }
             Err(e) => put!(f.why, w!(": "), *e),
         }
         free!(p);
@@ -1513,8 +1615,9 @@ fn load_file(path: String) -> Result<read::Loaded, Fail> {
     if k > 99 {
         return Err(words!(m!("unsupported mesh format: "), path));
     }
+    let key = path_key(&path, true);
     let mut data = read_bytes("reading ", &path)?;
-    let mut all = read::Loaded { path, parts: Vec::new(), unit: String::new(), bad: false, why: String::new(), left: data.len().times(32).plus(1 << 27) };
+    let mut all = read::Loaded { key, path, parts: Vec::new(), unit: String::new(), bad: false, why: String::new(), left: data.len().times(32).plus(1 << 27) };
     let f: &mut read::Loaded = &mut all;
     let mut m = Mesh::new();
     match k {
@@ -1645,16 +1748,7 @@ fn eval_loaded(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usi
     let mut res = eval_at(it, src, o, f, n, fps);
     while !it.missing_assets.is_empty() && rounds < 1000 {
         let wanted = std::mem::take(&mut it.missing_assets);
-        let mut added = false;
-        for (path, line) in &wanted {
-            if !it.assets.iter().any(|f| is(&f.path, path)) {
-                it.assets.put(load_file(st(path)).map_err(|e| words!(w!("line "), line, w!(": "), e))?);
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
+        read_files(&wanted, &mut it.assets, if it.held.threads > 0 { it.held.threads } else { cores() })?;
         rounds = rounds.plus(1);
         res = eval_at(it, src, o, f, n, fps);
     }
@@ -1688,7 +1782,7 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
     if scripts.is_empty() {
         scripts.put(w!("-").text());
     }
-    let mut past = Vec::new();
+    let (mut past, mut it) = (Vec::new(), Interp::new());
     let nset = o.sets.len();
     let mut r = Ok(());
     for s in &scripts {
@@ -1731,7 +1825,7 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
                 free!(name);
             }
             o.script = st(s);
-            if let Err(e) = cmd_eval(o, &src, &tag, &mut past) {
+            if let Err(e) = cmd_eval(o, &src, &tag, &mut past, &mut it) {
                 r = Err(if batch {
                     say_error(&tag, &e);
                     fail(String::new())
@@ -1744,6 +1838,7 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
         }
     }
     free!(past, vs, exts, scripts);
+    let_go(it);
     r
 }
 
