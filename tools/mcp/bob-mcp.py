@@ -933,12 +933,16 @@ def tool_inspect(args, job):
     return [text(msg)], failed
 
 
-_previews = {}  # script path: (bob-live process, the links it printed)
+_previews = {}  # (realpath(script), realpath(cwd)): (bob-live process, the links it printed)
 _previews_lock = threading.Lock()
 
 
-def close_preview(full):
-    proc, _ = _previews.pop(full, (None, None))
+def preview_key(full, cwd):
+    return os.path.realpath(full), os.path.realpath(cwd)
+
+
+def close_preview(key):
+    proc, _ = _previews.pop(key, (None, None))
     if proc is None or proc.poll() is not None:
         return False
     try:
@@ -977,17 +981,18 @@ def tool_live(args, job):
     if args.get("stop"):
         full = os.path.normpath(os.path.join(cwd, os.path.expanduser(path)))
         with _previews_lock:
-            return [text("closed" if close_preview(full) else "it was not open")], False
+            return [text("closed" if close_preview(preview_key(full, cwd)) else "it was not open")], False
     full = script_path(path, cwd)
+    key = preview_key(full, cwd)
     here = os.path.dirname(os.path.realpath(__file__))
     live = next((p for p in (os.path.join(here, "bob-live.py"), os.path.join(here, "..", "live", "bob-live.py")) if os.path.isfile(p)), None)
     if live is None:
         raise ToolError("bob-live.py is not beside bob-mcp.py; run Bob's installer again")
     lan, fast = bool(args.get("lan")), bool(args.get("fast"))
     with _previews_lock:
-        proc, info = _previews.get(full, (None, None))
+        proc, info = _previews.get(key, (None, None))
         if proc is not None and (proc.poll() is not None or (lan and "lan" not in info) or fast != ("fast" in info)):
-            close_preview(full)
+            close_preview(key)
             proc = None
         get_script(args, cwd)
         if proc is None:
@@ -1002,7 +1007,7 @@ def tool_live(args, job):
                 raise ToolError("the live preview did not start: " + proc.stderr.read().decode("utf-8", "replace").strip()[-500:])
             if fast:
                 info["fast"] = True
-            _previews[full] = (proc, info)
+            _previews[key] = (proc, info)
     end = time.monotonic() + 30
     want = None
     while True:

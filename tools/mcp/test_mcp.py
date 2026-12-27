@@ -612,8 +612,8 @@ def test_live_waits_for_its_own_script(d):
     states = [state(5, old_id, "building"), state(6, old_id, "ok", "old"), state(6, old_id, "ok", "old"),
               state(7, new_id, "building"), state(8, new_id, "ok", "new", "two")]
     m.preview_state = lambda link: states.pop(0) if len(states) > 1 else states[0]
-    m._previews[path] = (types.SimpleNamespace(poll=lambda: None), {"url": "http://127.0.0.1:1/"})
-    out, bad = m.tool_live({"path": path, "script": new}, types.SimpleNamespace(cancelled=False))
+    m._previews[m.preview_key(path, d)] = (types.SimpleNamespace(poll=lambda: None), {"url": "http://127.0.0.1:1/"})
+    out, bad = m.tool_live({"path": path, "script": new, "cwd": d}, types.SimpleNamespace(cancelled=False))
     check(not bad and out[0]["text"].endswith("ok, 2 parts"), "live_preview: not the result of the script before")
 
 
@@ -728,6 +728,33 @@ def test_live(c, d):
         check(False, "live_preview: nothing left running")
     except OSError:
         check(True, "live_preview: nothing left running")
+    # Same script opened from two working directories keeps distinct previews and relative assets.
+    dir_a, dir_b = os.path.join(d, "live_a"), os.path.join(d, "live_b")
+    os.mkdir(dir_a)
+    os.mkdir(dir_b)
+    tet = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 3 1 4\n"
+    tet2 = "v 3 0 0\nv 4 0 0\nv 3 1 0\nv 3 0 1\nf 5 7 6\nf 5 6 8\nf 6 7 8\nf 7 5 8\n"
+    with open(os.path.join(dir_a, "part.obj"), "w") as f:
+        f.write("o one\n" + tet)
+    with open(os.path.join(dir_b, "part.obj"), "w") as f:
+        f.write("o one\n" + tet + "o two\n" + tet2)
+    shared = os.path.join(d, "shared.pipe")
+    with open(shared, "w") as f:
+        f.write('load("part.obj", parts=true)\n')
+    ra = c.call("live_preview", {"path": shared, "cwd": dir_a})
+    rb = c.call("live_preview", {"path": shared, "cwd": dir_b})
+    link_a, link_b = body(ra).split("\n")[0], body(rb).split("\n")[0]
+    sa = json.loads(urllib.request.urlopen(link_a + "state", timeout=5).read())
+    sb = json.loads(urllib.request.urlopen(link_b + "state", timeout=5).read())
+    check(not ra["result"]["isError"] and not rb["result"]["isError"] and link_a != link_b
+          and sa["parts"]["part"]["faces"] == 4 and sb["parts"]["part"]["faces"] == 8,
+          "live_preview: same script in another cwd starts its own preview")
+    check(body(c.call("live_preview", {"path": shared, "cwd": dir_b, "stop": True})) == "closed",
+          "live_preview: stop closes only the matching cwd")
+    check(b"<title>Bob" in urllib.request.urlopen(link_a, timeout=5).read(),
+          "live_preview: other cwd preview stays open")
+    check(body(c.call("live_preview", {"path": shared, "cwd": dir_a, "stop": True})) == "closed",
+          "live_preview: close remaining cwd preview")
     check(c.call("live_preview", {"path": "none.pipe", "cwd": d})["result"]["isError"], "live_preview: a missing file is an error")
 
 
