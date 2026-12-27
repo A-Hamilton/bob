@@ -10,7 +10,7 @@ use crate::mesh::*;
 use crate::num::parse_f64;
 use crate::uv::{self, byte, decode_png, shrink};
 use crate::text::{fail, Fail, Words, find, has, is, parse_i64, parse_usize, st, after, ends, nth, starts, word, Fixed, Piece, Quoted, Sep, lower, which};
-use crate::{coat, export, files, read, render};
+use crate::{coat, export, files, merge, read, render};
 use crate::conv::{Strict, ToF64, ToUsize};
 use crate::at::cold::{At, AtMut, StrSpan};
 
@@ -25,6 +25,8 @@ struct Opts {
     format: String,
     renders: Vec<String>,
     scene: bool,
+    /// All parts of a GLB in one mesh with one material.
+    merge: bool,
     /// `--visibility`: report per-part visible pixels in the JSON output.
     visibility: bool,
     spp: usize,
@@ -167,12 +169,12 @@ fn usage() -> String {
 }
 
 fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, Fail> {
-    let mut o = Opts { json: false, outs: Vec::new(), format: String::new(), renders: Vec::new(), scene: false, visibility: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false, fast: false, strict: true, scripts: Vec::new(), sets: Vec::new(), variants: Vec::new(), out_dir: String::new(), exts: Vec::new(), units: [String::new(), String::new()] };
+    let mut o = Opts { json: false, outs: Vec::new(), format: String::new(), renders: Vec::new(), scene: false, merge: false, visibility: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false, fast: false, strict: true, scripts: Vec::new(), sets: Vec::new(), variants: Vec::new(), out_dir: String::new(), exts: Vec::new(), units: [String::new(), String::new()] };
     let mut i = start;
     while i < args.len() {
         calm();
         let a = args[i].as_str();
-        let k = which(a, "--json --full --preview --fast --quiet -q --scene --visibility --strict --no-strict --out -o --draw --render --set --from --to --variant --ext --format --out-dir --spp --frames --fps --size");
+        let k = which(a, "--json --full --preview --fast --quiet -q --scene --visibility --strict --no-strict --out -o --draw --render --set --from --to --variant --ext --format --out-dir --spp --frames --fps --size --merge");
         // From --out on they have a value.
         let mut v = String::new();
         if (10..25).contains(&k) {
@@ -231,6 +233,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, Fail> {
                 let w = n(v.as_str().span(0, at))?;
                 o.size = (w, if at < v.len() { n(v.as_str().span(at.up(), v.len()))? } else { w });
             }
+            /* --merge */ 25 => (o.scene, o.merge) = (true, true),
             _ => {
                 if starts(a, "--") {
                     return Err(words!("unknown option ", a));
@@ -459,7 +462,7 @@ fn write_file(path: &str, data: &Vec<u8>) -> Result<(), Fail> {
 fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usize) -> Result<(), Fail> {
     it.reset();
     it.strict = o.strict;
-    if f == rl(0.0) && o.scene {
+    if f == rl(0.0) && o.scene && !o.merge {
         renew(&mut it.scene.glb_instances, Some(GlbInstances { groups: 0, placements: Vec::new() }));
     }
     it.time = [f, rl(n.f64()), rl(fps.f64())];
@@ -1005,7 +1008,14 @@ fn film(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize, fps
 #[unconfined]
 fn animated(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<Vec<u8>, Fail> {
     let (takes, mut spans) = film(it, chosen, src, o, n, fps)?;
-    let data = export::glb(&picked(&it.scene, chosen), Some(&it.scene), &takes, &mut spans, fps);
+    let parts = picked(&it.scene, chosen);
+    let mut told = String::new();
+    let whole = if o.merge { Some(merge::merge(&parts, &takes, &mut told)) } else { None };
+    let data = export::glb(&parts, whole.as_deref(), Some(&it.scene), &takes, &mut spans, fps);
+    let_go(whole);
+    if !told.is_empty() {
+        once(&mut it.scene.warn, cat!(m!("--merge left these parts on their own: "), told));
+    }
     for c in &spans {
         calm();
         if !c.name.is_empty() {

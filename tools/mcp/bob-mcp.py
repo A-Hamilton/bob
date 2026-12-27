@@ -67,7 +67,8 @@ TOOLS = [
         "name": "eval",
         "description": "Run a script: warnings, then a line per part (see Check in spec; WT=NO leaks; like copies as one, name_0..9). "
         "path (.pipe) keeps the script: then send only path, and edits [[old, new], ...]. "
-        f"out: files to write ({' '.join(MESH_EXTS)}), the last part or all with scene=true. "
+        f"out: files to write ({' '.join(MESH_EXTS)}), the last part or all with scene=true, or "
+        "merge=true: a GLB of one mesh. "
         "Many models: scripts {name: script} and/or sets [{var: value}, ...] (new "
         "top-level values); writes out_dir/<name>[_k].<ext> (glb), a JSON line each.",
         "inputSchema": {
@@ -76,6 +77,7 @@ TOOLS = [
                 **SOURCE,
                 "out": STRINGS,
                 "scene": BOOLEAN,
+                "merge": BOOLEAN,
                 "scripts": {"type": "object", "additionalProperties": STRING},
                 "sets": {"type": "array", "items": {"type": ["object", "string"]}},
                 "out_dir": STRING,
@@ -794,8 +796,7 @@ def tool_batch(args, job):
         argv += ["--out-dir", arg]
     for e in exts:
         argv += ["--ext", e]
-    if args.get("scene"):
-        argv.append("--scene")
+    argv += ["--" + k for k in ("scene", "merge") if args.get(k)]
     # The scripts go in a folder inside cwd, so that bob reaches them in Docker and WSL too.
     tmp = tempfile.mkdtemp(prefix=".bob-batch-", dir=cwd)
     try:
@@ -854,8 +855,7 @@ def tool_eval(args, job):
         raise ToolError("out must be a list of file paths")
     for o in outs:
         argv += ["--out", prepare_out(o, cwd, mode, MESH_EXTS)]
-    if args.get("scene"):
-        argv.append("--scene")
+    argv += ["--" + k for k in ("scene", "merge") if args.get(k)]
     argv.append("-")
     code, out, err = run_bob(argv, cwd, script.encode("utf-8"), timeout_for(120), job)
     # The text report says the same as the JSON in about half the size; its first line has the time

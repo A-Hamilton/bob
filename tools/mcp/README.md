@@ -53,7 +53,7 @@ On macOS it also adds the usual Docker folders (`/usr/local/bin`, `/opt/homebrew
 | Tool | Arguments | Returns |
 | --- | --- | --- |
 | `spec` | optional `topic` (one or more names, such as `gear thread`, or `materials`, `scene`, `anim`, `rig`, `sculta`, `fbx`, `cli`, `all`) | the language reference (`bob spec`), or what it says of these names |
-| `eval` | `script`, or `path` and `edits` ([below](#edits-a-script-is-sent-once)), optional `out` (list of `.glb`/`.stl`/`.obj`/`.3mf`/`.fbx`), optional `shapes` (FBX parameter values, e.g. `{"blink":1}`), `scene`, `cwd`; for a batch `scripts`, `sets`, `out_dir`, `ext` (below) | a line of checks for every part, with any warnings (such as parts that almost touch); a batch returns a JSON line per model |
+| `eval` | `script`, or `path` and `edits` ([below](#edits-a-script-is-sent-once)), optional `out` (list of `.glb`/`.stl`/`.obj`/`.3mf`/`.fbx`), optional `shapes` (FBX parameter values, e.g. `{"blink":1}`), `scene`, `merge` (a GLB of one mesh), `cwd`; for a batch `scripts`, `sets`, `out_dir`, `ext` (below) | a line of checks for every part, with any warnings (such as parts that almost touch); a batch returns a JSON line per model |
 | `render` | `script`, or `path` and `edits`, `out` (`.png`/`.gif`/`.y4m`), optional `preview`, `size` (`WxH`), `spp`, `frames`, `show`, `cwd` | the written paths, warnings, any leaky parts and, for PNG, the picture itself |
 | `live_preview` | `path` (`.pipe`), optional `script` (written to `path` first), `lan`, `stop`, `cwd` | the link of a [live 3D view](../live/README.md) that updates on every save, and whether the script built |
 | `inspect` | `path` (`.stl`/`.obj`), optional `cwd` | the checks for an existing mesh |

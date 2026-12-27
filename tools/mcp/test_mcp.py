@@ -210,6 +210,8 @@ def test_tools(c, d):
     check(os.path.isfile(os.path.join(d, "out", "mug.glb")) and os.path.isfile(os.path.join(d, "out", "mug.stl")),
           "eval: exports into a new folder")
     check("wrote: " + os.path.join(d, "out", "mug.glb") in body(r), "eval: reports where it wrote")
+    r = c.call("eval", {"script": NEAR_MISS, "cwd": d, "out": ["one.glb"], "merge": True})
+    check(b'"meshes":[{"name":"merged"' in open(os.path.join(d, "one.glb"), "rb").read(), "eval: merge makes one mesh")
     r = c.call("eval", {"script": NEAR_MISS, "out": ["x.png"], "cwd": d})
     check(r["result"]["isError"], "eval: refuses an export it cannot write")
 

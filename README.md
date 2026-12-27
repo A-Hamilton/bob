@@ -276,6 +276,8 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
   versions of one model ([how](docs/FAQ.md)).
   `python3 tools/glb_merge.py in.glb out.glb` joins the parts of one material into one mesh, for
   fewer draw calls in a game engine; the parts keep their named nodes.
+  `bob eval --merge --out f.glb f.pipe` joins parts of any colours into one mesh with one material, and
+  `python3 tools/glb_atlas.py in.glb out.glb` does so with textured parts too, in a texture atlas.
 - **3D printing and slicers:** use 3MF or STL. `bob eval --scene --out model.3mf part.pipe` keeps each
   part's name and colour and writes millimetres, so set `units("mm")` (the default is metres). Every
   part must be watertight. It holds no printer settings or bed layout. `bob inspect --json part.stl`
