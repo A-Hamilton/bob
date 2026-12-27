@@ -134,6 +134,13 @@ class SrgbConvertTests(unittest.TestCase):
             with self.subTest(call):
                 self.assertEqual(convert(call, "a.pipe"), (want, []))
 
+    def test_long_scene_with_a_colour_at_each_end(self):
+        middle = "p = box(1) | move(2, 3, 4)\n" * 1024
+        src = "mat(a, color=.25)\n" + middle + "mat(b, color=.5)\nmat(c, color=k)\n"
+        out, warns = convert(src, "long.pipe")
+        self.assertEqual(out, src.replace("=.25", "=0.537").replace("=.5", "=0.735"))
+        self.assertEqual(warns, ["long.pipe: line 1027: color= is not plain numbers, left linear"])
+
     def test_the_warning_names_the_right_line(self):
         # A line that ends with a name or with the = of a colour counts too.
         for before in ("b = a\nc = b\n", "mat(a, color=\n0.5)\n"):

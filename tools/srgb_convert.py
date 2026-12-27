@@ -25,6 +25,9 @@ ARG_TOKEN = re.compile(STR.pattern + r"|#.*|[][(){},]")
 CALL_TOKEN = re.compile(ARG_TOKEN.pattern + r"|\b([A-Za-z_]\w*)" + GAP + r"=(?!=)")
 # What follows a value that is only a part of an expression, as in (r, g, b) * k.
 MORE = re.compile(GAP + r"([-+*/%<>=!|\[]|(if|and|or)\b)")
+WORD = re.compile(r"([A-Za-z_]\w*)\s*")
+EQUAL = re.compile(r"=(?!=)" + GAP)
+VALUE = re.compile(NUMBER)
 
 
 def srgb(c):
@@ -101,14 +104,14 @@ def convert(text, name):
             line += text.count("\n", i, j + 1)
             i = j + 1
             continue
-        m = re.match(r"([A-Za-z_]\w*)(\s*)", text[i:])
+        m = WORD.match(text, i)
         if m and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] in "_.")):
-            word, rest = m.group(1), i + m.end()
+            word, rest = m.group(1), m.end()
             call = stack[-1] if stack else ""
-            kw = re.match(r"=(?!=)" + GAP, text[rest:])
+            kw = EQUAL.match(text, rest)
             is_col = word in ANY or (word in SKY and call in ("world", "sky"))
             if kw and is_col and stack:
-                v = rest + kw.end()
+                v = kw.end()
                 if v < n and text[v] == "(":
                     items, j = arguments(text, v)
                     if items and not MORE.match(text, j + 1):
@@ -116,11 +119,11 @@ def convert(text, name):
                         line += text[i:j + 1].count("\n")
                         i = j + 1
                         continue
-                nm = re.match(NUMBER, text[v:])
-                if nm and not MORE.match(text, v + nm.end()):
+                nm = VALUE.match(text, v)
+                if nm and not MORE.match(text, nm.end()):
                     out.append(text[i:v] + srgb(float(nm.group(0))))
                     line += text[i:v].count("\n")
-                    i = v + nm.end()
+                    i = nm.end()
                     continue
                 s = STR.match(text, v)  # "#rrggbb" alone is sRGB already
                 if not s or MORE.match(text, s.end()):
