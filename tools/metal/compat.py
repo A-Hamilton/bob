@@ -76,7 +76,7 @@ def convert(name: str, source: str) -> str:
         # Bob 1.0 uses portable SIMD, still unstable in rustc. Keep stable Rust installs working.
         edit("mod draw;", '#[path = "draw.rs"]\nmod draw;')
         edit("use std::simd::cmp::SimdPartialOrd;", "mod lanes;")
-        edit("use std::simd::{f32x8, f64x2, f64x4, simd_swizzle, Select};", "use lanes::{f32x8, f64x2, f64x4};")
+        edit("use std::simd::{f32x4, f32x8, f64x2, f64x4, simd_swizzle, Select};", "use lanes::{f32x4, f32x8, f64x2, f64x4};")
         source = re.sub(r"simd_swizzle!\((\w+), ", r"lanes::swizzle(\1, ", source)
         edit("use std::simd::num::SimdFloat;", "")
         edit("use std::simd::StdFloat;", "")

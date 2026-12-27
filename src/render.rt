@@ -14,7 +14,7 @@ use crate::uv::{sheet, three};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::simd::cmp::SimdPartialOrd;
-use std::simd::{f32x8, f64x2, f64x4, simd_swizzle, Select};
+use std::simd::{f32x4, f32x8, f64x2, f64x4, simd_swizzle, Select};
 use std::simd::num::SimdFloat;
 use std::simd::StdFloat;
 
@@ -112,10 +112,11 @@ type Place = (V3, Real, V3, V3);
 /// how far it goes, and how many nodes are deferred.
 #[derive(Drop)]
 struct Ray {
-    o: [f32; 3],
-    f: [f32; 3],
-    i: [f32; 3],
-    best: Real,
+    o: [f32; 4],
+    f: [f32; 4],
+    i: [f32; 4],
+    side: u64,
+    best: [f32; 2],
     sp: usize,
 }
 
@@ -123,13 +124,20 @@ impl Ray {
     /// The root of the tree is the first node deferred.
     #[inline(always)]
     fn new(o: &V3, d: &V3, best: Real) -> Ray {
-        let i = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+        let single = |v: V3| f32x4::from_array([v.x.to_f32(), v.y.to_f32(), v.z.to_f32(), 0.0]);
+        let (o, i) = (single(*o), f32x4::splat(1.0) / single(*d));
         // More than rounding to single precision moves it.
-        let off = |o: Real, i: Real| (o.abs() * 1.5e-7 + 1e-40) * if i < rl(0.0) { -1.0 } else { 1.0 };
-        let e = v3(off(o.x, i.x), off(o.y, i.y), off(o.z, i.z));
-        let (a, b) = (o.add(e), o.sub(e));
-        Ray { o: [a.x.to_f32(), a.y.to_f32(), a.z.to_f32()], f: [b.x.to_f32(), b.y.to_f32(), b.z.to_f32()], i: [i.x.to_f32(), i.y.to_f32(), i.z.to_f32()], best, sp: 1 }
+        let e = o.abs() * f32x4::splat(2e-7) + f32x4::splat(1e-40);
+        let back = i.simd_lt(f32x4::splat(0.0));
+        let e = back.select(-e, e);
+        Ray { o: (o + e).to_array(), f: (o - e).to_array(), i: i.to_array(), side: back.to_bitmask(), best: bound(best), sp: 1 }
     }
+}
+
+/// How far a ray goes, and a little more, as rounding may not lose a box.
+#[inline(always)]
+fn bound(t: Real) -> [f32; 2] {
+    [t.to_f32(), (t * 1.000001).to_f32()]
 }
 
 /// Deferred nodes, as `Wide` has them, and how far off each is. A ray defers up to 7 at each level, and the
@@ -607,7 +615,7 @@ impl Bvh {
                                         if cell < nearest.0 || cell == nearest.0 && best.as_ref().is_some_and(|b| self.above(k, b.tri, was < nearest.1)) {
                                             nearest = (cell, was);
                                             tbest = fmin(tmax, far * (1.0 + 2e-9));
-                                            ray.best = tbest;
+                                            ray.best = bound(tbest);
                                             best = Some(Hit { t: tt, u, v, tri: k });
                                         }
                                     }
@@ -676,7 +684,7 @@ impl Bvh {
                             }
                         } else if t < near {
                             near = t;
-                            ray.best = hit.t;
+                            ray.best = bound(hit.t);
                             best = Some(hit);
                         }
                     }
@@ -701,14 +709,12 @@ impl Bvh {
     #[inline(never)]
     fn leaf(&self, r: &mut Ray, stack: &mut Stack) -> u32 {
         let all = |x: f32| f32x8::splat(x);
-        let side = |x: f32| if x < 0.0 { 1usize } else { 0 };
         let (ox, oy, oz) = (all(r.o[0]), all(r.o[1]), all(r.o[2]));
         let (fx, fy, fz) = (all(r.f[0]), all(r.f[1]), all(r.f[2]));
         let (ix, iy, iz) = (all(r.i[0]), all(r.i[1]), all(r.i[2]));
-        let (nx, ny, nz) = (side(r.i[0]), side(r.i[1]), side(r.i[2]));
-        // Rounding may not lose a box.
-        let most = (r.best * 1.000001).to_f32();
-        let (zero, best) = (f32x8::splat(0.0), f32x8::splat(r.best.to_f32()));
+        let (nx, ny, nz) = (r.side as usize, r.side as usize / 2, r.side as usize / 4);
+        let most = r.best[1];
+        let (zero, best) = (f32x8::splat(0.0), f32x8::splat(r.best[0]));
         let mut sp = r.sp;
         while sp > 0 {
             // The next deferred node that can still beat the best hit.
