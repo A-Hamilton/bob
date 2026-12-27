@@ -673,8 +673,26 @@ fn tiles(flakes: &[[f32; 4]], w: usize, h: usize) -> (Vec<u32>, Vec<u32>) {
     (first, list)
 }
 
+fn vector(c: &[u8]) -> [f32; 4] {
+    [0, 4, 8, 12].map(|i| f32::from_ne_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]))
+}
+
 fn vectors(bytes: &[u8]) -> Vec<[f32; 4]> {
-    bytes.chunks_exact(16).map(|c| [0, 4, 8, 12].map(|i| f32::from_ne_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]))).collect()
+    bytes.chunks_exact(16).map(vector).collect()
+}
+
+/// Read the boxes from the caller's bytes. Only the triangles in leaf order need a copy.
+fn triangle_tree(bytes: &[u8]) -> (Vec<Node>, Vec<[u8; 48]>) {
+    let (corners, _) = bytes.as_chunks::<48>();
+    let (nodes, ids) = tree(corners.iter().map(|t| {
+        around(&[vector(t), vector(&t[16..]), vector(&t[32..])], 0.0)
+    }).collect());
+    let order = ids.into_iter().map(|i| {
+        let mut t = corners[i as usize];
+        t[12..16].copy_from_slice(&i.to_ne_bytes()); // the number beside the first corner
+        t
+    }).collect();
+    (nodes, order)
 }
 
 // ---- Rendering.
@@ -795,18 +813,13 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     }
     if gpu.held.len() != 3 || gpu.corners != blobs[1] {
         drop(Memory { driver: d, held: std::mem::take(&mut gpu.held) });
+        gpu.corners = Vec::new();
         let mut kept = Memory { driver: d, held: Vec::new() };
-        let corners = vectors(&blobs[1][..triangles * 48]);
-        let (nodes, ids) = tree(corners.chunks_exact(3).map(|t| around(t, 0.0)).collect());
-        // In the order of the leaves, each triangle's number beside its first corner.
-        let mut order = Vec::with_capacity(corners.len());
-        for i in ids {
-            let t = &corners[i as usize * 3..i as usize * 3 + 3];
-            order.extend([[t[0][0], t[0][1], t[0][2], f32::from_bits(i)], t[1], t[2]]);
-        }
+        let (nodes, order) = triangle_tree(&blobs[1][..triangles * 48]);
         kept.put(blobs[1], "the triangles")?;
         kept.put(bytes_of(&nodes), "the tree")?;
         kept.put(bytes_of(&order), "the triangles of the tree")?;
+        drop((nodes, order));
         gpu.corners = blobs[1].to_vec();
         gpu.held = std::mem::take(&mut kept.held);
     }
