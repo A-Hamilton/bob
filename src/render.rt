@@ -1945,8 +1945,16 @@ struct LightSample {
     pdf: Real,     // solid-angle pdf, 0 for delta lights (no MIS)
 }
 
+impl LightSample {
+    fn none() -> LightSample {
+        LightSample { wi: V3::zero(), dist: rl(0.0), radiance: V3::zero(), pdf: rl(0.0) }
+    }
+}
+
+/// Puts in `out` a place on the light `l` picked at random, as seen from p. False: no light comes from there. An `Option`
+/// would be copied at once in larger pieces than it was written in, for which the processor has to wait.
 #[inline(never)]
-fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
+fn sample_light(l: &RLight, p: V3, rng: &mut Rng, out: &mut LightSample) -> bool {
     if l.kind == L_SUN {
         // Uniform cone around -dir; radiance / pdf = color * strength.
         let z = 1.0 - rng.f() * (1.0 - l.cos_max);
@@ -1954,7 +1962,8 @@ fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
         let wi = l.t.mul(x).add(l.b.mul(y)).sub(l.dir.mul(z)).norm_in();
         let omega = 2.0 * PI * (1.0 - l.cos_max);
         let pdf = if omega > rl(1e-9) { 1.0 / omega } else { rl(0.0) };
-        return Some(LightSample { wi, dist: rl(1e30), radiance: l.color.mul(l.power), pdf });
+        *out = LightSample { wi, dist: rl(1e30), radiance: l.color.mul(l.power), pdf };
+        return true;
     }
     if l.kind == L_AREA {
         let s = l.size;
@@ -1964,15 +1973,16 @@ fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
         let dist2 = d.len2();
         let dist = dist2.sqrt();
         if dist < rl(1e-9) {
-            return None;
+            return false;
         }
         let wi = d.mul(1.0 / dist);
         let cos_l = -wi.dot(l.dir);
         if cos_l <= rl(1e-6) {
-            return None;
+            return false;
         }
         let pdf = dist2 / (cos_l * s * l.size2);
-        return Some(LightSample { wi, dist: dist * (1.0 - 1e-6) - 1e-6, radiance: l.le.mul(glare(l, u * 2.0, v * 2.0) / pdf), pdf });
+        *out = LightSample { wi, dist: dist * (1.0 - 1e-6) - 1e-6, radiance: l.le.mul(glare(l, u * 2.0, v * 2.0) / pdf), pdf };
+        return true;
     }
     // Point or spot, optionally with a spherical radius (soft shadows).
     let mut c = l.pos;
@@ -1991,12 +2001,13 @@ fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
         // the same power, masked by the cone.
         let ca = wi.neg().dot(l.dir);
         if ca <= l.cos_out {
-            return None;
+            return false;
         }
         let s = clamp((ca - l.cos_out) / fmax(l.cos_in - l.cos_out, rl(1e-6)), rl(0.0), rl(1.0));
         i *= smooth_t(s);
     }
-    Some(LightSample { wi, dist: dist - 1e-4, radiance: l.color.mul(i), pdf: rl(0.0) })
+    *out = LightSample { wi, dist: dist - 1e-4, radiance: l.color.mul(i), pdf: rl(0.0) };
+    true
 }
 
 /// About how much light a source may give at p, against the others, on a surface seen from wo that faces
@@ -2981,6 +2992,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             }
         }
         let mark = if few || picks < all { rng.f() } else { rl(0.0) };
+        let mut ls = LightSample::none();
         let here = Here { at: &side, ng: sng, p: po, beta, bounce, fur };
         let mut i = 0;
         while i < picks {
@@ -3010,7 +3022,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 many = sum / (some * picks.f64_in());
             }
             let lt = c.lights.at(k);
-            if let Some(mut ls) = sample_light(lt, sp, rng) {
+            if sample_light(lt, sp, rng, &mut ls) {
                 if few {
                     (ls.radiance, many) = (ls.radiance.mul(many), rl(1.0));
                 }
@@ -3207,7 +3219,10 @@ fn halo(c: &Ctx, o: V3, d: V3, tmax: Real, rng: &mut Rng, st: &mut Stack) -> V3 
         // The sun is as strong all along.
         let (t, w) = if lamp.kind == L_SUN { (end * u, end) } else { (mid + y, 2.0 * u * (a1 - a0) * (h * h + y * y) / h) };
         let p = o.add_far(&d.mul(t));
-        let Some(s) = sample_light(lamp, p, rng) else { continue };
+        let mut s = LightSample::none();
+        if !sample_light(lamp, p, rng, &mut s) {
+            continue;
+        }
         // It drifts by in banks, which the wind takes along.
         let q = p.mul(a.unit).sub_far(&a.wind.mul(a.t));
         let k = wd.fog * if wd.fog_height > rl(0.0) { (-p.z / wd.fog_height).exp() } else { rl(1.0) } * (0.4 + 1.2 * noise_v(q.hadamard(vf(0.7, 0.7, 1.2))));
