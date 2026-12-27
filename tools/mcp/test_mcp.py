@@ -742,16 +742,20 @@ def test_live(c, d):
     ra = c.call("live_preview", {"path": shared, "cwd": dir_a})
     rb = c.call("live_preview", {"path": shared, "cwd": dir_b})
     link_a, link_b = body(ra).split("\n")[0], body(rb).split("\n")[0]
-    sa = json.loads(urllib.request.urlopen(link_a + "state", timeout=5).read())
-    sb = json.loads(urllib.request.urlopen(link_b + "state", timeout=5).read())
-    check(not ra["result"]["isError"] and not rb["result"]["isError"] and link_a != link_b
-          and sa["parts"]["part"]["faces"] == 4 and sb["parts"]["part"]["faces"] == 8,
+    ok_both = not ra["result"]["isError"] and not rb["result"]["isError"] and link_a != link_b
+    sa = json.loads(urllib.request.urlopen(link_a + "state", timeout=5).read()) if ok_both else {}
+    sb = json.loads(urllib.request.urlopen(link_b + "state", timeout=5).read()) if ok_both else {}
+    check(ok_both and sa.get("parts", {}).get("part", {}).get("faces") == 4
+          and sb.get("parts", {}).get("part", {}).get("faces") == 8,
           "live_preview: same script in another cwd starts its own preview")
+    ra2 = c.call("live_preview", {"path": shared, "cwd": os.path.join(dir_a, ".")})
+    check(not ra2["result"]["isError"] and body(ra2).startswith(link_a + "\n"),
+          "live_preview: same cwd via another spelling reuses its preview")
     check(body(c.call("live_preview", {"path": shared, "cwd": dir_b, "stop": True})) == "closed",
           "live_preview: stop closes only the matching cwd")
     check(b"<title>Bob" in urllib.request.urlopen(link_a, timeout=5).read(),
           "live_preview: other cwd preview stays open")
-    check(body(c.call("live_preview", {"path": shared, "cwd": dir_a, "stop": True})) == "closed",
+    check(body(c.call("live_preview", {"path": shared, "cwd": os.path.join(dir_a, "."), "stop": True})) == "closed",
           "live_preview: close remaining cwd preview")
     check(c.call("live_preview", {"path": "none.pipe", "cwd": d})["result"]["isError"], "live_preview: a missing file is an error")
 

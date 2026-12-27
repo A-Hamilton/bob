@@ -1282,8 +1282,8 @@ def main():
         job.cancelled = True
         if job.proc and job.proc.poll() is None:
             stop(job.proc)
-    for full in list(_previews):
-        close_preview(full)
+    for key in list(_previews):
+        close_preview(key)
 
 
 if __name__ == "__main__":
