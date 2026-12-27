@@ -37,7 +37,7 @@ pub(super) fn run(
         let renderer = scope.spawn(move || -> Result<(), Fail> {
             for scene in scenes {
                 *last = scene?;
-                let image = render_image(last, o, &mut Vec::new(), 0, true, &mut held)?;
+                let image = render_image(last, o, &mut (Vec::new(), None), 0, true, &mut held)?;
                 if send_image.send(image).is_err() {
                     break;
                 }
