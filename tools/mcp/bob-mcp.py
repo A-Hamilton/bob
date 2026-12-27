@@ -65,12 +65,12 @@ TOOLS = [
     },
     {
         "name": "eval",
-        "description": "Run a script: warnings, then a line per part (see Check in spec; WT=NO leaks; like copies as one, name_0..9). "
-        "path (.pipe) keeps the script: then send only path, and edits [[old, new], ...]. "
+        "description": "Run a script: warnings, then a line per part (see Check in spec). "
+        "path (.pipe) keeps the script: then send only path and edits [[old, new], ...]. "
         f"out: files to write ({' '.join(MESH_EXTS)}), the last part or all with scene=true, or "
         "merge=true: a GLB of one mesh. "
         "Many models: scripts {name: script} and/or sets [{var: value}, ...] (new "
-        "top-level values); writes out_dir/<name>[_k].<ext> (glb), a JSON line each.",
+        "top-level values); writes out_dir/<name>[_k].<ext> (glb).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -89,7 +89,7 @@ TOOLS = [
     {
         "name": "render",
         "description": "Render script (or path, edits) to out (.png .gif .y4m) and show the PNG. preview: small. "
-        "fast: drawn, not ray traced, if the user wants it fast or a draft (tell them); not for photoreal. "
+        "fast: drawn, not ray traced (see Check in spec). "
         "size: WxH. show: width sent back (512; 0: none). frames>1 animates.",
         "inputSchema": {
             "type": "object",
@@ -506,7 +506,7 @@ def png_for_agent(path, width=SHOW_WIDTH):
             ow, oh, small = w, h, rows
         out = png_write(ow, oh, ch, color, small)
         if len(out) <= IMAGE_BYTES or ow < 64:
-            return out, "shown at %dx%d (the file is %dx%d)" % (ow, oh, w, h)
+            return out, "shown at %dx%d of %dx%d" % (ow, oh, w, h)
         k += 1
 
 
@@ -555,31 +555,40 @@ def box_size(part):
     return [b - a for a, b in zip(lo, hi)], 1e-3 * max(map(abs, lo + hi))
 
 
-def report(code, stdout, stderr, drop=(), brief=False):
-    """Bob's JSON report with its stderr (errors) in front; isError when it failed. brief: of the
-    parts, only those that leak (eval gives the rest)."""
-    ok = code == 0
-    try:
-        rep = json.loads(stdout)
-        ok = ok and not (isinstance(rep, dict) and rep.get("ok") is False)
-        if isinstance(rep, dict):
-            for k in drop:
-                rep.pop(k, None)
-            if isinstance(rep.get("parts"), dict):
-                rep["parts"] = fold_copies(rep["parts"])
-                if brief:
-                    rep["parts"] = {k: v for k, v in rep["parts"].items() if not v.get("watertight")}
-                    if not rep["parts"]:
-                        del rep["parts"]
-        stdout = json.dumps(rep, separators=(",", ":"))
-    except ValueError:
-        pass
-    parts = []
-    if stderr.strip():
-        parts.append(stderr.strip())
-    if stdout.strip():
-        parts.append(stdout.strip())
-    return "\n".join(parts) or "(no output, exit code %d)" % code, not ok
+def part_line(name, part):
+    """A part's checks as Bob's text report has them, in about half the tokens of the JSON."""
+    part = dict(part)
+    lo, hi = part.pop("bbox_min", None), part.pop("bbox_max", None)
+    vary = " sizes vary" if part.pop("sizes", None) else ""
+    for k in ("copies", "parts", "material"):  # the name says how many, the script what of
+        part.pop(k, None)
+    if "watertight" in part:
+        part["watertight"] = "ok" if part["watertight"] else "NO"
+    line = name + ":"
+    for k, v in part.items():
+        line += " %s=%s" % (PART_KEYS.get(k, k), v if isinstance(v, str) else json.dumps(v, separators=(",", ":")))
+    if lo and hi:
+        line += " bbox=%s..%s" % tuple(json.dumps(v, separators=(",", ":")) for v in (lo, hi))
+    return line + vary
+
+
+PART_KEYS = {"faces": "F", "watertight": "WT", "components": "pieces", "genus": "g", "volume": "vol",
+             "boundary_edges": "B", "non_manifold_edges": "NM"}
+
+
+def told(rep, name="", brief=False):
+    """Bob's JSON report of a script as lines, each after the script's name if it is one of several: the error, the
+    warnings, a line per part. brief: of the parts, only those that leak (eval gives the rest)."""
+    rep, at = dict(rep), name + ": " if name else ""
+    for k in ("ok", "elapsed_ms", "eval_ms", "written", "set", "lights", "render"):
+        rep.pop(k, None)
+    lines = [at + "error: " + rep.pop("error")] if "error" in rep else []
+    lines += [at + "warning: " + w for w in rep.pop("warnings", ())]
+    for k, part in fold_copies(rep.pop("parts", {})).items():
+        if not (brief and part.get("watertight")):
+            lines.append(part_line((name + " " + k).strip() if name else "- " + k, part))
+    lines += [at + l for l in rep.pop("log", ())]
+    return lines + [at + "%s: %s" % (k, json.dumps(v, separators=(",", ":"))) for k, v in rep.items()]
 
 
 def get_str(args, key, required=False):
@@ -813,7 +822,7 @@ def tool_batch(args, job):
         code, out, err = run_bob(argv, cwd, None, timeout_for(max(120, 30 * n)), job)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    lines, good, frames = [], 0, False
+    lines, good, count, frames = [], 0, 0, False
     only = list(scripts)[0] if len(scripts) == 1 else None
     for line in out.splitlines():
         try:
@@ -823,21 +832,18 @@ def tool_batch(args, job):
         named = rep.pop("script", None)
         name = os.path.splitext(os.path.basename(named))[0] if named else (only or "")
         if sets:  # bob runs each script's variants in order: name_0, name_1, ...
-            name = "%s_%d" % (name, len(lines) % len(sets))
+            name = "%s_%d" % (name, count % len(sets))
         frames = frames or len(rep.get("written") or []) > len(exts)  # one PNG per frame
-        for key in ("elapsed_ms", "written", "set"):
-            rep.pop(key, None)
-        if isinstance(rep.get("parts"), dict):
-            rep["parts"] = fold_copies(rep["parts"])
         good += rep.get("ok") is True
-        lines.append(dict({"name": name}, **rep))
+        count += 1
+        lines += told(rep, name)
     head = "%d/%d ok" % (good, n)
     if exts:
         where = os.path.normpath(os.path.join(cwd, out_dir)) if out_dir else cwd
         head += "; files: " + os.path.join(where, "<name>." + "|".join(exts))
         if frames:
             head += " (frames: <name>_0000.png, ...)"
-    body = [head] + ([err.strip()] if err.strip() else []) + [json.dumps(x, separators=(",", ":")) for x in lines]
+    body = [head] + ([err.strip()] if err.strip() else []) + lines
     return [text("\n".join(body))], good < n
 
 
@@ -900,25 +906,28 @@ def tool_render(args, job):
     show = SHOW_WIDTH if show is None else show
     argv.append("-")
     code, stdout, err = run_bob(argv, cwd, script.encode("utf-8"), timeout_for(900), job)
-    msg, failed = report(code, stdout, err, ("written", "elapsed_ms", "render"), True)
+    try:
+        rep = json.loads(stdout)
+        lines = told(rep, brief=True)
+    except ValueError:
+        rep, lines = {}, [stdout.strip()]
+    failed = code != 0 or rep.get("ok") is False
+    msg = "\n".join([l for l in [err.strip()] + lines if l])
     content = []
     if not failed:
-        try:
-            written = json.loads(stdout).get("written") or []
-        except ValueError:
-            written = []
+        written = rep.get("written") or []
         host = render_paths(cwd, out, written)
         shown = len(host) if len(host) <= 4 else 2
         names = host[:shown] + (["... (%d files)" % len(host), host[-1]] if shown < len(host) else [])
-        msg = "wrote: " + ", ".join(names) + "\n" + msg
+        msg = "wrote: " + ", ".join(names) + ("\n" + msg if msg else "")
         first = host[0]
         if show and first.lower().endswith(".png") and os.path.isfile(first):
             data, note = png_for_agent(first, show)
             if note:
-                msg += "\nimage " + note
+                msg += "\n" + note
             if data:
                 content.append({"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": "image/png"})
-    return [text(msg)] + content, failed
+    return [text(msg or "(no output, exit code %d)" % code)] + content, failed
 
 
 def tool_inspect(args, job):
@@ -929,8 +938,12 @@ def tool_inspect(args, job):
     if not os.path.isfile(full):
         raise ToolError("%s: no such file" % full)
     code, out, err = run_bob(["inspect", arg], cwd, None, timeout_for(120), job)
-    msg, failed = report(code, out, err)
-    return [text(msg)], failed
+    try:
+        failed = code != 0 or json.loads(out).get("ok") is False
+    except ValueError:
+        failed = code != 0
+    msg = "\n".join(l for l in (err.strip(), out.strip()) if l)
+    return [text(msg or "(no output, exit code %d)" % code)], failed
 
 
 _previews = {}  # (realpath(script), realpath(cwd)): (bob-live process, the links it printed)

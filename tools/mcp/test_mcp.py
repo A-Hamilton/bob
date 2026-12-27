@@ -313,10 +313,11 @@ def test_batch(c, d):
     sized = "w = 2\nh = 1\nplate = box(w, h, 0.2) | mat(\"steel\")\n"
     r = c.call("eval", {"script": sized, "sets": [{"w": 1}, {"w": 3, "h": 2}, "w=0"], "out_dir": "var", "cwd": d})
     lines = body(r).splitlines()
-    reps = [json.loads(x) for x in lines[1:]]
     check(lines[0].startswith("2/3 ok") and r["result"]["isError"], "batch: one failing variant does not stop the others")
-    check([x["name"] for x in reps] == ["model_0", "model_1", "model_2"] and not reps[2]["ok"], "batch: one line per variant, in order")
-    check([x["parts"]["plate"]["bbox_max"][:2] for x in reps[:2]] == [[0.5, 0.5], [1.5, 1]], "batch: sets replace the variables")
+    check([x.split(":")[0] for x in lines[1:]] == ["model_0 plate", "model_1 plate", "model_2"] and lines[3].startswith("model_2: error: "),
+          "batch: one line per part, in order, or the error")
+    check(lines[1:3] == ["model_0 plate: F=6 WT=ok vol=0.2 bbox=[-0.5,-0.5,-0.1]..[0.5,0.5,0.1]",
+                         "model_1 plate: F=6 WT=ok vol=1.2 bbox=[-1.5,-1,-0.1]..[1.5,1,0.1]"], "batch: sets replace the variables")
     one = c.call("eval", {"script": sized.replace("w = 2\nh = 1", "w = 3\nh = 2"), "out": ["one.glb"], "cwd": d})
     same = open(os.path.join(d, "var", "model_1.glb"), "rb").read() == open(os.path.join(d, "one.glb"), "rb").read()
     check(not one["result"]["isError"] and same, "batch: a variant's GLB is byte-identical to the single run")
@@ -333,16 +334,16 @@ def test_batch(c, d):
         check(r["result"]["isError"] and "frame" in body(r) and not os.listdir(out),
               "batch: refuse colliding names before running either script")
     else:
-        rows = [json.loads(line) for line in body(r).splitlines()[1:]]
-        check(not r["result"]["isError"] and [list(row["parts"]) for row in rows] == [["red"], ["blue"]]
+        rows = [line.split(":")[0] for line in body(r).splitlines()[1:]]
+        check(not r["result"]["isError"] and rows == ["Frame red", "frame blue"]
               and sorted(os.listdir(out)) == ["Frame.glb", "frame.glb"], "batch: distinct names keep both scripts")
     r = c.call("eval", {"scripts": {"Frame": "red = box(1)", "frame": "blue = box(3)"}, "cwd": d})
     if os.path.exists(os.path.join(d, "CASES")):
         check(r["result"]["isError"] and "same file as another script" in body(r),
               "batch: refuse colliding temporary scripts without out_dir")
     else:
-        rows = [json.loads(line) for line in body(r).splitlines()[1:]]
-        check(not r["result"]["isError"] and [list(row["parts"]) for row in rows] == [["red"], ["blue"]],
+        rows = [line.split(":")[0] for line in body(r).splitlines()[1:]]
+        check(not r["result"]["isError"] and rows == ["Frame red", "frame blue"],
               "batch: distinct temporary scripts without out_dir keep both scripts")
     check(not [f for f in os.listdir(d) if f.startswith(".bob-batch-")], "batch: leaves no temporary scripts")
     r = c.call("eval", {"script": sized, "sets": [{"depth": 1}], "cwd": d})
@@ -351,8 +352,8 @@ def test_batch(c, d):
     check(r["result"]["isError"], "batch: a name with a path is refused")
     r = c.call("eval", {"scripts": {"cup": JOINED}, "cwd": d})
     lines = body(r).splitlines()
-    check(not r["result"]["isError"] and lines[0] == "1/1 ok" and json.loads(lines[1])["name"] == "cup",
-          "batch: one script in scripts is still reported as JSON")
+    check(not r["result"]["isError"] and lines[0] == "1/1 ok" and lines[1].startswith("cup "),
+          "batch: one script in scripts is a batch too")
     r = c.call("eval", {"scripts": {"cup": JOINED}, "ext": ["stl"], "cwd": d})
     check(not r["result"]["isError"] and os.path.isfile(os.path.join(d, "cup.stl")),
           "batch: ext without out_dir writes next to the working directory")
@@ -600,6 +601,24 @@ def test_fold_copies():
     check("copies" not in r and r["parts"] == 3 and r["sizes"] == "vary", "copies: different boxes are not called copies")
 
 
+def test_told():
+    """The lines of a report say all that its JSON does, as Bob's own text has it."""
+    m = load_server()
+    box = {"bbox_min": [0, 0, 0], "bbox_max": [1, 2, 0.5]}
+    leak = {"faces": 5, "watertight": False, "volume": 1, "boundary_edges": 4, "non_manifold_edges": 0, "open_at": [0, 1, 0.5]}
+    whole = {"faces": 6, "watertight": True, "components": 2, "genus": 1, "volume": 1, "material": "steel"}
+    rep = {"ok": True, "elapsed_ms": 3, "parts": {"a": dict(leak, **box), "b": dict(whole, **box)}, "lights": 1,
+           "warnings": ["w1"], "log": ["x = 1"], "written": ["f.png"], "visibility": {"width": 8}}
+    a = "a: F=5 WT=NO vol=1 B=4 NM=0 open_at=[0,1,0.5] bbox=[0,0,0]..[1,2,0.5]"
+    b = "b: F=6 WT=ok pieces=2 g=1 vol=1 bbox=[0,0,0]..[1,2,0.5]"
+    check(m.told(rep) == ["warning: w1", "- " + a, "- " + b, "x = 1", 'visibility: {"width":8}'], "told: a report in lines")
+    check(m.told(rep, "m_0", True) == ["m_0: warning: w1", "m_0 " + a, "m_0: x = 1", 'm_0: visibility: {"width":8}'],
+          "told: one of several, only what leaks")
+    check(m.told({"ok": False, "error": "line 1"}, "m_1") == ["m_1: error: line 1"], "told: an error")
+    three = {"x_%d" % i: dict(whole, bbox_min=[i, 0, 0], bbox_max=[i + 1 + i % 2, 1, 1]) for i in range(3)}
+    check(m.told({"parts": three}) == ["- x_0..2: F=6 WT=ok pieces=2 g=1 vol=1 bbox=[0,0,0]..[3,1,1] sizes vary"], "told: alike parts in one line")
+
+
 def test_live_waits_for_its_own_script(d):
     """What ends just after a save may be the build of the script before it."""
     m = load_server()
@@ -780,6 +799,7 @@ def main():
         test_small_preview()
         test_set_values()
         test_fold_copies()
+        test_told()
         test_live_waits_for_its_own_script(d)
         test_bad_workdir(d)
         test_home_paths(d)

@@ -89,11 +89,12 @@ An agent pays tokens for every call, so `eval` also builds many models at once, 
 - `out_dir` writes `out_dir/<name>.<ext>`, or `out_dir/<name>_<k>.<ext>` for variant k (from 0);
   `ext` is a list of `glb` (the default), `stl`, `obj`, `3mf`, `fbx`, `png`. A lone `script` is named `model`.
 
-The result is one line `N/M ok; files: ...`, then one compact JSON line per model with its `name`.
+The result is one line `N/M ok; files: ...`, then for each model its errors, warnings
+and parts, a line each as in the report of one script, after the model's name: `small_0 table: F=282 WT=ok vol=...`.
 A failing model does not stop the others; the call is marked as an error if any failed. Building
-20 size and colour variants of a table with `sets` costs about 92 tokens a model, against 243 in 20 calls with the
+20 size and colour variants of a table with `sets` costs about 66 tokens a model, against 243 in 20 calls with the
 whole script and 105 in 20 calls with `edits` (`bench/tokens.py`, which says how it counts). Different scripts in one
-call save calls but no tokens: the 32 scripts of `bench/tasks` cost 208 a model against 192.
+call save calls more than tokens: the 32 scripts of `bench/tasks` cost 183 a model against 192.
 
 ## Paths
 
