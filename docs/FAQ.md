@@ -206,6 +206,12 @@ same call. `yup=true` rotates a Y-up file into Bob's Z-up space; a GLB is turned
 its own adds all of them under their names. Colours and the other factors of a material come along,
 textures and animation do not.
 
+The vertex colours of a GLB or glTF (`COLOR_0`) come along too, times the colour of the material. A part
+has one material, so `parts=true`, which is also what `bob eval file.glb` and `convert` do, adds a mesh of
+several colours as one part for each (`name_color1`, `name_color2`, ...). These are open surfaces: for
+booleans or a closed solid use `load()` or `part=`, which keep the mesh whole in the mean of its colours.
+A mesh of more than 64 colours, as with a gradient, is not split.
+
 `.blend` is not a mesh format Bob reads. `load("file.blend")` stops with
 `unsupported mesh format`. The same applies to STEP, which Bob writes only. An optional
 [STEP inspector](STEP_INSPECTION.md) can list solids in a STEP file; it does not import the
