@@ -98,6 +98,10 @@ def read_vec3(doc, binary, index):
     return [struct.unpack_from('<3f', binary, start + i * stride) for i in range(count)]
 
 
+def floats32(raw):
+    return memoryview(raw).cast('f') if sys.byteorder == 'little' else struct.unpack(f'<{len(raw) // 4}f', raw)
+
+
 def box_uvs(pos, nrm, scale):
     """The UV of each vertex, packed: on the plane its normal faces most, as in render.rt `tri`, with v flipped
     for glTF's top-left origin. Bob's x, y, z are x, -z, y here (the inverse of `yup` in src/export.rt)."""
@@ -113,7 +117,11 @@ def box_uvs(pos, nrm, scale):
             u, v = x, z
         add(u / scale)
         add(v / scale)
-    return struct.pack(f'<{len(uvs)}f', *uvs)
+    raw = struct.pack(f'<{len(uvs)}f', *uvs)
+    values32 = floats32(raw)
+    if not all(map(math.isfinite, values32)):
+        raise ValueError('value outside the finite float32 range')
+    return raw
 
 
 def script_unit(doc):
@@ -210,12 +218,13 @@ def add_uvs(doc, binary, scale=1.0, double_sided=False):
             own = [dict(prim, attributes=dict(prim['attributes'])) for prim in mesh['primitives']] if k else None
             for i, raw in zip(at, packed):
                 binary.extend(b'\0' * (-len(binary) % 4))
-                uvs = struct.unpack(f'<{len(raw) // 4}f', raw)
+                uvs = floats32(raw)
+                u, v = uvs[::2], uvs[1::2]
                 doc.setdefault('bufferViews', []).append({'buffer': 0, 'byteOffset': len(binary), 'byteLength': len(raw), 'target': 34962})
                 binary.extend(raw)
                 doc.setdefault('accessors', []).append({
                     'bufferView': len(doc['bufferViews']) - 1, 'componentType': FLOAT, 'count': len(uvs) // 2, 'type': 'VEC2',
-                    'min': [min(uvs[::2]), min(uvs[1::2])], 'max': [max(uvs[::2]), max(uvs[1::2])]})
+                    'min': [min(u), min(v)], 'max': [max(u), max(v)]})
                 target = own[i] if own else mesh['primitives'][i]
                 target['attributes']['TEXCOORD_0'] = len(doc['accessors']) - 1
                 done += 1

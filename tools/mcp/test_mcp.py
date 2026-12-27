@@ -506,6 +506,19 @@ def test_thin_png_shrink(d):
           "png: thin RGBA banner shrinks to 400x1 with alpha preserved")
 
 
+def test_png_filters():
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    m = load_server()
+    a, b = bytes([0, 127, 255]), bytes([255, 129, 255])
+    total = bytes((x + y) & 255 for x, y in zip(a, b))
+    for w, h, raw, want in ((2, 1, b"\1" + a + b, [a + total]), (1, 2, b"\2" + a + b"\2" + b, [a, total])):
+        header = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+        check(m.png_read(data)[4] == want, "png: filter %d adds without carry between bytes" % raw[0])
+
+
 def test_preview_edges():
     m = load_server()
     for ch in (3, 4):
@@ -528,16 +541,30 @@ def test_preview_edges():
     rows = [bytes((x * x + 91 * x * y + 7 * y) & (255 if x % 4 < 3 else x) for x in range(23 * 4)) for y in range(17)]
     kept = m.png_read(m.png_write(23, 17, 4, 6, rows))[4]
     check(kept == rows, "png: written and read again")
-    for k in (2, 3, 5, 30):
-        w, h, small = m.png_shrink(23, 17, 4, rows, k)
+
+    def check_boxes(rows, k):
+        width, height = len(rows[0]) // 4, len(rows)
+        w, h, small = m.png_shrink(width, height, 4, rows, k)
+        check((w, h) == (max(1, width // k), max(1, height // k)), "png: %dx%d by %d" % (width, height, k))
         for oy in range(h):
             for ox in range(w):
-                box = [rows[y][4 * x:4 * x + 4] for y in range(oy * k, 17 if oy == h - 1 else oy * k + k)
-                       for x in range(ox * k, 23 if ox == w - 1 else ox * k + k)]
+                box = [rows[y][4 * x:4 * x + 4] for y in range(oy * k, height if oy == h - 1 else oy * k + k)
+                       for x in range(ox * k, width if ox == w - 1 else ox * k + k)]
                 a = sum(p[3] for p in box)
                 want = [(sum(p[c] * p[3] for p in box) + a // 2) // a if a else 0 for c in range(3)] + [(a + len(box) // 2) // len(box)]
                 if list(small[oy][4 * ox:4 * ox + 4]) != want:
                     check(False, "png: box %d, %d of factor %d" % (ox, oy, k))
+
+    for k in (2, 3, 5, 30):
+        check_boxes(rows, k)
+    opaque = [bytearray(r[:24]) for r in rows[:6]]
+    for r in opaque:
+        r[3::4] = b"\xff" * 6
+    check_boxes(opaque, 2)
+    check_boxes(opaque[:-1], 2)
+    check_boxes([r[:-4] for r in opaque], 2)
+    opaque[2][3] = 0
+    check_boxes(opaque, 2)
 
 
 def test_batch_output_case(d):
@@ -795,6 +822,7 @@ def main():
         test_timeout_and_cancel(d)
         test_cancel_before_worker_starts()
         test_thin_png_shrink(d)
+        test_png_filters()
         test_preview_edges()
         test_small_preview()
         test_set_values()

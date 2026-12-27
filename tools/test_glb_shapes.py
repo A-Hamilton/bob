@@ -108,6 +108,9 @@ class Shapes(unittest.TestCase):
             doc, binary = {'accessors': [], 'bufferViews': []}, bytearray()
             with self.assertRaises(OverflowError):
                 vectors(doc, binary, [(0, 0, -4e38)], bounds=bounds)
+            for x in (math.inf, -math.inf, math.nan):
+                with self.assertRaisesRegex(ValueError, 'finite float32'):
+                    vectors(doc, binary, [(0, x, 0)], bounds=bounds)
             self.assertEqual((doc['accessors'], doc['bufferViews'], binary), ([], [], b''))
             vectors(doc, binary, [(0, 0, 3.4e38)], bounds=bounds)
             self.assertEqual(binary, struct.pack('<3f', 0, 0, 3.4e38))
