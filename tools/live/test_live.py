@@ -40,6 +40,24 @@ def glb(doc):
 
 
 class Startup(unittest.TestCase):
+    def test_named_files_watches_all_loaded_asset_formats(self):
+        src = """
+a = load("mesh.glb")
+b = load('alt.GLTF')
+c = load("part.3mf")
+d = load("scan.ply")
+e = load("shape.off")
+f = load("old.obj")
+g = load("print.stl")
+h = box(1) | mat(texture="albedo.png", bump_tex="bump.HDR")
+# ignore unrelated strings
+note = "readme.md"
+"""
+        self.assertEqual(
+            live.named_files(src),
+            ["albedo.png", "alt.GLTF", "bump.HDR", "mesh.glb", "old.obj", "part.3mf", "print.stl", "scan.ply", "shape.off"],
+        )
+
     def test_a_script_run_from_another_folder_is_another_preview(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as e:
             script = os.path.join(d, "mug.pipe")
