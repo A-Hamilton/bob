@@ -4,28 +4,30 @@
 
 use crate::at::cold::{At, AtMut, StrSpan};
 use crate::conv::{Shift, Strict, ToF64, ToU32};
+use crate::export::level;
 use crate::lang::{hex, lin};
 use crate::math::*;
 use crate::mesh::*;
 use crate::rig::Quat;
 use crate::num::parse_f64;
 use crate::text::{after, ends, find as find_text, has, nth, starts, is, parse_usize, st, which, Fail};
-use crate::uv::{byte, inflate};
+use crate::uv::{byte, corners, inflate};
 
 /// The parts of a file with their names.
 pub type Parts = Vec<(String, BoxMesh)>;
 
 /// The most colours that a part is split into by those of its vertices; one with more has their mean.
 const COLOURS: usize = 64;
+/// One of these with its name, and the place of the part in `parts`.
+type Shade = (usize, (String, BoxMesh));
 
 /// A file that load() read.
 #[derive(Drop, Default)]
 pub struct Loaded {
     pub path: String,
     pub parts: Parts,
-    /// For a part of more than one colour, its place in `parts` and one part for each, which
-    /// load(parts=true) adds in its stead.
-    pub shades: Vec<(usize, Parts)>,
+    /// The colours of parts of more than one, which load(parts=true) adds in their stead.
+    pub shades: Vec<Shade>,
     /// The unit of its numbers, "" if it does not say.
     pub unit: String,
     /// Whether the file is broken or cut short.
@@ -88,20 +90,6 @@ impl Loaded {
         if !self.bad {
             self.parts.put((s, m));
         }
-    }
-
-    /// Takes `split` as the colours of the last part, with its name and a number.
-    #[inline(never)]
-    fn shade(&mut self, split: Vec<BoxMesh>) {
-        let of = self.parts.len().minus(1);
-        let mut named = Vec::new();
-        for m in split {
-            calm();
-            let mut s = st(&self.parts.at(of).0);
-            put!(s, "_color", named.len().plus(1));
-            named.put((s, m));
-        }
-        self.shades.put((of, named));
     }
 }
 
@@ -413,13 +401,11 @@ impl<'a> Gltf<'a> {
         let t = j.int(a, k!("componentType")).wrapping_sub(5120);
         let size = *SIZES.at(t & 7) as usize;
         let (count, mut step) = (whole(a, k!("count")), whole(v, k!("byteStride")));
-        let tight = step == 0;
-        // A colour may have an alpha, which is stepped over.
-        let wide = if w!("VEC4").is(j.text(j.get(a, k!("type")))) { 4 } else { n };
-        let mut i = whole(v, k!("byteOffset")).wrapping_add(whole(a, k!("byteOffset")));
-        if tight {
-            step = size.wrapping_mul(wide);
+        if step == 0 {
+            // A colour may have an alpha, which is stepped over.
+            step = size.wrapping_mul(if w!("VEC4").is(j.text(j.get(a, k!("type")))) { 4 } else { n });
         }
+        let mut i = whole(v, k!("byteOffset")).wrapping_add(whole(a, k!("byteOffset")));
         // The highest number of the type may stand for 1.
         let top = if t < 4 && w!("true").is(j.text(j.get(a, k!("normalized")))) { (if size == 1 { 255usize } else { 65535 }).rsh(1u32.minus((t & 1).u32())).f64() } else { 1.0 };
         if t > 6 || count > b.len() || i.saturating_add(step.saturating_mul(count.saturating_sub(1))).saturating_add(size.wrapping_mul(n)) > b.len() {
@@ -535,19 +521,24 @@ impl<'a> Gltf<'a> {
                 self.material(k, &mut m.mat);
             }
             let mut colors = self.values(j.int(j.get(*p, k!("attributes")), k!("COLOR_0")), 3);
-            let mut split = Vec::new();
+            let (at, from) = (got.parts.len(), got.shades.len());
             if !got.bad && !m.faces.is_empty() && colors.len() == m.verts.len() {
                 // They are times the colour of the material, and without one they are on white.
-                let base = if k == NO { V3::splat(rl(1.0)) } else { m.mat.color };
-                let (mean, parts) = shading(&colors, &m, base, got);
-                m.mat.color = base.hadamard(mean);
-                split = parts;
+                if k == NO {
+                    m.mat.color = V3::splat(rl(1.0));
+                }
+                let mean = shading(&colors, &m, &mut got.shades);
+                m.mat.color = m.mat.color.hadamard(mean);
+                got.go(colors.len().times(got.shades.len().minus(from)));
             }
             free!(colors);
-            let at = got.parts.len();
             got.add(&name, m);
-            if got.parts.len() > at && !split.is_empty() {
-                got.shade(split);
+            if let Some(p) = got.parts.get(at) {
+                for (k, s) in got.shades.iter_mut().skip(from).enumerate() {
+                    calm();
+                    s.0 = at;
+                    put!(s.1.0, &p.0, "_color", k.up());
+                }
             }
         }
         free!(name);
@@ -555,82 +546,61 @@ impl<'a> Gltf<'a> {
 }
 
 /// The mean over the area of `m` of the colours `c` of its vertices, each triangle in that of its
-/// corners, and, if the triangles have 2 to `COLOURS` colours, a mesh of each in that colour times `base`.
+/// corners. If the triangles have 2 to `COLOURS` colours, `out` gets a mesh of each in that, with a number for it.
 #[inline(never)]
-fn shading(c: &Vec<V3>, m: &Mesh, base: V3, got: &mut Loaded) -> (V3, Vec<BoxMesh>) {
-    let n = m.verts.len();
-    // 0 to 1, and 0 for what is no number.
-    let part = |x: Real| if x >= rl(1.0) { rl(1.0) } else if x > rl(0.0) { x } else { rl(0.0) };
-    // Steps of 255 in the root of the light are about even to the eye.
-    let step = |x: Real| (x.sqrt() * rl(255.0) + rl(0.5)).to_usize();
-    let (mut keys, mut found, mut of): (Vec<usize>, Vec<V3>, Vec<usize>) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut sum, mut area) = (V3::zero(), rl(0.0));
-    for f in &m.faces {
+fn shading(c: &Vec<V3>, m: &Mesh, out: &mut Vec<Shade>) -> V3 {
+    let (one, from, mut uvs) = (V3::splat(rl(1.0)), out.len(), Vec::new());
+    let (mut sum, mut area, mut many) = (V3::zero(), rl(0.0), false);
+    for (i, f) in m.faces.iter().enumerate() {
         calm();
-        let (a, b, d) = (*f.at(0) as usize, *f.at(1) as usize, *f.at(2) as usize);
-        if a >= n || b >= n || d >= n {
+        if f.iter().any(|v| *v as usize >= c.len()) {
             // finish() says what is wrong with the file.
-            return (V3::splat(rl(1.0)), Vec::new());
+            break;
         }
-        let v = c.at(a).add(*c.at(b)).add(*c.at(d)).mul(rl(1.0) / rl(3.0));
-        let v = v3(part(v.x), part(v.y), part(v.z));
-        let p = *m.verts.at(a);
-        let size = m.verts.at(b).sub(p).cross(m.verts.at(d).sub(p)).len();
+        let f = [*f.at(0), *f.at(1), *f.at(2)];
+        let (v, p) = (corners(c, &f), corners(&m.verts, &f));
+        // 0 to 1, and 0 for what is no number.
+        let v = v[0].add(v[1]).add(v[2]).mul(one.x / rl(3.0)).max(V3::zero()).min(one);
+        let size = fmax(p[1].sub(p[0]).cross(p[2].sub(p[0])).len(), rl(1e-300));
         sum = sum.add(v.mul(size));
         area += size;
-        if keys.len() <= COLOURS {
-            let key = step(v.x) | step(v.y) << 8 | step(v.z) << 16;
-            let mut g = 0;
-            while g < keys.len() && *keys.at(g) != key {
-                calm();
-                g = g.plus(1);
-            }
-            if g == keys.len() {
-                keys.put(key);
-                found.put(v);
-            }
-            of.put(g);
-        }
-    }
-    let mean = if area > rl(0.0) { sum.mul(rl(1.0) / area) } else { *found.at(0) };
-    let mut split = Vec::new();
-    if keys.len() > 1 && keys.len() <= COLOURS && got.go(n.times(keys.len())) {
-        for g in 0..keys.len() {
+        // Steps of 255 in the root of the light are about even to the eye.
+        let key = [v.x, v.y, v.z].iter().fold(0usize, |k, x| k << 8 | level(x.sqrt(), false) as usize);
+        let mut g = from;
+        while g < out.len() && out.at(g).0 != key {
             calm();
+            g = g.up();
+        }
+        many = many || g == from.plus(COLOURS);
+        if many {
+            continue;
+        }
+        if g == out.len() {
             let mut s = Mesh::new();
             replace_by(&mut s.mat, m.mat.clone());
-            s.mat.color = base.hadamard(*found.at(g));
-            let mut on = Vec::new();
-            // Only the vertices that its triangles have.
-            let mut to = vec![u32::MAX; n];
-            for i in 0..of.len() {
-                calm();
-                if *of.at(i) != g {
-                    continue;
-                }
-                let mut t = [0u32; 3];
-                for k in 0..3usize {
-                    calm();
-                    let v = *m.faces.at(i).at(k) as usize;
-                    if *to.at(v) == u32::MAX {
-                        *to.at_mut(v) = s.add_vert(*m.verts.at(v));
-                    }
-                    *t.at_mut(k) = *to.at(v);
-                }
-                s.tri(t[0], t[1], t[2]);
-                // Three points and three UVs of each triangle, as `uv::face` puts them.
-                for q in m.mat.uv().iter().skip(i.times(6)).take(6) {
-                    calm();
-                    on.put(*q);
-                }
+            s.mat.color = m.mat.color.hadamard(v);
+            out.put((key, (String::new(), s)));
+            uvs.put(Vec::new());
+        }
+        let s = &mut out.at_mut(g).1.1;
+        let [a, b, d] = p.map(|p| s.add_vert(p));
+        s.tri(a, b, d);
+        // Three points and three UVs of each triangle, as `uv::face` puts them.
+        if let Some(x) = m.mat.uv().get(i.times(6)..i.times(6).plus(6)) {
+            for q in x {
+                uvs.at_mut(g.minus(from)).put(*q);
             }
-            s.mat.set(None, on);
-            split.put(s);
-            free!(to);
         }
     }
-    free!(keys, found, of);
-    (mean, split)
+    for (k, uv) in uvs.iter_mut().enumerate() {
+        calm();
+        out.at_mut(from.plus(k)).1.1.mat.set(None, std::mem::take(uv));
+    }
+    if many || out.len() == from.up() {
+        out.truncate(from);
+    }
+    free!(uvs);
+    sum.mul(one.x / area)
 }
 
 /// The parts of a glTF file, Z up: one for each mesh that a node of its scene shows, by the name of the
