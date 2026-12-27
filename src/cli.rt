@@ -2,7 +2,7 @@
 
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::lang::*;
 use crate::math::*;
@@ -490,9 +490,9 @@ fn numbered(path: &str, k: usize) -> String {
 
 
 /// Reads the pictures the scene names (paths from the working directory): the textures, then
-/// the environment. Those that are among the `old` ones are taken from there.
+/// the environment. Those that are among the `files` are taken from there, and the other pictures there go.
 #[unconfined]
-fn load_images(sc: &mut Scene, old: &mut Vec<Img>) -> Result<(), Fail> {
+fn load_images(sc: &mut Scene, files: &mut Vec<Box<read::Loaded>>) -> Result<(), Fail> {
     if !sc.images.is_empty() {
         return Ok(());
     }
@@ -502,94 +502,86 @@ fn load_images(sc: &mut Scene, old: &mut Vec<Img>) -> Result<(), Fail> {
     }
     sc.tex.put(st(&sc.world.hdri));
     let small = sc.uv_maps();
+    let mut wanted = Vec::new();
     for (i, f) in sc.tex.iter().enumerate() {
         if !f.is_empty() {
             let color = |m: &Material| m.ti[0] as usize == i.up();
             let color = sc.parts.iter().any(|p| color(&p.1.mat)) || color(&sc.render.ground_mat);
-            let of = cat!(usize::from(small).times(2).plus(usize::from(color)), f);
-            let j = old.iter().position(|im| is(&im.of, &of));
-            sc.images.put(j.map_or_else(|| Img::new(of), |j| old.swap_remove(j)));
+            wanted.put((st(f), usize::from(small).times(2).plus(usize::from(color)).plus(4)));
         }
     }
     // What is left makes room.
-    old.clear();
-    read_images(&mut sc.images, if sc.render.threads > 0 { sc.render.threads } else { cores() })
+    keep(files, Some(&wanted), "");
+    fetch(&wanted, files, sc.render.threads, false)?;
+    for w in &wanted {
+        if let Some(im) = files.iter().find(|f| f.is(w)).and_then(|f| f.im.as_ref()) {
+            sc.images.put(im.clone());
+        }
+    }
+    free!(wanted);
+    Ok(())
 }
 
-/// Reads those of `ims` that are not there yet, several at a time.
+/// Leaves of `files` those of the pictures that are `wanted`, with all meshes, or without that those that are as they
+/// were and that the script `src` names.
 #[unconfined]
 #[inline(never)]
-fn read_images(ims: &mut Vec<Img>, threads: usize) -> Result<(), Fail> {
-    let n = ims.len();
-    let all = Mutex::new(ims);
-    each(n, threads, &|i| {
-        let mut im = Img::default();
-        change(&all, i, &mut im);
-        let r = if im.w == 0 { read_image(&mut im) } else { Ok(()) };
-        change(&all, i, &mut im);
-        r
-    })
+fn keep(files: &mut Vec<Box<read::Loaded>>, wanted: Option<&Vec<(String, usize)>>, src: &str) {
+    let mut i = 0;
+    while let Some(f) = files.get(i) {
+        if match wanted {
+            Some(all) => f.how == 0 || all.iter().any(|w| f.is(w)),
+            None => has(src, &f.path) && f.key == path_key(&f.path, true),
+        } {
+            i = i.up();
+        } else {
+            let_go(files.swap_remove(i));
+        }
+    }
 }
 
-/// Changes `im` for number `i` of `all`.
-#[inline(never)]
-fn change(all: &Mutex<&mut Vec<Img>>, i: usize, im: &mut Img) {
-    std::mem::swap(im, all.lock().at_mut(i));
-}
-
-/// Reads the files that the script asked for, each with its line, several at a time.
+/// Reads the files that are `wanted` and not there, several at a time: pictures, with what is `Loaded::how` for them, or if there
+/// are `lines` meshes, with the line of the script. Gives the first error by their order.
 #[unconfined]
 #[inline(never)]
-fn read_files(wanted: &Vec<(String, usize)>, assets: &mut Vec<read::Loaded>, threads: usize) -> Result<(), Fail> {
-    let all = Mutex::new(assets);
-    each(wanted.len(), threads, &|i| {
-        let (path, line) = wanted.at(i);
-        let f = load_file(st(path)).map_err(|e| words!(w!("line "), line, w!(": "), e))?;
-        all.lock().put(f);
-        Ok(())
-    })
-}
-
-/// Does `f` for each number below `n`, several at a time. Gives the first error, by the numbers.
-#[unconfined]
-#[inline(never)]
-fn each(n: usize, threads: usize, f: &(dyn Fn(usize) -> Result<(), Fail> + Sync + Unconditional)) -> Result<(), Fail> {
+fn fetch(wanted: &Vec<(String, usize)>, files: &mut Vec<Box<read::Loaded>>, threads: usize, lines: bool) -> Result<(), Fail> {
     let next = AtomicUsize::new(0);
-    let bad = Mutex::new((usize::MAX, Ok(())));
-    render::crew(threads.min(n), &|| {
+    let all = Mutex::new((files, usize::MAX, Ok(())));
+    render::crew((if threads > 0 { threads } else { cores() }).min(wanted.len()), &|| {
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
-            if i >= n {
-                break;
+            let Some(w) = wanted.get(i) else { break };
+            if !lines && all.lock().0.iter().any(|f| f.is(w)) {
+                continue;
             }
-            if let Err(e) = f(i) {
-                let mut bad = bad.lock();
-                if i < bad.0 {
-                    *bad = (i, Err(e));
-                }
+            let (path, n) = w;
+            let r = if lines { load_file(st(path)).map_err(|e| words!(w!("line "), n, w!(": "), e)) } else { read_image(path, *n) };
+            let mut all = all.lock();
+            match r {
+                Ok(f) => all.0.put(f),
+                Err(e) if i < all.1 => (all.1, all.2) = (i, Err(e)),
+                _ => {}
             }
         }
     });
-    bad.into_inner().1
+    all.into_inner().2
 }
 
-/// Reads the picture that `im.of` names.
+/// Reads the picture at `path`.
 #[unconfined]
 #[inline(never)]
-fn read_image(im: &mut Img) -> Result<(), Fail> {
-    let how = byte(im.of.as_bytes(), 0);
-    let mut f = st(im.path());
-    let key = path_key(&f, true);
-    let mut d = read_bytes("can't read the picture ", &f)?;
-    if !(if d.starts_with(b"\x89PNG") { decode_png(&d, how & 1 == 1, im) } else { decode_hdr(&d, im) }) {
-        return Err(words!(m!("can't read the picture "), f, m!(": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)")));
+fn read_image(path: &str, how: usize) -> Result<Box<read::Loaded>, Fail> {
+    let mut im = Img::default();
+    let key = path_key(path, true);
+    let mut d = read_bytes("can't read the picture ", path)?;
+    if !(if d.starts_with(b"\x89PNG") { decode_png(&d, how & 1 == 1, &mut im) } else { decode_hdr(&d, &mut im) }) {
+        return Err(words!(m!("can't read the picture "), path, m!(": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)")));
     }
-    im.key = key;
-    free!(d, f);
+    free!(d);
     if how & 2 == 2 {
-        shrink(im);
+        shrink(&mut im);
     }
-    Ok(())
+    Ok(Box::new(read::Loaded { path: st(path), how, key, im: Some(Arc::new(im)), ..Default::default() }))
 }
 
 /// Radiance .hdr (run-length or flat scanlines), in linear light.
@@ -686,8 +678,6 @@ fn cores() -> usize {
 #[unconfined]
 fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: usize, again: bool) -> Result<(), Fail> {
     if again {
-        // Pictures take long to read: those that the frame before had too are taken from it.
-        it.old = std::mem::take(&mut it.scene.images);
         eval_loaded(it, src, o, at, n, fps).map_err(|e| words!(w!("frame "), at.to_usize(), w!(": "), e))?;
     }
     let sc = &mut it.scene;
@@ -704,7 +694,7 @@ fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: 
     if sc.render.spp > 1 << 16 {
         return Err(m!("render: spp is at most 65536").fail());
     }
-    load_images(sc, &mut it.old)
+    load_images(sc, &mut it.assets)
 }
 
 /// Milliseconds since `start`.
@@ -769,7 +759,6 @@ fn picture(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize)
         // In a box: a move of a scene copies 1,400 bytes.
         let mut was = Box::new(Scene::new());
         std::mem::swap(&mut *was, &mut it.scene);
-        std::mem::swap(&mut was.images, &mut it.scene.images);
         let (mut far, mut at, mut r) = (rl(0.0), open * 0.4, Ok(()));
         while at < open * 1.1 && r.is_ok() {
             r = prepare_frame(it, src, o, now + at, n, fps, true);
@@ -1065,11 +1054,11 @@ fn animated(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize,
 /// each with its strands after it.
 #[unconfined]
 #[inline(never)]
-fn coats(sc: &mut Scene, chosen: &Vec<usize>, start: std::time::Instant, held: &mut Held) -> Result<Vec<usize>, Fail> {
+fn coats(sc: &mut Scene, chosen: &Vec<usize>, start: std::time::Instant, held: &mut Held, files: &mut Vec<Box<read::Loaded>>) -> Result<Vec<usize>, Fail> {
     let much = |sc: &Scene, i: usize| sc.parts.at(i).1.mat.fur().map_or(rl(0.0), |f| f.num[7]);
     let all = chosen.iter().fold(rl(0.0), |n, i| n + much(sc, *i));
     if all > rl(0.0) {
-        load_images(sc, &mut Vec::new())?;
+        load_images(sc, files)?;
         if sc.images.is_empty() {
             // As before, so that it can be asked again.
             empty(&mut sc.tex);
@@ -1197,13 +1186,6 @@ fn allowed(o: &Opts, n: usize, fps: usize, past: &Vec<u64>) -> Result<(), Fail> 
     Ok(())
 }
 
-/// Whether the script `src` names the file that had this key, and that is still as it was.
-#[unconfined]
-#[inline(never)]
-fn again(src: &str, path: &str, key: u64) -> bool {
-    has(src, path) && path_key(path, true) == key
-}
-
 /// Runs the script `src` read from `o.script`. `tag` goes first in its JSON line (a batch names the
 /// script there). `past` has the keys of the files that the batch has written, and `it` ran the script before: of what
 /// that has read, what this one names too need not be read again.
@@ -1213,17 +1195,9 @@ fn cmd_eval(o: &Opts, src: &Result<String, Fail>, tag: &str, past: &mut Vec<u64>
     let mut was = Interp::new();
     std::mem::swap(&mut was, it);
     let s = src.as_ref().map_or("", |s| s);
-    // The ones that are not wanted go with `was`.
-    for f in &mut was.assets {
-        if again(s, &f.path, f.key) {
-            it.assets.put(std::mem::take(f));
-        }
-    }
-    for im in &mut was.scene.images {
-        if again(s, im.path(), im.key) {
-            it.old.put(std::mem::take(im));
-        }
-    }
+    // Of the files, those that are still as they were.
+    keep(&mut was.assets, None, s);
+    std::mem::swap(&mut was.assets, &mut it.assets);
     let_go(was);
     let (mut chosen, mut written) = (Vec::new(), Vec::new());
     let r = eval_with(it, &mut chosen, &mut written, o, src, tag, past);
@@ -1279,7 +1253,7 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
         chosen.put(i);
     }
     let many = it.scene.parts.len();
-    let mut all = coats(&mut it.scene, chosen, t0, &mut Held::new())?;
+    let mut all = coats(&mut it.scene, chosen, t0, &mut Held::new(), &mut it.assets)?;
     for path in &o.outs {
         calm();
         let name = if o.format.is_empty() { st(path) } else { cat!('.', o.format) };
@@ -1290,7 +1264,7 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
             export::obj(&picked(&it.scene, &all))
         } else if to == 2 {
             if it.scene.uv_maps() {
-                load_images(&mut it.scene, &mut Vec::new())?;
+                load_images(&mut it.scene, &mut it.assets)?;
             }
             animated(&mut it, &all, src, o, n, fps)?
         } else if to < 99 {
@@ -1573,14 +1547,14 @@ fn load_gltf(data: &Vec<u8>, f: &mut read::Loaded) {
 /// Reads the mesh file at `path`.
 #[unconfined]
 #[inline(never)]
-fn load_file(path: String) -> Result<read::Loaded, Fail> {
+fn load_file(path: String) -> Result<Box<read::Loaded>, Fail> {
     let k = kind(&path, READS);
     if k > 99 {
         return Err(words!(m!("unsupported mesh format: "), path));
     }
     let key = path_key(&path, true);
     let mut data = read_bytes("reading ", &path)?;
-    let mut all = read::Loaded { key, path, parts: Vec::new(), shades: Vec::new(), unit: String::new(), bad: false, why: String::new(), left: data.len().times(32).plus(1 << 27) };
+    let mut all = Box::new(read::Loaded { key, path, left: data.len().times(32).plus(1 << 27), ..Default::default() });
     let f: &mut read::Loaded = &mut all;
     let mut m = Mesh::new();
     match k {
@@ -1710,7 +1684,7 @@ fn eval_loaded(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usi
     let mut res = eval_at(it, src, o, f, n, fps);
     while !it.missing_assets.is_empty() && rounds < 1000 {
         let wanted = std::mem::take(&mut it.missing_assets);
-        read_files(&wanted, &mut it.assets, if it.held.threads > 0 { it.held.threads } else { cores() })?;
+        fetch(&wanted, &mut it.assets, it.held.threads, true)?;
         rounds = rounds.plus(1);
         res = eval_at(it, src, o, f, n, fps);
     }
