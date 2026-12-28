@@ -520,12 +520,7 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
             let at = mid.min(boxes.len());
             let (b1, b2) = boxes.split_at_mut(at);
             let jobs = [(b1, from, sides[0], Vec::new()), (b2, from.plus(mid), sides[1], Vec::new())].map(Mutex::new);
-            let next = AtomicUsize::new(0);
-            crew(2, &|| {
-                let mut job = jobs[next.fetch_add(1, Ordering::Relaxed) % 2].lock();
-                let (from, at) = (job.1, job.2);
-                job.3 = split(&mut *job.0, from, deep, at, most, fork / 2);
-            });
+            among_all(2, &Share::Split(&jobs, deep, most, fork / 2));
             let sides = jobs.map(|job| job.into_inner().3);
             nodes.at_mut(0).start = sides[0].len().plus(1).u32_in();
             for side in sides {
@@ -3956,7 +3951,7 @@ fn next(i: usize) -> usize {
 /// Gives each separate piece of a part, whose triangles are `ts`, `tris` from `first` on and `attrs`
 /// from `from` on, a copy of its material `mt`, so that patterns can follow the piece and pieces can
 /// differ. `like` takes what is the same for pieces that look alike, 0 for those too simple to tell.
-#[inline(always)]
+#[inline(never)]
 fn pieces(m: &Mesh, vs: &Vec<V3>, ts: &Vec<u32>, tris: &Vec<Tri>, first: usize, attrs: &mut Vec<TriAttr>, from: usize, mt: &Material, at: Place, unit: Real, mats: &mut Vec<Material>, tex: &mut Vec<Place>, like: &mut Vec<u64>) {
     let base = mats.len();
     let n = ts.iter().fold(0, |n, i| n.max(*i)) as usize + 1;
@@ -4520,7 +4515,7 @@ fn order(c: &Ctx, kind: usize) -> Vec<usize> {
 /// `held` is what the pictures of a film share, filled in by the first. If it has `strands`, `hair` gets those for a
 /// file (see `grow`), and the picture is none to keep.
 #[inline(never)]
-pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant) -> Real + Unconditional), start: std::time::Instant, sum: &mut Past, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Image {
+pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: impl Fn(std::time::Instant) -> Real + Copy + Unconditional, start: std::time::Instant, sum: &mut Past, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Image {
     let rs = &sc.render;
     let w = if rs.width < 8 { 8 } else { rs.width };
     let h = if rs.height < 8 { 8 } else { rs.height };
@@ -5725,35 +5720,60 @@ impl Work<'_> {
 /// started (so a slow or descheduled thread holds up no one). Returns the rows in order.
 #[inline(never)]
 fn par_rows(h: usize, n: usize, threads: usize, work: &Work) -> Rows {
-    let next = AtomicUsize::new(0);
     let out: Mutex<Rows> = Mutex::new(vec![Vec::new(); h]);
-    crew(threads, &|| {
-        loop {
-            let mut y = next.fetch_add(n, Ordering::Relaxed);
-            if y >= h {
-                break;
-            }
-            let rows = work.rows(y);
-            let mut out = out.lock();
-            for r in rows {
-                *out.at_mut(y) = r;
-                y = y.up();
-            }
-        }
-    });
+    among_all(threads, &Share::Rows(work, h, n, &out));
     out.into_inner()
 }
 
-/// Runs f on each of some threads, and waits for all. The stacks have room for scripts, which may call
-/// themselves.
+/// One side of a node for `split`: its boxes, their first, their box and the one of their middles, and its nodes.
+type Half<'a> = Mutex<(&'a mut [Bin], usize, (Bin, Bin), Vec<Node>)>;
+
+/// What `crew` does here. One enum too, for the same reason.
+#[derive(Drop)]
+enum Share<'a, 'b> {
+    Rows(&'a Work<'a>, usize, usize, &'a Mutex<Rows>),
+    Split(&'a [Half<'b>; 2], usize, usize, usize),
+}
+
 #[inline(never)]
-pub fn crew(threads: usize, f: &(dyn Fn() + Sync + Unconditional)) {
+fn among_all(threads: usize, all: &Share) {
+    crew(threads, &|i: usize| {
+        match *all {
+            Share::Rows(work, h, n, out) => {
+                let mut y = i.times(n);
+                if y >= h {
+                    return false;
+                }
+                let rows = work.rows(y);
+                let mut out = out.lock();
+                for r in rows {
+                    *out.at_mut(y) = r;
+                    y = y.up();
+                }
+            }
+            Share::Split(jobs, deep, most, fork) => {
+                let Some(job) = jobs.get(i) else { return false };
+                let mut job = job.lock();
+                let (from, at) = (job.1, job.2);
+                job.3 = split(&mut *job.0, from, deep, at, most, fork);
+            }
+        }
+        true
+    });
+}
+
+/// Runs f on some threads, and waits for all: each takes the next number until f has nothing to do for it. The stacks have
+/// room for scripts, which may call themselves.
+#[inline(never)]
+pub fn crew(threads: usize, f: &(dyn Fn(usize) -> bool + Sync + Unconditional)) {
     // Where little is left for the stacks, the heap gives back what freed lists still hold: it does that when it is
     // refused memory. So much is not kept.
     let _ = Vec::<u8>::new().try_reserve_exact(1 << 26);
+    let next = AtomicUsize::new(0);
+    let next = &next;
     std::thread::scope(|scope| {
         for t in 0..threads {
-            scope.spawn_with_stack(1 << 23, move || f());
+            scope.spawn_with_stack(1 << 23, move || while f(next.fetch_add(1, Ordering::Relaxed)) {});
         }
     });
 }
