@@ -32,11 +32,10 @@ pub fn args() -> Vec<String> {
             for f in std::fs::read_dir(if dir.is_empty() { "." } else { dir }).into_iter().flatten().flatten() {
                 let f = f.file_name().to_string_lossy().into_owned();
                 if fits(name, &f) {
-                    let path = [dir, &f[..]].concat();
-                    let at = some.partition_point(|p| *p < path);
-                    some.insert(at, path);
+                    some.push([dir, &f[..]].concat());
                 }
             }
+            some.sort();
         }
         if some.is_empty() {
             some.push(a);
@@ -49,14 +48,43 @@ pub fn args() -> Vec<String> {
 /// Whether the name fits the pattern: `*` stands for any characters, `?` for one.
 #[cfg(windows)]
 fn fits(p: &str, s: &str) -> bool {
-    let (mut q, mut t) = (p.chars(), s.chars());
-    match (q.next(), t.next()) {
-        (None, None) => true,
-        (Some('*'), c) => fits(q.as_str(), s) || (c.is_some() && fits(p, t.as_str())),
-        (Some('?'), Some(_)) => fits(q.as_str(), t.as_str()),
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b) && fits(q.as_str(), t.as_str()),
-        _ => false,
+    let mut parts = p.split('*');
+    let mut name = s.chars();
+    let same = |a: char, b: Option<char>| b.is_some_and(|b| a == '?' || a.eq_ignore_ascii_case(&b));
+
+    // Before the first star and after the last, the positions are fixed.
+    if !parts.next().unwrap().chars().all(|a| same(a, name.next())) {
+        return false;
     }
+    let Some(end) = parts.next_back() else { return name.as_str().is_empty() };
+    if !end.chars().rev().all(|a| same(a, name.next_back())) {
+        return false;
+    }
+    if parts.clone().next().is_none() {
+        return true;
+    }
+
+    // Between stars take the first match, leaving as much as possible for the rest.
+    let folded = name.as_str().to_ascii_lowercase();
+    let mut name = folded.chars();
+    for part in parts {
+        if !part.contains('?') {
+            let Some((_, rest)) = name.as_str().split_once(&part.to_ascii_lowercase()) else { return false };
+            name = rest.chars();
+            continue;
+        }
+        loop {
+            let mut rest = name.clone();
+            if part.chars().all(|a| same(a, rest.next())) {
+                name = rest;
+                break;
+            }
+            if name.next().is_none() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The text of a script. Editors and shells on Windows also write UTF-16.
@@ -185,8 +213,12 @@ mod system {
         own[0] = 72;
         // SAFETY: both structures are as large as they say, and neither call keeps a pointer.
         unsafe {
-            GlobalMemoryStatusEx(all.as_mut_ptr());
-            K32GetProcessMemoryInfo(GetCurrentProcess(), own.as_mut_ptr(), 72);
+            if GlobalMemoryStatusEx(all.as_mut_ptr()) == 0 {
+                all[2] = 0;
+            }
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), own.as_mut_ptr(), 72) == 0 {
+                own[1] = 0;
+            }
         }
         (all[2] as usize / 1024, own[1] / 1024)
     }

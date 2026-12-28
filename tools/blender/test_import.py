@@ -2,6 +2,7 @@
 import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,33 @@ class BlenderOrigins(unittest.TestCase):
         part.keyframe_insert(data_path="location", frame=1)
         self.assertFalse(bob_import.place_origins([part], "base"))
         self.assertEqual(tuple(part.location), (0, 0, 0))
+
+
+class GlbReader(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "scene.glb"
+
+    def read(self, data):
+        self.path.write_bytes(data)
+        return bob_import.read_glb_json(self.path)
+
+    def glb(self, version=2, size=24, length=4, kind=b"JSON"):
+        return struct.pack("<4sIII4s", b"glTF", version, size, length, kind) + b"{}  "
+
+    def test_json_and_glb(self):
+        self.assertEqual(self.read(b"{}"), {})
+        self.assertEqual(self.read(self.glb()), {})
+        binary = struct.pack("<I4s", 4, b"BIN\0") + bytes(4)
+        self.assertEqual(self.read(self.glb(size=36) + binary), {})
+
+    def test_invalid_glb(self):
+        glb = self.glb()
+        for data in (glb[:11], glb[:19], glb[:-1], self.glb(kind=b"BIN\0"),
+                     self.glb(version=1), self.glb(size=20), self.glb(length=8)):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                self.read(data)
 
 
 class MaterialExtras(unittest.TestCase):
