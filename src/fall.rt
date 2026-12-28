@@ -16,7 +16,8 @@ use crate::conv::{Strict, ToF64, ToUsize};
 use crate::csg::{tri_box, Grid};
 use crate::math::*;
 use crate::mesh::*;
-use crate::rig::Quat;
+use crate::rig::{mark, mix, Quat};
+use crate::text::st;
 
 const O: Real = Real(0.0);
 
@@ -26,16 +27,9 @@ const PARTS: usize = 4;
 /// The most that is kept of paths: a million steps of single bodies.
 const MOST: usize = 3_000_000;
 
-/// What a script says of a part that falls, in its units and seconds.
-#[derive(Clone, Copy)]
-pub struct Way {
-    pub speed: V3,
-    pub spin: V3,
-    pub bounce: Real,
-    pub rub: Real,
-    pub density: Real,
-    pub mass: Real,
-}
+/// What a script says of a part that falls: its speed in m/s, its spin in radians per second, then (bounce, friction, 0)
+/// and (density in kg/m3, mass in kg, 0).
+pub type Way = [V3; 4];
 
 #[derive(Drop)]
 struct Body {
@@ -94,6 +88,8 @@ struct Touch {
 /// All that falls and what it falls on.
 #[derive(Drop)]
 pub struct Tumble {
+    /// The names of the parts that fall.
+    pub who: Vec<String>,
     bodies: Vec<Body>,
     /// The corners of the triangles that stand still. The first is the ground, which is not in the grid.
     walls: Vec<V3>,
@@ -101,8 +97,12 @@ pub struct Tumble {
     touches: Vec<Touch>,
     /// Three for each body and step: where it is and how it is turned.
     path: Vec<V3>,
+    /// Gravity, the length of a step, and that of a unit in metres.
     g: Real,
     h: Real,
+    unit: Real,
+    /// Where the lowest part starts.
+    low: Real,
     /// Whether nothing moves any more.
     pub rest: bool,
     /// The clip, frames and frames per second that it is for, and a number that tells what it was made of.
@@ -366,10 +366,11 @@ fn weigh(m: &Mesh, lo: &V3, d: &V3) -> (Real, V3, [V3; 3]) {
     (vol, mid, c)
 }
 
-/// The body that the mesh `m` falls as.
+impl Body {
+/// Makes it what the mesh `m` falls as.
 #[inline(never)]
-fn body(m: &Mesh, way: &Way) -> Body {
-    let mut b = still();
+fn fill(&mut self, m: &Mesh, way: &Way, unit: Real) {
+    let b = self;
     let (lo, hi) = m.bbox();
     let d = hi.sub_far(&lo);
     let much = d.len();
@@ -383,7 +384,7 @@ fn body(m: &Mesh, way: &Way) -> Body {
         shift(p, &b.from, rl(-1.0));
         b.size = fmax(b.size, p.len());
     }
-    let mass = if way.mass > O { way.mass } else { way.density * vol };
+    let mass = if way[3].y > O { way[3].y } else { way[3].x * unit * unit * unit * vol };
     b.light = 1.0 / mass;
     // The sums and the inertia, of a sheet as if it had a thickness.
     let (mut spread, mut heavy) = (Mat { m: [O; 12] }, Mat { m: [O; 12] });
@@ -421,7 +422,7 @@ fn body(m: &Mesh, way: &Way) -> Body {
         }
     }
     fewer(&mut b.pts);
-    b.l = way.spin;
+    b.l = way[1];
     turn(&heavy, &mut b.l);
     // The inverse of the inertia, by columns across the others.
     let k = 1.0 / heavy.det();
@@ -435,9 +436,9 @@ fn body(m: &Mesh, way: &Way) -> Body {
         }
     }
     b.free = within(&b.first, &b.easy, rl(1.0));
-    b.go[0][0] = way.speed;
-    (b.bounce, b.rub) = (way.bounce, way.rub);
-    b
+    shift(&mut b.go[0][0], &way[0], 1.0 / unit);
+    (b.bounce, b.rub) = (way[2].x, way[2].y);
+}
 }
 
 /// What stands still: a body with three corners that nothing moves.
@@ -470,41 +471,60 @@ fn better(a: &Body, b: &Body, mut c: V3, best: &mut (Real, V3)) {
 }
 
 impl Tumble {
-    /// The world in which the meshes of `falls` move and those of `stands` do not, nor the ground at `floor`. `g`
-    /// is gravity.
+    /// A world without anything, where a unit is `unit` metres long and gravity is `g` m/s2.
     #[inline(never)]
-    pub fn new(falls: &Vec<(Shared, Way)>, stands: &Vec<Shared>, floor: Real, g: Real, tag: V3, mark: u64) -> Tumble {
-        let mut bodies = Vec::new();
-        let mut h = rl(1.0) / 60.0;
-        for (m, way) in falls {
-            let b = body(m, way);
-            // Small things are quick.
-            h = fmin(h, fmax(fmin((b.size / g).sqrt() * 0.12, b.size * 0.7 / fmax(way.speed.len(), rl(1e-300))), rl(1.0) / 960.0));
-            bodies.push(b);
-        }
-        for b in bodies.iter_mut() {
-            // Half a part of a step behind: then what falls freely is right at the end of each.
-            b.go[0][0].z += g * h * 0.5 / PARTS.f64();
-        }
-        bodies.push(still());
-        let far = rl(1e6);
-        let mut walls = Vec::new();
-        for (x, y) in [(-far, -far), (far * 3.0, -far), (-far, far * 3.0)] {
-            walls.put(v3(x, y, floor));
-        }
-        let mut boxes = Vec::new();
-        for m in stands {
+    pub fn new(unit: Real, g: Real, tag: V3) -> Box<Tumble> {
+        let g = g / unit;
+        Box::new(Tumble { who: Vec::new(), bodies: Vec::new(), walls: filled(3, V3::zero()), grid: Grid::new(Vec::new()), touches: Vec::new(), path: Vec::new(), g, h: rl(1.0) / 60.0, unit, low: O, rest: false, tag, mark: 1 })
+    }
+
+    /// Adds the part `m`, which falls if it has a `way`.
+    #[inline(never)]
+    pub fn add(&mut self, name: &str, m: &Mesh, way: Option<&Way>) {
+        self.low = fmin(self.low, m.bbox().0.z);
+        self.mark = mark(&m.verts, self.mark);
+        let Some(way) = way else {
             let (mut vs, mut ts) = m.tri_mesh();
             for t in &ts {
-                let t = tri_points(&vs, t);
-                for p in t {
-                    walls.put(p);
+                for i in t {
+                    calm();
+                    self.walls.put(*vs.at(*i as usize));
                 }
-                boxes.put(tri_box(t[0], t[1], t[2]));
             }
             free!(vs, ts);
+            return;
+        };
+        for x in way {
+            calm();
+            self.mark = mix(self.mark, *x);
         }
-        Tumble { bodies, walls, grid: Grid::new(boxes), touches: Vec::new(), path: Vec::new(), g, h, rest: false, tag, mark }
+        self.who.put(st(name));
+        self.bodies.push(still());
+        let Some(b) = self.bodies.last_mut() else { return };
+        b.fill(m, way, self.unit);
+        // Small things are quick.
+        self.h = fmin(self.h, fmax(fmin((b.size / self.g).sqrt() * 0.12, b.size * 0.7 / fmax(b.go[0][0].len(), rl(1e-300))), rl(1.0) / 960.0));
+    }
+
+    /// To be called when all is there. The ground is at `floor`, or below all if that is above 1e29.
+    #[inline(never)]
+    pub fn ready(&mut self, floor: Real) {
+        let floor = if floor > rl(1e29) { self.low } else { floor };
+        self.mark = mix(self.mark, v3(self.g, floor, self.unit));
+        for b in self.bodies.iter_mut() {
+            // Half a part of a step behind: then what falls freely is right at the end of each.
+            b.go[0][0].z += self.g * self.h * 0.5 / PARTS.f64();
+        }
+        self.bodies.push(still());
+        for i in 0..count(3) {
+            // A triangle with sides far away.
+            *self.walls.at_mut(i) = v3(rl(if i == 1 { 3e6 } else { -1e6 }), rl(if i == 2 { 3e6 } else { -1e6 }), floor);
+        }
+        let mut boxes = Vec::new();
+        for t in self.walls.chunks_exact(3).skip(1) {
+            boxes.put(tri_box(t[0], t[1], t[2]));
+        }
+        replace_by(&mut self.grid, Grid::new(boxes));
     }
 
     /// Goes on until `t`, until all is at rest, or until it has taken too long.
@@ -527,13 +547,21 @@ impl Tumble {
         self.h * (self.path.len() / self.stride()).f64()
     }
 
-    /// Where body `i` is after step `k`, and how it is turned.
+    /// Adds `x` of where body `i` is after step `k` to `p`, and of how it is turned to `q`.
     #[inline(never)]
-    fn place(&self, i: usize, k: usize) -> (V3, Quat) {
-        match self.path.get(k.times(self.stride()).plus(i.times(3))..) {
-            Some([p, v, w, ..]) => (*p, Quat { w: w.x, v: *v }),
-            _ => (self.bodies.at(i).at, self.bodies.at(i).q),
+    fn place(&self, i: usize, k: usize, x: Real, p: &mut V3, q: &mut Quat) {
+        let b = self.bodies.at(i);
+        let k = k.times(self.stride()).plus(i.times(3));
+        let (mut at, mut o) = (b.at, b.q);
+        if k.plus(2) < self.path.len() {
+            at = *self.path.at(k);
+            o = Quat { w: self.path.at(k.plus(2)).x, v: *self.path.at(k.plus(1)) };
         }
+        shift(p, &at, x);
+        // The short way round.
+        let x = if q.w * o.w + q.v.dot_far(&o.v) < O { -x } else { x };
+        shift(&mut q.v, &o.v, x);
+        q.w += o.w * x;
     }
 
     /// How body `i` has moved after `t`.
@@ -541,13 +569,18 @@ impl Tumble {
     pub fn moved(&self, i: usize, t: Real) -> Mat {
         let f = fmin(t, self.time()) / self.h;
         let k = f.floor().to_usize();
-        let ((p, q), (p1, q1), x) = (self.place(i, k), self.place(i, k.up()), f - k.f64());
+        let x = f - k.f64();
+        let (mut p, mut q) = (V3::zero(), Quat { w: O, v: V3::zero() });
+        self.place(i, k, 1.0 - x, &mut p, &mut q);
+        self.place(i, k.up(), x, &mut p, &mut q);
         let b = self.bodies.at(i);
-        let mut m = frame(&q.toward(q1, x).mul(b.first), rl(1.0));
+        let mut m = frame(&q.unit().mul(b.first), rl(1.0));
         let mut by = b.from;
         turn(&m, &mut by);
-        let p = p.lerp(p1, x);
-        (m.m[3], m.m[7], m.m[11]) = (p.x - by.x, p.y - by.y, p.z - by.z);
+        shift(&mut p, &by, rl(-1.0));
+        for i in 0..count(3) {
+            *m.m.at_mut(i * 4 + 3) = p.axis(i);
+        }
         m
     }
 

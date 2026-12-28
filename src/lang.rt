@@ -2519,7 +2519,7 @@ impl Interp {
         self.timed = true;
         let [speed, spin] = [w!("speed"), w!("spin")].map(|w| a.vec3(99, w, V3::zero()));
         let [bounce, rub, density, mass, g, t] = [(w!("bounce"), 0.2), (w!("friction"), 0.5), (w!("density"), 1000.0), (w!("mass"), 0.0), (w!("gravity"), self.drops.g.get()), (w!("t"), self.drops.t.get())].map(|(w, x)| a.num(99, w, rl(x)));
-        let mut way = Way { speed, spin: spin.mul(PI / 180.0), bounce, rub, density, mass };
+        let mut way = [speed, spin.mul(PI / 180.0), v3(bounce, rub, rl(0.0)), v3(density, mass, rl(0.0))];
         let v = a.get(0, w!("parts")).unwrap_or(&Value::None);
         let first = self.drops.who.len();
         let r = if self.lone {
@@ -2533,7 +2533,7 @@ impl Interp {
         if self.drops.who.len() == first || !(all < rl(1e12) && bounce * (1.0 - bounce) >= rl(0.0) && fmin(fmin(rub, mass), g) >= rl(0.0) && density > rl(0.0)) {
             return Err(m!("drop: takes parts that have a name, bounce= from 0 to 1, friction=, gravity= and mass= from 0 and density= above 0: drop([\"ball\", \"brick\"], speed=(0,2,0))").fail());
         }
-        way.density = rl(-1.0);
+        way[3].x = rl(-1.0);
         if let Some(v) = a.kw(w!("on")) {
             self.names(v, &way);
         }
@@ -2563,58 +2563,40 @@ impl Interp {
     #[inline(never)]
     fn fall(&mut self) -> Result<(), Fail> {
         let d = std::mem::replace(&mut self.drops, Drops::none());
-        self.line = d.line;
-        let [f, n, fps] = self.time;
         let sc = &mut self.scene;
-        for (w, _) in &d.who {
-            if !sc.parts.iter().any(|p| named(&p.0, w) && sc.shown(&p.0)) {
-                return Err(words!(Line(d.line), m!(": drop: no part that is shown has the name '"), w, '\''));
-            }
-        }
-        let all = !d.who.iter().any(|x| x.1.density < rl(0.0));
-        let (mut who, mut falls, mut stands) = (Vec::new(), Vec::new(), Vec::new());
-        let unit = unit_mm(&sc.units) * 0.001;
-        let mut low = rl(0.0);
-        // What tells this world from others.
-        let mut mark = rig::mix(rig::mix(1, v3(d.g, d.floor, n)), v3(fps, rl(self.clip.f64()), unit));
-        for (i, (name, m)) in sc.parts.iter().enumerate() {
-            let (lo, hi) = m.bbox();
-            if !sc.shown(name) || !(lo.to(hi) > rl(1e-9) && lo.to(hi) < rl(1e9)) {
-                continue;
-            }
-            // The last line that names it counts.
-            let way = d.who.iter().rev().find(|x| named(name, &x.0)).map(|x| x.1);
-            if way.is_none() && !all {
-                continue;
-            }
-            low = fmin(low, lo.z);
-            if f == rl(0.0) {
-                mark = rig::mark(&m.verts, mark);
-            }
-            match way {
-                Some(mut x) if x.density > rl(0.0) => {
-                    for p in [x.speed, x.spin, v3(x.bounce, x.rub, x.density), v3(x.mass, x.mass, x.mass)] {
-                        mark = rig::mix(mark, p);
-                    }
-                    x.speed = x.speed.mul(1.0 / unit);
-                    x.density = x.density * unit * unit * unit;
-                    who.put(i);
-                    falls.push((m.clone(), x));
-                }
-                _ => stands.put(m.clone()),
-            }
-        }
-        if falls.len() > 1000 {
-            return Err(m!("drop: at most 1000 parts can fall").fail());
-        }
+        let [f, n, fps] = self.time;
         let tag = v3(rl(self.clip.f64()), n, fps);
-        if f != rl(0.0) && !self.world.as_ref().is_some_and(|w| w.tag == tag) {
+        if f == rl(0.0) {
+            let mut w = Tumble::new(unit_mm(&sc.units) * 0.001, d.g, tag);
+            for (name, _) in &d.who {
+                if !sc.parts.iter().any(|p| named(&p.0, name) && sc.shown(&p.0)) {
+                    return Err(words!(Line(d.line), m!(": drop: no part that is shown has the name '"), name, '\''));
+                }
+            }
+            let all = !d.who.iter().any(|x| x.1[3].x < rl(0.0));
+            for (name, m) in &sc.parts {
+                let (lo, hi) = m.bbox();
+                let size = lo.to(hi);
+                if sc.shown(name) && size > rl(1e-9) && size < rl(1e9) {
+                    // The last line that names it counts.
+                    match d.who.iter().rev().find(|x| named(name, &x.0)) {
+                        Some(x) => w.add(name, m, Some(&x.1).filter(|x| x[3].x > rl(0.0))),
+                        None if all => w.add(name, m, None),
+                        None => {}
+                    }
+                }
+            }
+            if w.who.len() > 1000 {
+                return Err(m!("drop: at most 1000 parts can fall").fail());
+            }
+            w.ready(d.floor);
+            if !self.world.as_ref().is_some_and(|o| o.mark == w.mark && o.tag == tag) {
+                std::mem::swap(&mut self.world, &mut Some(w));
+            }
+        } else if !self.world.as_ref().is_some_and(|w| w.tag == tag) {
             let first = self.back == rl(0.0);
             self.back = f;
             return Err(if first { fail(String::new()) } else { m!("drop: it has to be there at t=0 too").fail() });
-        }
-        if f == rl(0.0) && !self.world.as_ref().is_some_and(|w| w.mark == mark) {
-            self.world = Some(Box::new(Tumble::new(&falls, &stands, if d.floor == rl(1e30) { low } else { d.floor }, d.g / unit, tag, mark)));
         }
         self.back = rl(0.0);
         let Some(w) = &mut self.world else { return Ok(()) };
@@ -2626,21 +2608,20 @@ impl Interp {
         if f == rl(0.0) {
             sc.log.put(cat!(if w.rest { m!("drop: at rest after ") } else { m!("drop: still moving after ") }, Fixed(w.time(), 2), w!(" s")));
         }
-        for (k, i) in who.iter().enumerate() {
-            if t > rl(0.0) {
-                let m = w.moved(k, t);
-                let p = sc.parts.at_mut(*i);
-                let mut c = p.1.dup();
-                c.turn(&m);
-                replace_by(&mut p.1, shared(c));
-                if let Some(g) = &mut sc.glb_instances {
-                    if let Some(p) = g.placements.at_mut(*i) {
-                        p.transform = m.mul(&p.transform);
-                    }
+        for (k, name) in w.who.iter().enumerate() {
+            let Some(i) = sc.place(name) else { continue };
+            let m = w.moved(k, t);
+            let p = sc.parts.at_mut(i);
+            let mut c = p.1.dup();
+            c.turn(&m);
+            replace_by(&mut p.1, shared(c));
+            if let Some(g) = &mut sc.glb_instances {
+                if let Some(p) = g.placements.at_mut(i) {
+                    p.transform = m.mul(&p.transform);
                 }
             }
         }
-        free!(who, falls, stands);
+        let_go(d);
         Ok(())
     }
 
