@@ -272,11 +272,12 @@ pub(super) fn render(
     let a = &ctx.air;
     let mut air = Vec::new();
     if a.lit || a.much > super::rl(0.0) || a.low > super::rl(0.0) || a.wet > super::rl(0.0) {
+        let mat = materials.len().checked_sub(1).map_or(u32::MAX, |i| i as u32);
         air.push(Air {
             wind: xyz(a.wind, a.t.to_f32()),
             more: [a.low.to_f32(), a.wet.to_f32(), a.unit.to_f32(), if ctx.env.img.is_none() { 2.5 } else { 1.0 }, if a.rain { 0.85 } else { 0.45 }],
             // Depths of samples take 1 GB at most.
-            marks: [a.lit as u32, materials.len() as u32 - 1, spp.min(64).min((1 << 28) / (w * h)).max(1) as u32],
+            marks: [a.lit as u32, mat, spp.min(64).min((1 << 28) / (w * h)).max(1) as u32],
         });
     }
     let fall = ctx.fall.concat();
