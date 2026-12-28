@@ -176,8 +176,8 @@ models as the Linux program, byte for byte, and passes the other tests. A separa
   `bob render --out f.png --size 1920x1080 scene.pipe`; for 4K, `--size 3840x2160` or
   `render(size=(3840,2160))` in the script. Image size is at most 8,192×4,096 pixels in all.
 - To render on a graphics card there is [`bob-gpu`](../tools/gpu/README.md), a separate download. Its check has
-  passed on NVIDIA cards and, as reported by users, on one AMD card on Linux (Radeon 880M). AMD on Windows and all
-  other kinds of AMD card have not run yet, so AMD is still experimental.
+  passed on NVIDIA cards. Users also report that it passed on an AMD Radeon 880M on Linux and a Radeon RX 6900 XT
+  on Windows 11. AMD support is still experimental.
 - The Linux release binary does not publish a minimum RAM or OS version. Modeling fits on a small
   Linux machine; a large render needs RAM for the image, the BVH and the mesh. The programs for
   macOS need macOS 13 or later.

@@ -132,10 +132,9 @@ bob-gpu devices                             # the cards that it can use
 bob-gpu render --out house.png house.pipe
 ```
 
-Its check has passed on NVIDIA RTX 2050, 4070 and 4090 laptop cards, on Windows 11 and in WSL. A user
-reported that it passed on one AMD card too, a Radeon 880M on Linux. AMD on Windows and all other kinds of AMD card
-have not run yet, so AMD stays experimental: `bob-gpu check` [tries yours](tools/gpu/README.md#try-your-card) and
-writes one file to send.
+Its check has passed on NVIDIA RTX 2050, 4070 and 4090 laptop cards, on Windows 11 and in WSL. Users also
+report that it passed on a Radeon 880M on Linux and a Radeon RX 6900 XT on Windows 11. AMD stays experimental
+until more cards have run. `bob-gpu check` [tries yours](tools/gpu/README.md#try-your-card) and writes one file to send.
 
 For FBX files with rigs, clips and blend shapes there is `bob-fbx`, a program of its own too. For Linux
 ([Windows and macOS](docs/FBX.md)):
@@ -240,7 +239,7 @@ More scenes are in [examples/](examples).
   lamps, glass and fur, without motion blur, lens blur, snow and rain (a warning says when a scene has them).
   `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
   backdrop, while the sky still lights the model. There are GPU builds: [bob-gpu](tools/gpu/README.md), a
-  separate download for NVIDIA cards on Linux and Windows, and for AMD cards (experimental, so far run on one, on Linux). Also experimental: [Metal](tools/metal/README.md) for Apple Silicon and
+  separate download for NVIDIA and AMD cards on Linux and Windows (AMD is experimental). Also experimental: [Metal](tools/metal/README.md) for Apple Silicon and
   [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on Windows.
 - **Animation:** anything can move, with keyframes, paths and motion blur; Bob writes PNG frames, a
   looping GIF, a Y4M video or an animated GLB
