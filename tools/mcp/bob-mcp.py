@@ -132,7 +132,7 @@ TOOLS = [
 if FBX:
     evaluation = next(tool for tool in TOOLS if tool["name"] == "eval")
     evaluation["inputSchema"]["properties"]["shapes"] = {
-        "type": "object", "description": "for .fbx: {blink: 1}"
+        "type": "object", "description": ".fbx: {blink:1}"
     }
 
 

@@ -25,7 +25,7 @@ impl Clone for Poly {
     /// Out of line: a derived clone is inlined at every use.
     #[inline(never)]
     fn clone(&self) -> Poly {
-        Poly { v: self.v.clone(), n: self.n, w: self.w, id: self.id, tag: self.tag }
+        Poly { v: copied(&self.v), n: self.n, w: self.w, id: self.id, tag: self.tag }
     }
 }
 
@@ -203,7 +203,7 @@ impl Bsp {
 
     #[inline(never)]
     fn new_node(&mut self) -> usize {
-        self.nodes.put(Node { plane: None, sides: [0; 2], polys: Vec::new(), bx: (V3::splat(rl(-1e300)), V3::splat(rl(1e300))) });
+        self.nodes.push(Node { plane: None, sides: [0; 2], polys: Vec::new(), bx: (V3::splat(rl(-1e300)), V3::splat(rl(1e300))) });
         self.nodes.len() - 1
     }
 
@@ -508,6 +508,7 @@ fn from_polys(polys: Vec<Poly>, mat: &Material, smooth: Real, eps: Real, seed: V
     if halves > 1 {
         join_halves(&mut m, halves);
     }
+    free!(rest);
     m
 }
 
@@ -844,13 +845,13 @@ pub fn pierced(m: &Mesh) -> bool {
 pub fn untangle(m: &Mesh) -> BoxMesh {
     let (lo, hi) = m.bbox();
     // The tolerances of local_polys.
-    let size = fmax(hi.sub(lo).len(), rl(1e-12));
+    let size = fmax_far(hi.sub(lo).len(), rl(1e-12));
     let eps = 1e-9 * size;
-    let seps = EPS * fmin(rl(1.0), size);
+    let seps = EPS * fmin_far(rl(1.0), size);
     // Faces that the offset left warped have no one plane to be cut in, but their triangles do.
     let t = tri_copy(m);
     let (mut ps, _, boxes) = both(&t, &Mesh::new());
-    let mut grid = Grid::new(boxes.clone());
+    let mut grid = Grid::new(copied(&boxes));
     let ray = RayGrid::new(&t, lo, hi);
     let_go(t);
     let mut out: Vec<Poly> = Vec::new();
@@ -1035,6 +1036,13 @@ pub fn boolean(a: &Mesh, b: &Mesh, op: Op) -> BoxMesh {
 pub fn boolean_in(mut a: BoxMesh, b: &Mesh, op: Op) -> BoxMesh {
     if op == Op::Union {
         a.uv_with(b);
+        // Those that enclose nothing stay whole, and are joined where they meet if that closes them.
+        if is_open(b) || a.faces.len() < 4096 && is_open(&a) {
+            a.append(b);
+            let mut o = a.dup();
+            crate::cli::close(&mut o);
+            return if is_watertight(&o) && o.volume().abs() > rl(1e-9) * o.area() { o } else { a };
+        }
     }
     let r = near_or_moved(&mut a, b, op);
     if r.is_ok() {
@@ -1418,7 +1426,7 @@ fn same_shape(a: &Vec<Vec<u32>>, nv: usize, x: &Vec<u64>, j: (i64, usize), pairs
 /// How many different numbers `v` has.
 #[inline(never)]
 fn distinct(v: &Vec<u64>) -> usize {
-    let mut v = v.clone();
+    let mut v = copied(v);
     sort_dedup(&mut v);
     v.len()
 }
@@ -1630,8 +1638,8 @@ fn boolean_impl(a: &Mesh, b: &Mesh, op: Op) -> BoxMesh {
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
     let pad = 1e-6 * scale;
     let (mut originals, na, mut boxes) = both(a, b);
-    let mut grid_a = Grid::new(boxes.span(0, na).to_vec());
-    let mut grid_b = Grid::new(boxes.span(na, boxes.len()).to_vec());
+    let mut grid_a = Grid::new(copied(boxes.span(0, na)));
+    let mut grid_b = Grid::new(copied(boxes.span(na, boxes.len())));
     free!(boxes);
     let (pa, pb) = (originals.span(0, na), originals.span(na, originals.len()));
     let rays = RayGrid::new(b, alo, ahi);
@@ -1858,8 +1866,8 @@ pub fn cap_openings(m: &Mesh, tris: &mut Vec<(V3, V3, V3)>) -> bool {
     if loops.iter().any(|r| r.len() < 3) { return false; }
     for ring in &loops {
         let mut center = V3::zero();
-        for p in ring { center = center.add(*p); }
-        center = center.mul(rl(1.0) / ring.len().f64());
+        for p in ring { center = center.add_far(&*p); }
+        center = center.mul_far(rl(1.0) / ring.len().f64());
         let mut prev = *ring.at(ring.len().minus(1));
         for p in ring {
             tris.put((center, *p, prev));
@@ -1901,7 +1909,6 @@ fn convex_merge(tris: Vec<Vec<usize>>, pts: &Vec<(Real, Real)>) -> Vec<Vec<usize
     for t in &polys {
         let mut a = *t.at(2);
         for b in t {
-            calm();
             ks.put(ekey(a.u32_in(), b.u32_in()));
             a = *b;
         }
@@ -2076,7 +2083,6 @@ fn ear_clip(ring2: &Vec<(Real, Real)>, tol: Real) -> Option<Vec<Vec<usize>>> {
     free!(ps);
     let mut out: Vec<Vec<usize>> = Vec::new();
     for t in &tris {
-        calm();
         out.put(vec![t[0] as usize, t[1] as usize, t[2] as usize]);
     }
     free!(tris);
@@ -2270,8 +2276,8 @@ pub fn triangulate_loops(mut loops: Vec<Vec<V3>>, n: V3, _eps: Real) -> Option<V
         if !ok {
             break;
         }
-        let mut ring3: Vec<V3> = (*loops3.at(*o)).clone();
-        let mut ring2: Vec<(Real, Real)> = (*loops2.at(*o)).clone();
+        let mut ring3: Vec<V3> = copied(loops3.at(*o));
+        let mut ring2: Vec<(Real, Real)> = copied(loops2.at(*o));
         let mut hs: Vec<usize> = Vec::new();
         for h in &holes {
             if *assigned.at(*h) == *o {
@@ -2708,7 +2714,6 @@ fn drop_flat(m: &mut Mesh, eps: Real) -> bool {
     let near = eps * eps * 64.0;
     let mut some = false;
     for v in &two {
-        calm();
         let s = *seen.at(*v as usize);
         let (p, q) = (m.faces.at(s[1] as usize), m.faces.at(s[2] as usize));
         if s[0] != 2 || p.len() < 3 || q.len() < 3 || p.len().plus(q.len()) < 7 {
@@ -2821,6 +2826,7 @@ fn near_box(grid: &PGrid, k: (i64, i64, i64), verts: &Vec<V3>, ia: u32, ib: u32,
     }
 }
 
+#[inline(never)]
 pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
     thread_edges(m, eps, None);
 }
@@ -3082,7 +3088,6 @@ fn thread_edges(m: &mut Mesh, eps: Real, skip: Option<&Vec<u64>>) {
 }
 
 /// Whether the boxes of up to 1024 parts, none with UVs, are all apart.
-#[inline(never)]
 fn all_apart(parts: &Vec<BoxMesh>) -> bool {
     let mut boxes: Vec<(V3, V3)> = Vec::new();
     for p in parts {
@@ -3115,7 +3120,7 @@ pub fn union_all(mut parts: Vec<BoxMesh>) -> BoxMesh {
     }
     if parts.len() > 2 && all_apart(&parts) {
         let mut all = Mesh::new();
-        std::mem::swap(&mut all, parts.at_mut(0));
+        std::mem::swap(&mut all, parts.far_mut(0));
         for p in parts.iter_mut().skip(1) {
             all.take(p);
         }
@@ -3412,7 +3417,7 @@ fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<P
         let mut at = 0;
         while at != usize::MAX {
             let i = at;
-            let (f, fb, more) = frags.at(i);
+            let (f, fb, more) = frags.far(i);
             at = (*more);
             // Only fragments that actually cross q are cut by its plane.
             if !may_cross(f, fb, q, &qb, eps) || f.v.is_empty() {
@@ -3431,7 +3436,7 @@ fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<P
             if flat && f.tag != ON_NONE {
                 continue;
             }
-            let f = std::mem::replace(&mut (*frags.at_mut(i)).0, Poly { v: Vec::new(), n: q.n, w: q.w, id: 0, tag: 0 });
+            let f = std::mem::replace(&mut (*frags.far_mut(i)).0, Poly { v: Vec::new(), n: q.n, w: q.w, id: 0, tag: 0 });
             let mut next: Vec<Poly> = Vec::new();
             if flat {
                 // Cut f to q's outline with q's edge planes.
@@ -3471,12 +3476,12 @@ fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<P
             for g in next {
                 let gb = poly_box(&g);
                 if first {
-                    (*frags.at_mut(i)) = (g, gb, at);
+                    (*frags.far_mut(i)) = (g, gb, at);
                     first = false;
                 } else {
                     let j = frags.len();
                     frags.push((g, gb, at));
-                    (*frags.at_mut(last)).2 = j;
+                    (*frags.far_mut(last)).2 = j;
                     last = j;
                 }
             }
@@ -3485,7 +3490,7 @@ fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<P
     let mut out: Vec<Poly> = Vec::new();
     let mut at = 0;
     while at != usize::MAX {
-        let f = frags.at_mut(at);
+        let f = frags.far_mut(at);
         at = f.2;
         if !f.0.v.is_empty() {
             out.put(std::mem::replace(&mut f.0, Poly { v: Vec::new(), n: V3::zero(), w: rl(0.0), id: 0, tag: 0 }));
@@ -3660,7 +3665,6 @@ fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relativ
             let mut parts: Vec<Poly> = Vec::new();
             if let Some(polys) = face_region(p, &crossing, keep_out, keep_same, keep_opp, ray, eps, tol, sides, flush) {
                 for v in polys {
-                    calm();
                     parts.put(Poly { v, n: p.n, w: p.w, id: u32::MAX, tag: ON_NONE });
                 }
             } else {
@@ -3736,7 +3740,6 @@ impl Grid {
         let n = self.n;
         let mut z = z0;
         while z <= z1 {
-            calm();
             let mut y = y0;
             while y <= y1 {
                 let c = z.times(n.1).plus(y).times(n.0).plus(x0);
@@ -3946,7 +3949,7 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
         None
     } else if segs.is_empty() {
         let keep = match cover { Some(keep) if !sides => keep, _ => kept(centroid(p)) };
-        Some(if keep { vec![p.v.clone()] } else { Vec::new() })
+        Some(if keep { vec![copied(&p.v)] } else { Vec::new() })
     } else {
         // Directed edges: kept pieces of p's boundary, plus the segments.
         let mut edges = std::mem::take(&mut segs);
@@ -4139,7 +4142,6 @@ fn walk_loops(edges: &Vec<(u32, u32)>, next: &Vec<u32>, pts: &Vec<V3>) -> Option
     let mut used = filled(pts.len(), false);
     let mut loops: Vec<Vec<V3>> = Vec::new();
     for (a, _) in edges {
-        calm();
         if (*used.at(*a as usize)) {
             continue;
         }
