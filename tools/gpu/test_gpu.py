@@ -58,6 +58,21 @@ class Gpu(unittest.TestCase):
                    'light("area", at=(1,-2,3), look=(0,0,0), size=1, power=70)\n'
                    'camera((0,-4,1.5), (0,0,0.45), fov=36)\n', 34)
 
+    def test_motion_blur_reports_the_samples_of_the_whole_frame(self):
+        # A prime budget rounds up when split across the moments of the exposure.
+        counts = []
+        with TemporaryDirectory() as d:
+            for how in ("cpu", "gpu"):
+                path = Path(d) / (how + ".png")
+                r = subprocess.run([BOB, "render", "--" + how, "--full", "--size", "96x54", "--spp", "17",
+                                    "--out", path, "blur.pipe"], text=True, capture_output=True, cwd=HERE / "scenes")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                stats = json.loads(r.stdout)["render"]
+                self.assertIn("backend=" + how, stats)
+                counts.append(int(stats.split("spp=")[1].split()[0]))
+        self.assertGreater(counts[0], 17)
+        self.assertEqual(counts[1], counts[0])
+
     def test_a_photo_finds_its_focus_without_measuring_the_light(self):
         for how in ("exposure=0.5", "shutter=0.5, fps=10", 'tonemap="none"', 'tonemap="none", studio=true', "transparent=true, exposure=1"):
             with self.subTest(how):
