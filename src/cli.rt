@@ -163,7 +163,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, Fail> {
                 if kind(&v, PICTURES) < 99 {
                     once(&mut o.renders, v);
                 } else {
-                    o.outs.put(v);
+                    once(&mut o.outs, v);
                 }
             }
             /* --render */ 13 => {
@@ -1202,28 +1202,44 @@ fn path_key(path: &str, all: bool) -> u64 {
     name.iter().fold(5381, |h: u64, b| (h ^ *b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29))
 }
 
-/// Stops a script with too many frames, and one that would write a file that has its key in `past`:
-/// a frame can have the name of another script's picture.
+/// Stops a script with too many frames, and one that would write a file twice or overwrite one
+/// that has its key in `past`: a frame can have the name of another script's picture.
 #[unconfined]
 fn allowed(o: &Opts, n: usize, fps: usize, past: &Vec<u64>) -> Result<(), Fail> {
     if n < 1 || n > 10000 || fps < 1 || fps > 1000 {
         return Err(m!("frames must be 1 to 10000 and fps 1 to 1000").fail());
     }
     let m = o.outs.len();
+    if past.is_empty() && m.plus(o.renders.len()) <= 1 && (n == 1 || o.renders.is_empty()) {
+        return Ok(());
+    }
+    // Check this job before writing its first file. Only the files actually
+    // written will join past, so a rejected job reserves nothing.
+    let mut planned = Vec::new();
     let (mut i, mut k) = (0, 0);
     while i < m.plus(o.renders.len()) {
         let path = if i < m { o.outs.at(i) } else { o.renders.at(i.minus(m)) };
-        let many = n > 1 && kind(path, "png") == 0;
+        // write_frame numbers every still, including a PNG with a temporary suffix.
+        let many = n > 1 && i >= m && kind(path, PICTURES) >= 2;
         let mut f = if many { numbered(path, k) } else { st(path) };
         let key = path_key(&f, false);
         if past.iter().any(|p| *p == key) {
+            free!(planned);
             return Err(words!(m!("batch already wrote "), f));
         }
+        planned.put(key);
         k = k.up();
         if !many || k == n {
             (i, k) = (i.up(), 0);
         }
         free!(f);
+    }
+    let count = planned.len();
+    sort_dedup(&mut planned);
+    let same = planned.len() != count;
+    free!(planned);
+    if same {
+        return Err(words!("two outputs refer to the same file"));
     }
     Ok(())
 }
@@ -1242,9 +1258,11 @@ fn cmd_eval(o: &Opts, src: &Result<String, Fail>, tag: &str, past: &mut Vec<u64>
     let_go(was);
     let (mut chosen, mut written) = (Vec::new(), Vec::new());
     let r = eval_with(it, &mut chosen, &mut written, o, src, tag, past);
-    // Also those of a film that stopped halfway.
-    for f in &written {
-        past.put(path_key(f, false));
+    // A batch also keeps the frames of a film that stopped halfway.
+    if !tag.is_empty() {
+        for f in &written {
+            past.put(path_key(f, false));
+        }
     }
     // Here, and not at each of the places where that returns.
     free!(chosen, written);

@@ -49,9 +49,43 @@ fn mark() -> Option<(i32, std::ffi::OsString)> {
     Some((card.parse().ok()?, file.into()))
 }
 
+/// Linked files may have unrelated names. Only the single-process batch can
+/// check them in script order, once the number of frames is known.
+fn separate_files(dir: &str, stems: &std::collections::HashSet<String>, exts: &[String]) -> Option<()> {
+    let mut files = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(if dir.is_empty() { "." } else { dir }).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some((stem, ext)) = name.to_str()?.rsplit_once('.') else { continue };
+        if !exts.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+            continue;
+        }
+        // A script may have a variant number and then a frame number.
+        let stem = stem.to_uppercase();
+        let mut base = stem.as_str();
+        for _ in 0..2 {
+            if stems.contains(base) {
+                break;
+            }
+            let Some((head, suffix)) = base.rsplit_once('_') else { break };
+            if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                break;
+            }
+            base = head;
+        }
+        if stems.contains(base) {
+            // A dangling link can start resolving when another worker writes.
+            if entry.file_type().ok()?.is_symlink() || !files.insert(crate::cli::path_key(entry.path().to_str()?, false)) {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 /// Renders the scripts of a batch in two processes for every card: one reads its next scene while the other
 /// has the card. None if this is one of them, or there is nothing to share.
-pub fn halves(scripts: &[String], variants: usize, exts: &[String]) -> Option<Result<(), String>> {
+pub fn halves(scripts: &[String], variants: usize, exts: &[String], out_dir: &str) -> Option<Result<(), String>> {
     if scripts.len() < 2 || scripts.iter().any(|s| s == "-") || std::env::var_os(MARK).is_some() {
         return None;
     }
@@ -81,6 +115,7 @@ pub fn halves(scripts: &[String], variants: usize, exts: &[String]) -> Option<Re
             }
         }
     }
+    separate_files(out_dir, &stems, exts)?;
     // Filtering by name is ambiguous if a command or option value is also a
     // script (e.g. --ext png with a script called png). Keep all arguments then.
     let args = process::args();
