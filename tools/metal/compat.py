@@ -111,10 +111,8 @@ def convert(name: str, source: str) -> str:
         edit("pub fn to_f32(self) -> f32 {\n        std::num::casts::FloatCast::cast(self.0)",
              "pub fn to_f32(self) -> f32 {\n        self.0 as f32")
         # As Rattle works them out: the system's own differ in the last bit.
-        for f in ("sin", "cos", "tan", "asin", "acos", "atan", "exp", "ln"):
-            edit(f"self.0.{f}()", f"crate::elementary::{f}(self.0)")
-        for f, e in (("atan2", "x.0"), ("powf", "e.0"), ("powi", "e")):
-            edit(f"self.0.{f}({e})", f"crate::elementary::{f}(self.0, {e})")
+        edit("x.$f($($y)?)", "crate::elementary::$f(x $(, $y)?)")
+        edit("self.0.powi(e)", "crate::elementary::powi(self.0, e)")
 
     # Keep rustc style allowances local to translated modules.
     if name != "main":
