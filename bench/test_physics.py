@@ -112,7 +112,7 @@ class Physics(unittest.TestCase):
         self.assertGreater(way, full * 0.9)
 
     def test_a_hit_keeps_the_momentum(self):
-        paths, _ = film(FILM + "a = sphere(0.1, at=(-1,0,1))\nb = sphere(0.1, at=(0,0.05,1))\ndrop(a, speed=(2,0,0), bounce=1, mass=4, gravity=0, floor=none)\ndrop(b, bounce=1, mass=3)\n")
+        paths, _ = film(FILM + "a = sphere(0.1, at=(-1,0,1))\nb = sphere(0.1, at=(0,0.05,1))\ndrop(a, speed=(2,0,0), bounce=1, mass=4, gravity=0, floor=-1000)\ndrop(b, bounce=1, mass=3)\n")
         m = {"a": 4, "b": 3}
         v = {k: [(paths[k][0][-1][i] - paths[k][0][-31][i]) * 2 for i in range(3)] for k in m}
         self.assertAlmostEqual(sum(m[k] * v[k][0] for k in m), m["a"] * 2, delta=0.02)
@@ -123,7 +123,7 @@ class Physics(unittest.TestCase):
 
     def test_a_free_spin_keeps_its_angular_momentum(self):
         s = (0.1, 0.2, 0.3)
-        paths, _ = film("render(frames=121, fps=60)\nb = box(0.1,0.2,0.3)\ndrop(b, spin=(300,40,60), gravity=0, floor=none)\n")
+        paths, _ = film("render(frames=121, fps=60)\nb = box(0.1,0.2,0.3)\ndrop(b, spin=(300,40,60), gravity=0, floor=-1000)\n")
         turns = paths["b"][1]
         inertia = [(sum(x * x for x in s) - x * x) / 12 for x in s]
         first = None
