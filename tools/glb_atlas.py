@@ -10,6 +10,7 @@ resized: the atlas gets as large as it has to, up to --most.
 Left as they are, and named with the reason: parts that a clip moves or on a skeleton, blendshapes,
 glass and others one can see through, sheen, vertex colours, pictures that repeat (UVs past 0..1) or
 that are boxed on (unwrap() gives a part UVs for its picture), and pictures the atlas has no room for.
+Only parts exclusive to the default scene (or the first if unspecified) are joined.
 Patterns such as wood or marble are one colour, as in any GLB. The nodes of the joined parts stay,
 with their names and without a mesh. For plain colours alone `bob eval --merge` needs no script.
 
@@ -137,18 +138,26 @@ def tile(im, size, pad):
 def join(doc, binary, pad=8, most=8192):
     """Join what can be joined. Returns the new binary part, how many parts and pixels it is, and [(name, why not)]."""
     nodes = doc.get('nodes', [])
-    todo = [c['target'].get('node') for a in doc.get('animations', []) for c in a['channels']]
-    moving = set()
-    while todo:
-        i = todo.pop()
-        if i is not None and i not in moving:
-            moving.add(i)
-            todo += nodes[i].get('children', [])
+
+    def below(roots):
+        seen, todo = set(), list(roots)
+        while todo:
+            i = todo.pop()
+            if i is not None and i not in seen:
+                seen.add(i)
+                todo += nodes[i].get('children', [])
+        return seen
+
+    moving = below(c['target'].get('node') for a in doc.get('animations', []) for c in a['channels'])
+    scenes, active = doc.get('scenes', []), doc.get('scene', 0)
+    # The atlas is added to one scene only. A shared root shares its entire subtree.
+    own = below(scenes[active].get('nodes', [])) if scenes else set()
+    own -= below(n for i, s in enumerate(scenes) if i != active for n in s.get('nodes', []))
     where = {id(n): m for spots in places(doc) for m, ns in spots for n in ns}
     apart, parts = [], []
     for i, node in enumerate(nodes):
         if 'mesh' in node:
-            why = why_not(doc, binary, node, i in moving)
+            why = why_not(doc, binary, node, i in moving) if i in own else 'not exclusive to this scene'
             if why:
                 apart.append((node.get('name', f'node {i}'), why))
             else:
@@ -263,7 +272,7 @@ def join(doc, binary, pad=8, most=8192):
     doc['meshes'].append({'name': 'atlas', 'primitives': [
         {'attributes': attributes, 'indices': len(acc) - 1, 'material': len(doc['materials']) - 1}]})
     nodes.append({'name': 'atlas', 'mesh': len(doc['meshes']) - 1})
-    doc['scenes'][doc.get('scene', 0)].setdefault('nodes', []).append(len(nodes) - 1)
+    scenes[active].setdefault('nodes', []).append(len(nodes) - 1)
     return clean(doc, binary), len(parts), (wide, high), apart
 
 
