@@ -177,6 +177,22 @@ class Merge(unittest.TestCase):
             self.same_look(self.dir / 'a.glb', self.dir / 'b.glb')
             self.closed('b.glb')
 
+    def test_atlas_only_moves_meshes_exclusive_to_its_scene(self):
+        self.bob('eval', '-q', '--scene', '--out', 'a.glb', script=PLAIN)
+        doc, binary = read_glb(self.dir / 'a.glb')
+        # Both scenes show a through a shared parent. Only the second shows c and d.
+        parent = len(doc['nodes'])
+        doc['nodes'].append({'children': [0]})
+        doc.update(scene=1, scenes=[{'nodes': [parent, 1]}, {'nodes': [parent, 2, 3]}])
+        binary, n, _, apart = glb_atlas.join(doc, binary)
+        self.assertEqual(n, 2)
+        self.assertEqual({name for name, _ in apart}, {'a', 'b', 'e', 'f'})
+        self.assertEqual(doc['scenes'][0]['nodes'], [parent, 1])
+        self.assertEqual(doc['scenes'][1]['nodes'], [parent, 2, 3, len(doc['nodes']) - 1])
+        self.assertEqual([n['name'] for n in doc['nodes'] if 'mesh' in n], ['a', 'b', 'e', 'f', 'atlas'])
+        glb_atlas.write_glb(self.dir / 'b.glb', doc, binary)
+        self.same_look(self.dir / 'a.glb', self.dir / 'b.glb')
+
     def test_atlas_names_what_it_leaves(self):
         (self.dir / 'quad.obj').write_text('v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nvt 0 0\nvt 3 0\nvt 0 3\nf 1/1 3/3 2/2\nf 1/1 2/2 4/3\nf 2/1 3/2 4/3\nf 3/1 1/2 4/3\n')
         script = PLAIN + REST + 'tiled = load("quad.obj") | mat("t", texture="sign.png")\n'
