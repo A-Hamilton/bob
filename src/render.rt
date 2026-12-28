@@ -4395,10 +4395,16 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     let t_start = clock();
     let unit = unit_mm(&sc.units) * 0.001;
     // What the last moment was made from does for this one too, if the parts are the same.
-    let key = if last && moment == 0 { 0 } else { shape(parts, v3(unit, rs.round, rl(if rs.photo { 1.0 } else { 0.0 }))) };
+    let key = if last && moment == 0 { 0 } else { shape(parts, sc, unit) };
     let was = sum.1.take().filter(|m| key > 0 && m.key == key);
     let none = Vec::new();
-    let parts = if was.is_some() { &none } else { parts };
+    let mut had = 0;
+    let parts = if let Some(m) = &was {
+        had = m.mats.len();
+        &none
+    } else {
+        parts
+    };
     // Build geometry.
     let mut est = 0usize;
     for m in parts {
@@ -4454,23 +4460,17 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
         lo = V3::splat(rl(-1.0));
         hi = V3::splat(rl(1.0));
     }
-    // The ground, and flakes and drops, have the last ones.
-    let plain = (V3::zero(), rl(1.0), AXES[0], AXES[2]);
-    tex.put(plain);
-    tex.put(plain);
     let mut made = if let Some(m) = was {
         m
     } else {
         let bvh = Bvh::build(tris, attrs, false, if rs.fast { 0 } else { threads });
         Box::new(Made { key, bvh, mats, tex, edges })
     };
-    let mut mats = Vec::new();
-    if last {
-        std::mem::swap(&mut mats, &mut made.mats);
-    }
-    for m in &made.mats {
-        mats.put(m.clone());
-    }
+    // The ground, and flakes and drops, have the last ones, after those of the moments before.
+    let plain = (V3::zero(), rl(1.0), AXES[0], AXES[2]);
+    made.tex.put(plain);
+    made.tex.put(plain);
+    let mut mats = std::mem::take(&mut made.mats);
     if held.hi.x < held.lo.x {
         (held.lo, held.hi) = (lo, hi);
     }
@@ -4545,7 +4545,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
             sc.world.sun_strength,
             sc.world.sun_size,
         );
-        for m in &mut mats {
+        for m in mats.iter_mut().skip(had) {
             by_day(m, &ws);
         }
         rlights.put(prep_light(&ws, true, 0));
@@ -4622,6 +4622,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     if !last {
         std::mem::swap(&mut sum.0, &mut rows);
         rows.clear();
+        made.mats = mats;
         sum.1 = Some(made);
     } else {
         let_go(made);
@@ -4943,11 +4944,14 @@ fn stirred(h: u64, v: &V3) -> u64 {
     crate::rig::mix(h, *v)
 }
 
-/// A number for all that parts are but their names, and `h`. 0: it cannot tell, as of a coat or what bind() bent.
+/// A number for all that parts are but their names, and what else of the scene is in `Made`. 0: it cannot tell, as of a coat or what bind() bent.
 /// A new field of a material goes here too.
 #[inline(never)]
-fn shape(parts: &Vec<&Mesh>, h: V3) -> u64 {
-    let mut h = crate::rig::mix(1, h);
+fn shape(parts: &Vec<&Mesh>, sc: &Scene, unit: Real) -> u64 {
+    let sky = &sc.world;
+    // The sun is in it as windows go dark by day.
+    let mut h = stirred(stirred(stirred(u64::from(sc.render.photo), &v3(unit, sc.render.round, sky.sun_strength)), &sky.sun_dir), &sky.sun_color);
+    h = stir(h, sky.physical.get().to_bits());
     for p in parts {
         let m = &p.mat;
         if m.bind().is_some() || m.fur().is_some() {
