@@ -211,6 +211,7 @@ render(frames=3,fps=2)
                 path = Path(folder) / f"a.{kind}"
                 path.write_bytes(self.export(kind))
                 run = subprocess.run([BOB, "inspect", "--json", path], capture_output=True, text=True, timeout=20)
+                self.assertEqual(run.returncode, 0, run.stderr)
                 part, = json.loads(run.stdout)["parts"].values()
                 self.assertTrue(part["watertight"])
                 self.assertAlmostEqual(part["volume"], sum(VOLUMES.values()), delta=0.1)

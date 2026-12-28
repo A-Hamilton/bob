@@ -17,7 +17,7 @@ budget, so each RMSE is also scaled to the exact budget with RMSE ~ 1/sqrt(time)
 usage: equal_time.py [--scenes cup,interior,still] [--budgets 5,15,45]
                      [--bobs after=PATH,before=PATH] [--cycles adaptive|both] [--out DIR]
 """
-import json, os, re, subprocess, sys
+import json, math, os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BLENDER = os.environ.get('BLENDER', 'blender')
@@ -29,6 +29,8 @@ def opt(name, default):
 
 SCENES = opt('--scenes', 'cup,interior,still').split(',')
 BUDGETS = [float(x) for x in opt('--budgets', '5,15,45').split(',')]
+if any(not math.isfinite(b) or b <= 0 for b in BUDGETS):
+    sys.exit('--budgets needs positive, finite times')
 BOBS = [kv.split('=', 1) for kv in opt('--bobs', 'bob=' + os.path.join(HERE, '..', '..', '..', 'bazel-bin', 'bob')).split(',')]
 # Cycles with its default adaptive sampling, and optionally (both) without it.
 CYCLES = {'adaptive': ['time'], 'both': ['time', 'timefixed']}[opt('--cycles', 'adaptive')]
@@ -38,15 +40,24 @@ os.makedirs(OUT, exist_ok=True)
 
 def run(cmd):
     p = subprocess.run(cmd, capture_output=True, text=True, cwd=HERE)
+    if p.returncode:
+        sys.exit('%s exited %d:\n%s' % (cmd[0], p.returncode, (p.stdout + p.stderr)[-2000:]))
     return p.stdout + p.stderr
 
 
 def bob(binary, scene, png, spp, seed):
-    src = open(os.path.join(HERE, scene + '.pipe')).read()
+    with open(os.path.join(HERE, scene + '.pipe')) as f:
+        src = f.read()
     pipe = os.path.join(HERE, '_scene_%s.pipe' % scene)
-    open(pipe, 'w').write(src.replace('threads=4)', 'threads=4, denoise=false, seed=%d)' % seed))
-    out = run([binary, 'eval', '--render', png, '--spp', str(spp), pipe])
-    os.remove(pipe)
+    wrote = False
+    try:
+        with open(pipe, 'w') as f:
+            wrote = True
+            f.write(src.replace('threads=4)', 'threads=4, denoise=false, seed=%d)' % seed))
+        out = run([binary, 'eval', '--render', png, '--spp', str(spp), pipe])
+    finally:
+        if wrote and os.path.exists(pipe):
+            os.remove(pipe)
     m = re.search(r'bvh=([\d.]+)ms trace=([\d.]+)ms denoise=([\d.]+)ms', out)
     if not m:
         sys.exit('bob failed:\n' + out[-2000:])
@@ -83,7 +94,10 @@ def side_by_side(paths, dst):
 
 def main():
     res_path = os.path.join(OUT, 'results.json')
-    res = json.load(open(res_path)) if os.path.exists(res_path) else {}
+    res = {}
+    if os.path.exists(res_path):
+        with open(res_path) as f:
+            res = json.load(f)
     res.setdefault('config', {'budgets': BUDGETS, 'threads': 4, 'metric': 'noise RMSE of 8-bit sRGB from two seeds, no denoising'})
     for sc in SCENES:
         r = res.setdefault(sc, {})
@@ -99,7 +113,10 @@ def main():
                     continue
                 png = [os.path.join(OUT, '%s_%s_%s_%d.png' % (sc, name, key, s)) for s in (1, 2)]
                 if path:
-                    spp = max(1, int(8 * B / bob(path, sc, png[0], 8, 1)))
+                    pilot = bob(path, sc, png[0], 8, 1)
+                    if pilot <= 0:
+                        sys.exit('%s: zero pilot render time for %s' % (name, sc))
+                    spp = max(1, int(8 * B / pilot))
                     t = [bob(path, sc, png[i], spp, i + 1) for i in (0, 1)]
                 else:
                     spp = None
@@ -109,9 +126,11 @@ def main():
                 err = pair_rmse(png[0], png[1])
                 e[name] = {'seconds': round(tm, 2), 'spp': spp, 'rmse': round(err, 5), 'rmse_at_budget': round(err * (tm / B) ** 0.5, 5)}
                 print(sc, key, name, e[name], flush=True)
-                json.dump(res, open(res_path, 'w'), indent=1)
+                with open(res_path, 'w') as f:
+                    json.dump(res, f, indent=1)
             side_by_side([os.path.join(OUT, '%s_%s_%s_1.png' % (sc, n, key)) for n, _ in engines], os.path.join(OUT, '%s_sbs_%s.png' % (sc, key)))
-            json.dump(res, open(res_path, 'w'), indent=1)
+            with open(res_path, 'w') as f:
+                json.dump(res, f, indent=1)
     print(json.dumps(res, indent=1))
 
 
