@@ -225,11 +225,11 @@ inline bool path_hit(const thread Scene &sc, thread Path &path, thread Hit &s, t
     uint bounce = path.bounce;
     bool guide = path.guide, opaque = path.opaque;
 #ifdef BOB_AIR
-    bool found = path.flake > 0.0f || surface(sc, o, d, 1e30f, s, seg + 1e-7f);
+    bool found = path.flake > 0.0f || surface(sc, o, d, 1e30f, s, seg + 1e-7f, true);
     if (path.flake > 0.0f) air_hit(sc, o, d, path.flake, s);
     path.flake = 0.0f;
 #else
-    bool found = surface(sc, o, d, 1e30f, s, seg + 1e-7f);
+    bool found = surface(sc, o, d, 1e30f, s, seg + 1e-7f, true);
 #endif
     float dist = found ? s.t - seg : 1e30f;
     float3 start = o + d * seg;
