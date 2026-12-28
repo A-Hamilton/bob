@@ -61,20 +61,19 @@ impl Loaded {
         self.how == w.1 && is(&self.path, &w.0)
     }
 
-    /// The mesh of the parts of that name, or of all without one. If they have pictures, but not one look, it has none, and
+    /// The mesh of the parts of that name, or of all without one. If they have pictures, but not one material, it has none, and
     /// just `Material::gl` says so.
     #[inline(never)]
     pub fn mesh(&self, part: &str) -> BoxMesh {
         let mut out = Mesh::new();
-        let look = |m: &Material| [m.color, m.emissive, v3(m.alpha, m.metallic, m.roughness), v3(m.emission_strength, m.bump, m.cut)];
         let mut uv = Vec::new();
         for (name, m) in &self.parts {
             if ask(part.is_empty() || is(name, part)) {
                 if out.faces.is_empty() {
                     replace_by(&mut out, m.dup());
                 } else {
-                    if out.mat.ti != m.mat.ti || m.mat.gl && look(&out.mat) != look(&m.mat) {
-                        (out.mat.ti, out.mat.gl) = ([0; 6], true);
+                    if out.mat.gl != m.mat.gl {
+                        (out.mat.ti, out.mat.gl) = ([0; 6], u32::MAX);
                     }
                     out.append(m);
                 }
@@ -95,12 +94,17 @@ impl Loaded {
     /// Makes the pictures of `m` count in `tex` instead.
     #[inline(never)]
     pub fn look(&self, m: &mut Material, tex: &mut Vec<String>) {
-        for t in m.ti.iter_mut() {
+        let mut k = 0;
+        while ask(k < 6) {
+            let t = &mut m.ti[k % 6];
+            k = k.up();
             if let Some(p) = self.pics.get((*t as usize).wrapping_sub(1)) {
                 *t = if p.is_empty() { 0 } else { crate::lang::picture(p, tex) };
             }
         }
-        m.gl = m.ti != [0; 6];
+        if m.ti == [0; 6] {
+            m.gl = 0;
+        }
     }
 
     /// Whether `n` more steps are few enough. The file is bad if not, or if it was.
@@ -392,31 +396,32 @@ pub fn buffers(j: &Json, why: &mut String) -> Vec<(String, Vec<u8>)> {
 /// The path of the file `name` beside the one at `path`, "" if it is not there.
 #[inline(never)]
 pub fn beside(path: &str, name: &str) -> String {
-    let mut out = String::new();
-    if !name.is_empty() {
-        let mut i = 0;
-        // %20 stands for a space.
-        while let Some(k) = find_text(name, "%", i) {
-            let two = |k: usize| byte(name.as_bytes(), k);
-            let hex = |c: usize| if c > 64 { (c & 7) + 9 } else { c & 15 };
-            put!(out, name.get(i..k).unwrap_or(""), char::from_u32((hex(two(k.plus(1))) << 4 & 0x70 | hex(two(k.plus(2)))).u32()).unwrap_or('_'));
-            i = k.plus(3);
+    let (b, mut own, mut i) = (name.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        calm();
+        let mut c = *b.at(i);
+        if c == b'%' {
+            // %20 stands for a space.
+            let hex = |k: usize| crate::lang::hexd(byte(b, i.plus(k)) as u8).unwrap_or(0);
+            c = (hex(1) << 4 | hex(2)) as u8;
+            i = i.plus(2);
         }
-        put!(out, name.get(i..).unwrap_or(""));
-        if starts(&out, "/") || has(&out, "..") || has(&out, "\\") || has(&out, ":") {
-            out.clear();
-        } else {
-            let own = out;
-            out = cat!(path.span(0, path.len().minus(after(path, b'/').len())), own);
-        }
+        own.put(c);
+        i = i.up();
     }
-    out
+    let name = std::str::from_utf8(&own).unwrap_or("");
+    if name.is_empty() || starts(name, "/") || has(name, "..") || has(name, "\\") || has(name, ":") {
+        return String::new();
+    }
+    cat!(path.span(0, path.len().minus(after(path, b'/').len())), name)
 }
 
 /// The file that the picture `path` is in, where it starts there, how many bytes it has (0: all that follow) and how it
 /// is used: bits 0 and 1 are 0 if it comes again and again from left to right, 1 if only once with its last pixels
 /// going on, and 2 if every other one is turned round; the next two say the same from top to bottom; bit 4 is
-/// that its alpha does not count, and bit 5 just sets those that are no colours apart. A picture of a model has a name of its file, `#` and these three numbers.
+/// that its alpha does not count, and bit 5 just sets those that are no colours apart. If it is in base 64, above them
+/// stands 1 + how many bytes there are of something else before it. A picture of a model has a name of its file, `#` and
+/// these three numbers.
 #[inline(never)]
 pub fn place(path: &str) -> (&str, [usize; 3]) {
     let e = after(path, b'#');
@@ -424,9 +429,22 @@ pub fn place(path: &str) -> (&str, [usize; 3]) {
     if n[2] == NO { (path, [0; 3]) } else { (path.get(..path.len().minus(e.len()).saturating_sub(1)).unwrap_or(path), n) }
 }
 
+/// The bytes of a picture in the file `b`, where `place` says.
+#[inline(never)]
+pub fn part(b: &[u8], at: [usize; 3]) -> Vec<u8> {
+    let b = b.get(at[0]..).unwrap_or(&[]);
+    let b = if at[1] > 0 { b.get(..at[1]).unwrap_or(b) } else { b };
+    let skip = at[2] >> 6;
+    if skip == 0 {
+        return b.to_vec();
+    }
+    let d = base64(std::str::from_utf8(b).unwrap_or(""));
+    d.get(skip.minus(1)..).unwrap_or(&[]).to_vec()
+}
+
 /// The bytes that stand after the comma of `s` in base 64.
 #[inline(never)]
-pub fn base64(s: &str) -> Vec<u8> {
+fn base64(s: &str) -> Vec<u8> {
     let mut out = Vec::new();
     let (mut v, mut n) = (0u32, 0u32);
     for c in s.span(find_text(s, ",", 0).unwrap_or(0), s.len()).bytes() {
@@ -472,13 +490,19 @@ impl<'a> Gltf<'a> {
         self.lists.at(k).get(i).copied().unwrap_or(NO)
     }
 
+    /// The item of list `k` that `key` in `o` names, or `NO`.
+    #[inline(never)]
+    fn to(&self, o: usize, key: usize, k: usize) -> usize {
+        self.item(k, self.j.int(o, key))
+    }
+
     /// The numbers of accessor `a`, `n` to an item, or 1; none if they are not all there.
     #[inline(never)]
     fn values(&self, a: usize, n: usize) -> Vec<V3> {
         let j = self.j;
         let mut out = Vec::new();
         let a = self.item(0, a);
-        let v = self.item(1, j.int(a, k!("bufferView")));
+        let v = self.to(a, k!("bufferView"), 1);
         let k = j.int(v, k!("buffer"));
         let mut b: &[u8] = self.files.get(k).map_or(&[], |f| &f.1);
         if k == 0 && b.is_empty() {
@@ -521,29 +545,25 @@ impl<'a> Gltf<'a> {
         let j = self.j;
         let u = j.get(o, k!("uri"));
         let s = j.text(u);
-        let (mut from, mut n) = (off, n);
-        let mut out = String::new();
-        if o == NO || u == NO && n == 0 {
-            return out;
-        }
+        let (mut from, mut n, mut how, mut own) = (off.min(1 << 40), n.min(1 << 40), how, st(path));
         if u == NO {
-            from = from.saturating_add(self.at[1]);
+            from = from.wrapping_add(self.at[1]);
+            if o == NO || n == 0 {
+                own.clear();
+            }
         } else if starts(s, "data:") {
             // Three bytes are four letters there.
             let k = find_text(s.get(..99).unwrap_or(s), ",", 0).map_or(0, |k| k.up());
-            from = self.at[0].plus(j.t.get(u).map_or(0, |t| t.0)).plus(k).saturating_add(off / 3 * 4);
-            n = if n > 0 { (n / 3).times(4).plus(8) } else { s.len().minus(k) };
+            from = self.at[0].plus(j.t.get(u).map_or(0, |t| t.0)).wrapping_add(k).wrapping_add(from / 3 * 4);
+            n = if n > 0 { (n / 3 * 4).wrapping_add(8) } else { s.len().minus(k) };
+            how |= (off % 3).plus(1) << 6;
         } else {
-            put!(out, beside(path, &j.name(o, k!("uri"))));
-            if out.is_empty() {
-                return out;
-            }
+            renew(&mut own, beside(path, &j.name(o, k!("uri"))));
         }
-        if out.is_empty() {
-            put!(out, path);
+        if !own.is_empty() {
+            put!(own, '#', from, ' ', n, ' ', how);
         }
-        put!(out, '#', from, ' ', n, ' ', how);
-        out
+        own
     }
 
     /// Puts the picture under `key` in `o` on `m` as map `k`, used as `how` says. All of a material lie as the first, `lay`.
@@ -564,18 +584,18 @@ impl<'a> Gltf<'a> {
         let (by, to) = (j.nums(x, k!("scale"), 1.0).0, j.nums(x, k!("offset"), 0.0).0);
         let set = j.real(x, k!("texCoord"), j.real(t, k!("texCoord"), 0.0).get());
         let mine = [set, to.x, to.y, j.real(x, k!("rotation"), 0.0), by.x, by.y];
-        let t = self.item(6, j.int(t, k!("index")));
-        let im = self.item(7, j.int(t, k!("source")));
-        let s = self.item(8, j.int(t, k!("sampler")));
+        let t = self.to(t, k!("index"), 6);
+        let im = self.to(t, k!("source"), 7);
+        let s = self.to(t, k!("sampler"), 8);
         let way = |key: usize| match j.int(s, key) {
             33071 => 1,
             33648 => 2,
             _ => 0usize,
         };
-        let v = self.item(1, j.int(im, k!("bufferView")));
-        let whole = |key: usize| j.real(v, key, 0.0).to_usize().min(1 << 40);
+        let v = self.to(im, k!("bufferView"), 1);
+        let whole = |key: usize| j.real(v, key, 0.0).to_usize();
         let n = whole(k!("byteLength"));
-        let from = if v == NO { im } else if n == 0 { NO } else { self.item(9, j.int(v, k!("buffer"))) };
+        let from = if v == NO { im } else if n == 0 { NO } else { self.to(v, k!("buffer"), 9) };
         let name = self.named(from, whole(k!("byteOffset")), n, how | way(k!("wrapS")) | way(k!("wrapT")) << 2, &got.path);
         let i = got.pics.iter().position(|p| is(p, &name)).unwrap_or(got.pics.len());
         if name.is_empty() || *lay.get_or_insert(mine) != mine || set > rl(1.0) || i > 253 {
@@ -586,12 +606,11 @@ impl<'a> Gltf<'a> {
             got.pics.put(name);
         }
         *m.ti.at_mut(k) = (i.up() & 255) as u8;
-        m.gl = true;
     }
 
-    /// The look of material `k`. Gives how its pictures lie, if it has some.
+    /// The look of material `k`, which is the `nth` one. Gives how its pictures lie, if it has some.
     #[inline(never)]
-    fn material(&self, k: usize, m: &mut Material, got: &mut Loaded) -> Option<Lay> {
+    fn material(&self, k: usize, nth: usize, m: &mut Material, got: &mut Loaded) -> Option<Lay> {
         let j = self.j;
         let p = j.get(k, k!("pbrMetallicRoughness"));
         let e = j.get(k, k!("extensions"));
@@ -616,16 +635,16 @@ impl<'a> Gltf<'a> {
         }
         let mut lay = None;
         let how = if solid { 16 } else { 0 };
-        self.map(p, k!("baseColorTexture"), 0, how, m, &mut lay, got);
-        self.map(p, k!("metallicRoughnessTexture"), 1, 48, m, &mut lay, got);
-        self.map(k, k!("normalTexture"), 4, 48, m, &mut lay, got);
-        if m.emissive.max_comp() > rl(0.0) {
-            self.map(k, k!("emissiveTexture"), 5, how, m, &mut lay, got);
+        let (all, mut n) = ([(p, k!("baseColorTexture"), 0, how), (p, k!("metallicRoughnessTexture"), 1, 48), (k, k!("normalTexture"), 4, 48), (k, k!("emissiveTexture"), 5, how)], 0);
+        while ask(n < 4) {
+            let (o, key, i, how) = all[n & 3];
+            n = n.up();
+            if i < 5 || m.emissive.max_comp() > rl(0.0) {
+                self.map(o, key, i, how, m, &mut lay, got);
+            }
         }
-        if m.ti[0] == 0 && !solid {
-            // The same all over.
-            m.alpha = if m.cut > rl(1.0) { m.alpha } else { rl(if m.alpha < m.cut { 0.0 } else { 1.0 }) };
-            m.cut = rl(0.0);
+        if m.ti != [0; 6] {
+            m.gl = nth.up().u32();
         }
         lay
     }
@@ -663,6 +682,7 @@ impl<'a> Gltf<'a> {
         if lay[1..] != PLAIN[1..] {
             let (s, c) = (turn.sin(), turn.cos());
             for t in vt.iter_mut() {
+                calm();
                 let (u, v) = (t.x * sx, (1.0 - t.y) * sy);
                 *t = v3(u * c + v * s + x, 1.0 - (v * c - u * s + y), t.z);
             }
@@ -703,13 +723,14 @@ impl<'a> Gltf<'a> {
         let mut name = if name.is_empty() { j.name(k, k!("name")) } else { name };
         for p in &j.list(k, k!("primitives")) {
             let mut m = Mesh::new();
-            let k = self.item(4, j.int(*p, k!("material")));
-            let lay = if k == NO { None } else { self.material(k, &mut m.mat, got) };
+            let nth = j.int(*p, k!("material"));
+            let k = self.item(4, nth);
+            let lay = if k == NO { None } else { self.material(k, nth, &mut m.mat, got) };
             got.bad = got.bad || !self.primitive(*p, at, &lay.unwrap_or(PLAIN), &mut m);
             if got.bad {
                 break;
             }
-            if m.mat.uv().is_empty() && m.mat.gl {
+            if m.mat.uv().is_empty() && m.mat.gl > 0 {
                 m.mat.bare();
                 got.lost = true;
             }

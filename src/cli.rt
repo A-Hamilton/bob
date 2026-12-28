@@ -516,18 +516,21 @@ fn load_images(sc: &mut Scene, files: &mut Vec<Box<read::Loaded>>) -> Result<(),
     // What is left makes room.
     keep(files, Some(&wanted), "");
     fetch(&wanted, files, sc.render.threads, false)?;
-    for w in &wanted {
-        if let Some(im) = files.iter().find(|f| f.is(w)).and_then(|f| f.im.as_ref()) {
-            sc.images.put(im.clone());
-        }
-    }
     // Then what is there of each, if something of one is not.
-    if sc.images.iter().any(|im| im.cut > 0) {
+    let (mut some, mut last) = (false, false);
+    loop {
         for w in &wanted {
-            if let Some(im) = files.iter().find(|f| f.is(w)).and_then(|f| f.alpha.as_ref().or(f.im.as_ref())) {
-                sc.images.put(im.clone());
+            if let Some(f) = files.iter().find(|f| f.is(w)) {
+                if let Some(im) = f.alpha.as_ref().filter(|_| last).or(f.im.as_ref()) {
+                    some = some || im.cut > 0;
+                    sc.images.put(im.clone());
+                }
             }
         }
+        if last || !some {
+            break;
+        }
+        last = true;
     }
     free!(wanted);
     Ok(())
@@ -581,33 +584,16 @@ fn fetch(wanted: &Vec<(String, usize)>, files: &mut Vec<Box<read::Loaded>>, thre
     all.into_inner().2
 }
 
-/// The bytes of the picture at `path`, or `most` of them.
-#[unconfined]
-#[inline(never)]
-fn picture_bytes(path: &str, most: usize) -> Result<Vec<u8>, Fail> {
-    let (file, [from, n, _]) = read::place(path);
-    let mut d = read_some("can't read the picture ", file, from, if n > 0 { n.min(most) } else { most })?;
-    if file.len() < path.len() && !d.starts_with(b"\x89PNG") {
-        // In a text, and it may start with some bytes of what is before it.
-        let b = read::base64(std::str::from_utf8(&d).unwrap_or(""));
-        renew(&mut d, b);
-        for _ in 0..2 {
-            if d.len() > 2 && !d.starts_with(b"\x89PNG") {
-                d.remove(0);
-            }
-        }
-    }
-    Ok(d)
-}
-
 /// Reads the picture at `path`.
 #[unconfined]
 fn read_image(path: &str, how: usize) -> Result<Box<read::Loaded>, Fail> {
     let mut im = Img::default();
-    let (file, [_, _, wrap]) = read::place(path);
+    let (file, at) = read::place(path);
     let key = path_key(file, true);
-    im.wrap = wrap;
-    let mut d = picture_bytes(path, usize::MAX)?;
+    im.wrap = at[2] & 63;
+    let mut all = read_bytes("can't read the picture ", file)?;
+    let mut d = if at[2] > 0 || at[1] > 0 { read::part(&all, at) } else { std::mem::take(&mut all) };
+    free!(all);
     if !(if d.starts_with(b"\x89PNG") { decode_png(&d, how & 1 == 1, &mut im) } else { decode_hdr(&d, &mut im) }) {
         return Err(words!(m!("can't read the picture "), path, m!(": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)")));
     }
@@ -619,22 +605,14 @@ fn read_image(path: &str, how: usize) -> Result<Box<read::Loaded>, Fail> {
         for c in &im.raw {
             a.raw.put((c >> 24) * 0x1_0101);
         }
-        for i in 0..256 {
-            a.add(V3::splat(rl(i.f64()) / 255.0));
-        }
-        f.alpha = Some(sized(a, how));
+        uv::tones(&mut a, false);
+        f.alpha = Some(Arc::new(a));
     }
-    f.im = Some(sized(im, how));
-    Ok(f)
-}
-
-/// The picture with its smaller copies, if `how` says so.
-#[inline(never)]
-fn sized(mut im: Img, how: usize) -> Arc<Img> {
     if how & 2 == 2 {
         shrink(&mut im);
     }
-    Arc::new(im)
+    f.im = Some(Arc::new(im));
+    Ok(f)
 }
 
 /// Radiance .hdr (run-length or flat scanlines), in linear light.
@@ -1568,23 +1546,9 @@ fn dot(b: &str) -> usize {
 #[unconfined]
 #[inline(never)]
 fn read_bytes(what: &str, path: &str) -> Result<Vec<u8>, Fail> {
-    read_some(what, path, 0, usize::MAX)
-}
-
-/// `most` of them at the most, from byte `from` on.
-#[unconfined]
-#[inline(never)]
-fn read_some(what: &str, path: &str, from: usize, most: usize) -> Result<Vec<u8>, Fail> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::Read;
     let mut data = Vec::new();
-    opened(std::fs::OpenOptions::new().read(true), path)
-        .and_then(|mut f| {
-            if from > 0 {
-                f.seek(SeekFrom::Start(from as u64))?;
-            }
-            f.take(most as u64).read_to_end(&mut data)
-        })
-        .map_err(|e| io_failed(what, path, &e))?;
+    opened(std::fs::OpenOptions::new().read(true), path).and_then(|mut f| f.read_to_end(&mut data)).map_err(|e| io_failed(what, path, &e))?;
     Ok(data)
 }
 
@@ -1619,7 +1583,10 @@ fn load_gltf(data: &Vec<u8>, f: &mut read::Loaded) {
     }
     // Pictures that decode_png() does not know are left out.
     for p in f.pics.iter_mut() {
-        if !picture_bytes(p, 200).is_ok_and(|d| uv::is_png(&d)) {
+        let (file, at) = read::place(p);
+        let at = [at[0], at[1].min(200), at[2]];
+        let other = if is(file, &f.path) { Vec::new() } else { read_bytes("", file).unwrap_or_default() };
+        if !uv::is_png(&read::part(if other.is_empty() { data } else { &other }, at)) {
             f.lost = true;
             p.clear();
         }

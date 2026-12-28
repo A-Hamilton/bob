@@ -94,7 +94,7 @@ class Model:
             attr[f"TEXCOORD_{i}"] = self.add("accessors", {"bufferView": self.view(struct.pack("<8f", *(c for t in uv for c in t))),
                                                            "componentType": 5126, "count": 4, "type": "VEC2"})
         i = self.add("accessors", {"bufferView": self.view(struct.pack("<6H", 0, 1, 2, 0, 2, 3)), "componentType": 5123, "count": 6, "type": "SCALAR"})
-        mesh = self.add("meshes", {"primitives": [{"attributes": attr, "indices": i, "material": self.add("materials", material)}]})
+        mesh = self.add("meshes", {"primitives": [{"attributes": attr, "indices": i, "material": material if isinstance(material, int) else self.add("materials", material)}]})
         self.doc["scenes"][0]["nodes"].append(self.add("nodes", {"mesh": mesh, "name": name or f"part{mesh}"}))
         return self
 
@@ -271,10 +271,9 @@ class Textures(unittest.TestCase):
         # All in one part cannot have several looks: said, and no wrong picture.
         rows = self.shot('load("m.glb")', x=-1.1, say="parts=true")
         self.assertLess(max(abs(p - q) for p, q in zip(rows[16][16], rows[16][48])), 4)
-        # Of one look it can.
+        # Of one material it can.
         m = Model()
-        t = m.picture(QUAD)
-        self.write("m.glb", m.square(base(t), -1.1).square(base(t), 1.1).glb())
+        self.write("m.glb", m.square(base(m.picture(QUAD)), -1.1).square(0, 1.1).glb())
         self.four(self.shot('load("m.glb")', x=-1.1))
         self.four(self.shot('load("m.glb")', x=1.1))
         doc, pics = self.glb('load("m.glb")')

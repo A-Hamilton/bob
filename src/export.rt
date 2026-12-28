@@ -10,7 +10,7 @@ use crate::math::*;
 use crate::merge::Merged;
 use crate::mesh::*;
 use crate::rig::{self, Rig};
-use crate::text::{fail, Fail, is, same as same_text, lower, st, trim, Piece, Quoted, Sep};
+use crate::text::{fail, Fail, is, nth, same as same_text, lower, Packed, st, trim, Piece, Quoted, Sep};
 
 /// Render-ready triangle soup with crease-aware vertex normals.
 #[derive(Drop)]
@@ -367,13 +367,15 @@ fn push_points(b: &mut Vec<u8>, ps: &Vec<V3>, from: V3) {
     }
 }
 
-/// Notes a glTF extension that the file uses, once.
+/// Notes a glTF extension that the file uses, by its place in `EXTENSIONS`, once.
 #[inline(never)]
-fn uses(all: &mut Vec<&'static str>, name: &'static str) {
-    if !all.iter().any(|x| is(x, name)) {
-        all.put(name);
+fn uses(all: &mut Vec<usize>, k: usize) {
+    if !all.iter().any(|x| *x == k) {
+        all.put(k);
     }
 }
+
+const EXTENSIONS: Packed = m!("KHR_materials_emissive_strength KHR_materials_transmission KHR_materials_ior KHR_materials_clearcoat KHR_materials_sheen KHR_lights_punctual");
 
 #[inline(never)]
 pub fn stl(parts: &Vec<&Mesh>) -> Vec<u8> {
@@ -695,8 +697,8 @@ fn sheets(mt: &Material, on: bool, one: bool, pics: &mut Vec<u32>, mat: &mut Str
             put!(*mat, t!("\"pbrMetallicRoughness\":{"));
         }
         // From a glTF file, what shines has a picture of its own, and that of roughness is as it is there.
-        let ti = *mt.ti.at(if shine && mt.gl { 5 } else { k });
-        let id = if one { if shine { 2 } else { k } } else { (ti as usize).times(8).plus(if mt.gl && k == 1 { 5 } else { k }) }.u32();
+        let ti = *mt.ti.at(if shine && mt.gl > 0 { 5 } else { k });
+        let id = if one { if shine { 2 } else { k } } else { (ti as usize).times(8).plus(if mt.gl > 0 && k == 1 { 5 } else { k }) }.u32();
         if on && ti > 0 && (!shine || mt.emissive.max_comp() > rl(0.0)) {
             let i = pics.iter().position(|p| *p == id).unwrap_or(pics.len());
             if i == pics.len() {
@@ -741,7 +743,7 @@ fn pictures(scene: Option<&Scene>, whole: Option<&Merged>, pics: &Vec<u32>, from
         if wrap > 0 {
             put!(b, w!(",\"sampler\":"), n);
             n = n.up();
-            let way = |k: usize| [10497usize, 33071, 33648, 10497][k & 3];
+            let way = |k: usize| if k & 3 == 0 { 10497 } else { (k & 3).wrapping_mul(577).wrapping_add(32494) };
             put!(s, Sep, w!("{\"wrapS\":"), way(wrap), w!(",\"wrapT\":"), way(wrap >> 2), '}');
         }
         put!(b, '}');
@@ -780,18 +782,18 @@ fn picture(im: &Img, k: u32, alpha: Option<&std::sync::Arc<Img>>, bin: &mut Vec<
 
 /// The JSON of a material, of `Merged` if `one`; `pics` and `ext_used` take the pictures and extensions it needs.
 #[inline(never)]
-fn material(mt: &Material, one: bool, scene: Option<&Scene>, pics: &mut Vec<u32>, ext_used: &mut Vec<&'static str>) -> String {
+fn material(mt: &Material, one: bool, scene: Option<&Scene>, pics: &mut Vec<u32>, ext_used: &mut Vec<usize>) -> String {
     // Pictures on by UVs go into the file. The boxed ones are named in extras.
     let sheet = !mt.uv().is_empty();
     let mut ext = String::new();
     if mt.emission_strength != rl(1.0) && mt.emissive.max_comp() > rl(0.0) {
         put!(ext, t!("\"KHR_materials_emissive_strength\":{\"emissiveStrength\":"), Jf(mt.emission_strength), '}');
-        uses(ext_used, "KHR_materials_emissive_strength");
+        uses(ext_used, 0);
     }
     if mt.transmission > rl(0.0) {
         put!(ext, Sep, t!("\"KHR_materials_transmission\":{\"transmissionFactor\":"), Jf(mt.transmission), t!("},\"KHR_materials_ior\":{\"ior\":"), Jf(mt.ior), '}');
-        uses(ext_used, "KHR_materials_transmission");
-        uses(ext_used, "KHR_materials_ior");
+        uses(ext_used, 1);
+        uses(ext_used, 2);
     }
     if mt.clearcoat > rl(0.0) {
         put!(ext, Sep, t!("\"KHR_materials_clearcoat\":{"));
@@ -799,21 +801,21 @@ fn material(mt: &Material, one: bool, scene: Option<&Scene>, pics: &mut Vec<u32>
             put!(ext, t!("\"clearcoatTexture\":{\"index\":0},"));
         }
         put!(ext, t!("\"clearcoatFactor\":"), Jf(if one { rl(1.0) } else { mt.clearcoat }), t!(",\"clearcoatRoughnessFactor\":0.05}"));
-        uses(ext_used, "KHR_materials_clearcoat");
+        uses(ext_used, 3);
     }
     if mt.sheen > rl(0.0) {
         put!(ext, Sep, t!("\"KHR_materials_sheen\":{\"sheenColorFactor\":"), &mt.color.mul(mt.sheen), t!(",\"sheenRoughnessFactor\":0.5}"));
-        uses(ext_used, "KHR_materials_sheen");
+        uses(ext_used, 4);
     }
     let base = mean_color(mt);
-    let (alpha, cut) = scene.filter(|_| sheet).map_or((mt.alpha, rl(0.0)), |s| s.cut(mt));
+    let (alpha, cut) = scene.map_or((mt.alpha, rl(0.0)), |s| s.cut(mt));
     let alpha = normalized_factor(alpha);
     let mut mat = String::new();
     put!(mat, "{\"name\":", Quoted(&mt.name, false), ',');
     sheets(mt, sheet && (one || scene.map_or(false, |s| !s.images.is_empty())), one, pics, &mut mat);
     put!(mat, t!("\"baseColorFactor\":["),
         Jfs(&[normalized_factor(base.x), normalized_factor(base.y), normalized_factor(base.z), alpha]),
-        "],\"metallicFactor\":", Jf(normalized_factor(mt.metallic)), ",\"roughnessFactor\":", Jf(if sheet && mt.ti[1] > 0 && !mt.gl { rl(1.0) } else { normalized_factor(mt.roughness) }),
+        "],\"metallicFactor\":", Jf(normalized_factor(mt.metallic)), ",\"roughnessFactor\":", Jf(if sheet && mt.ti[1] > 0 && mt.gl == 0 { rl(1.0) } else { normalized_factor(mt.roughness) }),
         "},\"emissiveFactor\":", &mt.emissive.max(V3::zero()).min(V3::splat(rl(1.0))),
         if cut > rl(0.0) { t!(",\"doubleSided\":true") } else { t!("") });
     if cut > rl(0.0) && cut <= rl(1.0) {
@@ -869,7 +871,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
     };
     // The mesh of each group of copies; usize::MAX until it is written.
     let mut emitted = filled(groups.map_or(0, |g| g.groups), usize::MAX);
-    let mut ext_used: Vec<&'static str> = Vec::new();
+    let mut ext_used: Vec<usize> = Vec::new();
     // Each still part without UVs, the vertices that its points in the file are, and the place there of
     // its normals: a copy of it set down elsewhere has only the points of its own.
     let mut known: Vec<&Mesh> = Vec::new();
@@ -1113,7 +1115,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
             li = li.plus(1);
         }
         if !lights_json.is_empty() {
-            ext_used.put("KHR_lights_punctual");
+            ext_used.put(5);
         }
         if sc.camera.set {
             let c = &sc.camera;
@@ -1171,8 +1173,12 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
         bin.put(0);
     }
     let mut ext_list = String::new();
-    for e in &ext_used {
-        put!(ext_list, Sep, Quoted(e, false));
+    if !ext_used.is_empty() {
+        let mut all = cat!(EXTENSIONS);
+        for k in &ext_used {
+            put!(ext_list, Sep, Quoted(nth(&all, *k), false));
+        }
+        free!(all);
     }
     let mut json = t!("{\"asset\":{\"version\":\"2.0\",\"generator\":\"bob\"},").text();
     if !ext_list.is_empty() {
