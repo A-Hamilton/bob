@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import glb_atlas  # noqa: E402
 from glb_shapes import numbers  # noqa: E402
-from glb_uv import placed, places, read_glb  # noqa: E402
+from glb_uv import placed, places, read_glb, write_glb  # noqa: E402
 
 BOB = Path(os.environ.get('BOB', ROOT / 'bazel-bin/bob')).resolve()
 
@@ -176,6 +176,19 @@ class Merge(unittest.TestCase):
             self.assertTrue(all(0 < x < 1 for t in uv for x in t))
             self.same_look(self.dir / 'a.glb', self.dir / 'b.glb')
             self.closed('b.glb')
+
+    def test_atlas_with_no_materials(self):
+        self.bob('eval', '-q', '--scene', '--out', 'a.glb', script='part = box(1)\n')
+        src, dst = self.dir / 'a.glb', self.dir / 'b.glb'
+        doc, binary = read_glb(src)
+        del doc['meshes'][0]['primitives'][0]['material']
+        del doc['materials']
+        write_glb(src, doc, binary)
+
+        glb_atlas.main([str(src), str(dst)])
+        result, _ = self.one(dst, 'atlas')
+        self.assertEqual([m['name'] for m in result['materials']], ['atlas'])
+        self.assertEqual(result['meshes'][0]['primitives'][0]['material'], 0)
 
     def test_atlas_names_what_it_leaves(self):
         (self.dir / 'quad.obj').write_text('v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nvt 0 0\nvt 3 0\nvt 0 3\nf 1/1 3/3 2/2\nf 1/1 2/2 4/3\nf 2/1 3/2 4/3\nf 3/1 1/2 4/3\n')

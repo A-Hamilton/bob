@@ -244,7 +244,7 @@ def join(doc, binary, pad=8, most=8192):
     if ext:
         material['extensions'] = ext
         doc['extensionsUsed'] = sorted({*doc.get('extensionsUsed', []), *ext})
-    doc['materials'].append(material)
+    doc.setdefault('materials', []).append(material)
 
     attributes = {'POSITION': vectors(doc, binary, pos, bounds=True), 'NORMAL': vectors(doc, binary, nrm)}
     acc = doc['accessors']
