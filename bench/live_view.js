@@ -37,6 +37,12 @@ const [url, script, skin, shots] = process.argv.slice(2);
   const dir = await page.evaluate(() => dirOf(goal)), dist = await page.evaluate(() => goal.dist);
   await page.keyboard.down('w');
   await page.waitForFunction(p => len(sub(eyeOf(cam), p)) > .01, start);
+  // Opposing keys let the viewer go idle. Releasing S must restart flight without another W keydown.
+  await page.keyboard.down('s');
+  await page.waitForFunction(() => !need);
+  const paused = await eye();
+  await page.keyboard.up('s');
+  await page.waitForFunction(p => len(sub(eyeOf(cam), p)) > .01, paused, {timeout: 3000});
   await page.keyboard.up('w');
   near(await page.evaluate(p => norm(sub(p, eyeOf(goal))), start), dir);
   assert.equal(await page.evaluate(() => goal.dist), dist);
