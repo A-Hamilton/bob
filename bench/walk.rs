@@ -95,7 +95,7 @@ mod walk {
         let (all_solid, none_solid) = (vec![true; 3], vec![false; 3]);
         let seen = |opaque| Ctx { bvh: &b, mats: &mats, lights: &lights, world: &sc.world, ground: None, bounces: 1, clamp: rl(0.0), opaque, tex: &places,
             emit_tri: Vec::new(), emit_cdf: Vec::new(), emit_near: Vec::new(), exp: rl(1.0), emit_total: rl(0.0), pix: rl(0.0), env: &env, edges: &edges,
-            imgs: &sc.images, clear: false, part: false, hair: Bvh::build(Vec::new(), Vec::new(), true, 1), air: Air { ..sc.air }, fall: Vec::new(), spots: Vec::new(), known: 0 };
+            imgs: &sc.images, clear: false, part: false, hair: Bvh::none(), film: false, air: Air { ..sc.air }, fall: Vec::new(), spots: Vec::new(), known: 0 };
         let (solid, glassy) = (seen(&all_solid), seen(&none_solid));
         let mut met = 0;
         for i in 0..rays {

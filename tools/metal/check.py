@@ -180,6 +180,9 @@ FIELD_EXEMPT = {
 # Fields Metal does not handle yet. Each pending entry is reported and does not fail.
 FIELD_PENDING = {
     "Material.more": "fur (Ctx.hair) stops with an error that says to use --cpu; UVs go via ctx.edges and negative tscale, bones are only exported, and where bind() and rot() took the part reaches Metal as Material.rest",
+    "Material.ti": "ti[5], the glow picture of a loaded model: auto.rs gives such scenes to the CPU",
+    "Material.gl": "a loaded model's own pictures: auto.rs gives such scenes to the CPU",
+    "Material.cut": "holes in pictures: auto.rs gives such scenes to the CPU",
 }
 
 
