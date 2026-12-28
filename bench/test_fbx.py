@@ -235,6 +235,18 @@ render(frames=4, fps=4, size=(480,480))'''
             values = curve.value("KeyValueFloat")
             self.assertEqual((values[0], values[-1]), (first, last))
 
+    def test_one_layer(self):
+        script = "mesh([(-1,-2,0),(1,-2,0),(1,2,0),(-1,2,0)],[(0,1,2,3)],uvs=[(0,0),(1,0),(1,1),(0,1)])"
+        for op, up in [("plane(2,4,t=0)", 1), ("plane(2,4,t=0) | flip()", -1), (script, 1)]:
+            mesh, = self.export(op).get("Geometry", "Mesh")
+            vertices, ids = mesh.value("Vertices"), mesh.value("PolygonVertexIndex")
+            self.assertEqual((len(vertices), len(ids)), (12, 6))
+            uv, normals = mesh["LayerElementUV"].value("UV"), mesh["LayerElementNormal"].value("Normals")
+            for i, index in enumerate(ids):
+                j = 3 * (index if index >= 0 else ~index)
+                x, y, z = vertices[j:j+3]
+                self.assertEqual((z, uv[2*i:2*i+2], normals[3*i:3*i+3]), (0, (0.5+x/200, 0.5+y/400), (0, 0, up)))
+
     def test_obj_uv_and_material(self):
         (self.folder / "uv.obj").write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt .1 .2\nvt .3 .4\nvt .5 .6\nf 1/1 2/2 3/3\n")
         doc = self.export('tri=load("uv.obj") | mat("gold",roughness=0.25,metallic=0.7,alpha=0.4)')

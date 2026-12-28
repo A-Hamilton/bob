@@ -135,6 +135,8 @@ pub struct Material {
     pub vary: Real,
     /// Brush grooves: 0 along the height, 1 spun round the vertical axis, 2 sunburst out from it.
     pub brush: u8,
+    /// Made as one layer or by mesh(), which can be open: seen from both sides in a GLB too, if it is.
+    pub thin: bool,
     /// Photo textures: colour, roughness, height, clearcoat, normal and glow maps, each 1 + its
     /// index in `Scene::tex` (0 = none), boxed onto the surface in world space in tiles `tscale`
     /// metres wide, or by the part's UVs.
@@ -217,6 +219,7 @@ impl Clone for Material {
             rest: self.rest,
             vary: self.vary,
             brush: self.brush,
+            thin: self.thin,
             tscale: self.tscale,
             ti: self.ti,
             gl: self.gl,
@@ -427,6 +430,7 @@ impl Material {
             rest: 0,
             vary: rl(-1.0),
             brush: 0,
+            thin: false,
             tscale: rl(1.0),
             ti: [0; 6],
             gl: 0,
@@ -967,7 +971,7 @@ pub fn face_is_convex(m: &Mesh, f: &Vec<u32>) -> bool {
 }
 
 /// (convex, has collinear vertices)
-fn convexity(m: &Mesh, f: &Vec<u32>) -> (bool, bool) {
+pub fn convexity(m: &Mesh, f: &Vec<u32>) -> (bool, bool) {
     convexity_in(m, f, m.face_normal(f))
 }
 
@@ -1371,7 +1375,7 @@ fn even(vs: &Vec<V3>, ts: &mut Vec<[u32; 3]>, near: &mut Vec<bool>) {
 }
 
 #[inline(never)]
-fn ear_clip(m: &Mesh, f: &Vec<u32>, out: &mut Vec<[u32; 3]>) {
+pub fn ear_clip(m: &Mesh, f: &Vec<u32>, out: &mut Vec<[u32; 3]>) {
     let mut p: Vec<V3> = Vec::new();
     for v in f {
         p.put((*m.verts.at(*v as usize)));
@@ -2128,7 +2132,8 @@ fn quad_n(g: &Vec<Vec<V3>>, r: usize, c: usize, nu: usize) -> V3 {
 
 /// Thickens a grid of points (rows of one length) into a solid: each point moves `a` along its
 /// normal for the front and `b` against it for the back, and rims join the two round the edge.
-/// `wrap` joins each row's last point to its first. Sculta's sheet, and its loft with a wall.
+/// `wrap` joins each row's last point to its first. Sculta's sheet, and its loft with a wall. Without any thickness it is
+/// one layer, with UVs from 0 to 1 along the rows and up them.
 #[inline(never)]
 pub fn thicken(g: &Vec<Vec<V3>>, a: Real, b: Real, wrap: bool) -> BoxMesh {
     let rows = g.len();
@@ -2166,22 +2171,37 @@ pub fn thicken(g: &Vec<Vec<V3>>, a: Real, b: Real, wrap: bool) -> BoxMesh {
     }
     free!(nrm);
     let l = rows - 1;
+    let (thin, mut uv) = (a + b == rl(0.0), Vec::new());
     for c in 0..nu {
         let cn = c.plus(1) % cols;
         for r in 0..l {
             m.quad(gid(cols, r, c, 0), gid(cols, r, cn, 0), gid(cols, r + 1, cn, 0), gid(cols, r + 1, c, 0));
+            if thin {
+                let at = |c: usize, r: usize| v3(rl(c.f64()) / nu.f64(), rl(r.f64()) / l.f64(), rl(1.0));
+                crate::uv::face(&m, m.faces.at(m.faces.len().minus(1)), &iota32(4), &vec![at(c, r), at(c + 1, r), at(c + 1, r + 1), at(c, r + 1)], &mut uv);
+                continue;
+            }
             m.quad(gid(cols, r, c, 1), gid(cols, r + 1, c, 1), gid(cols, r + 1, cn, 1), gid(cols, r, cn, 1));
+        }
+        if thin {
+            continue;
         }
         m.quad(gid(cols, 0, c, 0), gid(cols, 0, c, 1), gid(cols, 0, cn, 1), gid(cols, 0, cn, 0));
         m.quad(gid(cols, l, c, 0), gid(cols, l, cn, 0), gid(cols, l, cn, 1), gid(cols, l, c, 1));
     }
     let mut r = 0;
-    while r < l && !wrap {
+    while r < l && !wrap && !thin {
         m.quad(gid(cols, r, 0, 0), gid(cols, r + 1, 0, 0), gid(cols, r + 1, 0, 1), gid(cols, r, 0, 1));
         m.quad(gid(cols, r, nu, 0), gid(cols, r, nu, 1), gid(cols, r + 1, nu, 1), gid(cols, r + 1, nu, 0));
         r = r.up();
     }
-    m.orient();
+    if thin {
+        m.mat.set(None, uv);
+        m.mat.thin = true;
+        crate::cli::close(&mut m);
+    } else {
+        m.orient();
+    }
     m
 }
 
@@ -2777,6 +2797,17 @@ pub fn report(m: &Mesh) -> Report {
         shells,
         open_at,
     }
+}
+
+/// Whether `m` is a surface, as a leaf or a cloth is, and no solid with a few holes: its open edges are as many
+/// as round a patch of its triangles.
+#[inline(never)]
+pub fn is_open(m: &Mesh) -> bool {
+    if is_watertight(m) {
+        return false;
+    }
+    let r = report(m);
+    r.boundary_edges.times(r.boundary_edges) > r.tris
 }
 
 /// The number of separate pieces: groups of faces joined through shared corners.
