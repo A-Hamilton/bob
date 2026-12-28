@@ -48,13 +48,36 @@ def run(command, limit=240, **more):
 def pixels(path):
     """The colours of a PNG with 8 bits, three bytes a pixel."""
     data, at, body = path.read_bytes(), 8, b""
+    if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        raise RuntimeError("Invalid PNG header")
+    seen_ihdr = False
     while at < len(data):
+        if at + 8 > len(data):
+            raise RuntimeError("Truncated PNG chunk header")
         n, kind = int.from_bytes(data[at:at + 4], "big"), data[at + 4:at + 8]
+        if at + 12 + n > len(data):
+            raise RuntimeError("Truncated PNG chunk")
         if kind == b"IHDR":
+            if seen_ihdr or n != 13 or data[at + 16] != 8:
+                raise RuntimeError("Invalid PNG IHDR chunk")
+            seen_ihdr = True
             w, h, deep = int.from_bytes(data[at + 8:at + 12], "big"), int.from_bytes(data[at + 12:at + 16], "big"), {2: 3, 6: 4}[data[at + 17]]
-        body += data[at + 8:at + 8 + n] if kind == b"IDAT" else b""
+        elif kind == b"IDAT":
+            body += data[at + 8:at + 8 + n]
         at += n + 12
-    raw, old, out = zlib.decompress(body), bytearray(w * deep), bytearray()
+        if kind == b"IEND":
+            if n != 0 or at != len(data):
+                raise RuntimeError("Invalid PNG end chunk")
+            break
+    else:
+        raise RuntimeError("Missing PNG end chunk")
+    try:
+        raw = zlib.decompress(body)
+    except zlib.error as exc:
+        raise RuntimeError("Invalid PNG image data") from exc
+    if len(raw) < h * (w * deep + 1):
+        raise RuntimeError("Truncated PNG image data")
+    old, out = bytearray(w * deep), bytearray()
     for y in range(h):
         first = y * (w * deep + 1)
         how, row = raw[first], bytearray(raw[first + 1:first + 1 + w * deep])
