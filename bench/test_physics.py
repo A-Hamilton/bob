@@ -230,8 +230,8 @@ def scene(seed):
             lambda: f"box({s()},{s()},{s()})", lambda: f"box({s()},{s()},{s(0.02)})", lambda: f"box({s(0.01)},{s(0.01)},{s()})",
             lambda: f"sphere({s()})", lambda: f"cyl({s()},{s()},axis={r.choice('xyz')})", lambda: f"cyl({s()},{s(0.05)})", lambda: f"cone({s()},{s()},0)",
             lambda: f"torus({s()},{s(0.2)})", lambda: f"icosphere({s()},2) | deform(noise,amount={s(0.3)},scale={round(3 / size, 6)})",
-            lambda: f"box({s()},{s()},{s()}) | shell({s(0.05)})", lambda: f"mesh([(0,0,0),({s()},0,0),(0,{s()},0)],[(0,1,2)])",
-            lambda: f"mesh([(0,0,0),({s()},0,0),(0,{s()},0),(0,0,{s()})],[(0,2,1),(0,1,3),(1,2,3),(2,0,3)])",
+            lambda: f"box({s()},{s()},{s()}) | shell({s(0.05)})", lambda: f"plane({s()},{s()})", lambda: f"cone({s()},0,{s()},segs=3)",
+            lambda: f"extrude2d([(0,0),({s()},0),(0,{s()})],{s(1e-7):.12f})", lambda: f"tube([(0,0,0),({s()},0,0),({s()},{s()},0)],r={s(0.1)})",
             lambda: f"box({s()},{s()},{s()}) | scale({r.choice((1, -1, 0.001, 30))},1,1)"))()
         w = 1 if r.random() < 0.3 else 4
         lines.append(f"p{i} = {shape} | rot({r.randrange(360)},{r.randrange(360)},0) | move({s(w)},{s(w)},{s(w)})")
