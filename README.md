@@ -309,6 +309,23 @@ node name and transform. Bob bakes a stretched copy separately when the stretch 
 crease angles or how a non-planar quad splits into triangles. Other parts that are equal up to
 their place and material store their normals and triangles once.
 
+To keep a two-colour `shader="noise"` pattern in a game engine, use
+[glb_bake.py](tools/glb_bake.py) with NumPy and Pillow. Give the part non-overlapping UVs
+in 0..1 with `unwrap()` or import a mesh with UVs. Run it where you would run `bob eval`.
+
+```sh
+python3 tools/glb_bake.py scene.pipe baked.glb --size 512
+```
+
+The tool runs `bob eval --scene` (Bob on PATH or in `$BOB`). It also accepts a Bob GLB as
+input. Bake before merging parts. Each eligible static opaque primitive gets an embedded
+sRGB base colour PNG. `--pad 4` extends colours four pixels around the islands. Parts it
+skips are reported. Increase the size if an island falls between pixels.
+
+Use an explicit `scale=` for a match. The tool samples the exported mesh in local space.
+Bob's automatic scale and the orientation before a rotation are unavailable in the GLB.
+Metallic and roughness factors stay as exported. The bake omits bump, wear and lighting.
+
 Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so other tools get
 their base colour, with the shader's settings stored in the material's `extras`. Photo maps
 (`texture=`, `rough_tex=`, `bump_tex=`) are stored there too, by the path the script gave. For Blender,
