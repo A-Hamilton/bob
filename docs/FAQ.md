@@ -210,9 +210,9 @@ A GLB or glTF brings its pictures too: colour, roughness and metal, normal map a
 from beside it, with their wrap modes, `KHR_texture_transform` and `alphaMode`. They are in renders, in `--fast`,
 in `bob live` and in a GLB written again. A part has one material, so a file with several needs `parts=true` or
 `part=`; `load()` of all in one leaves the pictures out and says so. A new look by `mat()` (a name, `color=`,
-`texture=`, `rough_tex=` or `shader=`) takes them off. Left out, with one warning: JPEG and WebP (save them as PNG
-first), PNG with less than 8 bits or interlaced, and maps that lie on the part in another way than the first map
-of the material. Occlusion maps are not read.
+`texture=`, `rough_tex=` or `shader=`) takes them off. Left out, with one warning: WebP, and JPEG in
+CMYK (save them as PNG first), PNG with less than 8 bits or interlaced, and maps that lie on the part in another way
+than the first map of the material. Occlusion maps are not read.
 
 The alpha of a PNG, one of these or one of `texture=`, cuts holes for the camera, for light and for shadows: leaves,
 fences, lace. If much of it is in between, the picture is see-through there. The GLB gets `MASK` or `BLEND`.

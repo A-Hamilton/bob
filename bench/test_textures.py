@@ -61,6 +61,43 @@ QUAD = png(8, 8, corners, kind=2)
 UV = ((0, 1), (1, 1), (1, 0), (0, 0))  # bottom left first; v runs down
 
 
+def ramps(x, y):
+    return 15 * x, 20 * y, 128 + 7 * (x - y)
+
+
+def grey(x, y):
+    return (8 * x + 9 * y,) * 3
+
+
+# JPEG pictures, 17 x 13, by Pillow: what they show, and how far they may be from it.
+JPEGS = {
+    "plain": (ramps, 6,
+        "/9j/2wBDAAIBAQIBAQICAgICAgICAwUDAwMDAwYEBAMFBwYHBwcGBwcICQsJCAgKCAcHCg0KCgsMDAwMBwkODw0MDgsMDAz/2wBDAQICAgMDAwYDAwYMCAcIDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA"
+        "wMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAz/wAARCAANABEDAREAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAACAcG/8QAJRAAAAMGBgMAAAAAAAAAAAAAAAEHBQgiJEJRExcYIzOiUmSS/8QA"
+        "GQEAAwADAAAAAAAAAAAAAAAABQcIBgkK/8QAIhEAAQIFBAMAAAAAAAAAAAAAAAQGByJRYqEBFhcyIVLw/9oADAMBAAIRAxEAPwAOI+5xxStqRQCaLt+TCWBEfrMKpH3OOKVtSD6aLmvuW8wIj9Zyv6"
+        "NvU6gly5fkfvI9xtUeQdj7UPQhqoTPhf8AanOEwHUsl8ipR9B2OeFDaggfTPhfXJbrAdayUr+RTH8S+CBHe6+uR/bqV1yf/9k="),
+    "half": (ramps, 16,  # colour at half size, a marker after each unit
+        "/9j/2wBDAAIBAQIBAQICAgICAgICAwUDAwMDAwYEBAMFBwYHBwcGBwcICQsJCAgKCAcHCg0KCgsMDAwMBwkODw0MDgsMDAz/2wBDAQICAgMDAwYDAwYMCAcIDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA"
+        "wMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAz/wAARCAANABEDASIAAhEBAxEB/8QAFwABAQEBAAAAAAAAAAAAAAAACAAGCf/EACUQAAECBAQHAAAAAAAAAAAAAAABBwUIQlEiJDOiExcYI1Jkkv/E"
+        "ABcBAAMBAAAAAAAAAAAAAAAAAAMFBgj/xAAjEQABAQUJAAAAAAAAAAAAAAAABAECByGhBQgXGCIjQVFS/90ABAAB/9oADAMBAAIRAxEAPwAOM/JxpZW1Iqmfk40srakSjPMPB+1h2IKln2Hg68LDah"
+        "Adm3pFktT1SHgBH9TtTbwf/9DTdG3qbSOnvIqD+KfCEPs0iz09U1pj8p7af//Z"),
+    "steps": (ramps, 10,  # progressive, colour half as wide
+        "/9j/2wBDAAIBAQIBAQICAgICAgICAwUDAwMDAwYEBAMFBwYHBwcGBwcICQsJCAgKCAcHCg0KCgsMDAwMBwkODw0MDgsMDAz/2wBDAQICAgMDAwYDAwYMCAcIDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA"
+        "wMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAz/wgARCAANABEDASEAAhEBAxEB/8QAFwAAAwEAAAAAAAAAAAAAAAAAAAYHBf/EABYBAQEBAAAAAAAAAAAAAAAAAAUHCP/aAAwDAQACEAMQAAABhtVo"
+        "7jgI3baquW8MN4jdv//EABkQAAMBAQEAAAAAAAAAAAAAAAADBQYVFv/aAAgBAQABBQKPjiPjjxpHgpI8FJwkn//EAB0RAAECBwAAAAAAAAAAAAAAAAADBgUVFiEiMmH/2gAIAQMBAT8BYDj1uVH0YE"
+        "VWxJqqf//EABsRAAEEAwAAAAAAAAAAAAAAAAADBAVhBhUW/9oACAECAQE/AW2XWddY2nFzdrn/xAAYEAADAQEAAAAAAAAAAAAAAAAAASIQMv/aAAgBAQAGPwJSKTkQs//EABoQAAICAwAAAAAAAAAA"
+        "AAAAAAChQfERYfD/2gAIAQEAAT8hpSlOcEAiARoR/9oADAMBAAIAAwAAABDzvf/EABcRAAMBAAAAAAAAAAAAAAAAAAAQoWH/2gAIAQMBAT8QnqmmtP/EABoRAAICAwAAAAAAAAAAAAAAAAAhEaExYf"
+        "D/2gAIAQIBAT8QwnmRF2b7P//EABwQAAEDBQAAAAAAAAAAAAAAAAABEKFBYYGR4f/aAAgBAQABPxCGEMzclFGKktNT/9k="),
+    "grey": (grey, 3,
+        "/9j/2wBDAAIBAQIBAQICAgICAgICAwUDAwMDAwYEBAMFBwYHBwcGBwcICQsJCAgKCAcHCg0KCgsMDAwMBwkODw0MDgsMDAz/wAALCAANABEBAREA/8QAFQABAQAAAAAAAAAAAAAAAAAACAn/xAAgEA"
+        "AABQQDAQAAAAAAAAAAAAAACCRCUQUHITQXGKJk/9oACAEBAAA/AJ2ltK3rpoaKAFtK3rpoaEh1b+byDoW2ztLT4hooAW2ztLT4hoSHDtLjyP/Z"),
+    "rgb": (ramps, 3,  # red, green and blue, by an Adobe head
+        "/9j/7gAOQWRvYmUAZAAAAAAA/9sAQwACAQECAQECAgICAgICAgMFAwMDAwMGBAQDBQcGBwcHBgcHCAkLCQgICggHBwoNCgoLDAwMDAcJDg8NDA4LDAwM/8AAEQgADQARA1IRAEcRAEIRAP/EABgAAA"
+        "MBAQAAAAAAAAAAAAAAAAAICQoH/8QALBAAAQAFCgYDAAAAAAAAAAAAAAgJGFGjAQUGGSNEUmWC0QcXITNBQmOhov/aAAwDUgBHAEIAAD8AmiruuOkReqSyyGCP6QHYt3eS8Cu646QqksshjwI/pAdi"
+        "3d5KHBVJZZDO/NAfP9mRFXdcdJpEYkolghSbmdZH/ibOFh1d7F4Fd1x0gxJRLBCk3HgR/wCJs4WHV3sUOBiSiWCFJud+5mzg/wDR/9k="),
+}
+
+
 class Model:
     """A glTF file with one square 2 x 2, that looks toward -y in Bob, for each material."""
 
@@ -79,7 +116,7 @@ class Model:
         return len(self.doc[key]) - 1
 
     def picture(self, data, pad=0, **sampler):
-        """A texture; `data` is a PNG, or the uri of one."""
+        """A texture; `data` is a PNG or JPEG, or the uri of one."""
         im = {"uri": data} if isinstance(data, str) else {"mimeType": "image/png", "bufferView": self.view(data, pad)}
         t = {"source": self.add("images", im)}
         if sampler:
@@ -120,6 +157,9 @@ def base(t, **more):
     mat.update(more)
     return mat
 
+
+# A plate with the picture once on it.
+PLATE = b"v -1 0 -1\nv 1 0 -1\nv 1 0 1\nv -1 0 1\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n"
 
 VIEW = """
 world(color=(1,1,1), strength=1)
@@ -350,6 +390,57 @@ class Textures(unittest.TestCase):
             far = sum(abs(p - q) for r, t in zip(again, shots[0]) for x, y in zip(r, t) for p, q in zip(x, y)) / (64 * 64 * 3)
             self.assertLess(far, 1)
 
+    def test_jpeg(self):
+        self.write("plate.obj", PLATE)
+        for name, (at, far, d) in JPEGS.items():
+            d = base64.b64decode(d)
+            m = Model()
+            t = m.picture(uri(d, "image/jpeg"))
+            maps = lambda m, t: {"pbrMetallicRoughness": {"baseColorTexture": t, "metallicRoughnessTexture": m.picture(d) if t["index"] == 0 else t},
+                                 "normalTexture": {**t, "scale": 0.5}, "emissiveTexture": t, "emissiveFactor": [0.5, 0.5, 0.5]}
+            self.write("m.glb", m.square(maps(m, t)).glb())
+            self.write("t.jpg", d)
+            _, pics = self.glb('load("m.glb")')
+            _, (pic,) = self.glb('p = load("plate.obj") | mat("m", texture="t.jpg")')
+            with self.subTest(name=name):
+                w, h, n, rows = pic
+                self.assertEqual((w, h, n), (17, 13, 3))
+                self.assertLessEqual(max(abs(p - q) for y in range(h) for x in range(w) for p, q in zip(rows[y][x], at(x, y))), far)
+                self.assertIn(pic, pics)
+                # The same as a PNG gives the same picture.
+                same = png(w, h, lambda x, y: rows[y][x], kind=2)
+                self.write("t.png", same)
+                n = Model()
+                t = n.picture(same)
+                n.add("textures", {"source": 0})
+                self.write("n.glb", n.square(maps(n, {"index": 1})).glb())
+                for fast in (False, True):
+                    self.assertEqual(self.shot('load("m.glb")', fast, bounces=3), self.shot('load("n.glb")', fast, bounces=3))
+                look = 'p = load("plate.obj") | mat("m", texture="t.%s", rough_tex="t.%s", bump_tex="t.%s", bump=1)\n'
+                self.assertEqual(*[self.shot(look % (e, e, e), bounces=3) for e in ("jpg", "png")])
+
+    def test_damaged_jpeg(self):
+        self.write("plate.obj", PLATE)
+        for name in ("plain", "steps"):
+            d = base64.b64decode(JPEGS[name][2])
+            at = d.index(b"\xff\xc0" if name == "plain" else b"\xff\xc2")
+            put = lambda i, *v: d[:i] + bytes(v) + d[i + len(v):]
+            # 12 bits, no height, no width, 4 colours, three wide, far too large, other ways to pack it; no end, half of it, no tables.
+            heads = [put(at + 4, 12), put(at + 5, 0, 0), put(at + 7, 0, 0), put(at + 9, 4), put(at + 11, 0x31), put(at + 5, *b"\xff" * 4), put(at + 1, 0xC3), put(at + 1, 0xC9)]
+            for bad in heads + [d[:-2], d[:len(d) // 2], d[:2] + d[at:], d.replace(b"\xff\xc4", b"\xff\xe5"), d[:3]]:
+                self.write("t.jpg", bad)
+                (self.dir / "s.pipe").write_text('p = load("plate.obj") | mat("m", texture="t.jpg")')
+                run = self.run_bob("eval", "--out", "s.glb", "s.pipe", ok=False)
+                self.assertEqual(run.returncode, 1)
+                self.assertIn("can't read the picture t.jpg: not a whole", run.stdout + run.stderr)
+            for bad in heads:
+                m = Model()
+                self.write("m.glb", m.square(base(m.picture(bad))).glb())
+                self.shot('load("m.glb")', say="left out")
+            for i in range(2, len(d), 5):
+                self.write("t.jpg", put(i, d[i] ^ 1 << i % 8))
+                self.assertIn(self.run_bob("eval", "--out", "s.glb", "s.pipe", ok=False).returncode, (0, 1), i)
+
     def test_rough_and_metal(self):
         # Of a map over the whole square and of the factors alone the same picture comes.
         for g, b, rough, metal in ((255, 255, 0.3, 1), (128, 0, 1, 1), (51, 255, 1, 0.5)):
@@ -407,8 +498,7 @@ class Textures(unittest.TestCase):
         self.write("ring16.png", png(16, 16, ring, depth=16))
         self.write("pal.png", png(16, 16, pal, kind=3, pal=(0, 0, 0, *GREEN), clear=(0,)))
         plate = 'p = load("plate.obj") | mat("m", texture="%s", roughness=1)\n'
-        # A plate with the picture once on it.
-        (self.dir / "plate.obj").write_text("v -1 0 -1\nv 1 0 -1\nv 1 0 1\nv -1 0 1\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n")
+        self.write("plate.obj", PLATE)
         behind = 'b = box(9,0.1,9,at=(0,2,0)) | mat("b", color=(0,0,1))\n'
         for fast in (False, True):
             shots = [self.shot(plate % f + behind, fast) for f in ("ring.png", "ring16.png", "pal.png")]

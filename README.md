@@ -210,7 +210,7 @@ More scenes are in [examples/](examples).
   porcelain, marble and wax. Water and rough glass conserve energy, let sunlight reach the floor
   beneath them and show ripples. Procedural shaders
   (wood and floor planks, marble, brick, noise, voronoi, water ripples, wear and dirt, and more)
-  and photo textures, HDR or PNG: colour, roughness, normal and bump maps on a loaded OBJ by its own
+  and photo textures, HDR, PNG or JPEG: colour, roughness, normal and bump maps on a loaded OBJ by its own
   UVs, through cuts, joins and poses and into the GLB, or boxed onto any mesh with none
   (`tools/totex.py` converts photos).
 - **Sketches and blends:** flat shapes with rounded corners, holes and offsets (`rect2d`, `circle2d`, `fillet2d`,
@@ -383,7 +383,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
   Windows, AMD experimental. Experimental builds:
   [Metal on Apple Silicon](tools/metal/README.md) and [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
 - **Imports:** GLB, glTF, STL, OBJ, 3MF, PLY and OFF, with `load("file.glb")` (`yup=true` turns Y-up files
-  that do not say so). Shapes and materials, with the PNG pictures of a GLB or glTF (not JPEG); no animation.
+  that do not say so). Shapes and materials, with the PNG and JPEG pictures of a GLB or glTF; no animation.
 - **Exports:** GLB, STL, OBJ, 3MF, STEP, USDZ, USDA, PLY, OFF, AMF, DAE, X3D and WRL. `--draw f.svg` draws the
   front, right and top view with hidden lines and the overall size.
 - **Sculta scripts:** scripts that use only operations and options Bob has run unchanged. An
