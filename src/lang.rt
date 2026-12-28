@@ -21,7 +21,7 @@ use crate::num::parse_f64;
 use crate::packed;
 use crate::export::unit_mm;
 use crate::read::Loaded;
-use crate::text::{fail, Fail, Packed, Words, among, bool_word, find, ends, has, is, nth, same, starts, trim, lower, pack, st, Fixed, which, Word};
+use crate::text::{fail, Fail, Packed, Tight, Words, among, bool_word, find, ends, has, is, nth, same, starts, trim, lower, pack, st, Fixed, which, Word};
 
 // ------------------------------------------------------------------ lexer
 
@@ -1031,7 +1031,8 @@ pub struct Scene {
     /// Parts read by a later statement (helpers like `hub` in `gear = hub | ...`).
     pub used: Vec<String>,
     /// Pictures the script names, read by the caller before rendering: the textures, in the
-    /// order of `tex` (their paths), then the environment.
+    /// order of `tex` (their paths), then the environment. If one has an alpha, each has as many places
+    /// on the picture of how much of it is there, or itself again.
     pub images: Vec<Arc<Img>>,
     pub tex: Vec<String>,
     pub clips: Vec<Clip>,
@@ -1153,7 +1154,19 @@ impl Scene {
     /// Whether a part has pictures on it by its own UVs.
     #[inline(never)]
     pub fn uv_maps(&self) -> bool {
-        self.parts.iter().any(|p| !p.1.mat.uv().is_empty() && p.1.mat.ti != [0; 5])
+        self.parts.iter().any(|p| !p.1.mat.uv().is_empty() && p.1.mat.ti != [0; 6])
+    }
+
+    /// How much of `m` is there: its alpha, and what `Material::cut` says of that times the alpha of its picture; 0 if it
+    /// is the same all over.
+    #[inline(never)]
+    pub fn cut(&self, m: &Material) -> (Real, Real) {
+        let holes = self.images.get((m.ti[0] as usize).wrapping_sub(1)).map_or(0, |im| im.cut);
+        if holes > 0 {
+            (m.alpha, if m.cut > rl(0.0) { m.cut } else { rl([0.5, 2.0][usize::from(holes > 1)]) })
+        } else {
+            (if m.cut > rl(1.0) || m.cut <= rl(0.0) { m.alpha } else { rl(if m.alpha < m.cut { 0.0 } else { 1.0 }) }, rl(0.0))
+        }
     }
 
     /// Whether a part has a coat of fur.
@@ -1366,14 +1379,14 @@ fn unread(prog: &Vec<Stmt>, n: &str, mut e: &Expr) -> bool {
 /// `u` if it is the name of a unit.
 #[inline(never)]
 fn known_unit(u: String) -> Result<String, Fail> {
-    if !among(lower(trim(&u)).as_str(), UNITS) {
+    if !among(lower(trim(&u)).as_str(), &UNITS.text()) {
         return Err(words!(m!("units: unknown unit '"), u, m!("' (valid: m, cm, mm, um, in, ft)")));
     }
     Ok(u)
 }
 
 /// The unit names Sculta takes, in any case.
-const UNITS: &str = " m meter meters metre metres mm millimeter millimeters millimetre millimetres cm centimeter centimeters centimetre centimetres um micron microns micrometer micrometers micrometre micrometres in inch inches ft foot feet ";
+const UNITS: Tight = t!(" m meter meters metre metres mm millimeter millimeters millimetre millimetres cm centimeter centimeters centimetre centimetres um micron microns micrometer micrometers micrometre micrometres in inch inches ft foot feet ");
 
 /// Sculta's other names for keywords, as ";alias name name;" entries.
 const ALIASES: &str = ";thickness thick t;width thick w sx;radius r w;segments segs;sides segs n;rotate rot;center at;at center origin;height h sz;len h length;length h;r w roughness r_minor r0 ro;x sx;w sx width;y sy;d sy;depth sy;z sz teeth;h sz;wall t;count n;major R;minor r;points pts path profile rows;pts path profile rows points;r_out ro r_major;outer ro;r_in ri r_minor;inner ri;r_bot r0;r_bottom r0;r_top r1;subdivisions subdiv;level subdiv levels;levels subdiv;n levels teeth turns;m metallic module;emissive_strength emission_strength;opacity alpha;a alpha;grid rows;closed wrap_u;pa pressure_angle;bore_r bore;r_min r_minor;r0 r_minor;r_maj r_major;r1 r_major;p pitch part;tag name;amount amt;rough roughness;target look;position at;pos at;energy power;intensity power;deg degree;l length;profile points;delta d;dist d;distance d dist;other b tool;b tool;k r;size voxel_size;tol weld_tol;amp amount;moving a;part a;obstacle b;pivot origin;angle deg;max_deg deg;";
@@ -1824,7 +1837,7 @@ pub fn lin(c: V3) -> V3 {
 }
 
 /// The value of a hex digit.
-fn hexd(c: u8) -> Option<usize> {
+pub fn hexd(c: u8) -> Option<usize> {
     let h = c | 32;
     if h >= b'0' && h <= b'9' {
         Some((h - b'0') as usize)
@@ -2932,7 +2945,8 @@ impl Interp {
         // Primitives.
         a.diameters();
         let line = self.line;
-        if let Some(m) = primitive(name, &a, &mut self.assets, &mut self.missing_assets, line, self.strict, &mut self.scene.warn)? {
+        if let Some(m) = primitive(name, &a, &mut self.assets, &mut self.missing_assets, line, self.strict, &mut self.scene.warn, &mut self.scene.tex)? {
+            self.timed = self.timed || m.mat.gl > 0;
             return Ok(mesh_val(place(m, &a)?));
         }
         if let Some(v) = self.rig_op(name, a)? {
@@ -3566,7 +3580,9 @@ impl Interp {
                                 None if nth == 0 => (st(&p.0), &p.1),
                                 _ => continue,
                             };
-                            self.scene.set_part(&name, shared(m.transformed(&Mat::scale(V3::splat(k)))), None);
+                            let mut m = m.transformed(&Mat::scale(V3::splat(k)));
+                            dress(&mut m, f, &mut self.scene.tex, line, &mut self.scene.warn);
+                            self.scene.set_part(&name, shared(m), None);
                             free!(name);
                         }
                     }
@@ -3994,19 +4010,21 @@ impl Interp {
                 }
                 // Sculta's faces= paints only some faces; Bob has one material a part.
                 // Which picture has which number depends on what came before.
-                self.timed = self.timed || m.mat.ti != [0; 5];
+                self.timed = self.timed || m.mat.ti != [0; 6];
                 if a.kw(w!("faces")).is_some() {
                     self.note(words!(m!("mat(faces=) is not supported: the material covers the whole part")));
                 }
                 m
             }
             /* color */ 24 => {
+                m.mat.bare();
                 m.mat.color = lin(a.xyz([w!("r"), w!("g"), w!("b")], rl(0.8)));
                 // As in Sculta, a fourth number is the alpha.
                 m.mat.alpha = a.num(4, w!("alpha"), m.mat.alpha);
                 m
             }
             /* shader */ 25 => {
+                m.mat.bare();
                 m.mat.set_shader(&a.word(1, w!("kind"), ""));
                 m.mat.color2 = a.col(99, w!("color2"), m.mat.color2);
                 m.mat.shader_scale = a.num(99, w!("scale"), m.mat.shader_scale);
@@ -4358,6 +4376,10 @@ fn fur(m: &mut Material, a: &Args) {
 fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String>) -> Result<bool, Fail> {
     let mut preset_emit = false;
     let mut known = true;
+    // A new look takes the place of the pictures of a file.
+    if a.get(first, w!("name")).is_some() || [w!("color"), w!("shader"), w!("texture"), w!("rough_tex")].iter().any(|k| a.kw(*k).is_some()) {
+        m.bare();
+    }
     match a.get(first, w!("name")) {
         Some(Value::Str(n) | Value::Sym(n)) => {
             renew(&mut m.name, st(n));
@@ -4458,7 +4480,7 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
     };
     m.sss_color = a.col(99, w!("sss_color"), m.sss_color);
     // A photo replaces the procedural pattern, untinted unless color= is given.
-    let ti = [tex_arg(a, w!("texture"), tex, m.ti[0]), tex_arg(a, w!("rough_tex"), tex, m.ti[1]), tex_arg(a, w!("bump_tex"), tex, m.ti[2]), m.ti[3], m.ti[4]];
+    let ti = [tex_arg(a, w!("texture"), tex, m.ti[0]), tex_arg(a, w!("rough_tex"), tex, m.ti[1]), tex_arg(a, w!("bump_tex"), tex, m.ti[2]), m.ti[3], m.ti[4], m.ti[5]];
     if ti != m.ti {
         m.set_shader("");
         if a.kw(w!("color")).is_none() {
@@ -4485,16 +4507,36 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
 #[inline(never)]
 fn tex_arg(a: &Args, name: Word, tex: &mut Vec<String>, old: u8) -> u8 {
     if let Some(Value::Str(f)) = a.kw(name) {
-        let mut i = 0;
-        while i < tex.len() && !is(tex.at(i), f) {
-            i += 1;
-        }
-        if i == tex.len() {
-            tex.put(st(f));
-        }
-        return i.up().min(255) as u8;
+        return picture(f, tex);
     }
     old
+}
+
+/// 1 + the index in `tex` of the picture `f`.
+#[inline(never)]
+pub fn picture(f: &str, tex: &mut Vec<String>) -> u8 {
+    let mut i = 0;
+    while i < tex.len() && !is(tex.at(i), f) {
+        i += 1;
+    }
+    if i == tex.len() {
+        tex.put(st(f));
+    }
+    i.up().min(255) as u8
+}
+
+/// Says in `warn` which pictures of `f` are not on `m`, the mesh of the call at `line`, and puts the others on it.
+#[inline(never)]
+fn dress(m: &mut Mesh, f: &Loaded, tex: &mut Vec<String>, line: usize, warn: &mut Vec<String>) {
+    for (is, what) in [
+        (f.lost, m!("some pictures of the file are left out: Bob takes PNG of 8 or 16 bits, all of a material by one set of UVs")),
+        (m.mat.gl == u32::MAX, m!("the pictures are left out, as not all of it looks the same: load(..., parts=true) or part= keeps them")),
+    ] {
+        if is {
+            once(warn, cat!(Line(line), w!(": load: "), what));
+        }
+    }
+    f.look(&mut m.mat, tex);
 }
 
 /// The presets of mat(), one a line: the words that name it, then what it sets, each by its letter in `preset`.
@@ -5572,7 +5614,7 @@ fn extruded(a: &Args, z0: Real, z1: Real, strict: bool, warn: &mut Vec<String>, 
     ok.map(|_| m)
 }
 
-fn primitive(name: &str, a: &Args, assets: &mut Vec<Box<Loaded>>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool, warn: &mut Vec<String>) -> Result<Option<BoxMesh>, Fail> {
+fn primitive(name: &str, a: &Args, assets: &mut Vec<Box<Loaded>>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool, warn: &mut Vec<String>, tex: &mut Vec<String>) -> Result<Option<BoxMesh>, Fail> {
     let k = which(name, "box cube cyl cylinder cone sphere uvsphere icosphere torus pipe tube_cyl revolve lathe extrude2d prism polygon ngon tube sweep loft sheet arc_tube terrain text3d text plane gear thread helix load import");
     let mut m = match k {
         /* box cube */ 0 | 1 => {
@@ -5759,6 +5801,7 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<Box<Loaded>>, missing: &mut 
                         }
                         m.drape(None);
                     }
+                    dress(&mut m, f, tex, line, warn);
                     m
                 }
                 None => Mesh::new(),

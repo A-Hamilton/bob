@@ -189,7 +189,12 @@ struct Sheet<'a> {
     limit: &'a [f32],
     /// y0, y1 and w.
     a: V3,
+    c: &'a Ctx<'a>,
+    /// The material whose picture has holes that is drawn now, or `NONE`.
+    holes: usize,
 }
+
+const NONE: usize = usize::MAX;
 
 /// Triangle i is number i + 1. Pieces of strands count from `HAIR`.
 const GROUND: u32 = 1 << 31;
@@ -259,7 +264,10 @@ impl Sheet<'_> {
                     // Orthographic depth is 1 at the eye. Subtract before rounding to f32
                     // so a surface just ahead still has a negative offset from that plane.
                     let m = if clip_eye { m & (all(depth - 1.0) + add[3]).simd_lt(zero) } else { m };
-                    let m = m & e(0).simd_ge(zero) & e(1).simd_ge(zero) & e(2).simd_ge(zero);
+                    let mut m = m & e(0).simd_ge(zero) & e(1).simd_ge(zero) & e(2).simd_ge(zero);
+                    if self.holes != NONE && m.any() {
+                        m = m & self.sift(m.to_bitmask(), e(0), e(1), e(2), id).simd_gt(zero);
+                    }
                     store(&mut self.d, i, m.select(d, old));
                     let was = load(&self.id, i);
                     store(&mut self.id, i, m.select(what, was));
@@ -267,6 +275,22 @@ impl Sheet<'_> {
                 x = x.wrapping_add(step);
             }
         }
+    }
+
+    /// 1 for those of the points `left` that are not in holes of the picture on triangle `id`, by how near they are to its three corners,
+    /// over how far off.
+    #[inline(never)]
+    fn sift(&self, mut left: u64, a: f32x8, b: f32x8, c: f32x8, id: u32) -> f32x8 {
+        let all = f32x8::splat(1.0) / (a + b + c);
+        let (b, c, mut is) = ((b * all).to_array(), (c * all).to_array(), [0f32; 8]);
+        while left != 0 {
+            let k = left.trailing_zeros() as usize;
+            if self.c.there(self.holes, ((id as usize).wrapping_sub(1), num(&b, k), num(&c, k))) >= rl(0.5) {
+                *is.at_mut(k) = 1.0;
+            }
+            left &= left.wrapping_sub(1);
+        }
+        f32x8::from_array(is)
     }
 
     /// Draws a triangle.
@@ -546,7 +570,7 @@ impl<'a> Stage<'a> {
         // Room for whole lanes, and for what is in the maps of the lamps none.
         let w = v.w.wrapping_add(7) / 8 * 8;
         let n = w.wrapping_mul(y1.wrapping_sub(y0)).wrapping_mul(per);
-        let mut s = Sheet { w, y0, y1, per, d: if d.is_empty() { blank(n) } else { d }, id: blank(if kinds == SOLID { 0 } else { n }), limit, a: v3(rl(y0.f()), rl(y1.f()), rl(w.f())) };
+        let mut s = Sheet { w, y0, y1, per, d: if d.is_empty() { blank(n) } else { d }, id: blank(if kinds == SOLID { 0 } else { n }), limit, a: v3(rl(y0.f()), rl(y1.f()), rl(w.f())), c: self.c, holes: NONE };
         let z = vf(0.0, 0.0, 1.0);
         if let (Some(g), true) = (self.c.ground, kinds >= 8) {
             s.fill(&[z, z, z, v.plane(&z.mul(g.0), &z)], V3::zero(), V3::splat(rl(1e6)), GROUND, per == PER && v.far > rl(0.0));
@@ -569,9 +593,11 @@ impl<'a> Stage<'a> {
             }
             k = k.wrapping_add(1);
             let (t, m, id) = self.part(*i);
-            if *self.kind.at(m) & kinds == 0 {
+            let kind = *self.kind.at(m);
+            if kind & kinds == 0 {
                 continue;
             }
+            s.holes = if self.c.mats.at(m).cut > rl(0.0) && kind != CLEAR && id < HAIR { m } else { NONE };
             let q = t.p0.add(t.e1);
             let mut c = [t.p0, q, t.p0.add(t.e2)];
             if id >= HAIR {
@@ -1216,7 +1242,7 @@ impl<'a> Stage<'a> {
             (m.base, m.rough) = (V3::zero(), m.rough.max(rl(0.08)));
             l = mix(l, g + self.direct(s, m, n, &d.neg(), a, f32x4::splat(0.0)) + four(&m.emit), m.transmission * (1.0 - m.metallic));
         }
-        mix(self.behind(under.1, i, j, d), l, part(raw.alpha))
+        mix(self.behind(under.1, i, j, d), l, self.c.there(s.mat, s.on))
     }
 
     /// The colour of a pixel, or of the last one there is, seen along d: where a transparent picture has nothing, that
@@ -1536,7 +1562,7 @@ pub fn draw(c: &Ctx, cam: &Cam, w: usize, h: usize, lo: V3, hi: V3, threads: usi
     let v = View::new(&cam.pos, &cam.fwd, &cam.right.mul(k), &cam.up.mul(k), far, w, h);
     let (mut kind, mut clear) = (Vec::new(), false);
     for m in c.mats {
-        let thin = m.alpha < rl(1.0) || m.transmission > rl(0.0) && m.metallic < rl(1.0);
+        let thin = if m.cut > rl(0.0) { m.cut > rl(1.0) } else { m.alpha < rl(1.0) } || m.transmission > rl(0.0) && m.metallic < rl(1.0);
         clear = clear || thin;
         kind.put(if thin { CLEAR } else if m.emissive.max_comp() * m.emission_strength > rl(0.0) { GLOWS } else { SOLID });
     }

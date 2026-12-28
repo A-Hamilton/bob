@@ -151,16 +151,16 @@ const VERT = `#version 300 es
 precision highp float;
 layout(location=0) in vec3 aP; layout(location=1) in vec3 aN;
 layout(location=2) in vec4 i0; layout(location=3) in vec4 i1; layout(location=4) in vec4 i2; layout(location=5) in vec2 iF;
-layout(location=6) in uvec4 aJ; layout(location=7) in vec4 aW;
+layout(location=6) in uvec4 aJ; layout(location=7) in vec4 aW; layout(location=8) in vec2 aT;
 uniform mat4 vp; uniform bool skin; uniform highp sampler2D joints;
-out vec3 P, N; flat out vec2 F;
+out vec3 P, N; out vec2 T; flat out vec2 F;
 mat4 joint(uint j) { int k = int(j) * 4;
   return mat4(texelFetch(joints, ivec2(k & 1023, k >> 10), 0), texelFetch(joints, ivec2((k + 1) & 1023, k >> 10), 0),
     texelFetch(joints, ivec2((k + 2) & 1023, k >> 10), 0), texelFetch(joints, ivec2((k + 3) & 1023, k >> 10), 0)); }
 void main() {
   mat4 m = transpose(mat4(i0, i1, i2, vec4(0, 0, 0, 1)));
   if (skin) m = joint(aJ.x) * aW.x + joint(aJ.y) * aW.y + joint(aJ.z) * aW.z + joint(aJ.w) * aW.w;
-  vec4 w = m * vec4(aP, 1); P = w.xyz; F = iF;
+  vec4 w = m * vec4(aP, 1); P = w.xyz; F = iF; T = aT;
   N = cross(m[1].xyz, m[2].xyz) * aN.x + cross(m[2].xyz, m[0].xyz) * aN.y + cross(m[0].xyz, m[1].xyz) * aN.z;
   gl_Position = vp * w;
 }`;
@@ -206,8 +206,8 @@ vec3 lightAt(int i, vec3 p, out vec3 l) {
 }`;
 const FRAG = `#version 300 es
 precision highp float; precision highp int;
-in vec3 P, N; flat in vec2 F; out vec4 o;
-uniform vec3 eye, emi, sheen, ink; uniform vec4 base, mat; uniform float ior, pulse, thick; uniform mat4 vp;
+in vec3 P, N; in vec2 T; flat in vec2 F; out vec4 o;
+uniform vec3 eye, emi, sheen, ink; uniform vec4 base, mat; uniform sampler2D map, orm, glow; uniform float cut, ior, pulse, thick; uniform mat4 vp;
 uniform highp samplerCube env; uniform vec3 sh[9]; uniform sampler2D back; uniform vec2 res;
 ${TONE}${LIGHT}
 vec3 diffuseSky(vec3 n) { return max(sh[0] + sh[1] * n.y + sh[2] * n.z + sh[3] * n.x + sh[4] * n.x * n.y + sh[5] * n.y * n.z
@@ -217,10 +217,11 @@ float vis(float nl, float nv, float a) { a *= a; return .5 / max(nl * sqrt(nv * 
 vec2 dfg(float r, float nv) { vec4 c = r * vec4(-1, -.0275, -.572, .022) + vec4(1, .0425, 1.04, -.04);
   float a = min(c.x * c.x, exp2(-9.28 * nv)) * c.x + c.y; return vec2(-1.04, 1.04) * a + c.zw; }
 void main() {
+  vec4 C = base * texture(map, T); if (C.a < cut) discard; vec4 M = texture(orm, T);
   vec3 v = normalize(eye - P), n = normalize(N), g = cross(dFdx(P), dFdy(P));
   if (dot(n, g) < 0.) n = -n; // open and mirrored parts are lit from both sides
-  float nv = clamp(dot(n, v), 1e-3, 1.), metal = mat.x, rough = clamp(mat.y, .03, 1.), coat = mat.z, trans = mat.w * (1. - metal);
-  float f = (ior - 1.) / (ior + 1.); vec3 f0 = mix(vec3(f * f), base.rgb, metal), alb = base.rgb * (1. - metal);
+  float nv = clamp(dot(n, v), 1e-3, 1.), metal = mat.x * M.b, rough = clamp(mat.y * M.g, .03, 1.), coat = mat.z, trans = mat.w * (1. - metal);
+  float f = (ior - 1.) / (ior + 1.); vec3 f0 = mix(vec3(f * f), C.rgb, metal), alb = C.rgb * (1. - metal);
   float a = rough * rough, sun = shadow(P + n * thick * .004, n);
   vec3 dif = diffuseSky(n), r = reflect(-v, n), spec, cc = vec3(0), sh2 = vec3(0);
   vec2 e = dfg(rough, nv); vec3 ess = f0 * e.x + e.y;
@@ -237,11 +238,11 @@ void main() {
     sh2 += c * sheen * .25 * pow(1. - nh * nh, 1.5);
   }
   spec *= 1. + f0 * (1. / max(e.x + e.y, .05) - 1.); // light bounced more than once in rough metal
-  vec3 col = (dif * alb * (1. - trans) * (1. - ess) + spec + dif * sheen * pow(1. - nv, 2.) * .5 + sh2) * (1. - cf) + cc + emi;
-  o = vec4(show(col), base.a);
+  vec3 col = (dif * alb * (1. - trans) * (1. - ess) + spec + dif * sheen * pow(1. - nv, 2.) * .5 + sh2) * (1. - cf) + cc + emi * texture(glow, T).rgb;
+  o = vec4(show(col), cut > 0. ? 1. : C.a);
   if (trans > 0.) {
     vec3 t = refract(-v, n, 1. / ior); vec4 q = vp * vec4(P + t * thick, 1); vec2 uv = clamp(q.xy / q.w * .5 + .5, 0., 1.);
-    vec3 b = pow(textureLod(back, uv, rough * 6.).rgb, vec3(2.2)) * base.rgb * trans * (1. - ess) * (1. - cf);
+    vec3 b = pow(textureLod(back, uv, rough * 6.).rgb, vec3(2.2)) * C.rgb * trans * (1. - ess) * (1. - cf);
     o = vec4(pow(min(pow(o.rgb, vec3(2.2)) + b, 1.), vec3(1. / 2.2)), 1);
   }
   float hi = F.x * pulse * (.45 + .4 * pow(1. - nv, 2.)) + F.y * (.04 + .6 * pow(1. - nv, 3.));
@@ -250,7 +251,7 @@ void main() {
 const LINES = `#version 300 es
 precision highp float; in vec3 P, N; flat in vec2 F; uniform vec3 ink; out vec4 o; void main() { o = vec4(ink, .55); }`;
 const NONE = `#version 300 es
-precision highp float; void main() {}`;
+precision highp float; in vec2 T; uniform sampler2D map; uniform float alpha, cut; void main() { if (alpha * texture(map, T).a < (cut > 0. ? cut : .5)) discard; }`;
 const FLOORV = `#version 300 es
 precision highp float; uniform mat4 vp; uniform vec4 floorAt; out vec3 P;
 void main() { vec2 q = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2. - 1.; P = floorAt.xyz + vec3(q.x, 0, q.y) * floorAt.w; gl_Position = vp * vec4(P, 1); }`;
@@ -285,7 +286,7 @@ const UNI = {0x8B5C: (l, v) => gl.uniformMatrix4fv(l, false, v), 0x8B52: (l, v) 
 function set(p, vals) {
   for (const k in vals) { const u = p.u[k]; if (u) (UNI[u[1]] || ((l, v) => gl.uniform1i(l, v)))(u[0], vals[k]); }
 }
-let prog, smap, sfbo, envTex, backTex, backSize = '', white;
+let prog, smap, sfbo, envTex, backTex, backSize = '', white, plain;
 const SM = 2048;
 function setup() {
   prog = {main: program(VERT, FRAG), line: program(VERT, LINES), depth: program(VERT, NONE), floor: program(FLOORV, FLOORF)};
@@ -301,6 +302,8 @@ function setup() {
   envTex = gl.createTexture(); backTex = gl.createTexture(); backSize = '';
   white = gl.createTexture(); gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, white);
   gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 1, 1);
+  plain = gl.createTexture(); gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, plain); // where a part has no picture
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4).fill(255));
 }
 
 // ---- reading a GLB
@@ -335,6 +338,7 @@ function readGLB(buf) {
     }
     return cache[i] = out;
   };
+  g.picture = i => { const v = g.bufferViews[g.images[i].bufferView]; return new Blob([new Uint8Array(buf, at + (v.byteOffset || 0), v.byteLength)], {type: g.images[i].mimeType}); };
   return g;
 }
 function hash(h, a) {
@@ -345,8 +349,10 @@ function hash(h, a) {
 function material(m = {}) {
   const p = m.pbrMetallicRoughness || {}, e = m.extensions || {}, x = (n, k, d) => (e['KHR_materials_' + n] || {})[k] ?? d;
   const base = p.baseColorFactor || [1, 1, 1, 1], trans = x('transmission', 'transmissionFactor', 0), power = x('emissive_strength', 'emissiveStrength', 1);
-  return {name: m.name || '', glass: trans > 0, blend: m.alphaMode === 'BLEND', u: {
-    base: m.alphaMode === 'BLEND' ? base : [...base.slice(0, 3), 1], mat: [p.metallicFactor ?? 1, p.roughnessFactor ?? 1, x('clearcoat', 'clearcoatFactor', 0), trans],
+  const map = t => t && !t.texCoord ? t.index : undefined;
+  return {name: m.name || '', glass: trans > 0, blend: m.alphaMode === 'BLEND', maps: [map(p.baseColorTexture), map(p.metallicRoughnessTexture), map(m.emissiveTexture)], u: {
+    cut: m.alphaMode === 'MASK' ? m.alphaCutoff ?? .5 : 0, alpha: m.alphaMode ? base[3] : 1,
+    base: m.alphaMode ? base : [...base.slice(0, 3), 1], mat: [p.metallicFactor ?? 1, p.roughnessFactor ?? 1, x('clearcoat', 'clearcoatFactor', 0), trans],
     emi: mulv(m.emissiveFactor || [0, 0, 0], power * ((m.extras || {}).bob_shader ? .08 : 1)), sheen: x('sheen', 'sheenColorFactor', [0, 0, 0]), ior: x('ior', 'ior', 1.5)}};
 }
 // The scene: nodes with world matrices, and batches of instances that share a mesh.
@@ -360,8 +366,8 @@ function build(buf, hints) {
     if (!nor) { nor = new Float32Array(pos.length); for (let i = 0; i < idx.length; i += 3) { const [a, b, c] = [0, 1, 2].map(k => at3(pos, idx[i + k])), n = cross(sub(b, a), sub(c, a)); for (let k = 0; k < 3; k++) for (let j = 0; j < 3; j++) nor[idx[i + k] * 3 + j] += n[j]; } }
     const lo = [1 / 0, 1 / 0, 1 / 0], hi = [-1 / 0, -1 / 0, -1 / 0];
     for (let i = 0; i < pos.length; i++) { const k = i % 3; if (pos[i] < lo[k]) lo[k] = pos[i]; if (pos[i] > hi[k]) hi[k] = pos[i]; }
-    const j = p.attributes.JOINTS_0, w = p.attributes.WEIGHTS_0, md = (g.materials || [])[p.material];
-    return {pos, nor, idx, lo, hi, mat: material(md), joints: j === undefined ? null : g.read(j), weights: w === undefined ? null : Float32Array.from(g.read(w)),
+    const j = p.attributes.JOINTS_0, w = p.attributes.WEIGHTS_0, t = p.attributes.TEXCOORD_0, md = (g.materials || [])[p.material];
+    return {pos, nor, idx, lo, hi, uv: t === undefined ? null : g.read(t), mat: material(md), joints: j === undefined ? null : g.read(j), weights: w === undefined ? null : Float32Array.from(g.read(w)),
       key: hash(hash(hash(5381, pos), idx), nor) + JSON.stringify(md || 0)};
   })();
   for (const [i, n] of (g.nodes || []).entries())
@@ -532,13 +538,14 @@ function lights(s, h) {
 // ---- GPU side of a scene
 function vbo(data, target = gl.ARRAY_BUFFER, use = gl.STATIC_DRAW) { const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, use); return b; }
 function upload(s) {
-  s.bufs = []; s.vaos = []; s.texs = []; const keep = b => (s.bufs.push(b), b), done = new Map();
+  s.bufs = []; s.vaos = []; s.texs = []; s.maps = {}; const keep = b => (s.bufs.push(b), b), done = new Map();
   for (const b of s.batches) {
-    const p = b.p; if (!done.has(p)) done.set(p, [keep(vbo(p.pos)), keep(vbo(p.nor))]);
-    const [bp, bn] = done.get(p); b.inst = keep(gl.createBuffer());
+    const p = b.p; if (!done.has(p)) done.set(p, [keep(vbo(p.pos)), keep(vbo(p.nor)), p.uv && keep(vbo(p.uv))]);
+    const [bp, bn, bt] = done.get(p); b.maps = p.uv ? p.mat.maps.map((t, k) => picture(s, t, k !== 1)) : []; b.inst = keep(gl.createBuffer());
     const vao = index => {
       const v = gl.createVertexArray(); s.vaos.push(v); gl.bindVertexArray(v);
       for (const [i, q] of [[0, bp], [1, bn]]) { gl.bindBuffer(gl.ARRAY_BUFFER, q); gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 3, gl.FLOAT, false, 0, 0); }
+      if (bt) { gl.bindBuffer(gl.ARRAY_BUFFER, bt); gl.enableVertexAttribArray(8); gl.vertexAttribPointer(8, 2, p.uv instanceof Float32Array ? gl.FLOAT : p.uv instanceof Uint8Array ? gl.UNSIGNED_BYTE : gl.UNSIGNED_SHORT, true, 0, 0); }
       gl.bindBuffer(gl.ARRAY_BUFFER, b.inst);
       for (let i = 0; i < 4; i++) { gl.enableVertexAttribArray(2 + i); gl.vertexAttribPointer(2 + i, i < 3 ? 4 : 2, gl.FLOAT, false, 56, i * 16); gl.vertexAttribDivisor(2 + i, 1); }
       if (b.skin) {
@@ -562,7 +569,22 @@ function upload(s) {
   gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   s.dirty = true;
 }
-function free(s) { s.bufs.forEach(b => gl.deleteBuffer(b)); s.vaos.forEach(b => gl.deleteVertexArray(b)); s.texs.forEach(b => gl.deleteTexture(b)); }
+// The texture i of the file, white until its picture is there.
+function picture(s, i, colour) {
+  if (i === undefined) return plain;
+  const id = i + '_' + colour; if (s.maps[id]) return s.maps[id];
+  const t = s.maps[id] = gl.createTexture(), {source, sampler} = s.g.textures[i], q = (s.g.samplers || [])[sampler] || {}; s.texs.push(t);
+  const fill = im => {
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, t); const f = colour ? gl.SRGB8_ALPHA8 : gl.RGBA8;
+    if (!im) { gl.texImage2D(gl.TEXTURE_2D, 0, f, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4).fill(255)); return; }
+    gl.texImage2D(gl.TEXTURE_2D, 0, f, gl.RGBA, gl.UNSIGNED_BYTE, im); gl.generateMipmap(gl.TEXTURE_2D);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR], [gl.TEXTURE_WRAP_S, q.wrapS || gl.REPEAT], [gl.TEXTURE_WRAP_T, q.wrapT || gl.REPEAT]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  };
+  fill(null);
+  createImageBitmap(s.g.picture(source), {premultiplyAlpha: 'none', colorSpaceConversion: 'none'}).then(im => { if (s.texs.includes(t)) { fill(im); s.dirty = true; draw(); } }, () => {});
+  return t;
+}
+function free(s) { s.bufs.forEach(b => gl.deleteBuffer(b)); s.vaos.forEach(b => gl.deleteVertexArray(b)); s.texs.forEach(b => gl.deleteTexture(b)); s.texs = []; }
 function instances(s) { // after anything moved, was hidden, picked or changed
   for (const b of s.batches) {
     const d = []; b.n = 0;
@@ -580,7 +602,8 @@ function instances(s) { // after anything moved, was hidden, picked or changed
 }
 function drawBatch(p, b, lines) {
   if (!b.n) return;
-  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, b.tex || white); set(p, {skin: b.skin ? 1 : 0});
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, b.tex || white); set(p, {skin: b.skin ? 1 : 0, map: 4, orm: 5, glow: 6});
+  for (let i = 0; i < 3; i++) { gl.activeTexture(gl.TEXTURE4 + i); gl.bindTexture(gl.TEXTURE_2D, b.maps[i] || plain); }
   if (lines && !b.edges) {
     const i = b.p.idx, seen = new Set(), e = [], nv = b.p.pos.length / 3;
     for (let k = 0; k < i.length; k++) { const a = i[k], c = i[k % 3 === 2 ? k - 2 : k + 1], q = Math.min(a, c) * nv + Math.max(a, c); if (i.length > 9e5 || !seen.has(q)) { if (i.length <= 9e5) seen.add(q); e.push(a, c); } }
@@ -667,7 +690,7 @@ function frame(now) {
   if (s.dirty && s.key >= 0) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, sfbo); gl.viewport(0, 0, SM, SM); gl.clear(gl.DEPTH_BUFFER_BIT); gl.useProgram(prog.depth); set(prog.depth, {vp: s.lvp, joints: 3});
     gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(2, 4);
-    for (const b of s.batches) if (!b.p.mat.glass && b.p.mat.u.base[3] > .5) drawBatch(prog.depth, b);
+    for (const b of s.batches) if (!b.p.mat.glass) { set(prog.depth, {alpha: b.p.mat.u.alpha, cut: b.p.mat.u.cut}); drawBatch(prog.depth, b); }
     gl.disable(gl.POLYGON_OFFSET_FILL); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
   }
   s.dirty = false;

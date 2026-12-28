@@ -204,7 +204,18 @@ STL counts triangles, because STL stores triangles.
 same call. `yup=true` rotates a Y-up file into Bob's Z-up space; a GLB is turned without it.
 `load("file.glb", part="lid")` takes one part of a file, and `load("file.glb", parts=true)` on a line of
 its own adds all of them under their names. Colours and the other factors of a material come along,
-textures and animation do not.
+animation does not.
+
+A GLB or glTF brings its pictures too: colour, roughness and metal, normal map and glow, from the file itself or
+from beside it, with their wrap modes, `KHR_texture_transform` and `alphaMode`. They are in renders, in `--fast`,
+in `bob live` and in a GLB written again. A part has one material, so a file with several needs `parts=true` or
+`part=`; `load()` of all in one leaves the pictures out and says so. A new look by `mat()` (a name, `color=`,
+`texture=`, `rough_tex=` or `shader=`) takes them off. Left out, with one warning: JPEG and WebP (save them as PNG
+first), PNG with less than 8 bits or interlaced, and maps that lie on the part in another way than the first map
+of the material. Occlusion maps are not read.
+
+The alpha of a PNG, one of these or one of `texture=`, cuts holes for the camera, for light and for shadows: leaves,
+fences, lace. If much of it is in between, the picture is see-through there. The GLB gets `MASK` or `BLEND`.
 
 The vertex colours of a GLB or glTF (`COLOR_0`) come along too, times the colour of the material. A part
 has one material, so `parts=true`, which is also what `bob eval file.glb` and `convert` do, adds a mesh of

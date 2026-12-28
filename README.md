@@ -383,7 +383,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
   Windows, AMD experimental. Experimental builds:
   [Metal on Apple Silicon](tools/metal/README.md) and [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
 - **Imports:** GLB, glTF, STL, OBJ, 3MF, PLY and OFF, with `load("file.glb")` (`yup=true` turns Y-up files
-  that do not say so). Shapes and plain materials; no textures or animation.
+  that do not say so). Shapes and materials, with the PNG pictures of a GLB or glTF (not JPEG); no animation.
 - **Exports:** GLB, STL, OBJ, 3MF, STEP, USDZ, USDA, PLY, OFF, AMF, DAE, X3D and WRL. `--draw f.svg` draws the
   front, right and top view with hidden lines and the overall size.
 - **Sculta scripts:** scripts that use only operations and options Bob has run unchanged. An

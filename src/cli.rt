@@ -501,11 +501,14 @@ fn load_images(sc: &mut Scene, files: &mut Vec<Box<read::Loaded>>) -> Result<(),
         return Err(m!("expected a non-empty texture path").fail());
     }
     sc.tex.put(st(&sc.world.hdri));
+    if sc.tex.len() > 255 {
+        return Err(m!("the scene has more than 254 pictures").fail());
+    }
     let small = sc.uv_maps();
     let mut wanted = Vec::new();
     for (i, f) in sc.tex.iter().enumerate() {
         if !f.is_empty() {
-            let color = |m: &Material| m.ti[0] as usize == i.up();
+            let color = |m: &Material| m.ti[0] as usize == i.up() || m.ti[5] as usize == i.up();
             let color = sc.parts.iter().any(|p| color(&p.1.mat)) || color(&sc.render.ground_mat);
             wanted.put((st(f), usize::from(small).times(2).plus(usize::from(color)).plus(4)));
         }
@@ -513,10 +516,21 @@ fn load_images(sc: &mut Scene, files: &mut Vec<Box<read::Loaded>>) -> Result<(),
     // What is left makes room.
     keep(files, Some(&wanted), "");
     fetch(&wanted, files, sc.render.threads, false)?;
-    for w in &wanted {
-        if let Some(im) = files.iter().find(|f| f.is(w)).and_then(|f| f.im.as_ref()) {
-            sc.images.put(im.clone());
+    // Then what is there of each, if something of one is not.
+    let (mut some, mut last) = (false, false);
+    loop {
+        for w in &wanted {
+            if let Some(f) = files.iter().find(|f| f.is(w)) {
+                if let Some(im) = f.alpha.as_ref().filter(|_| last).or(f.im.as_ref()) {
+                    some = some || im.cut > 0;
+                    sc.images.put(im.clone());
+                }
+            }
         }
+        if last || !some {
+            break;
+        }
+        last = true;
     }
     free!(wanted);
     Ok(())
@@ -531,7 +545,10 @@ fn keep(files: &mut Vec<Box<read::Loaded>>, wanted: Option<&Vec<(String, usize)>
     while let Some(f) = files.get(i) {
         if match wanted {
             Some(all) => f.how == 0 || all.iter().any(|w| f.is(w)),
-            None => has(src, &f.path) && f.key == path_key(&f.path, true),
+            None => {
+                let file = read::place(&f.path).0;
+                has(src, file) && f.key == path_key(file, true)
+            }
         } {
             i = i.up();
         } else {
@@ -571,16 +588,31 @@ fn fetch(wanted: &Vec<(String, usize)>, files: &mut Vec<Box<read::Loaded>>, thre
 #[unconfined]
 fn read_image(path: &str, how: usize) -> Result<Box<read::Loaded>, Fail> {
     let mut im = Img::default();
-    let key = path_key(path, true);
-    let mut d = read_bytes("can't read the picture ", path)?;
+    let (file, at) = read::place(path);
+    let key = path_key(file, true);
+    im.wrap = at[2] & 63;
+    let mut all = read_bytes("can't read the picture ", file)?;
+    let mut d = if at[2] > 0 || at[1] > 0 { read::part(&all, at) } else { std::mem::take(&mut all) };
+    free!(all);
     if !(if d.starts_with(b"\x89PNG") { decode_png(&d, how & 1 == 1, &mut im) } else { decode_hdr(&d, &mut im) }) {
         return Err(words!(m!("can't read the picture "), path, m!(": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)")));
     }
     free!(d);
+    let mut f = Box::new(read::Loaded { path: st(path), how, key, ..Default::default() });
+    if im.cut > 0 {
+        // Its alpha, as a grey picture.
+        let mut a = Img { w: im.w, h: im.h, raw: room(im.raw.len()), px: Vec::new(), tones: 256, wrap: im.wrap, cut: 0 };
+        for c in &im.raw {
+            a.raw.put((c >> 24) * 0x1_0101);
+        }
+        uv::tones(&mut a, false);
+        f.alpha = Some(Arc::new(a));
+    }
     if how & 2 == 2 {
         shrink(&mut im);
     }
-    Ok(Box::new(read::Loaded { path: st(path), how, key, im: Some(Arc::new(im)), ..Default::default() }))
+    f.im = Some(Arc::new(im));
+    Ok(f)
 }
 
 /// Radiance .hdr (run-length or flat scanlines), in linear light.
@@ -1531,11 +1563,11 @@ fn load_gltf(data: &Vec<u8>, f: &mut read::Loaded) {
         if name.is_empty() {
             continue;
         }
-        if starts(name, "/") || has(name, "..") || has(name, "\\") || has(name, ":") {
+        let mut p = read::beside(&f.path, name);
+        if p.is_empty() {
             put!(f.why, m!(": its data is not beside it: "), name);
             break;
         }
-        let mut p = cat!(f.path.as_str().span(0, f.path.len().minus(base(&f.path).len())), name);
         match read_bytes("reading ", &p) {
             Ok(b) => {
                 f.key = 0;
@@ -1547,7 +1579,17 @@ fn load_gltf(data: &Vec<u8>, f: &mut read::Loaded) {
     }
     put!(f.unit, 'm');
     if f.why.is_empty() {
-        read::gltf(&j, &files, bin, f);
+        read::gltf(&j, &files, data, bin, f);
+    }
+    // Pictures that decode_png() does not know are left out.
+    for p in f.pics.iter_mut() {
+        let (file, at) = read::place(p);
+        let at = [at[0], at[1].min(200), at[2]];
+        let other = if is(file, &f.path) { Vec::new() } else { read_bytes("", file).unwrap_or_default() };
+        if !uv::is_png(&read::part(if other.is_empty() { data } else { &other }, at)) {
+            f.lost = true;
+            p.clear();
+        }
     }
     free!(files);
 }
