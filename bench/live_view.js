@@ -28,10 +28,32 @@ const [url, script, skin, shots] = process.argv.slice(2);
   console.log('save to screen: ' + times.sort((a, b) => a - b).join(', ') + ' ms');
   assert.equal(await cam(), turned, 'the view stays on a save');
   assert.deepEqual(await page.evaluate(() => bobLive.fresh), ['box1'], 'only the changed part lights up');
+  // Fly turns about the eye, including on the first frame, and travels along the new line of sight.
+  const eye = () => page.evaluate(() => eyeOf(cam));
+  const start = await eye(), yaw = await page.evaluate(() => cam.yaw);
+  await page.click('#fly'); await page.keyboard.press('ArrowRight');
+  await page.waitForFunction(y => cam.yaw < y && cam.yaw === goal.yaw, yaw);
+  near(await eye(), start);
+  const dir = await page.evaluate(() => dirOf(goal)), dist = await page.evaluate(() => goal.dist);
+  await page.keyboard.down('w');
+  await page.waitForFunction(p => len(sub(eyeOf(cam), p)) > .01, start);
+  await page.keyboard.up('w');
+  near(await page.evaluate(p => norm(sub(p, eyeOf(goal))), start), dir);
+  assert.equal(await page.evaluate(() => goal.dist), dist);
+  assert.equal(await page.evaluate(() => wire), false);
+  await page.keyboard.down('d'); await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  assert.equal(await page.evaluate(() => held.size), 0); await page.keyboard.up('d');
+  const stopped = await cam();
   // An error lies over the last good model.
   fs.writeFileSync(script, src + 'x = boxx(1)\n'); await page.waitForSelector('#error:not([hidden])');
   assert.match(await text('msg'), /did you mean 'box'/); assert.equal(await page.evaluate(() => scene.parts.length), 2); await shot('error');
   fs.writeFileSync(script, src); await page.waitForSelector('#error', {state: 'hidden'});
+  assert.equal(await cam(), stopped, 'fly view survives a bad save and recovery');
+  assert.equal(await page.getAttribute('#fly', 'aria-pressed'), 'true');
+  await page.keyboard.press('Escape'); assert.equal(await cam(), stopped);
+  await page.keyboard.press('w'); assert.equal(await page.evaluate(() => wire), true); await page.keyboard.press('w');
+  await page.keyboard.press('v'); await page.keyboard.press('c');
+  assert.equal(await page.getAttribute('#fly', 'aria-pressed'), 'false');
   // Parts: hide one, and it stays hidden after a save.
   await page.click('#bparts'); await page.click('[aria-label="Hide ball"]'); const r = await page.evaluate(() => bobLive.rev);
   fs.writeFileSync(script, src + 'c = cyl(0.2, 1, at=(0, 2, 0))\n'); await rev(r + 1);
@@ -43,7 +65,15 @@ const [url, script, skin, shots] = process.argv.slice(2);
     return [(dot(d, r) / t / aspect() + 1) / 2 * canvas.clientWidth, (1 - dot(d, u) / t) / 2 * canvas.clientHeight]; });
   await page.mouse.dblclick(...at); near(await page.evaluate(() => goal.at), [2, 0, 0], .02);
   // Path traced picture beside the model.
-  await page.click('#render'); await page.waitForFunction(() => /^Path traced/.test(document.getElementById('note').textContent), null, {timeout: 60000});
+  await page.waitForFunction(() => cam.dist === goal.dist);
+  await page.keyboard.press('v'); await page.keyboard.press('ArrowLeft');
+  const request = page.waitForRequest(r => r.method() === 'POST' && r.url().includes('/render'));
+  await page.click('#render');
+  const view = (await request).postDataJSON().view, [x, y, z] = await eye();
+  near(view.at, [x, -z, y]);
+  near(view.look, await page.evaluate(() => [goal.at[0], -goal.at[2], goal.at[1]]));
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => /^Path traced/.test(document.getElementById('note').textContent), null, {timeout: 60000});
   await page.waitForFunction(() => document.querySelector('#pic img').naturalWidth > 0); await shot('render'); await page.click('#xshot');
   // Skins, node animation and instancing.
   const b64 = fs.readFileSync(skin).toString('base64');
