@@ -351,7 +351,10 @@ def run_engine(binary, path):
         sys.exit("%s: %s" % (os.path.basename(binary), e))
     try:
         d = json.loads(p.stdout)
-    except Exception:
+    except (ValueError, RecursionError):
+        d = None
+    # A script error can exit nonzero with a useful JSON report, but success needs exit 0.
+    if not isinstance(d, dict) or (p.returncode and d.get("ok")):
         return {"ok": False, "error": f"exit {p.returncode}: {p.stderr[-300:]}", "crash": True}
     if not d.get("ok"):
         d.setdefault("crash", False)
@@ -745,7 +748,8 @@ def check_glb_tree(src, want):
     path, _, at = want.partition("@")
     with tempfile.TemporaryDirectory() as d:
         sf, gf = os.path.join(d, "s.pipe"), os.path.join(d, "s.glb")
-        open(sf, "w").write(src)
+        with open(sf, "w") as f:
+            f.write(src)
         try:
             p = subprocess.run([BOB, "eval", "--scene", "--out", gf, sf], capture_output=True, text=True,
                                timeout=TIMEOUT, **LIMIT)
@@ -756,7 +760,8 @@ def check_glb_tree(src, want):
         errs, _ = check_glb.check(gf)
         if errs:
             return [("glb", want, "; ".join(errs[:3]))]
-        data = open(gf, "rb").read()
+        with open(gf, "rb") as f:
+            data = f.read()
         g = json.loads(data[20 : 20 + struct.unpack("<I", data[12:16])[0]])
     nodes, up = g["nodes"], {}
     for i, n in enumerate(nodes):
@@ -793,7 +798,8 @@ def check_y4m(src, size):
     """'# check: y4m BYTES': the script renders (frames from the script) to a .y4m of exactly BYTES."""
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "a.pipe")
-        open(path, "w").write(src)
+        with open(path, "w") as f:
+            f.write(src)
         try:
             p = subprocess.run([BOB, "render", "-q", "--out", path + ".y4m", path], capture_output=True, text=True, timeout=TIMEOUT, **LIMIT)
         except subprocess.TimeoutExpired:
@@ -809,12 +815,16 @@ def check_luma(src, spec):
     lo, hi = (int(x) for x in spec.split(".."))
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "a.pipe")
-        open(path, "w").write(src)
+        with open(path, "w") as f:
+            f.write(src)
         try:
             p = subprocess.run([BOB, "render", "-q", "--out", path + ".y4m", path], capture_output=True, text=True, timeout=TIMEOUT, **LIMIT)
         except subprocess.TimeoutExpired:
             return [("luma", spec, "timeout")]
-        raw = open(path + ".y4m", "rb").read() if os.path.exists(path + ".y4m") else b""
+        raw = b""
+        if os.path.exists(path + ".y4m"):
+            with open(path + ".y4m", "rb") as f:
+                raw = f.read()
     m = re.match(rb"YUV4MPEG2 W(\d+) H(\d+) [^\n]*\nFRAME\n", raw)
     if p.returncode != 0 or not m:
         return [("luma", spec, f"exit {p.returncode}: {(p.stderr + p.stdout).strip()[-200:]}")]
@@ -837,7 +847,8 @@ def check_normals(src):
                            **LIMIT)
         if p.returncode != 0:
             return [("normals", "*", f"exit {p.returncode}")]
-        d = open(path + ".glb", "rb").read()
+        with open(path + ".glb", "rb") as f:
+            d = f.read()
     finally:
         for f in (path, path + ".glb"):
             if os.path.exists(f):
@@ -868,7 +879,8 @@ def check_normals(src):
 
 
 def check_file(path):
-    src = open(path).read()
+    with open(path) as f:
+        src = f.read()
     m = re.search(r"^# check: (\S+) (\S+)", src, re.M)
     if not m:
         return None

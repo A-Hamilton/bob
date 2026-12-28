@@ -47,6 +47,17 @@ def report(line):
     return j
 
 
+def png_width(path):
+    with open(path, "rb") as f:
+        header = f.read(20)
+    return struct.unpack(">I", header[16:20])[0] if len(header) == 20 else None
+
+
+def same_glb(a, b):
+    with open(a, "rb") as first, open(b, "rb") as second:
+        return first.read() == second.read()
+
+
 def test_frame_collision(d):
     # The still has the name of the second frame. Reject the later job
     # before writing even its GLB, and leave the next job runnable.
@@ -63,8 +74,7 @@ def test_frame_collision(d):
         rows = list(map(json.loads, lines.splitlines()))
         check(code == 1 and [r["ok"] for r in rows] == [True, False, True]
               and "cup_0001.png" in rows[1].get("error", ""), "batch: a frame and a still cannot share a file")
-        with open(os.path.join(out, "cup_0001.png"), "rb") as f:
-            width = struct.unpack(">I", f.read(20)[16:20])[0]
+        width = png_width(os.path.join(out, "cup_0001.png"))
         check(width == (32 if first == 0 else 16)
               and sorted(os.listdir(out)) == sorted(["cup_0001.png", "cup_0002.png", "cup_0002.glb"]
                                                     + (["cup.glb", "cup_0000.png"] if first == 0 else ["cup_0001.glb"])),
@@ -84,8 +94,7 @@ def test_frame_case(d):
         code, lines, _ = bob("eval", "--out-dir", out, "--ext", "png", *order)
         rows = list(map(json.loads, lines.splitlines()))
         if os.path.exists(os.path.join(out, "CHAIR_0000.png")):
-            with open(os.path.join(out, "chair_0000.png"), "rb") as f:
-                width = struct.unpack(">I", f.read(20)[16:20])[0]
+            width = png_width(os.path.join(out, "chair_0000.png"))
             check(code == 1 and [r["ok"] for r in rows] == [True, False]
                   and "batch already wrote" in rows[1]["error"] and width == (32 if order == paths else 16),
                   "batch: a change of case cannot overwrite the first picture")
@@ -107,8 +116,7 @@ def test_linked_outputs(d):
         os.link(a, b)
         code, lines, _ = bob("eval", "--out-dir", out, "--ext", "png", *(os.path.join(d, n + ".pipe") for n in (first, second, "three")))
         rows = list(map(json.loads, lines.splitlines()))
-        with open(a, "rb") as f:
-            width = struct.unpack(">I", f.read(20)[16:20])[0]
+        width = png_width(a)
         check(code == 1 and [r["ok"] for r in rows] == [True, False, True] and "batch already wrote" in rows[1].get("error", "")
               and width == (16 if first == "one" else 24), "batch: a second name of a file cannot overwrite it")
 
@@ -148,8 +156,7 @@ def test_partial_sequence(d):
     rows = list(map(json.loads, lines.splitlines()))
     check(code == 1 and [r["ok"] for r in rows] == [False] + [True] * 33 + [False, True]
           and "spin_0000.png" in rows[-2].get("error", ""), "batch: keep files from a partial sequence")
-    with open(os.path.join(out, "spin_0000.png"), "rb") as f:
-        check(struct.unpack(">I", f.read(20)[16:20])[0] == 32, "batch: first frame survives a later failure")
+    check(png_width(os.path.join(out, "spin_0000.png")) == 32, "batch: first frame survives a later failure")
 
 
 def main():
@@ -179,7 +186,7 @@ def main():
             glb = os.path.join(d, "b", stem + ".glb")
             ok = rep1 == report(line) and (c1 == 0) == json.loads(line)["ok"]
             if os.path.exists(one) or os.path.exists(glb):
-                ok = ok and open(one, "rb").read() == open(glb, "rb").read()
+                ok = ok and same_glb(one, glb)
             same += ok
             if not ok:
                 diffs.append(f)
@@ -187,13 +194,15 @@ def main():
 
         # --set replaces a top-level assignment; the result equals the edited script.
         p = os.path.join(d, "table.pipe")
-        open(p, "w").write(TABLE)
+        with open(p, "w") as f:
+            f.write(TABLE)
         edited = os.path.join(d, "edited.pipe")
-        open(edited, "w").write(TABLE.replace("w = 1.2", "w = 2").replace('"walnut"', '"steel"'))
+        with open(edited, "w") as f:
+            f.write(TABLE.replace("w = 1.2", "w = 2").replace('"walnut"', '"steel"'))
         a, b = os.path.join(d, "a.glb"), os.path.join(d, "e.glb")
         c1, o1, _ = bob("eval", "--json", "--set", "w=2", "--set", 'top="steel"', "--out", a, p)
         c2, o2, _ = bob("eval", "--json", "--out", b, edited)
-        check(c1 == 0 and report(o1) == report(o2) and open(a, "rb").read() == open(b, "rb").read(),
+        check(c1 == 0 and c2 == 0 and report(o1) == report(o2) and same_glb(a, b),
               "--set: same report and GLB as editing the script")
         c1, o1, _ = bob("eval", "--json", "--set", 'w=1;w=2;top="steel"', p)
         check(c1 == 0 and report(o1) == report(o2), "--set: several in one, the later wins")
@@ -211,7 +220,7 @@ def main():
         check(code == 1 and [r["ok"] for r in reps] == [True, True, False] and reps[1]["set"] == 'w=2;top="steel"',
               "--variant: one line each, a failing one does not stop the rest")
         check(sorted(os.listdir(os.path.join(d, "v"))) == ["table_0.glb", "table_1.glb"]
-              and open(os.path.join(d, "v", "table_1.glb"), "rb").read() == open(b, "rb").read(),
+              and same_glb(os.path.join(d, "v", "table_1.glb"), b),
               "--variant: <stem>_<k>.glb, byte-identical to the edited script")
         code, out, _ = bob("eval", "--variant", "w=0.8", "--variant", "w=2", "-", stdin=TABLE)
         reps = [json.loads(x) for x in out.splitlines()]
