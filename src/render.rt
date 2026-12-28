@@ -3,6 +3,7 @@
 // point/spot/area/sun lights, sky, procedural shaders with bump mapping,
 // an edge-aware denoiser and filmic tone mapping.
 
+use crate::at::cold::Far;
 use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
 use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
 use crate::export::{shade, unit_mm, Shaded};
@@ -520,12 +521,7 @@ fn split(boxes: &mut [Bin], from: usize, deep: usize, at: (Bin, Bin), most: usiz
             let at = mid.min(boxes.len());
             let (b1, b2) = boxes.split_at_mut(at);
             let jobs = [(b1, from, sides[0], Vec::new()), (b2, from.plus(mid), sides[1], Vec::new())].map(Mutex::new);
-            let next = AtomicUsize::new(0);
-            crew(2, &|| {
-                let mut job = jobs[next.fetch_add(1, Ordering::Relaxed) % 2].lock();
-                let (from, at) = (job.1, job.2);
-                job.3 = split(&mut *job.0, from, deep, at, most, fork / 2);
-            });
+            among_all(2, &Share::Split(&jobs, deep, most, fork / 2));
             let sides = jobs.map(|job| job.into_inner().3);
             nodes.at_mut(0).start = sides[0].len().plus(1).u32_in();
             for side in sides {
@@ -1862,7 +1858,6 @@ fn strand(m: &Mat, wo: V3, wi: V3, rng: Option<&mut Rng>) -> (V3, V3) {
         let mut u = rng.f();
         let mut p = 0;
         while p < 3 && u > much[p % 4] {
-            calm();
             u -= much[p % 4];
             p = p.up();
         }
@@ -1969,9 +1964,9 @@ fn prep_light(l: &Light, camera: bool, soft: u8) -> RLight {
         power: l.power.max(rl(0.0)),
         radius: l.radius.max(rl(0.0)),
         size: l.size.max(rl(1e-6)),
-        size2: fmax(if l.size2 > rl(0.0) { l.size2 } else { l.size }, rl(1e-6)),
+        size2: fmax_far(if l.size2 > rl(0.0) { l.size2 } else { l.size }, rl(1e-6)),
         cos_out: deg(l.angle * 0.5).cos(),
-        cos_in: deg(l.angle * 0.5 * (1.0 - clamp(l.blend, rl(0.0), rl(1.0)))).cos(),
+        cos_in: deg(l.angle * 0.5 * (1.0 - clamp_far(l.blend, rl(0.0), rl(1.0)))).cos(),
         cos_max: rl(1.0),
         le: V3::zero(),
         camera,
@@ -1979,7 +1974,7 @@ fn prep_light(l: &Light, camera: bool, soft: u8) -> RLight {
     };
     if kind == L_SUN {
         // radius holds the sun's angular diameter in degrees.
-        r.cos_max = deg(clamp(l.radius, rl(0.0), rl(180.0)) * 0.5).cos();
+        r.cos_max = deg(clamp_far(l.radius, rl(0.0), rl(180.0)) * 0.5).cos();
         let omega = 2.0 * PI * (1.0 - r.cos_max);
         if omega > rl(1e-9) {
             r.le = l.color.mul(r.power / omega);
@@ -2260,7 +2255,7 @@ impl<'a> Env<'a> {
     #[inline(never)]
     fn pix(&self, d: V3) -> (Real, Real) {
         let u = 0.5 - (d.y.atan2(d.x) - self.rot) / (2.0 * PI);
-        ((u - u.floor()) * self.w.f64(), clamp(d.z, rl(-1.0), rl(1.0)).acos() / PI * self.h.f64())
+        ((u - u.floor()) * self.w.f64(), clamp_far(d.z, rl(-1.0), rl(1.0)).acos() / PI * self.h.f64())
     }
 
     #[inline(never)]
@@ -3343,7 +3338,7 @@ fn wet(a: &Air, m: &mut Mat, p: V3, n: V3) -> V3 {
     let r = v.len();
     let ring = (r - age * 0.45) * 14.0;
     let up = 0.25 * (1.0 - age) * (-ring * ring).exp() * round(ring * 2.0).1;
-    n.lerp(v3(rl(0.0), rl(0.0), rl(1.0)).add(v.norm().mul_far(up)), pool).norm()
+    n.lerp(v3(rl(0.0), rl(0.0), rl(1.0)).add_far(&v.norm().mul_far(up)), pool).norm()
 }
 
 /// The wind at the time `t` near p (in metres): how far its swirls have shifted what hangs in the air
@@ -3672,7 +3667,6 @@ fn tally(h: &mut u64, look: V3, of: &[V3]) {
     let c = look.mul(rl(1.1e15));
     *h = crate::rig::mix(*h, c.sub(c.sub(look)));
     for v in of {
-        calm();
         *h = crate::rig::mix(*h, *v);
     }
 }
@@ -3688,7 +3682,6 @@ fn tells(s: &Scene) -> u64 {
     for t in &s.tex {
         // The names of pictures.
         for b in t.bytes() {
-            calm();
             h = crate::rig::mix(h, V3::splat(rl(f64::from(b))));
         }
     }
@@ -3956,7 +3949,7 @@ fn next(i: usize) -> usize {
 /// Gives each separate piece of a part, whose triangles are `ts`, `tris` from `first` on and `attrs`
 /// from `from` on, a copy of its material `mt`, so that patterns can follow the piece and pieces can
 /// differ. `like` takes what is the same for pieces that look alike, 0 for those too simple to tell.
-#[inline(always)]
+#[inline(never)]
 fn pieces(m: &Mesh, vs: &Vec<V3>, ts: &Vec<u32>, tris: &Vec<Tri>, first: usize, attrs: &mut Vec<TriAttr>, from: usize, mt: &Material, at: Place, unit: Real, mats: &mut Vec<Material>, tex: &mut Vec<Place>, like: &mut Vec<u64>) {
     let base = mats.len();
     let n = ts.iter().fold(0, |n, i| n.max(*i)) as usize + 1;
@@ -4040,15 +4033,15 @@ fn differ(mats: &mut Vec<Material>, like: &Vec<u64>, rank: &Vec<u32>) {
     let mut ord = sort_order(like);
     let mut i = 0;
     while i < ord.len() {
-        let key = *like.at(*ord.at(i));
+        let key = *like.far(*ord.far(i));
         let from = i;
-        while i < ord.len() && *like.at(*ord.at(i)) == key {
+        while i < ord.len() && *like.far(*ord.far(i)) == key {
             i = i.plus(1);
         }
         for k in from..if key > 0 && i.minus(from) > 2 { i } else { from } {
             calm();
-            let k = *ord.at(k);
-            let m = mats.at_mut(k);
+            let k = *ord.far(k);
+            let m = mats.far_mut(k);
             let k = rank.get(k).map_or(k, |k| *k as usize);
             let v = if m.vary >= rl(0.0) {
                 m.vary
@@ -4117,11 +4110,11 @@ fn lack(t: &Rows, w: usize, some: usize, spp: usize, exp: Real, y: usize) -> Vec
         let edge = c * (1.0 - c);
         let v = v + edge;
         // Where all is noise, what differs from place to place is chance.
-        let k = fmin(v, rl(0.4)).sqrt() / (sum.z + 1.0) + edge;
+        let k = fmin_far(v, rl(0.4)).sqrt() / (sum.z + 1.0) + edge;
         // A sample of fur (see `denoise`) takes longer than others.
         let k = if *t.at(y).at(x.plus(w.times(8))) > 9.0 { k * 0.6 } else { k };
         *out.at_mut(x) = k.to_f32();
-        sums = sums.add(v3(fmin(v.sqrt() * (spp * 2.0 + 14.0), (spp - some.f64()) * 1.15), k, k));
+        sums = sums.add(v3(fmin_far(v.sqrt() * (spp * 2.0 + 14.0), (spp - some.f64()) * 1.15), k, k));
     }
     set_pixel(&mut out, w, 1, sums, rl(0.0));
     out
@@ -4137,7 +4130,7 @@ fn two_passes(ctx: &mut Ctx, cam: &Cam, seed: u64, w: usize, h: usize, spp: usiz
     ctx.spots = room(n);
     for _ in 0..n {
         calm();
-        ctx.spots.put(AtomicUsize::new(0));
+        ctx.spots.push(AtomicUsize::new(0));
     }
     let rows = trace_rows(ctx, cam, seed, w, h, some, aspect, threads, None, rl(0.0));
     let mut more = par_rows(h, 1, threads, &Work::Lack(&rows, w, some, spp, ctx.exp));
@@ -4217,7 +4210,7 @@ fn at_rest(m: &Mesh, sh: &crate::export::Shaded, turns: bool) -> Vec<V3> {
             while x.len() <= k {
                 x.put(V3::zero());
             }
-            *x.at_mut(k) = v3(p.dot(ax[0]), p.dot(ax[1]), p.dot(ax[2]));
+            *x.at_mut(k) = v3(p.dot_far(&ax[0]), p.dot_far(&ax[1]), p.dot_far(&ax[2]));
         }
         i = i.up();
     }
@@ -4238,11 +4231,11 @@ fn rest_records(mt: &mut Material, idx: &Vec<u32>, vs: &Vec<V3>, eb: u32, edges:
     mt.rest = edges.len().minus((at as usize).times(3)).u32();
     let mut i = 0;
     while i < idx.len() {
-        let [a, b, c] = [i, i.plus(1), i.plus(2)].map(|k| *vs.at(*idx.at(k) as usize));
+        let [a, b, c] = [i, i.plus(1), i.plus(2)].map(|k| *vs.far(*idx.far(k) as usize));
         for p in [a, b, c] {
             edges.put(p);
         }
-        flat.put(Tri { p0: a, e1: b.sub(a), e2: c.sub(a) });
+        flat.put(Tri { p0: a, e1: b.sub_far(&a), e2: c.sub_far(&a) });
         i = i.plus(3);
     }
     at
@@ -4441,7 +4434,6 @@ fn grow(c: &mut Ctx, cam: &Cam, threads: usize, much: Real, out: &mut Hair) {
                 // For a file, where they begin, too.
                 let mut j = usize::from(!file);
                 while j <= segs {
-                    calm();
                     let y = rl(j.f64()) / segs.f64();
                     let a = vary.z * 20.0 + y * 2.0 * PI * (1.0 + 2.0 * curl);
                     // Out, toward its lock and round and round, and more and more the way that they lie.
@@ -4520,7 +4512,7 @@ fn order(c: &Ctx, kind: usize) -> Vec<usize> {
 /// `held` is what the pictures of a film share, filled in by the first. If it has `strands`, `hair` gets those for a
 /// file (see `grow`), and the picture is none to keep.
 #[inline(never)]
-pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant) -> Real + Unconditional), start: std::time::Instant, sum: &mut Past, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Image {
+pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: impl Fn(std::time::Instant) -> Real + Copy + Unconditional, start: std::time::Instant, sum: &mut Past, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Image {
     let rs = &sc.render;
     let w = if rs.width < 8 { 8 } else { rs.width };
     let h = if rs.height < 8 { 8 } else { rs.height };
@@ -4960,8 +4952,8 @@ fn lens(c: &Vec<V3>, w: usize, h: usize, k: Real, tan_half: Real, seed: u64) -> 
 /// Glare: light above `thr` spreads over three widening blurs (box passes, so the cost does
 /// not grow with radius) and is taken from the pixel it left, so energy is kept.
 fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
-    let mut out = c.clone();
-    let mut cur = c.clone();
+    let mut out = copied(c);
+    let mut cur = copied(c);
     let mut i = 0;
     while i < out.len() {
         let v = (*c.at(i));
@@ -5187,7 +5179,6 @@ fn shape(p: &Mesh, sc: &Scene, unit: Real) -> u64 {
     }
     let mut h = crate::rig::mark(&p.verts, stirred(u64::from(sc.render.photo) << 1 | u64::from(sc.render.fast), &v3(unit, sc.render.round, rl(0.0))));
     for f in &p.faces {
-        calm();
         for i in f {
             h = stir(h, u64::from(*i));
         }
@@ -5725,35 +5716,60 @@ impl Work<'_> {
 /// started (so a slow or descheduled thread holds up no one). Returns the rows in order.
 #[inline(never)]
 fn par_rows(h: usize, n: usize, threads: usize, work: &Work) -> Rows {
-    let next = AtomicUsize::new(0);
     let out: Mutex<Rows> = Mutex::new(vec![Vec::new(); h]);
-    crew(threads, &|| {
-        loop {
-            let mut y = next.fetch_add(n, Ordering::Relaxed);
-            if y >= h {
-                break;
-            }
-            let rows = work.rows(y);
-            let mut out = out.lock();
-            for r in rows {
-                *out.at_mut(y) = r;
-                y = y.up();
-            }
-        }
-    });
+    among_all(threads, &Share::Rows(work, h, n, &out));
     out.into_inner()
 }
 
-/// Runs f on each of some threads, and waits for all. The stacks have room for scripts, which may call
-/// themselves.
+/// One side of a node for `split`: its boxes, their first, their box and the one of their middles, and its nodes.
+type Half<'a> = Mutex<(&'a mut [Bin], usize, (Bin, Bin), Vec<Node>)>;
+
+/// What `crew` does here. One enum too, for the same reason.
+#[derive(Drop)]
+enum Share<'a, 'b> {
+    Rows(&'a Work<'a>, usize, usize, &'a Mutex<Rows>),
+    Split(&'a [Half<'b>; 2], usize, usize, usize),
+}
+
 #[inline(never)]
-pub fn crew(threads: usize, f: &(dyn Fn() + Sync + Unconditional)) {
+fn among_all(threads: usize, all: &Share) {
+    crew(threads, &|i: usize| {
+        match *all {
+            Share::Rows(work, h, n, out) => {
+                let mut y = i.times(n);
+                if y >= h {
+                    return false;
+                }
+                let rows = work.rows(y);
+                let mut out = out.lock();
+                for r in rows {
+                    *out.at_mut(y) = r;
+                    y = y.up();
+                }
+            }
+            Share::Split(jobs, deep, most, fork) => {
+                let Some(job) = jobs.get(i) else { return false };
+                let mut job = job.lock();
+                let (from, at) = (job.1, job.2);
+                job.3 = split(&mut *job.0, from, deep, at, most, fork);
+            }
+        }
+        true
+    });
+}
+
+/// Runs f on some threads, and waits for all: each takes the next number until f has nothing to do for it. The stacks have
+/// room for scripts, which may call themselves.
+#[inline(never)]
+pub fn crew(threads: usize, f: &(dyn Fn(usize) -> bool + Sync + Unconditional)) {
     // Where little is left for the stacks, the heap gives back what freed lists still hold: it does that when it is
     // refused memory. So much is not kept.
     let _ = Vec::<u8>::new().try_reserve_exact(1 << 26);
+    let next = AtomicUsize::new(0);
+    let next = &next;
     std::thread::scope(|scope| {
         for t in 0..threads {
-            scope.spawn_with_stack(1 << 23, move || f());
+            scope.spawn_with_stack(1 << 23, move || while f(next.fetch_add(1, Ordering::Relaxed)) {});
         }
     });
 }

@@ -1,7 +1,6 @@
 // The command line: `bob eval`, `bob render`, `bob check` and the rest.
 
 use std::io::Read;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::lang::*;
@@ -378,7 +377,6 @@ fn say_parts(ls: &Vec<Line>) {
         let mut vary = "";
         if let Some((k, first)) = a.num {
             while i.plus(n) < ls.len() {
-                calm();
                 let b = ls.at(i.plus(n));
                 if b.num != Some((k, first.plus(n))) || !is(b.name.as_str().span(0, k), a.name.as_str().span(0, k)) || !is(&b.checks, &a.checks) {
                     break;
@@ -562,26 +560,51 @@ fn keep(files: &mut Vec<Box<read::Loaded>>, wanted: Option<&Vec<(String, usize)>
 #[unconfined]
 #[inline(never)]
 fn fetch(wanted: &Vec<(String, usize)>, files: &mut Vec<Box<read::Loaded>>, threads: usize, lines: bool) -> Result<(), Fail> {
-    let next = AtomicUsize::new(0);
     let all = Mutex::new((files, usize::MAX, Ok(())));
-    render::crew((if threads > 0 { threads } else { cores() }).min(wanted.len()), &|| {
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(w) = wanted.get(i) else { break };
-            if !lines && all.lock().0.iter().any(|f| f.is(w)) {
-                continue;
+    among_all((if threads > 0 { threads } else { cores() }).min(wanted.len()), &Share::Fetch(wanted, lines, &all));
+    all.into_inner().2
+}
+
+/// The files that are there for `fetch`, and the first that is not to be had, with its error.
+type Files<'a> = Mutex<(&'a mut Vec<Box<read::Loaded>>, usize, Result<(), Fail>)>;
+
+/// What the threads do here, for `fetch` and `by_all`: one enum, as each closure for `crew` brings 700 bytes of tables.
+#[derive(Drop)]
+enum Share<'a, 'b> {
+    Fetch(&'a Vec<(String, usize)>, bool, &'a Files<'b>),
+    Frames(&'a str, &'a Opts, [usize; 5], &'a Mutex<Film<'b>>, &'a Held),
+}
+
+#[unconfined]
+#[inline(never)]
+fn among_all(threads: usize, all: &Share) {
+    render::crew(threads, &|i: usize| {
+        match *all {
+            Share::Fetch(wanted, lines, all) => {
+                let Some(w) = wanted.get(i) else { return false };
+                if lines || !all.lock().0.iter().any(|f| f.is(w)) {
+                    let (path, n) = w;
+                    let r = if lines { load_file(st(path)).map_err(|e| words!(w!("line "), n, w!(": "), e)) } else { read_image(path, *n) };
+                    let mut all = all.lock();
+                    match r {
+                        Ok(f) => all.0.put(f),
+                        Err(e) if i < all.1 => (all.1, all.2) = (i, Err(e)),
+                        _ => {}
+                    }
+                }
             }
-            let (path, n) = w;
-            let r = if lines { load_file(st(path)).map_err(|e| words!(w!("line "), n, w!(": "), e)) } else { read_image(path, *n) };
-            let mut all = all.lock();
-            match r {
-                Ok(f) => all.0.put(f),
-                Err(e) if i < all.1 => (all.1, all.2) = (i, Err(e)),
-                _ => {}
+            Share::Frames(src, o, [k, end, many, n, fps], film, held) => {
+                if i >= many {
+                    return false;
+                }
+                let mut it = Interp::new();
+                it.held = *held;
+                some_frames(&mut it, src, o, k.plus(i), end, many, n, fps, film);
+                let_go(it);
             }
         }
+        true
     });
-    all.into_inner().2
 }
 
 /// Reads the picture at `path`.
@@ -747,8 +770,8 @@ fn since(start: std::time::Instant) -> Real {
 /// `since`, for `render`: here and not at the call, where it would keep the types of a whole scene in the program.
 #[unconfined]
 #[inline(never)]
-fn clock() -> &'static (dyn Fn(std::time::Instant) -> Real + Unconditional) {
-    &since
+fn clock() -> impl Fn(std::time::Instant) -> Real + Copy + Unconditional {
+    since
 }
 
 /// Renders the scene as one of the moments of a frame, which `sum` adds up until the `last`.
@@ -803,12 +826,12 @@ fn picture(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize,
         let (mut far, mut at, mut r) = (rl(0.0), open * 0.4, Ok(()));
         while at < open * 1.1 && r.is_ok() {
             r = prepare_frame(it, src, o, now + at, n, fps, true);
-            far = fmax(far, render::travel(&was, &it.scene, &it.held) * open / at);
+            far = fmax_far(far, render::travel(&was, &it.scene, &it.held) * open / at);
             at = at + open * 0.6;
         }
         let_go(was);
         r?;
-        let far = fmin(far, rl(99.0));
+        let far = fmin_far(far, rl(99.0));
         moments = (far / 1.5).to_usize().min((far / 2.0).to_usize().max(look.3 / 7)).min(most.minus(1)).plus(1);
     }
     look.3 = look.3.plus(moments).minus(1) / moments.max(1);
@@ -882,13 +905,7 @@ fn memory(file: &str, key: &str) -> usize {
 #[unconfined]
 #[inline(never)]
 fn by_all(src: &str, o: &Opts, k: usize, end: usize, many: usize, n: usize, fps: usize, film: &Mutex<Film>, held: Held) {
-    let next = AtomicUsize::new(0);
-    render::crew(many, &|| {
-        let mut it = Interp::new();
-        it.held = held;
-        some_frames(&mut it, src, o, k.plus(next.fetch_add(1, Ordering::Relaxed)), end, many, n, fps, film);
-        let_go(it);
-    });
+    among_all(many, &Share::Frames(src, o, [k, end, many, n, fps], film, &held));
 }
 
 /// Renders all `n` frames. Most of the work on a frame is shared by the threads, but not running the
@@ -1248,7 +1265,6 @@ fn allowed(o: &Opts, n: usize, fps: usize, past: &Vec<u64>) -> Result<(), Fail> 
 /// script there). `past` has the keys of the files that the batch has written, and `it` ran the script before: of what
 /// that has read, what this one names too need not be read again.
 #[unconfined]
-#[inline(never)]
 fn cmd_eval(o: &Opts, src: &Result<String, Fail>, tag: &str, past: &mut Vec<u64>, it: &mut Box<Interp>) -> Result<(), Fail> {
     let mut was = std::mem::replace(it, Box::new(Interp::new()));
     let s = src.as_ref().map_or("", |s| s);
@@ -1642,7 +1658,6 @@ fn load_file(path: String) -> Result<Box<read::Loaded>, Fail> {
         put!(f.why, m!(": the file is empty, broken or cut short"));
     }
     for m in f.parts.iter_mut().map(|p| &mut p.1).chain(f.shades.iter_mut().map(|s| &mut s.1)) {
-        calm();
         if k > 1 {
             finish(m, rl(0.0), &mut f.why);
         }

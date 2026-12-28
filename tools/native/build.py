@@ -80,7 +80,7 @@ def host(work):
         Ok(n) => n.get(),
         Err(_) => 4,
     }""", "crate::host::cores()"))
-    edit(work / "render.rs", ("spawn_scoped(scope, move || f())", "spawn_scoped(scope, move || {\n                crate::host::place();\n                f()\n            })"))
+    edit(work / "render.rs", ("spawn_scoped(scope, move || while f(next.fetch_add(1, Ordering::Relaxed)) {})", "spawn_scoped(scope, move || {\n                crate::host::place();\n                while f(next.fetch_add(1, Ordering::Relaxed)) {}\n            })"))
 
 
 def words(work):

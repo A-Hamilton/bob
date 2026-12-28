@@ -62,6 +62,7 @@ def convert(name: str, source: str) -> str:
     elif name in ("mesh", "export"):
         edit("kernel::", "crate::kernel::")
     elif name == "cli":
+        edit(" + Copy + Unconditional {", " + Copy {")
         # Rattle's write-failure handler takes a message and a source location.
         edit("core::panicking::abort_at(", "write_failed(", 2)
         start = source.index("    use std::os::{fd::AsRawFd, linux::fstat")
@@ -80,12 +81,13 @@ def convert(name: str, source: str) -> str:
         source = re.sub(r"simd_swizzle!\((\w+), ", r"lanes::swizzle(\1, ", source)
         edit("use std::simd::num::SimdFloat;", "")
         edit("use std::simd::StdFloat;", "")
-        edit("(dyn Fn(std::time::Instant) -> Real + Unconditional)", "dyn Fn(std::time::Instant) -> Real")
-        edit("(dyn Fn() + Sync + Unconditional)", "(dyn Fn() + Sync)")
+        edit(" + Copy + Unconditional,", " + Copy,")
+        edit("(dyn Fn(usize) -> bool + Sync + Unconditional)", "(dyn Fn(usize) -> bool + Sync)")
         # Its locks can not be left broken by a panic, as the program ends with it.
         edit("use std::sync::{Arc, Mutex};", "use std::sync::Arc;\nuse lanes::Mutex;")
         # rustc's frames are larger than Rattle's, and Windows gives its first thread 16 MB as well.
-        edit("scope.spawn_with_stack(1 << 23, move || f());", 'std::thread::Builder::new().stack_size(1 << 24).spawn_scoped(scope, move || f()).expect("cannot start a thread");')
+        edit("scope.spawn_with_stack(1 << 23, move || while f(next.fetch_add(1, Ordering::Relaxed)) {});",
+             'std::thread::Builder::new().stack_size(1 << 24).spawn_scoped(scope, move || while f(next.fetch_add(1, Ordering::Relaxed)) {}).expect("cannot start a thread");')
     elif name == "draw":
         edit("use std::simd::f32x4;", "use lanes::f32x4;")
     elif name == "text":
