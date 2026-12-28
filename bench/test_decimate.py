@@ -176,7 +176,10 @@ class Decimate(unittest.TestCase):
                 path = Path(tmp) / "m.glb"
                 self.part(f'sphere(1) | mat("gold"){op}', "--out", path)
                 data = path.read_bytes()
-                found.append(json.loads(data[20:20 + int.from_bytes(data[12:16], "little")])["materials"])
+                self.assertGreaterEqual(len(data), 20, "Truncated GLB header")
+                end = 20 + int.from_bytes(data[12:16], "little")
+                self.assertLessEqual(end, len(data), "Truncated GLB JSON chunk")
+                found.append(json.loads(data[20:end])["materials"])
             self.assertEqual(found[0], found[1])
 
     def test_bound_parts_keep_their_weights(self):
