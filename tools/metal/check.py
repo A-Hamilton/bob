@@ -107,6 +107,14 @@ sun((1,0,-0.6), strength=3)
 camera((0,0,6), (0,0,0), fov=30)
 render(ground=false, denoise=false, bounces=1, bloom=0)
 """
+# A glass standing flush on a table must enter the table instead of leaving into a rounding gap.
+GLASS_CONTACT = """
+table = box(1.2, 0.8, 0.06, at=(0.3,0.8,0.67)) | mat(color=(0.4,0.2,0.1))
+cup = cyl(0.07, 0.16, at=(0.73,0.65,0.78), segs=12) | mat("glass")
+world(color=(0.8,0.8,0.8))
+camera((0.73,0.15,1.15), (0.73,0.65,0.73), fov=20)
+render(denoise=false)
+"""
 
 
 def check(ok, message):
@@ -321,6 +329,9 @@ def main():
         water = tmp / "water.pipe"
         water.write_text(WATER)
         compare(water, "64x64", 16)
+        contact = tmp / "glass_contact.pipe"
+        contact.write_text(GLASS_CONTACT)
+        compare(contact, "64x36", 16)
         # Pictures by UVs, a normal map and a mask of the coat: the scene and the files of ../gpu.
         shutil.copytree("tools/gpu/scenes", tmp / "scenes")
         (tmp / "scenes/waves.hdr").write_bytes(runpy.run_path("tools/gpu/build.py")["waves"]())
