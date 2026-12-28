@@ -57,6 +57,13 @@ class Raster(unittest.TestCase):
         im = glb_bake.bake_map(np.zeros((4, 3)), uv, tri, props, 8, 0)
         self.assertEqual(im.tobytes(), bytes([255, 0, 0]) * 64)
 
+    def test_strip_thinner_than_a_pixel_is_not_black(self):
+        uv = np.array([[0, 0], [.25, 0], [.25, .25], [0, .25], [.9, .2002], [.25, .2001], [.25, .2003]])
+        tri = np.array([[0, 1, 5], [0, 5, 6], [0, 6, 2], [0, 2, 3], [5, 4, 6]])
+        props = dict(bob_color=[1, 0, 0], bob_color2=[1, 0, 0], bob_scale=1)
+        im = glb_bake.bake_map(np.zeros((7, 3)), uv, tri, props, 64, 4)
+        self.assertEqual(im.getpixel((50, 12)), (255, 0, 0))
+
     def test_bad_or_too_small_islands(self):
         pos = np.zeros((6, 3))
         tri = np.array([[0, 1, 2], [3, 4, 5]])
@@ -140,6 +147,15 @@ render(frames=3, fps=3)
             mat = doc['materials'][mesh['primitives'][0]['material']]
             self.assertNotIn('baseColorTexture', mat['pbrMetallicRoughness'])
             self.assertEqual(mat['extras']['bob_shader'], 'noise')
+
+    def test_scaled_copies_are_kept(self):
+        self.src.write_text('units("mm")\n' + SAMPLE + '''
+same = inst(sample, at=[(3,0,0),(6,0,0)])
+big = inst(sample, at=[(0,3,0),(0,6,0)], scale=[(1,1,1),(2,2,2)])
+''')
+        errors = self.run_tool(self.src, '--size', '64')
+        self.assertIn('a scaled copy', errors)
+        self.assertEqual(errors.count('kept'), 1, errors)
 
     def test_no_output_on_failure(self):
         self.src.write_text(f'part = box(1) | {OXIDE}')

@@ -23,7 +23,7 @@ except ImportError:
     sys.exit('glb_bake needs NumPy and Pillow: python3 -m pip install numpy Pillow')
 
 from glb_shapes import append, numbers
-from glb_uv import read_glb, write_glb
+from glb_uv import places, read_glb, script_unit, write_glb
 
 
 # The scalar part of src/render.rt's mix, value_noise and fbm_d. Keep the
@@ -147,7 +147,11 @@ def bake_map(pos, uv, triangles, extras, size, pad):
         a, b, c = pos[triangles[index]].transpose(1, 0, 2)
         points = a + weights[:, :1] * (b - a) + weights[:, 1:] * (c - a)
         rgb[y, x] = colours(points, extras)
-    extend(rgb, owner >= 0, pad)
+    # What no pixel centre or padding reaches, as the end of a thin strip, gets the mean colour, not black.
+    filled = owner >= 0
+    mean = rgb[filled].mean(axis=0)
+    extend(rgb, filled, pad)
+    rgb[~filled] = mean.round()
     return Image.fromarray(rgb)
 
 
@@ -203,6 +207,10 @@ def bake(doc, binary, size, pad):
             todo.extend(nodes[i].get('children', []))
     skip = {n['mesh'] for i, n in enumerate(nodes) if 'mesh' in n and (i in moving or 'skin' in n)}
     meshes = doc.get('meshes', [])
+    # Bob keeps the size of the pattern on a scaled copy. One map for all copies would stretch it.
+    unit = script_unit(doc)
+    scaled = {i for i, spots in enumerate(places(doc)) for m, _ in spots
+              if any(abs(np.hypot.reduce(m[k:k + 3]) / unit - 1) > 1e-4 for k in (0, 4, 8))}
     uses = Counter(p.get('material') for m in meshes for p in m['primitives'])
     count = 0
     for i, mesh in enumerate(meshes):
@@ -219,6 +227,8 @@ def bake(doc, binary, size, pad):
                     raise ValueError(f'unsupported shader {shader}')
                 if i in skip:
                     raise ValueError('animated or skinned')
+                if i in scaled:
+                    raise ValueError('a scaled copy, use scale() on the part instead')
                 image = picture(doc, binary, prim, mat, size, pad)
             except ValueError as e:
                 print(f"kept {mesh.get('name', i)}: {e}", file=sys.stderr)
