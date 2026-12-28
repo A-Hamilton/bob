@@ -89,6 +89,9 @@ pub fn halves(scripts: &[String], variants: usize, exts: &[String]) -> Option<Re
         return None;
     }
     let team = bridge::team();
+    if team.is_empty() {
+        return None;
+    }
     // Who holds the lock on its card's file has the card: two at once would only slow each other down.
     let turns: Vec<_> = team.iter().map(|n| std::env::temp_dir().join(format!("bob-gpu-{}-{n}", std::process::id()))).collect();
     for turn in &turns {

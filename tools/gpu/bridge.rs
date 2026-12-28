@@ -744,13 +744,22 @@ fn bytes_of<T>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
-fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8], timings: &mut Timings) -> Result<(), String> {
+/// # Safety
+/// `rgba` has room for the picture, as in `bob_render`.
+unsafe fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: *mut u8, timings: &mut Timings) -> Result<(), String> {
     // Config.frame and Config.counts follow five float4s in Shared.metal.
+    if blobs[0].len() != 272 {
+        return Err("invalid picture configuration".to_owned());
+    }
     let word = |i: usize| u32::from_ne_bytes([blobs[0][80 + i * 4], blobs[0][81 + i * 4], blobs[0][82 + i * 4], blobs[0][83 + i * 4]]);
     let (w, h, samples, bounces, triangles) = (word(0), word(1), word(2), word(3), word(7) as usize);
-    let count = w as usize * h as usize;
-    if count == 0 || count > 1 << 25 || rgba.len() != count * 4 || blobs[0].len() != 272 || blobs[1].len() < triangles * 48 || triangles >= 1 << 29 {
+    let count = u64::from(w) * u64::from(h);
+    if count == 0 || count > 1 << 25 || triangles >= 1 << 29 || blobs[1].len() < triangles * 48 {
         return Err("invalid picture size or incomplete triangles".to_owned());
+    }
+    let count = count as usize;
+    if !blobs[10].is_empty() && blobs[10].len() < 4 {
+        return Err("incomplete weather".to_owned());
     }
     let (start, told) = (Instant::now(), told());
     // RawMat: its fourth vector has the metal and the glass.
@@ -783,7 +792,9 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     let set = set(&gpu.card);
     gpu.ready(set)?;
     let d = gpu.card.driver;
-    let kernels = gpu.kernels[set];
+    let mut kernels = gpu.kernels[set];
+    // A previous moment may have had weather even if this one has none.
+    kernels[FALL] = gpu.kernels[AIR][FALL];
     for (t, c) in timings.name.iter_mut().zip(gpu.card.name.bytes()) {
         *t = c;
     }
@@ -847,9 +858,6 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     }
     if !last && moment == 0 {
         sums.room(count * 64, "the moments of the frame")?;
-        if set == AIR {
-            sums.room(count * 16, "the moments of what falls")?;
-        }
     }
     if moment > 0 && (gpu.summed != count || sums.held.is_empty()) {
         return Err("the first moments of this frame are lost".to_owned());
@@ -857,8 +865,10 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     job.outputs = memory.room(count * 64, "the samples")?;
     job.out = memory.room(count * 4, "the picture")?;
     // What falls: the flakes, for every 8 by 8 pixels which of them lie there, and their sum.
-    let mut falls = [0; 4];
-    let flakes = blobs[11].len() / 64;
+    // Only the first moment with flakes starts their sum. Later moments may have none.
+    let previous = sums.held.get(1).copied();
+    let mut falls = [0, 0, 0, previous.unwrap_or(0)];
+    let flakes = if set == AIR { blobs[11].len() / 64 } else { 0 };
     if set == AIR {
         let at = blobs[10].len() - 4;
         let depths = u32::from_ne_bytes([blobs[10][at], blobs[10][at + 1], blobs[10][at + 2], blobs[10][at + 3]]) as usize;
@@ -866,8 +876,12 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         job.depth = memory.room(count * 4 * depths, "the depths of the samples")?;
         if flakes > 0 {
             let (first, list) = tiles(&vectors(blobs[11]), w as usize, h as usize);
-            falls = [memory.put(blobs[11], "what falls")?, memory.put(bytes_of(&first), "what falls")?, memory.put(bytes_of(&list), "what falls")?,
-                match sums.held.get(1) { Some(&p) => p, None => memory.room(count * 16, "what falls")? }];
+            let sum = match previous {
+                Some(p) => p,
+                None if last => memory.room(count * 16, "what falls")?,
+                None => sums.room(count * 16, "the moments of what falls")?,
+            };
+            falls = [memory.put(blobs[11], "what falls")?, memory.put(bytes_of(&first), "what falls")?, memory.put(bytes_of(&list), "what falls")?, sum];
         }
     }
     timings.build_ms = start.elapsed().as_secs_f64() * 1e3;
@@ -949,7 +963,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         run(FLAKES, &job, true)?;
         tell("light of flakes", flakes);
         job.size = [w, h];
-        job.knobs = [moment, 0];
+        job.knobs = [u32::from(previous.is_some()), 0];
         run(STREW, &job, true)?;
         tell("flakes in the picture", flakes);
     }
@@ -995,7 +1009,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     } else {
         step(RESOLVE, [a, 0, 0, 0], [0; 2])?;
     }
-    if flakes > 0 {
+    if falls[3] != 0 {
         step(FALL, [a, 0, 0, falls[3]], [moment + 1, 0])?;
     }
     if bloom {
@@ -1006,7 +1020,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         }
     }
     step(FINISH, [a, 0, 0, 0], [0; 2])?;
-    d.ok(unsafe { (d.download)(rgba.as_mut_ptr().cast(), job.out, rgba.len()) }, "the picture did not come back")?;
+    d.ok(unsafe { (d.download)(rgba.cast(), job.out, count * 4) }, "the picture did not come back")?;
     timings.finish_ms = start.elapsed().as_secs_f64() * 1e3;
     if told {
         for (name, (n, all, most)) in KERNELS.iter().zip(spent.map(|x| x.get())).filter(|x| x.1.0 > 0) {
@@ -1030,12 +1044,11 @@ pub unsafe extern "C" fn bob_render(_: *const c_char, buffers: *const Blob, sett
         }
     }
     let settings = [*settings, *settings.add(1), *settings.add(2), *settings.add(3)];
-    let size = |i: usize| u32::from_ne_bytes([blobs[0][i], blobs[0][i + 1], blobs[0][i + 2], blobs[0][i + 3]]) as usize;
-    let picture = std::slice::from_raw_parts_mut(rgba, size(80) * size(84) * 4);
-    match frame(&blobs, settings, denoise != 0, picture, &mut *timings) {
+    match frame(&blobs, settings, denoise != 0, rgba, &mut *timings) {
         Ok(()) => 0,
+        Err(_) if error_cap == 0 => 1,
         Err(e) => {
-            let n = e.len().min(error_cap.saturating_sub(1));
+            let n = e.len().min(error_cap - 1);
             std::ptr::copy_nonoverlapping(e.as_ptr(), error, n);
             *error.add(n) = 0;
             1
@@ -1048,6 +1061,9 @@ pub unsafe extern "C" fn bob_render(_: *const c_char, buffers: *const Blob, sett
 /// `name` has room for `capacity` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bob_device(name: *mut u8, capacity: usize) -> i32 {
+    if capacity == 0 {
+        return 1;
+    }
     let (s, code) = match pick() {
         Ok(c) => (c[0].name.clone(), 0),
         Err(e) => (e, 1),
