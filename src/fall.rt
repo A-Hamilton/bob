@@ -302,17 +302,17 @@ impl Body {
         turn(&self.out, &top(&self.pts, self.many, &unturn(&self.out, d)))
     }
 
-    /// The outline of the face that looks against `n` or leans from it by up to a twentieth, clockwise as seen along `n`. Puts in `sum` a
+    /// The outline of the face that looks against `n` or leans from it by up to `tilt`, clockwise as seen along `n`. Puts in `sum` a
     /// way across that face, into the body, and gives how far it leans from `n`.
     #[inline(never)]
-    fn face(&self, n: &Lane, out: &mut Vec<Lane>, sum: &mut Lane) -> f32 {
+    fn face(&self, n: &Lane, tilt: f32, out: &mut Vec<Lane>, sum: &mut Lane) -> f32 {
         let m = all(O) - *n;
         let mut e = across(n);
         let mut last = all(O);
         let mut lean = O;
         for _ in 0..12 {
             calm();
-            let p = self.far(&mad(m, e, -0.05));
+            let p = self.far(&mad(m, e, -tilt));
             // From the first to this one.
             let d = p - *out.first().unwrap_or(&p);
             out.put(p);
@@ -502,11 +502,7 @@ impl Body {
     /// Ends a step of `h`. Gives whether it lies.
     #[inline(never)]
     fn end(&mut self, h: f32) -> bool {
-        let mut e = len(&self.go[0]) + len(&self.go[1]) * self.size;
-        if !(e + len(&self.out[3]) < 1e12) {
-            // Off to where numbers end.
-            (self.out[3], self.calm, e) = (self.from, 1e15, O);
-        }
+        let e = len(&self.go[0]) + len(&self.go[1]) * self.size;
         // It lies when it gets nowhere for a while, though it may tremble.
         let to = turn(&self.out, &Lane::from_array([self.size, self.size, self.size, 1.0]));
         if len(&(to - self.spot)) > self.size * 0.05 {
@@ -550,9 +546,10 @@ fn clean(ts: &mut Vec<Touch>, from: usize, size: f32) {
             calm();
             let (f, t) = (ts.at(k), ts.at(i));
             let x = dot(t.arm[0] - f.arm[0], f.n);
-            if f.flat && dot(t.n, f.n) < 0.99999 && x * x < size * size {
+            let far = size + high(t.gap, O) * 0.4;
+            if f.flat && dot(t.n, f.n) < 0.99999 && x * x < far * far {
                 let t = ts.at_mut(i);
-                (t.heavy, t.side) = (O, O);
+                (t.heavy, t.side, t.j) = (O, O, all(O));
             }
         }
     }
@@ -629,10 +626,11 @@ impl Tumble {
     #[inline(never)]
     pub fn moved(&self, i: usize, t: Real) -> Mat {
         let f = fmin(t, self.time()) / self.h as f64;
-        let k = f.floor().to_usize().min(self.steps.minus(1));
+        let k = f.floor().to_usize().min(self.steps);
         let x = (f - k.f64()).to_f32();
         let k = k.times(self.who.len()).plus(i);
-        let (a, b) = (self.path.at(k), self.path.at(k.plus(self.who.len())));
+        let a = self.path.at(k);
+        let b = self.path.get(k.plus(self.who.len())).unwrap_or(a);
         let mut f = [mad(a[0], b[0] - a[0], x), mad(a[1], b[1] - a[1], x), all(O), all(O)];
         square(&mut f);
         f[3] = mad(a[3], b[3] - a[3], x) - turn(&f, &self.bodies.at(i).from);
@@ -683,8 +681,10 @@ impl Tumble {
         }
         let (mut ps, mut base) = (Vec::new(), Vec::new());
         let (mut a, mut b) = (all(O), all(O));
-        let lean = x.face(&t.n, &mut ps, &mut a);
-        let deep = y.face(&(all(O) - t.n), &mut base, &mut b);
+        // More of it the deeper they are in each other, for then the way is far from right.
+        let tilt = 0.05 - low((best - skin) / x.size, O);
+        let lean = x.face(&t.n, tilt, &mut ps, &mut a);
+        let deep = y.face(&(all(O) - t.n), tilt, &mut base, &mut b);
         // A face is better than an edge if they are as good.
         best -= size * 2.0;
         for c in [all(O) - a, b] {
@@ -694,6 +694,7 @@ impl Tumble {
                 (best, t.n) = (gap, c);
             }
         }
+        t.flat = dot(t.n, t.j) > 0.99999;
         // What lies better across n carries the other.
         let (mut m, mut on, mut by) = (t.n, y, x);
         if lean < deep {
@@ -701,17 +702,13 @@ impl Tumble {
             std::mem::swap(&mut ps, &mut base);
         }
         let most = skin + dot(on.far(&m), m);
-        // Its outline a little wider, for edges and corners.
-        let mut e = across(&m) * all(size);
+        // Its outline a little wider, for edges and corners, and more so while they are apart, for then the way is not exact.
+        let mut e = across(&m) * all(size + high(best - skin, O) * 0.3);
         for i in 0..12 {
             calm();
             let (p, to) = (*base.at(i), e);
             spin(&mut e, &m);
             cut(&mut ps, &(p + to), &cross(p - *base.at((i + 1) % 12) + (to - e), m));
-        }
-        if ps.is_empty() {
-            // They touch in a point.
-            ps.put(by.far(&(all(O) - m)));
         }
         for p in &ps {
             calm();
@@ -738,7 +735,6 @@ impl Tumble {
         if find(new, from, t, x.thin * 0.02, 0.9).is_some() {
             return;
         }
-        t.flat = dot(t.n, t.j) > 0.99999;
         let e = across(&t.n);
         t.heavy = self.moves(t, &t.n);
         t.side = low(self.moves(t, &e), self.moves(t, &cross(t.n, e)));
@@ -763,20 +759,15 @@ impl Tumble {
         if b == last {
             let w = self.walls.at(id);
             (y.pts[0], y.pts[1], y.pts[2]) = (w[0], w[1], w[2]);
-            let p = w[0];
-            up = cross(w[1] - p, w[2] - p);
+            up = cross(w[1] - w[0], w[2] - w[0]);
             unit(&mut up);
-            t.n -= p;
-        }
-        if let Some(o) = find(&self.touches, touch, &t, 1e30, -1e30) {
-            t.n = o.n;
-        }
-        if b == last {
-            // It stays on the side on which it is.
-            if dot(t.n, up) < O {
+            // The side on which it is, and always above the ground.
+            if dot(at - w[0], up) < O && id.up() < self.walls.len() {
                 up = all(O) - up;
             }
             t.n = up;
+        } else if let Some(o) = find(&self.touches, touch, &t, 1e30, -1e30) {
+            t.n = o.n;
         }
         t.n += Lane::from_array([0.0, 0.0, 1e-12, 0.0]);
         unit(&mut t.n);
@@ -794,24 +785,25 @@ impl Tumble {
             let Body { out: [_, _, _, at], size, reach, .. } = *self.bodies.at(a);
             let r = all(size + reach);
             // The triangles and the ground, then the bodies after this one.
-            near.truncate(0);
             self.grid.query(thin(at - r), thin(at + r), rl(0.0), &mut near);
             near.put(self.walls.len().minus(1).u32_in());
             let first = new.len();
-            for i in &near {
-                calm();
-                self.pair(a, *i as usize, &mut new);
+            // Some of them, all over, if there are very many.
+            let mut k = near.len();
+            while k > 0 {
+                self.pair(a, *near.at(k.minus(1)) as usize, &mut new);
+                k = k.saturating_sub(near.len() / 256 + 1);
             }
             clean(&mut new, first, size * 0.01);
             for b in a.up()..last {
                 calm();
                 let y = self.bodies.at(b);
                 if len(&(at - y.out[3])) < size + y.size + reach + y.reach {
-                    self.work = self.work.up();
+                    near.put(0);
                     self.pair(a, self.walls.len().plus(b), &mut new);
                 }
             }
-            self.work = self.work.plus(near.len());
+            self.work = self.work.plus(near.len().times(4));
             self.bodies.at_mut(a).touch = first;
         }
         let_go(near);
@@ -888,7 +880,13 @@ impl Tumble {
         self.rest = true;
         for i in 0..last {
             calm();
-            self.rest = self.bodies.at_mut(i).end(self.h) && self.rest;
+            let b = self.bodies.at_mut(i);
+            self.rest = b.end(self.h) && self.rest;
+            if !(len(&b.out[3]) + len(&b.go[0]) + len(&b.go[1]) < 1e12) {
+                // Off to where numbers end: this step does not count.
+                (self.rest, self.work) = (false, MOST);
+                return;
+            }
         }
         self.steps = self.steps.up();
         self.keep();
