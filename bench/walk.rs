@@ -39,7 +39,9 @@ mod walk {
             tris.push(Tri { p0: p, e1: v(t[1]).sub(p), e2: v(t[2]).sub(p) });
             attrs.push(TriAttr { n0: V3::zero(), n1: V3::zero(), n2: V3::zero(), mat: (i % 3) as u32, edge: i as u32 });
         }
-        Bvh::build(tris, attrs, false, 4)
+        let mut b = Bvh::new(tris, attrs);
+        b.build(0, false, 4);
+        b
     }
 
     /// What is nearest by trying every triangle, with the rule for those equally far off, and how many the ray meets.

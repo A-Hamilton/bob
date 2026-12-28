@@ -434,6 +434,32 @@ class Textures(unittest.TestCase):
             rows = unpng((self.dir / "s.png").read_bytes())[3]
             self.assertGreater(sum(rows[24][55]), sum(rows[24][41]) * 2)
 
+    def test_films_keep_the_holes(self):
+        """What stands still is kept from picture to picture of a film; one that starts later has nothing from before."""
+        self.write("holes.png", png(16, 16, lambda x, y: (200, 120, 40, 255 * ((x // 4 + y // 4) % 2))))
+        self.write("full.png", png(16, 16, lambda x, y: (40, 120, 200, 255)))
+        self.write("m.glb", self.alpha("MASK"))
+        scene = """S = 0
+f = round(t * 24) + S
+render(size=(96,64), spp=4, bounces=2, fps=24, frames=6, exposure=-1, studio=false, tonemap="filmic")
+camera((0,-7,2), (0,0,0.5), fov=40)
+floor = box(8,8,0.1) | move(0,0,-1.1)
+model = load("m.glb")
+sheet = box(1,0.02,1) | mat("s", texture="holes.png") | move(-1.5,0,0)
+turns = box(1,0.02,1) | mat("u", texture="holes.png" if f < 3 or f > 4 else "full.png") | move(-1.5,-0.5,1.2)
+ball = sphere(0.3) | mat("b", color=(0.8,0.1,0.1)) | move(1.5 - 0.2*f,-1.5,0)
+"""
+        def film(first, *more):
+            r = subprocess.run([str(BOB), "eval", "-q", "--set", f"S={first}", *more, "--render", "f.y4m", "-"], input=scene, text=True, capture_output=True, timeout=60, cwd=self.dir)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return (self.dir / "f.y4m").read_bytes().split(b"FRAME\n")[1:]
+        for more in ((), ("--fast",)):
+            whole = film(0, *more)
+            self.assertEqual(len(whole), 6)
+            for k in (3, 5):
+                self.assertNotEqual(whole[k - 1], whole[k])
+                self.assertEqual(whole[k], film(k, *more)[0], (k, more))
+
     def test_opaque_pictures_as_before(self):
         self.write("a.png", QUAD)
         self.write("b.png", png(8, 8, lambda x, y: (*corners(x, y), 255)))

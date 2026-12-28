@@ -170,6 +170,7 @@ FIELD_EXEMPT = {
     "Ctx.spots": "the shaders follow every path to its end",
     "Ctx.known": "goes with Ctx.spots",
     "Ctx.part": "how the CPU adds up the moments of motion blur",
+    "Ctx.film": "how the CPU orders what it keeps between the pictures of a film",
     "Env.w": "the HDRI image's own width",
     "Env.h": "the HDRI image's own height",
     "Env.img": "the HDRI is the last image",
