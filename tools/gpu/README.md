@@ -93,7 +93,7 @@ denoiser, bloom and tone mapping. The models are made on the CPU.
 
 The card counts in single precision. A part that is so thin, or so far from the origin, that this flattens it to a
 sheet is still rendered on the card. If nothing would be left of it but a line or a point, the frame goes to the CPU,
-with a note.
+with a note. So do scenes with holes in their pictures and models with pictures of their own.
 
 Not the same as on the CPU: flakes of snow and a lamp's light in fog are lit by fewer picked samples.
 The noise differs, the mean does not.

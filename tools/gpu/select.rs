@@ -135,19 +135,25 @@ pub(super) fn shared() -> Option<i32> {
 }
 
 /// Whether the GPU renders this moment of a frame. If not, says once why.
-pub(super) fn can(parts: &[&Mesh], moment: usize, last: bool) -> bool {
+pub(super) fn can(sc: &Scene, parts: &[&Mesh], moment: usize, last: bool) -> bool {
     static CPU: AtomicBool = AtomicBool::new(false);
     static SAID: AtomicBool = AtomicBool::new(false);
     bridge::MOMENT.set((moment as u32, last));
     // The moments of a frame are added up in one place, so the first decides for all of them.
     if moment == 0 {
-        CPU.store(parts.iter().any(|m| flat(m)), Ordering::Relaxed);
+        CPU.store(holed(sc) || parts.iter().any(|m| flat(m)), Ordering::Relaxed);
     }
     let cpu = CPU.load(Ordering::Relaxed);
     if cpu && !SAID.swap(true, Ordering::Relaxed) {
-        eprintln!("note: rendering on the CPU, because a part is too small this far from the origin for the GPU");
+        let why = if holed(sc) { "it has pictures with holes or of a loaded model" } else { "a part is too small this far from the origin for the GPU" };
+        eprintln!("note: rendering on the CPU, because {why}");
     }
     !cpu
+}
+
+/// Whether there are pictures with holes or those of a loaded model, which the kernels don't know.
+fn holed(sc: &Scene) -> bool {
+    sc.images.iter().any(|im| im.cut > 0) || sc.parts.iter().any(|p| p.1.mat.gl > 0)
 }
 
 /// Whether single precision would flatten the part, as gpu.rs checks.
