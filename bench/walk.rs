@@ -87,6 +87,14 @@ mod walk {
         let mut half = Material::default_mat();
         half.alpha = rl(0.5);
         let mats = vec![half.clone(), half.clone(), half];
+        let sc = Scene::new();
+        let env = Env::new(&sc.world, None);
+        let (lights, places, edges) = (Vec::new(), Vec::new(), Vec::new());
+        let (all_solid, none_solid) = (vec![true; 3], vec![false; 3]);
+        let seen = |opaque| Ctx { bvh: &b, mats: &mats, lights: &lights, world: &sc.world, ground: None, bounces: 1, clamp: rl(0.0), opaque, tex: &places,
+            emit_tri: Vec::new(), emit_cdf: Vec::new(), emit_near: Vec::new(), exp: rl(1.0), emit_total: rl(0.0), pix: rl(0.0), env: &env, edges: &edges,
+            imgs: &sc.images, clear: false, part: false, hair: Bvh::build(Vec::new(), Vec::new(), true, 1), air: Air { ..sc.air }, fall: Vec::new(), spots: Vec::new(), known: 0 };
+        let (solid, glassy) = (seen(&all_solid), seen(&none_solid));
         let mut met = 0;
         for i in 0..rays {
             // Where it goes to: a corner, an edge, inside a triangle, or anywhere.
@@ -136,9 +144,9 @@ mod walk {
             assert_eq!(got, want, "{name}: ray {i} from {from:?} along {:?} to {tmax:?}", [d.x.get(), d.y.get(), d.z.get()]);
             // Shadows: any opaque triangle stops the light, and each that lets half through halves it.
             let mut tr = V3::splat(rl(1.0));
-            let dark = b.traverse(&o, &d, tmax, Some((&vec![true; 3], &mats)), &mut tr, &mut st).is_some();
+            let dark = b.traverse(&o, &d, tmax, Some(&solid), &mut tr, &mut st).is_some();
             assert_eq!(dark, count > 0, "{name}: shadow ray {i} from {from:?}");
-            let dark = b.traverse(&o, &d, tmax, Some((&vec![false; 3], &mats)), &mut tr, &mut st).is_some();
+            let dark = b.traverse(&o, &d, tmax, Some(&glassy), &mut tr, &mut st).is_some();
             assert_eq!((dark, if dark { 0.0 } else { tr.x.get() }), (count > 9, if count > 9 { 0.0 } else { 0.5f64.powi(count) }), "{name}: half shadow of ray {i} from {from:?}");
             met += want.is_some() as usize;
         }
