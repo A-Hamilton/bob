@@ -20,6 +20,7 @@ use std::sync::Arc;
 use crate::num::parse_f64;
 use crate::packed;
 use crate::export::unit_mm;
+use crate::cli::close;
 use crate::read::Loaded;
 use crate::text::{fail, Fail, Packed, Tight, Words, among, bool_word, find, ends, has, is, nth, same, starts, trim, lower, pack, st, Fixed, which, Word};
 
@@ -2000,12 +2001,85 @@ fn sheet_prim(a: &Args) -> Result<BoxMesh, Fail> {
     }
     let t = a.num(1, w!("t"), rl(0.02));
     let m = thicken(&g, t * rl(0.5), t * rl(0.5), a.boolean(2, w!("wrap_u"), false));
-    if m.faces.is_empty() || t <= rl(1e-6) {
+    // Points that are not finite leave no finite area.
+    if m.faces.is_empty() || !m.area().is_finite() || !(t == rl(0.0) || t > rl(1e-6)) {
         let_go(m);
-        return Err(m!("sheet: needs 2 or more rows of the same number (2 or more, 3 with wrap_u) of (x,y,z) points and t > 0").fail());
+        return Err(m!("sheet: needs 2 or more rows of as many finite (x,y,z) points (2 or more, 3 with wrap_u) and t from 0 on").fail());
     }
     free!(g);
     Ok(m)
+}
+
+/// mesh(vertices, faces, uvs=): polygons by the numbers of their corners, from 0.
+#[inline(never)]
+fn mesh_prim(a: &Args) -> BoxMesh {
+    let mut m = Mesh::new();
+    let mut vt = Vec::new();
+    for k in 0..3usize {
+        let n = m.verts.len();
+        let (name, what) = if k == 0 {
+            (w!("vertices"), m!("a finite (x,y,z)"))
+        } else if k == 1 {
+            (w!("faces"), m!("3 or more vertices by number from 0"))
+        } else {
+            (w!("uvs"), m!("a (u,v) for each vertex"))
+        };
+        let v = a.get(k, name);
+        if v.is_none() && k == 2 {
+            break;
+        }
+        // How many items are right.
+        let (mut i, mut all) = (0, false);
+        if let Some(Value::List(xs)) = v {
+            all = !xs.is_empty();
+            for x in xs.iter() {
+                let g = nums(Some(x), rl(0.0)).unwrap_or(Vec::new());
+                let mut f = Vec::new();
+                for x in &g {
+                    if *x >= rl(0.0) && *x < rl(n.f64()) && *x == x.floor() {
+                        f.put(x.to_usize().u32());
+                    }
+                }
+                let at = |i: usize| g.get(i).copied().unwrap_or(rl(1.0));
+                let p = v3(at(0), at(1), at(2));
+                if if k == 1 { f.len() < 3 || f.len() < g.len() } else { g.len() != 3 - k / 2 || k == 2 && i == n || !p.len2().is_finite() } {
+                    all = false;
+                    break;
+                }
+                i = i.up();
+                if k == 1 {
+                    m.faces.put(f);
+                } else if k == 0 {
+                    m.verts.put(p);
+                } else {
+                    vt.put(p);
+                }
+            }
+        }
+        if !all || k == 2 && i != n {
+            a.fail(words!(m!("mesh: "), name, '[', i, w!("] must be "), what), ());
+            return m;
+        }
+    }
+    let mut uv = Vec::new();
+    for f in if vt.is_empty() { &[] } else { m.faces.as_slice() } {
+        let mut ts = Vec::new();
+        // As tri_mesh cuts them, or finding them takes long.
+        if f.len() > 4 && convexity(&m, f) != (true, false) {
+            ear_clip(&m, f, &mut ts);
+        } else {
+            crate::uv::face(&m, f, f, &vt, &mut uv);
+        }
+        for t in &ts {
+            let t = vec![t[0], t[1], t[2]];
+            crate::uv::face(&m, &t, &t, &vt, &mut uv);
+        }
+    }
+    m.mat.set(None, uv);
+    m.mat.thin = true;
+    drop_unused(&mut m);
+    close(&mut m);
+    m
 }
 
 /// Sculta's loft sections [(z, [(x, y), ...]), ...], sorted by z. A repeated z leaves a section
@@ -2560,7 +2634,7 @@ impl Interp {
                 // joins pieces clears it.
                 if op == Op::Union {
                     let n = shells(&m);
-                    if n > nb && shells(t) == 1 {
+                    if n > nb && shells(t) == 1 && !is_open(t) {
                         let (lo, hi) = t.bbox();
                         self.loose = Some(lo.lerp(hi, rl(0.5)));
                         self.timed = true;
@@ -3875,7 +3949,7 @@ impl Interp {
     /// The operations that take a part first and give back a changed part.
     /// An operation on the mesh in the first argument; None if `name` is not one.
     fn part_op(&mut self, name: &str, a: &mut Args) -> Result<Option<BoxMesh>, Fail> {
-        let k = which(name, "move translate rot rotate scale mirror remesh array radial bevel chamfer fillet shell solidify hollow inset offset subsurf subdivide align align_z0 on mat material color shader deform bisect decimate lod fur hair unwrap smooth_add smooth_cut smooth_intersect sadd scut sintersect repair vcolor tangents decal_anchor intent");
+        let k = which(name, "move translate rot rotate scale mirror remesh array radial bevel chamfer fillet shell solidify hollow inset offset subsurf subdivide align align_z0 on mat material color shader deform bisect decimate lod fur hair unwrap smooth_add smooth_cut smooth_intersect sadd scut sintersect repair vcolor tangents decal_anchor intent flip");
         if k == usize::MAX {
             return Ok(None);
         }
@@ -4064,6 +4138,10 @@ impl Interp {
                 if name != "intent" {
                     self.note(words!(name, m!(": left out, the shape is the same")));
                 }
+                m
+            }
+            /* flip */ 44 => {
+                m.invert();
                 m
             }
             /* repair */ 39 => {
@@ -4498,7 +4576,7 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         m.set(None, Vec::new());
     }
     if m.uv().is_empty() && (m.ti[4] > 0 || (uv && a.kw(w!("uv")).is_some())) {
-        return Err(m!("mat: normal_tex= and uv=true need a part with UVs: load an OBJ that has vt lines").fail());
+        return Err(m!("mat: normal_tex= and uv=true need a part with UVs").fail());
     }
     Ok(known || !a.kw.is_empty())
 }
@@ -5617,7 +5695,7 @@ fn extruded(a: &Args, z0: Real, z1: Real, strict: bool, warn: &mut Vec<String>, 
 }
 
 fn primitive(name: &str, a: &Args, assets: &mut Vec<Box<Loaded>>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool, warn: &mut Vec<String>, tex: &mut Vec<String>) -> Result<Option<BoxMesh>, Fail> {
-    let k = which(name, "box cube cyl cylinder cone sphere uvsphere icosphere torus pipe tube_cyl revolve lathe extrude2d prism polygon ngon tube sweep loft sheet arc_tube terrain text3d text plane gear thread helix load import");
+    let k = which(name, "box cube cyl cylinder cone sphere uvsphere icosphere torus pipe tube_cyl revolve lathe extrude2d prism polygon ngon tube sweep loft sheet arc_tube terrain text3d text plane gear thread helix load import mesh");
     let mut m = match k {
         /* box cube */ 0 | 1 => {
             let sx = a.num(0, w!("sx"), rl(1.0));
@@ -5777,10 +5855,17 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<Box<Loaded>>, missing: &mut 
         /* plane */ 25 => {
             let sx = a.num(0, w!("sx"), rl(1.0));
             let sy = a.num(1, w!("sy"), sx);
-            make_box(sx, sy, a.num(99, w!("t"), rl(0.001)))
+            let t = a.num(99, w!("t"), rl(0.001));
+            if t == rl(0.0) && (sx * sy).is_finite() {
+                let row = |y: Real| vec![v3(sx * -0.5, y, t), v3(sx * 0.5, y, t)];
+                thicken(&vec![row(sy * -0.5), row(sy * 0.5)], t, t, false)
+            } else {
+                make_box(sx, sy, t)
+            }
         }
         /* gear */ 26 => gear_prim(a)?,
         /* thread helix */ 27 | 28 => thread_prim(a)?,
+        /* mesh */ 31 => mesh_prim(a),
         /* load import */ 29 | 30 if a.kw(w!("parts")).is_none() => {
             let up = a.boolean(99, w!("yup"), false);
             let part = a.word(99, w!("part"), "");
