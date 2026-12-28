@@ -2563,38 +2563,49 @@ impl Interp {
     #[inline(never)]
     fn fall(&mut self) -> Result<(), Fail> {
         let d = std::mem::replace(&mut self.drops, Drops::none());
-        let sc = &mut self.scene;
+        let r = self.fallen(&d);
+        let_go(d);
+        r
+    }
+
+    /// Makes the world for `d` as it is at t=0, unless it is as it was.
+    #[inline(never)]
+    fn begin(&mut self, d: &Drops) {
+        let sc = &self.scene;
+        let mut w = Tumble::new(unit_mm(&sc.units) * 0.001, d.g);
+        let all = !d.who.iter().any(|x| x.1[3].x < rl(0.0));
+        for (name, m) in &sc.parts {
+            let (lo, hi) = m.bbox();
+            let size = lo.to(hi);
+            if sc.shown(name) && size > rl(1e-9) && size < rl(1e9) && w.who.len() <= 1000 {
+                // The last line that names it counts.
+                let way = d.who.iter().rev().find(|x| named(name, &x.0)).map(|x| &x.1);
+                if all || way.is_some() {
+                    w.add(name, m, way.filter(|x| x[3].x > rl(0.0)));
+                }
+            }
+        }
+        w.ready(d.floor);
+        let mut w = Some(w);
+        match (&mut self.world, &mut w) {
+            (Some(o), Some(w)) if o.mark == w.mark => std::mem::swap(&mut o.who, &mut w.who),
+            _ => std::mem::swap(&mut self.world, &mut w),
+        }
+        let_go(w);
+    }
+
+    #[inline(never)]
+    fn fallen(&mut self, d: &Drops) -> Result<(), Fail> {
         let [f, n, fps] = self.time;
+        let start = f == rl(0.0);
         let tag = v3(rl(self.clip.f64()), n, fps);
-        if f == rl(0.0) {
-            let mut w = Tumble::new(unit_mm(&sc.units) * 0.001, d.g, tag);
-            for (name, _) in &d.who {
-                if !sc.parts.iter().any(|p| named(&p.0, name) && sc.shown(&p.0)) {
-                    return Err(words!(Line(d.line), m!(": drop: no part that is shown has the name '"), name, '\''));
-                }
+        for (name, _) in &d.who {
+            if !self.scene.parts.iter().any(|p| named(&p.0, name) && self.scene.shown(&p.0)) {
+                return Err(words!(Line(d.line), m!(": drop: no part that is shown has the name '"), name, '\''));
             }
-            let all = !d.who.iter().any(|x| x.1[3].x < rl(0.0));
-            for (name, m) in &sc.parts {
-                let (lo, hi) = m.bbox();
-                let size = lo.to(hi);
-                if sc.shown(name) && size > rl(1e-9) && size < rl(1e9) {
-                    // The last line that names it counts.
-                    match d.who.iter().rev().find(|x| named(name, &x.0)) {
-                        Some(x) => w.add(name, m, Some(&x.1).filter(|x| x[3].x > rl(0.0))),
-                        None if all => w.add(name, m, None),
-                        None => {}
-                    }
-                }
-            }
-            if w.who.len() > 1000 {
-                return Err(m!("drop: at most 1000 parts can fall").fail());
-            }
-            w.ready(d.floor);
-            match &mut self.world {
-                // Nothing has changed: what was worked out is good.
-                Some(o) if o.mark == w.mark => o.tag = tag,
-                _ => std::mem::swap(&mut self.world, &mut Some(w)),
-            }
+        }
+        if start {
+            self.begin(d);
         } else if !self.world.as_ref().is_some_and(|w| w.tag == tag) {
             let first = self.back == rl(0.0);
             self.back = f;
@@ -2602,12 +2613,17 @@ impl Interp {
         }
         self.back = rl(0.0);
         let Some(w) = &mut self.world else { return Ok(()) };
+        w.tag = tag;
+        if w.who.len() > 1000 {
+            return Err(m!("drop: at most 1000 parts can fall").fail());
+        }
+        let sc = &mut self.scene;
         // A film is worked out to its end, so that the log can tell when they lie.
         let film = n > rl(1.0) || !sc.clips.is_empty() || sc.render.frames > rl(1.0);
         let end = if film { fmax(n, sc.render.frames) / fps } else { rl(30.0) };
-        let t = if d.t >= rl(0.0) { d.t } else if n > rl(1.0) || f > rl(0.0) { f / fps } else { end };
-        w.run(fmax(t, if f == rl(0.0) { end } else { rl(0.0) }));
-        if f == rl(0.0) {
+        let t = if d.t >= rl(0.0) { d.t } else if n > rl(1.0) || !start { f / fps } else { end };
+        w.run(fmax(t, if start { end } else { rl(0.0) }));
+        if start {
             sc.log.put(cat!(if w.rest { m!("drop: at rest after ") } else { m!("drop: still moving after ") }, Fixed(w.time(), 2), w!(" s")));
         }
         for (k, name) in w.who.iter().enumerate() {
@@ -2617,13 +2633,10 @@ impl Interp {
             let mut c = p.1.dup();
             c.turn(&m);
             replace_by(&mut p.1, shared(c));
-            if let Some(g) = &mut sc.glb_instances {
-                if let Some(p) = g.placements.at_mut(i) {
-                    p.transform = m.mul(&p.transform);
-                }
+            if let Some(p) = sc.glb_instances.as_mut().and_then(|g| g.placements.at_mut(i).as_mut()) {
+                p.transform = m.mul(&p.transform);
             }
         }
-        let_go(d);
         Ok(())
     }
 

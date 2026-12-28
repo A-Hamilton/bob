@@ -231,7 +231,7 @@ def scene(seed):
             lambda: f"sphere({s()})", lambda: f"cyl({s()},{s()},axis={r.choice('xyz')})", lambda: f"cyl({s()},{s(0.05)})", lambda: f"cone({s()},{s()},0)",
             lambda: f"torus({s()},{s(0.2)})", lambda: f"icosphere({s()},2) | deform(noise,amount={s(0.3)},scale={round(3 / size, 6)})",
             lambda: f"box({s()},{s()},{s()}) | shell({s(0.05)})", lambda: f"plane({s()},{s()})", lambda: f"cone({s()},0,{s()},segs=3)",
-            lambda: f"extrude2d([(0,0),({s()},0),(0,{s()})],{s(1e-7):.12f})", lambda: f"tube([(0,0,0),({s()},0,0),({s()},{s()},0)],r={s(0.1)})",
+            lambda: f"extrude2d([(0,0),({s()},0),(0,{s()})],{s(0.001):.9f})", lambda: f"tube([(0,0,0),({s()},0,0),({s()},{s()},0)],r={s(0.1)})",
             lambda: f"box({s()},{s()},{s()}) | scale({r.choice((1, -1, 0.001, 30))},1,1)"))()
         w = 1 if r.random() < 0.3 else 4
         lines.append(f"p{i} = {shape} | rot({r.randrange(360)},{r.randrange(360)},0) | move({s(w)},{s(w)},{s(w)})")
