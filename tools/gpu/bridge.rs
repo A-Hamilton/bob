@@ -688,6 +688,8 @@ struct Loaded {
     /// The sums of the moments so far of a frame with motion blur, and their pixels.
     sums: Vec<Ptr>,
     summed: usize,
+    /// Build and trace times for the moments already in sums.
+    elapsed: [f64; 2],
 }
 static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
 
@@ -763,7 +765,8 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         // The best card that takes the kernels.
         let mut why = Vec::new();
         for card in pick()? {
-            let mut gpu = Loaded { card, kernels: [[0; 12]; 4], corners: Vec::new(), held: Vec::new(), sums: Vec::new(), summed: 0 };
+            let mut gpu = Loaded { card, kernels: [[0; 12]; 4], corners: Vec::new(), held: Vec::new(),
+                sums: Vec::new(), summed: 0, elapsed: [0.0; 2] };
             match gpu.ready(set(&gpu.card)) {
                 Ok(()) => {
                     if !why.is_empty() {
@@ -955,7 +958,12 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     }
     timings.trace_ms = start.elapsed().as_secs_f64() * 1e3;
     drop(turn);
+    if moment > 0 {
+        timings.build_ms += gpu.elapsed[0];
+        timings.trace_ms += gpu.elapsed[1];
+    }
     if !last {
+        gpu.elapsed = [timings.build_ms, timings.trace_ms];
         gpu.sums = std::mem::take(&mut sums.held);
         return Ok(());
     }
