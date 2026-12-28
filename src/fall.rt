@@ -171,6 +171,12 @@ fn spun(e: &mut V3, n: &V3) {
     *e = e.mul(rl(0.8660254037844386)).add(n.cross(*e).mul(rl(0.5)));
 }
 
+/// `v.len()` by a call.
+#[inline(never)]
+fn long(v: &V3) -> Real {
+    v.len()
+}
+
 /// Turns `p` the other way.
 #[inline(never)]
 fn unturn(m: &Mat, p: &mut V3) {
@@ -291,7 +297,7 @@ impl Body {
     fn fill(&mut self, m: &Mesh, way: &Way, unit: Real) {
         let (lo, hi) = m.bbox();
         let d = hi.sub_far(&lo);
-        let much = d.len();
+        let much = long(&d);
         let (vol, mid, c) = weigh(m, &lo, &d.max(V3::splat(much * 0.01)));
         shift(&mut self.from, &lo, rl(1.0));
         shift(&mut self.from, &mid, rl(1.0));
@@ -300,7 +306,7 @@ impl Body {
         for p in self.pts.iter_mut() {
             calm();
             shift(p, &self.from, rl(-1.0));
-            self.size = fmax(self.size, p.len());
+            self.size = fmax(self.size, long(p));
         }
         let k = if way[3].y > O { way[3].y / vol } else { way[3].x * unit * unit * unit };
         self.light = 1.0 / (k * vol);
@@ -376,8 +382,41 @@ impl Body {
         }
         self.spin();
         (self.mid, self.held) = (q, false);
-        self.reach = (self.go[0][0].len() + self.go[0][1].len() * self.size + g * h) * h + self.size * 0.002;
+        self.reach = (long(&self.go[0][0]) + long(&self.go[0][1]) * self.size + g * h) * h + self.size * 0.002;
         self.go[1] = [V3::zero(); 2];
+    }
+
+    /// Ends a step of `h`. Gives whether it lies.
+    #[inline(never)]
+    fn end(&mut self, h: Real, g: Real) -> bool {
+        let mut e = (long(&self.go[1][0]) + long(&self.go[1][1]) * self.size) / h;
+        if !(e + long(&self.at) < rl(1e12)) {
+            // Off to where numbers end.
+            (self.at, self.was, self.calm, e) = (self.from, Quat::one(), rl(1e300), O);
+            (self.go[0][0], self.l) = (V3::zero(), V3::zero());
+        }
+        e = e * e / (g * self.size);
+        let mut to = self.at;
+        shift(&mut to, &self.go[1][0], rl(1.0));
+        // It lies when it gets nowhere for a while, though it may tremble: the longer since a hit, the less that counts.
+        if to.to(self.spot) + long(&self.q.mul(self.stood.inv()).v) * self.size > self.size * self.dull {
+            (self.spot, self.stood, self.calm) = (to, self.q, O);
+            self.dull = if e < rl(1.0) { fmin(self.dull * 1.05, rl(0.1)) } else { rl(0.01) };
+        }
+        self.calm += h;
+        let slow = e < rl(1e-3);
+        let lies = self.calm * self.calm * g > self.size * 16.0;
+        self.idle = lies && slow;
+        // It comes to rest little by little. Asleep it does not even creep.
+        let k = if self.idle { O } else if slow && self.held { rl(0.95) } else { rl(1.0) };
+        self.go[0][0] = self.go[0][0].mul_far(k);
+        self.l = self.l.mul_far(k);
+        if self.idle {
+            self.q = self.was;
+        } else {
+            self.at = to;
+        }
+        lies
     }
 }
 
@@ -451,7 +490,7 @@ fn round(ps: &Vec<V3>, u: &V3, size: Real) -> (bool, bool) {
             shift(&mut d, u, up);
             let mut p = d;
             top(ps, &mut p);
-            let x = p.dot_far(&d) / d.len();
+            let x = p.dot_far(&d) / long(&d);
             (a, b) = (fmin(a, x), fmax(b, x));
             spun(&mut e, u);
         }
@@ -537,7 +576,7 @@ fn find(ts: &Vec<Touch>, mut i: usize, who: [usize; 2], p: &V3, mut far: Real, n
         if t.who[0] != who[0] {
             break;
         }
-        let x = t.arm[0].sub_far(p).len();
+        let x = long(&t.arm[0].sub_far(p));
         if t.who[1] == who[1] && x < far && t.n.dot_far(n) > least {
             (best, far) = (i, x);
         }
@@ -592,7 +631,7 @@ impl Tumble {
         let b = self.more();
         b.fill(m, way, unit);
         // Small things are quick.
-        let (size, v) = (b.size, b.go[0][0].len());
+        let (size, v) = (b.size, long(&b.go[0][0]));
         self.h = fmin(self.h, fmax(fmin((size / self.g).sqrt() * 0.12, size * 0.7 / fmax(v, rl(1e-300))), rl(1.0) / 960.0));
     }
 
@@ -707,7 +746,7 @@ impl Tumble {
             if gap > best.0 && n.dot_far(&first) >= O {
                 best = (gap, n);
             }
-            if k < rl(1.0) && v.len() - gap - x.skin - y.skin < size * 1.01 {
+            if k < rl(1.0) && long(&v) - gap - x.skin - y.skin < size * 1.01 {
                 break;
             }
             // The nearest point on the way from v to the new one.
@@ -859,7 +898,7 @@ impl Tumble {
                         let n = self.touches.get(i).map_or(n.norm(), |t| t.n);
                         // Those that move alike do not come nearer.
                         let (u, v) = (x.go[0][0], y.go[0][0]);
-                        reach = x.reach + y.reach + (u.to(v) - u.len() - v.len()) * self.h;
+                        reach = x.reach + y.reach + (u.to(v) - long(&u) - long(&v)) * self.h;
                         self.meet(a, b, n, reach, &mut new);
                         self.work = self.work.up();
                     } else if making == 0 {
@@ -963,7 +1002,7 @@ impl Tumble {
             let mut j = t.j;
             shift(&mut j, &t.n, v * t.side - old);
             shift(&mut j, &u, -t.side);
-            shift(&mut d, &j, fmin(old * t.rub / fmax(j.len(), rl(1e-300)), rl(1.0)));
+            shift(&mut d, &j, fmin(old * t.rub / fmax(long(&j), rl(1e-300)), rl(1.0)));
             shift(&mut d, &t.n, old);
             shift(&mut d, &t.j, rl(-1.0));
         } else {
@@ -1005,7 +1044,7 @@ impl Tumble {
                 // What rolls or rocks is slowed a little, by how fast it goes round where its mass is.
                 let v = fmax(b.go[0][1].dot_far(&b.l) * b.light, rl(1e-300)).sqrt();
                 // More than a radian at a time is too far to tell where it touches.
-                let most = 1.0 / fmax(b.go[0][1].len() * h, rl(1.0));
+                let most = 1.0 / fmax(long(&b.go[0][1]) * h, rl(1.0));
                 b.l = b.l.mul_far(fmax(most - self.g * h * b.rub * 0.05 / v, O));
                 b.spin();
             }
@@ -1032,6 +1071,7 @@ impl Tumble {
         let h = self.h / PARTS.f64();
         for _ in 0..count(PARTS) {
             for b in self.bodies.iter_mut() {
+                calm();
                 if b.light > O {
                     b.go[0][0].z -= self.g * h;
                 }
@@ -1040,36 +1080,8 @@ impl Tumble {
         }
         self.rest = true;
         for b in self.bodies.iter_mut() {
-            if !(b.light > O) {
-                continue;
-            }
-            let mut e = (b.go[1][0].len() + b.go[1][1].len() * b.size) / self.h;
-            if !(e + b.at.len() < rl(1e12)) {
-                // Off to where numbers end.
-                (b.at, b.was, b.calm, e) = (b.from, Quat::one(), rl(1e300), O);
-            }
-            let e = e * e / (self.g * b.size);
-            let mut to = b.at;
-            shift(&mut to, &b.go[1][0], rl(1.0));
-            // It lies when it gets nowhere for a while, though it may tremble: the longer since a hit, the less that counts.
-            if to.to(b.spot) + b.q.mul(b.stood.inv()).v.len() * b.size > b.size * b.dull {
-                (b.spot, b.stood, b.calm) = (to, b.q, O);
-                b.dull = if e < rl(1.0) { fmin(b.dull * 1.05, rl(0.1)) } else { rl(0.01) };
-            }
-            b.calm += self.h;
-            if e < rl(1e-3) && b.held {
-                // It comes to rest little by little.
-                b.go[0][0] = b.go[0][0].mul_far(rl(0.95));
-                b.l = b.l.mul_far(rl(0.95));
-            }
-            let lies = b.calm * b.calm * self.g > b.size * 16.0;
-            self.rest = self.rest && lies;
-            b.idle = lies && e < rl(1e-3);
-            if b.idle {
-                // It sleeps: it does not even creep.
-                (b.go[0][0], b.l, b.q) = (V3::zero(), V3::zero(), b.was);
-            } else {
-                b.at = to;
+            if b.light > O {
+                self.rest = b.end(self.h, self.g) && self.rest;
             }
         }
     }
