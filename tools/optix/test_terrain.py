@@ -89,6 +89,17 @@ camera((0,-2,2),(0,0,0))"""
                 self.assertEqual(len(lake), 36)
                 np.testing.assert_allclose(lake.max(axis=0), [-1.5, -1.5, -0.04])
 
+    def test_smoothing_weights_shared_corners_but_not_walls(self):
+        vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, -2, 1], [0, 0, 1]])
+        faces = np.array([[0, 1, 2], [3, 1, 0], [0, 1, 4]], np.uint32)
+        # Top faces contribute (0,0,1) and (0,1,2) at vertices 0 and 1.
+        shared = np.array([0, 1, 3]) / np.sqrt(10)
+        slope = np.array([0, 1, 2]) / np.sqrt(5)
+        expected = [shared, shared, [0, 0, 1], slope, shared, shared] + [[0, -1, 0]] * 3
+        for count in (2, 3):
+            _, normals = terrain._shade(vertices, faces[:count])
+            np.testing.assert_allclose(normals, expected[: 3 * count], rtol=1e-6)
+
     def test_export_skips_smoothing(self):
         points = np.eye(3)
         indices = np.array([[0, 1, 2]], np.uint32)
