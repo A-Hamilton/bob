@@ -77,10 +77,11 @@ class Film(unittest.TestCase):
             self.assertEqual(whole[5], later[0], more)
 
     def test_a_film_can_be_drawn_and_traced_in_turns(self):
-        for scene in ("a = box(1)\nb = sphere(0.4) | move(t*4,-1,1)\n", "a = box(1) if t > 0.1 else box(1) - box(3)\n"):
-            for fast in ("t < 0.03", "t > 0.03 and t < 0.1"):
+        for scene in ("a = box(1)\nb = sphere(0.4) | move(t*30,-1,1)\n", "a = box(1) if t > 0.1 else box(1) - box(3)\n"):
+            # The last turns while the shutter is open.
+            for fast in ("t < 0.03", "t > 0.03 and t < 0.1", "t > 0.1), shutter=(1"):
                 r = subprocess.run([BOB, "eval", "-q", "--render", self.dir / "c.y4m", "-"], text=True, capture_output=True, timeout=60, cwd=self.dir,
-                                   input=f"render(size=(32,20), spp=2, frames=6, fps=24, fast=({fast}))\n" + scene)
+                                   input=f"render(size=(64,40), spp=8, frames=6, fps=24, fast=({fast}))\n" + scene)
                 self.assertEqual(r.returncode, 0, r.stderr)
 
 
