@@ -210,8 +210,14 @@ def _shade(vertices, faces):
         a, b, c = pos[batch].transpose(1, 0, 2)
         n = np.cross(b - a, c - a)
         top = n[:, 2] > 0
+        # Scatter one component at a time. Keep corner order and repeated vertices.
+        rows = slice(None) if top.all() else np.flatnonzero(top)
+        up = n[rows]
         for j in range(3):
-            np.add.at(sums, faces[batch, j][top], n[top])
+            idx = faces[batch, j][rows].astype(np.intp, copy=False)
+            for k in range(3):
+                np.add.at(sums[:, k], idx, up[:, k])
+        del rows, up, idx  # Drop scratch arrays before normalizing the batch.
         n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-30)
         normals[batch] = n[:, None]
     sums /= np.maximum(np.linalg.norm(sums, axis=1, keepdims=True), 1e-30)
