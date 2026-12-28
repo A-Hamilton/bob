@@ -207,13 +207,15 @@ def join(doc, binary, pad=8, most=8192):
     for node in parts:
         m = where[id(node)]
         turned = sum(m[k] * (m[4 + (k + 1) % 3] * m[8 + (k + 2) % 3] - m[4 + (k + 2) % 3] * m[8 + (k + 1) % 3]) for k in range(3)) < 0
+        # The cofactors in placed() carry the sign of the determinant. Undo it when reversing the winding.
+        sign = -1 if turned else 1
         for prim, one in zip(doc['meshes'][node['mesh']]['primitives'], looks(node)):
             t, at = tiles.index(one), prim['attributes']
             p, n = placed(m, *(numbers(doc, binary, at[a]) for a in ('POSITION', 'NORMAL')))
             idx = [len(pos) + k for k, in numbers(doc, binary, prim['indices'])]
             order += [k for j in range(0, len(idx), 3) for k in (idx[j:j + 3][::-1] if turned else idx[j:j + 3])]
             pos += p
-            nrm += [(x / d, y / d, z / d) for x, y, z in n for d in (math.hypot(x, y, z) or 1,)]
+            nrm += [(x / d, y / d, z / d) for x, y, z in n for d in (sign * math.hypot(x, y, z) or 1,)]
             (x, y), (w, h) = spots[t], sizes[t]
             pictured = any(index is not None for _, index, _ in one)
             for u, v in numbers(doc, binary, at['TEXCOORD_0']) if pictured else [(0.5, 0.5)] * len(p):
