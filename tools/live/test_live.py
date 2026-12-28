@@ -39,6 +39,34 @@ def glb(doc):
     return b"glTF" + (2).to_bytes(4, "little") + (20 + len(text)).to_bytes(4, "little") + len(text).to_bytes(4, "little") + b"JSON" + text
 
 
+class Hints(unittest.TestCase):
+    def test_parentheses_in_strings(self):
+        self.assertEqual(live.hints('ground("Oak (\nNatural", color=(1,0,0))'), {"ground": [1, 0, 0]})
+        for path in ("'studio (.hdr'", '"studio ).hdr"'):
+            with self.subTest(path=path):
+                self.assertEqual(live.hints("world(hdri=%s, strength=2)" % path), {"world": {"strength": 2}})
+
+
+class Run(unittest.TestCase):
+    def test_failed_taskkill_preserves_communication_error(self):
+        error = KeyboardInterrupt()
+        with patch.object(live.mcp, "find_bob", return_value=(["bob"], "native")), \
+                patch.object(live.mcp, "WINDOWS", True), patch.object(subprocess, "Popen") as popen, \
+                patch.object(subprocess, "call", side_effect=OSError("taskkill failed")) as taskkill:
+            proc = popen.return_value
+            proc.poll.return_value = proc.returncode = None
+            proc.communicate.side_effect = error
+            proc.wait.side_effect = subprocess.TimeoutExpired("bob", 1)
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                live.Run().bob([], None, b"")
+            self.assertIs(caught.exception, error)
+            taskkill.assert_called_once()
+            proc.__exit__.assert_not_called()
+            proc.wait.assert_called_once_with(timeout=1)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                pipe.close.assert_not_called()
+
+
 class Startup(unittest.TestCase):
     def test_named_files_watches_all_loaded_asset_formats(self):
         src = """
