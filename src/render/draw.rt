@@ -204,7 +204,7 @@ fn int(x: Real, most: usize) -> usize {
 impl Sheet<'_> {
     /// Draws `id` where the first three of `l`, each a x + b y + c, are above 0, with the last as its depth.
     #[inline(never)]
-    fn fill(&mut self, l: &[V3; 4], lo: V3, hi: V3, id: u32) {
+    fn fill(&mut self, l: &[V3; 4], lo: V3, hi: V3, id: u32, clip_eye: bool) {
         let (x0, x1) = (int(lo.x, self.w), int(hi.x + 1.0, self.w));
         let (mut y, y1) = (int(lo.y, self.y1).max(self.y0), int(hi.y + 1.0, self.y1));
         let step = 8 / self.per.max(1);
@@ -250,11 +250,15 @@ impl Sheet<'_> {
                 let i = row.wrapping_add(x).wrapping_mul(self.per);
                 let xx = rl(x.f());
                 let e = |k: usize| all(l[k].x * xx + at[k]) + add[k];
-                let d = e(3);
+                let depth = l[3].x * xx + at[3];
+                let d = all(depth) + add[3];
                 let old = load(&self.d, i);
                 let d = if self.limit.is_empty() { d } else { d.simd_lt(load(self.limit, i) * f32x8::splat(0.99999)).select(d, zero) };
                 let m = d.simd_gt(old);
                 if m.any() {
+                    // Orthographic depth is 1 at the eye. Subtract before rounding to f32
+                    // so a surface just ahead still has a negative offset from that plane.
+                    let m = if clip_eye { m & (all(depth - 1.0) + add[3]).simd_lt(zero) } else { m };
                     let m = m & e(0).simd_ge(zero) & e(1).simd_ge(zero) & e(2).simd_ge(zero);
                     store(&mut self.d, i, m.select(d, old));
                     let was = load(&self.id, i);
@@ -278,6 +282,12 @@ impl Sheet<'_> {
         // How far inside of each side a point is, over how far off: 1 there at the other corner. That holds for
         // what is partly behind too.
         let [a, b, c, n] = q;
+        // Only camera bands use PER samples. Leave shadow and environment maps alone.
+        // Drop a whole face on or behind the eye before interpolation can round its depth.
+        let clip_eye = self.per == PER && v.far > rl(0.0) && n.max_comp() >= rl(1.0);
+        if clip_eye && n.x >= rl(1.0) && n.y >= rl(1.0) && n.z >= rl(1.0) {
+            return;
+        }
         let mut l = [b.cross(c), c.cross(a), a.cross(b), V3::zero()];
         let k = 1.0 / a.dot(l[0]);
         if !(k.abs() < rl(1e12)) {
@@ -292,7 +302,7 @@ impl Sheet<'_> {
                 return;
             }
         }
-        self.fill(&l, lo, hi, id);
+        self.fill(&l, lo, hi, id, clip_eye);
     }
 }
 
@@ -539,7 +549,7 @@ impl<'a> Stage<'a> {
         let mut s = Sheet { w, y0, y1, per, d: if d.is_empty() { blank(n) } else { d }, id: blank(if kinds == SOLID { 0 } else { n }), limit, a: v3(rl(y0.f()), rl(y1.f()), rl(w.f())) };
         let z = vf(0.0, 0.0, 1.0);
         if let (Some(g), true) = (self.c.ground, kinds >= 8) {
-            s.fill(&[z, z, z, v.plane(&z.mul(g.0), &z)], V3::zero(), V3::splat(rl(1e6)), GROUND);
+            s.fill(&[z, z, z, v.plane(&z.mul(g.0), &z)], V3::zero(), V3::splat(rl(1e6)), GROUND, per == PER && v.far > rl(0.0));
         }
         let (cx, side) = (if v.far > rl(0.0) { rl(0.0) } else { v.mid().0 }, rl(v.w.f()));
         let much = (cx * cx + v.r.len2()).sqrt();
