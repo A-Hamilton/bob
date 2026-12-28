@@ -214,6 +214,20 @@ class Merge(unittest.TestCase):
         self.assertEqual({name: why.split(',')[0] for name, why in apart}, {
             'glass_part': 'see-through', 'cloth_part': 'sheen', 'boxed_part': 'boxed picture', 'moving_part': 'moves', 'tiled': 'picture repeats'})
 
+    def test_atlas_keeps_normals_outward_after_reflection(self):
+        self.bob('eval', '-q', '--scene', '--out', 'a.glb', script='a = box(1)')
+        for scale in ((-2, 3, 1), (-2, -3, 1), (2, 3, 1)):
+            with self.subTest(scale=scale):
+                doc, binary = read_glb(self.dir / 'a.glb')
+                doc['nodes'][0]['scale'] = scale
+                binary, count, _, _ = glb_atlas.join(doc, binary)
+                self.assertEqual(count, 1)
+                at = doc['meshes'][0]['primitives'][0]['attributes']
+                pos, normals = (numbers(doc, binary, at[k]) for k in ('POSITION', 'NORMAL'))
+                # The box is centred on the origin. Every outward normal points away from it.
+                for p, n in zip(pos, normals):
+                    self.assertGreater(sum(x * y for x, y in zip(p, n)), 0)
+
     def test_atlas_without_room(self):
         self.bob('eval', '-q', '--scene', '--out', 'a.glb', script=PLAIN + PICTURED)
         doc, binary = read_glb(self.dir / 'a.glb')
