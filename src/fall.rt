@@ -1,0 +1,1216 @@
+// What drop() lets fall: rigid bodies under gravity.
+//
+// A part that falls is its convex hull of few corners, or, where it is round about an axis, the outline
+// that turns about it: then it rolls as a wheel does. What stands still is all its triangles. A shape
+// keeps its core, a little smaller than itself, and a skin around it: as long as the cores do not
+// meet, the nearest points of two (Gilbert, Johnson and Keerthi 1988) tell which way they push each other.
+// Where faces meet, their outlines are clipped to the patch that they share.
+//
+// Time goes in steps of equal length, and each in a few parts. In each part every contact takes away
+// the speed at which its bodies come nearer, the last answer first; one that is not there yet
+// lets them come as near as it is. A pile that is at rest sleeps until something hits it. The path
+// of every body is kept, so what a frame shows does not depend on the frames before it.
+
+use crate::at::{At, AtMut};
+use crate::conv::{Strict, ToF64, ToU32};
+use crate::csg::Grid;
+use crate::math::*;
+use crate::mesh::*;
+use crate::ops::solve3;
+use crate::rig::Quat;
+
+/// Parts of a step.
+const PARTS: usize = 4;
+
+/// What a script says of a part that falls, in its units and seconds.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub speed: V3,
+    pub spin: V3,
+    pub bounce: Real,
+    pub rub: Real,
+    pub density: Real,
+    pub mass: Real,
+}
+
+/// The core of a convex shape: its corners, or for one that is round about `axis` through `mid` those of its
+/// outline, as (distance from the axis, 0, height).
+#[derive(Clone, Copy)]
+struct Form<'a> {
+    pts: &'a [V3],
+    ring: bool,
+    axis: V3,
+    mid: V3,
+    skin: Real,
+}
+
+/// Where a body goes: how fast it moves and turns, how far it did in this step, and 1 / its mass.
+#[derive(Clone, Copy)]
+struct Go {
+    v: V3,
+    w: V3,
+    by: V3,
+    turn: V3,
+    light: Real,
+}
+
+#[derive(Drop)]
+struct Body {
+    /// The corners of the core about the middle of the mass, at the start and now.
+    pts: Vec<V3>,
+    now: Vec<V3>,
+    /// The way its faces look, for those that got into others.
+    faces: Vec<V3>,
+    ring: bool,
+    axis: V3,
+    skin: Real,
+    /// The distance of the farthest point.
+    size: Real,
+    /// The middle of the mass at the start.
+    from: V3,
+    at: V3,
+    q: Quat,
+    /// The inertia at the start and 1 / that; the latter now.
+    heavy: Mat,
+    free: Mat,
+    easy: Mat,
+    way: Way,
+    /// For how long it hardly moved, and if it sleeps, the one of its pile whose number they all have.
+    calm: Real,
+    pile: usize,
+    /// Its places by the number of the step, as long as it is awake.
+    path: Vec<(usize, V3, Quat)>,
+}
+
+/// A triangle of what stands still: the way it looks, and past each side the way that its neighbour there goes.
+#[derive(Clone, Copy)]
+struct Wall {
+    p: [V3; 3],
+    out: V3,
+    past: [V3; 3],
+}
+
+/// One way along which a contact pushes, with the turns that this gives both bodies.
+#[derive(Clone, Copy)]
+struct Row {
+    d: V3,
+    la: V3,
+    lb: V3,
+    ia: V3,
+    ib: V3,
+    m: Real,
+    /// How much it has pushed.
+    j: Real,
+}
+
+/// A point where body `a` touches `b`, or what stands still if that is the number of bodies.
+#[derive(Clone, Copy)]
+struct Touch {
+    key: u64,
+    /// The first way is from b to a.
+    rows: [Row; 3],
+    p: V3,
+    gap: Real,
+    /// How fast they came nearer as the step began, and how fast they leave each other in this part of it.
+    hit: Real,
+    leave: Real,
+    bounce: Real,
+    rub: Real,
+    /// What slows rolling: how much it may, and how much it has.
+    roll: Real,
+    slow: V3,
+}
+
+/// All that falls and what it falls on.
+#[derive(Drop)]
+pub struct Tumble {
+    bodies: Vec<Body>,
+    go: Vec<Go>,
+    walls: Vec<Wall>,
+    grid: Box<Grid>,
+    touches: Vec<Touch>,
+    g: Real,
+    h: Real,
+    step: usize,
+    /// Steps of single bodies so far.
+    work: usize,
+    /// Whether nothing moves any more.
+    pub rest: bool,
+}
+
+/// The most steps of single bodies.
+const MOST: usize = 3_000_000;
+
+/// The point of `ps` farthest along `d`.
+#[inline(never)]
+fn top(ps: &[V3], d: V3) -> V3 {
+    let mut best = (rl(-1e300), V3::zero());
+    for p in ps {
+        let x = p.dot(d);
+        if x > best.0 {
+            best = (x, *p);
+        }
+    }
+    best.1
+}
+
+impl<'a> Form<'a> {
+    /// The point of the core farthest along `d`.
+    #[inline(never)]
+    fn far(&self, d: V3) -> V3 {
+        if !self.ring {
+            return top(self.pts, d);
+        }
+        let z = d.dot(self.axis);
+        let e = d.sub(self.axis.mul(z));
+        let r = e.len();
+        let p = top(self.pts, v3(r, rl(0.0), z));
+        self.mid.add(self.axis.mul(p.z)).add(e.mul(p.x / fmax(r, rl(1e-300))))
+    }
+
+    /// The corners of the core that are farthest along `n`, to within `tol`, in turn around `n`.
+    #[inline(never)]
+    fn face(&self, n: V3, tol: Real) -> Vec<V3> {
+        let least = self.far(n).dot(n) - tol;
+        let mut out = Vec::new();
+        let mut e = n.sub(self.axis.mul(n.dot(self.axis)));
+        e = if e.len() > rl(0.01) { e.norm() } else { perp(self.axis) };
+        for _ in 0..if self.ring { 12 } else { 1 } {
+            for p in self.pts {
+                let q = if self.ring { self.mid.add(self.axis.mul(p.z)).add(e.mul(p.x)) } else { *p };
+                if q.dot(n) >= least {
+                    out.put(q);
+                }
+            }
+            e = e.mul(rl(0.8660254037844386)).add(self.axis.cross(e).mul(rl(0.5)));
+        }
+        rim(&out, n)
+    }
+}
+
+/// The outline of the points `ps` as seen against `n`, counterclockwise.
+#[inline(never)]
+fn rim(ps: &Vec<V3>, n: V3) -> Vec<V3> {
+    let mut out = Vec::new();
+    let mut a = top(ps, perp(n));
+    let first = a;
+    while out.len() < ps.len() {
+        out.put(a);
+        let mut to = a;
+        for p in ps {
+            let (x, y) = (to.sub(a), p.sub(a));
+            let side = x.cross(y).dot(n);
+            let flat = (x.len2() * y.len2()).sqrt() * 1e-6;
+            if side < -flat || side <= flat && y.len2() > x.len2() {
+                to = *p;
+            }
+        }
+        a = to;
+        if a == first {
+            break;
+        }
+    }
+    out
+}
+
+/// What is left of the outline `ps` on the side of `p` that `d` points to.
+#[inline(never)]
+fn clip(ps: &Vec<V3>, p: V3, d: V3) -> Vec<V3> {
+    let mut out = Vec::new();
+    for i in 0..ps.len() {
+        let (a, b) = (*ps.at(i), *ps.at(i.plus(1).modulo(ps.len())));
+        let (x, y) = (a.sub(p).dot(d), b.sub(p).dot(d));
+        if x >= rl(0.0) {
+            out.put(a);
+        }
+        if x * y < rl(0.0) {
+            out.put(a.lerp(b, x / (x - y)));
+        }
+    }
+    out
+}
+
+/// The nearest point to the origin of the hull of the first `n` points of `s`, as shares of them. None if the
+/// origin is in it.
+#[inline(never)]
+fn nearest(s: &[V3; 4], n: usize) -> Option<[Real; 4]> {
+    let mut best = ([rl(0.0); 4], rl(1e300));
+    let mut look = |w: [Real; 4]| {
+        let mut p = V3::zero();
+        for (x, y) in s.iter().zip(w.iter()) {
+            p = p.add(x.mul(*y));
+        }
+        if p.len2() < best.1 {
+            best = (w, p.len2());
+        }
+    };
+    let mut inside = n == 4;
+    for i in 0..n {
+        for j in 0..i.max(1) {
+            // From one to the other.
+            let (a, d) = (s[i & 3], s[j & 3].sub(s[i & 3]));
+            let t = clamp(-a.dot(d) / fmax(d.len2(), rl(1e-300)), rl(0.0), rl(1.0));
+            let mut w = [rl(0.0); 4];
+            w[i & 3] = 1.0 - t;
+            w[j & 3] += t;
+            look(w);
+            for k in 0..j {
+                // The face of these three.
+                let b = s[k & 3].sub(a);
+                let m = d.cross(b);
+                let l = m.len2();
+                let (y, z) = (b.cross(a).dot(m) / l, a.cross(d).dot(m) / l);
+                let x = 1.0 - y - z;
+                if x >= rl(0.0) && y >= rl(0.0) && z >= rl(0.0) {
+                    let mut w = [rl(0.0); 4];
+                    (w[i & 3], w[j & 3], w[k & 3]) = (x, y, z);
+                    look(w);
+                }
+                // The fourth and the origin on one side of each: it is in it.
+                let o = s[(6usize.wrapping_sub(i).wrapping_sub(j).wrapping_sub(k)) & 3];
+                inside = inside && o.sub(a).dot(m) * -a.dot(m) > rl(0.0);
+            }
+        }
+    }
+    if inside { None } else { Some(best.0) }
+}
+
+/// The nearest points of the cores `a` and `b`, unless these meet, or are farther apart than `reach`.
+#[inline(never)]
+fn apart(a: &Form, b: &Form, reach: Real, scale: Real) -> Option<(V3, V3)> {
+    let mut s = [(V3::zero(), V3::zero()); 4];
+    let mut n = 0usize;
+    let mut v = a.mid.sub(b.mid);
+    let mut at = (a.mid, b.mid);
+    for round in 0..40 {
+        let (p, q) = (a.far(v.neg()), b.far(v));
+        let far = v.len2();
+        let along = v.dot(p.sub(q));
+        // Past the plane across v at p - q there is nothing of the difference of the two.
+        if along > reach * far.sqrt() {
+            return Some((v, V3::splat(rl(1e300))));
+        }
+        if round > 0 && (far - along <= far * 1e-9 || s.iter().take(n).any(|x| x.0 == p && x.1 == q)) {
+            return Some(at);
+        }
+        s[n & 3] = (p, q);
+        n = n.min(3).plus(1);
+        let Some(w) = nearest(&s.map(|x| x.0.sub(x.1)), n) else { return None };
+        // Those without a share go.
+        n = 0;
+        at = (V3::zero(), V3::zero());
+        for i in 0..4 {
+            if w[i] > rl(0.0) {
+                let x = s[i];
+                at = (at.0.add(x.0.mul(w[i])), at.1.add(x.1.mul(w[i])));
+                s[n & 3] = x;
+                n = n.up();
+            }
+        }
+        v = at.0.sub(at.1);
+        if v.len() <= scale * 1e-9 {
+            return None;
+        }
+    }
+    Some(at)
+}
+
+/// Where `a`, which is on the side of `b` that `n` points to, touches it or may within `reach`: points between them
+/// and how far they are apart there. The cores come nearest at `near`.
+#[inline(never)]
+fn patch(a: &Form, b: &Form, n: V3, near: (V3, V3), reach: Real, size: Real, out: &mut Vec<(V3, Real)>) {
+    let skins = a.skin + b.skin;
+    let mut base = b.face(n, size * 1e-3);
+    let mut low = if base.len() > 2 { Vec::new() } else { a.face(n.neg(), size * 1e-3) };
+    // Whether b carries a, or its edge does.
+    let over = low.len() < 3 && base.len() > 1;
+    if !over {
+        std::mem::swap(&mut base, &mut low);
+    }
+    let mut ps = if over { a.face(n.neg(), size * 0.05) } else { b.face(n, size * 0.05) };
+    // Two edges share more than a point only if they are side by side.
+    let lone = base.len() < 2 || base.len() == 2 && (ps.len() < 2 || {
+        let (d, e) = (base.at(1).sub(*base.at(0)), ps.at(1).sub(*ps.at(0)));
+        d.cross(e).len() > d.len() * e.len() * 0.05
+    });
+    let m = base.len();
+    let count = out.len();
+    if !lone {
+        for i in 0..m {
+            let (p, q) = (*base.at(i), *base.at(i.plus(1).modulo(m)));
+            let d = q.sub(p);
+            let d = if m == 2 { d } else if over { n.cross(d) } else { d.cross(n) };
+            let next = clip(&ps, p, d);
+            renew(&mut ps, next);
+        }
+        let to = if over { rl(1.0) } else { rl(-1.0) };
+        let skin = if over { a.skin } else { b.skin };
+        for x in &ps {
+            let gap = x.sub(*base.at(0)).dot(n) * to - skins;
+            if gap < reach {
+                out.put((x.sub(n.mul((skin + gap * 0.5) * to)), gap));
+            }
+        }
+    }
+    if out.len() == count {
+        let gap = near.0.sub(near.1).dot(n) - skins;
+        out.put((near.0.sub(n.mul(a.skin + gap * 0.5)), gap));
+    }
+    free!(base, low, ps);
+}
+
+/// The four of `ps` that span the most, the deepest first.
+#[inline(never)]
+fn few(ps: &mut Vec<(V3, Real)>, n: V3) {
+    let mut k = 0;
+    while k < 4 && k < ps.len() {
+        let mut best = (rl(-1e300), k);
+        for i in k..ps.len() {
+            let (p, gap) = *ps.at(i);
+            let d = p.sub(ps.at(0).0);
+            let e = if k > 1 { ps.at(1).0.sub(ps.at(0).0).cross(n) } else { d };
+            let much = if k == 0 { -gap } else if k == 3 {
+                // On the other side of the first two than the third.
+                -d.dot(e) * ps.at(2).0.sub(ps.at(0).0).dot(e).signum()
+            } else { d.dot(e).abs() };
+            if much > best.0 {
+                best = (much, i);
+            }
+        }
+        if k > 0 && best.0 <= rl(0.0) {
+            break;
+        }
+        ps.swap(k, best.1);
+        k = k.up();
+    }
+    ps.truncate(k);
+}
+
+/// The corners of the convex hull of `ps`, at most 40, with the way that the faces round each of them look, and all its faces.
+fn hull(ps: &Vec<V3>) -> (Vec<(V3, V3)>, Vec<[V3; 3]>) {
+    // Four points as far apart as can be.
+    let a = *ps.at(0);
+    let (i, size) = crate::anim::farthest(ps, a, 0, a);
+    let c = ps.at(i).sub(a);
+    let (j, wide) = crate::anim::farthest(ps, a, 1, c.norm());
+    let n = if wide > size * 1e-3 { ps.at(j).sub(a).cross(c) } else { perp(c.norm()) }.norm();
+    let (k, deep) = crate::anim::farthest(ps, a, 2, n);
+    if !(deep > size * 1e-3) || !(wide > size * 1e-3) {
+        // A sheet or a wire gets a thickness.
+        let mut two = Vec::new();
+        for p in ps {
+            two.put(p.add(n.mul(size * 2e-3)));
+            two.put(p.sub(n.mul(size * 2e-3)));
+        }
+        let r = hull(&two);
+        free!(two);
+        return r;
+    }
+    let mut at = vec![0, i, j, k];
+    // Each face: its corners among `at`, the way it looks, and how far out it is.
+    let mut fs: Vec<([usize; 3], V3, Real)> = Vec::new();
+    let mut sides: Vec<(usize, usize)> = Vec::new();
+    let face = |at: &Vec<usize>, f: [usize; 3]| {
+        let [p, q, r] = f.map(|i| *ps.at(*at.at(i)));
+        let n = tri_normal(p, q, r).norm();
+        (f, n, n.dot(p))
+    };
+    let up = c.cross(ps.at(j).sub(a)).dot(ps.at(k).sub(a)) > rl(0.0);
+    for f in [[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]] {
+        let f = if up { [f[0], f[2], f[1]] } else { f };
+        fs.put(face(&at, f));
+    }
+    // How far each point is outside of the face that it is most outside of.
+    let mut far: Vec<(Real, usize)> = filled(ps.len(), (rl(1e300), 0));
+    loop {
+        let mut best = (size * 2e-3, usize::MAX);
+        for i in 0..ps.len() {
+            calm();
+            let mut f = *far.at(i);
+            if f.0 > rl(0.0) {
+                // The faces changed: only the outermost counts.
+                f.0 = rl(0.0);
+                for (j, x) in fs.iter().enumerate() {
+                    let d = ps.at(i).dot(x.1) - x.2;
+                    if d > f.0 {
+                        f = (d, j);
+                    }
+                }
+                *far.at_mut(i) = f;
+            }
+            if f.0 > best.0 {
+                best = (f.0, i);
+            }
+        }
+        if best.1 == usize::MAX || at.len() >= 40 {
+            break;
+        }
+        let p = *ps.at(best.1);
+        // The faces that see it go; the sides that only one of them has get new ones.
+        sides.clear();
+        let mut kept = Vec::new();
+        for f in &fs {
+            if p.dot(f.1) - f.2 > size * 1e-9 {
+                for i in 0..3 {
+                    let s = (f.0[i], f.0[(i + 1) % 3]);
+                    match sides.iter().position(|x| *x == (s.1, s.0)) {
+                        Some(i) => {
+                            sides.swap_remove(i);
+                        }
+                        None => sides.put(s),
+                    }
+                }
+            } else {
+                kept.put(*f);
+            }
+        }
+        at.put(best.1);
+        for s in &sides {
+            kept.put(face(&at, [s.0, s.1, at.len().minus(1)]));
+        }
+        renew(&mut fs, kept);
+    }
+    free!(far, sides);
+    let mut out = Vec::new();
+    for (i, k) in at.iter().enumerate() {
+        // The shift of the corner as each of its faces goes in by 1.
+        let mut m = [[rl(1e-3), rl(0.0), rl(0.0)], [rl(0.0), rl(1e-3), rl(0.0)], [rl(0.0), rl(0.0), rl(1e-3)]];
+        let mut sum = V3::zero();
+        for f in &fs {
+            if f.0.contains(&i) {
+                for (r, x) in m.iter_mut().zip([f.1.x, f.1.y, f.1.z]) {
+                    *r = [r[0] + x * f.1.x, r[1] + x * f.1.y, r[2] + x * f.1.z];
+                }
+                sum = sum.add(f.1);
+            }
+        }
+        if sum != V3::zero() {
+            let w = solve3(m, [sum.x, sum.y, sum.z]).unwrap_or(sum);
+            out.put((*ps.at(*k), w.mul(rl(1.0) / fmax(w.len() * 0.25, rl(1.0)))));
+        }
+    }
+    let faces = fs.iter().map(|f| f.0.map(|i| *ps.at(*at.at(i)))).collect();
+    free!(at, fs);
+    (out, faces)
+}
+
+/// The volume of `ts`, the middle of its mass from `o`, and the sums of x x, x y, ... over it from there.
+fn weigh(ts: &Vec<[V3; 3]>, o: V3) -> (Real, V3, [V3; 3]) {
+    let (mut vol, mut mid, mut c) = (rl(0.0), V3::zero(), [V3::zero(); 3]);
+    for t in ts {
+        calm();
+        let [p, q, r] = t.map(|x| x.sub(o));
+        let v = p.dot(q.cross(r)) / 6.0;
+        let s = p.add(q).add(r);
+        vol += v;
+        mid = mid.add(s.mul(v / 4.0));
+        for x in [p, q, r, s] {
+            let x20 = x.mul(v / 20.0);
+            c = [c[0].add(x.mul(x20.x)), c[1].add(x.mul(x20.y)), c[2].add(x.mul(x20.z))];
+        }
+    }
+    (vol, mid.mul(rl(1.0) / vol), c)
+}
+
+/// The matrix with these rows.
+fn rows(a: V3, b: V3, c: V3) -> Mat {
+    let o = rl(0.0);
+    Mat { m: [a.x, a.y, a.z, o, b.x, b.y, b.z, o, c.x, c.y, c.z, o] }
+}
+
+/// How far from round about `u` the shape `ps` is: for each of three heights the least and the most reach.
+#[inline(never)]
+fn uneven(ps: &Vec<V3>, u: V3) -> ([(Real, Real); 3], bool) {
+    let mut r = [(rl(1e300), rl(0.0)); 3];
+    let mut e = perp(u);
+    for _ in 0..13 {
+        for (m, (x, z)) in r.iter_mut().zip([(1.0, 0.0), (0.8, 0.6), (0.8, -0.6)]) {
+            let d = e.mul(rl(x)).add(u.mul(rl(z)));
+            let x = top(ps, d).dot(d);
+            *m = (fmin(m.0, x), fmax(m.1, x));
+        }
+        e = e.mul(rl(0.8)).add(u.cross(e).mul(rl(0.6)));
+    }
+    let bad = r.iter().any(|m| !(m.0 > m.1 * 0.96));
+    (r, bad)
+}
+
+impl Body {
+    /// The body that the mesh `m` falls as. None if it has no size.
+    #[inline(never)]
+    fn new(m: &Mesh, way: Way) -> Option<Body> {
+        let (lo, hi) = m.bbox();
+        let span = hi.sub(lo).len();
+        if !(span > rl(1e-9) && span < rl(1e9)) {
+            return None;
+        }
+        let (mut corners, mut faces) = hull(&m.verts);
+        let (vs, ts) = m.tri_mesh();
+        let ts: Vec<[V3; 3]> = ts.iter().map(|t| tri_points(&vs, t)).collect();
+        let (mut mass, solid) = (weigh(&ts, lo), weigh(&faces, lo));
+        // An open part has no volume of its own.
+        if !(mass.0 > solid.0 * 0.01 && mass.0 < solid.0 * 1.01) {
+            mass = solid;
+        }
+        let (vol, mid, c) = mass;
+        let from = lo.add(mid);
+        let c = [c[0].sub(mid.mul(vol * mid.x)), c[1].sub(mid.mul(vol * mid.y)), c[2].sub(mid.mul(vol * mid.z))];
+        let all = c[0].x + c[1].y + c[2].z;
+        let mut ps = room(m.verts.len());
+        for p in &m.verts {
+            ps.put(p.sub(from));
+        }
+        let size = crate::anim::farthest(&ps, V3::zero(), 0, V3::zero()).1;
+        // The axis that the mass lies about evenly: from c = p u u + q.
+        let third = all / 3.0;
+        let mut d = [c[0], c[1], c[2]];
+        d[0].x -= third;
+        d[1].y -= third;
+        d[2].z -= third;
+        let much = ((d[0].len2() + d[1].len2() + d[2].len2()) / 6.0).sqrt() * d[0].dot(d[1].cross(d[2])).signum();
+        d[0].x += much;
+        d[1].y += much;
+        d[2].z += much;
+        let mut u = V3::zero();
+        for x in d {
+            if x.len() > u.len() {
+                u = x;
+            }
+        }
+        let (mut ring, mut axis) = (false, V3::zero());
+        let mut core: Vec<(V3, V3)> = Vec::new();
+        for x in [u.norm(), AXES[0], AXES[1], AXES[2]] {
+            let (r, bad) = uneven(&ps, x);
+            if bad {
+                continue;
+            }
+            ring = true;
+            axis = x;
+            if r.iter().all(|m| m.0 > size * 0.96) {
+                // A ball is a point with a thick skin.
+                core.put((V3::zero(), V3::zero()));
+                break;
+            }
+            // The outline, with its mirror image.
+            let mut line = Vec::new();
+            for p in &ps {
+                let z = p.dot(x);
+                let r = p.sub(x.mul(z)).len();
+                line.put(v3(r, rl(0.0), z));
+                line.put(v3(-r, rl(0.0), z));
+            }
+            let line = rim(&line, AXES[1]);
+            for i in 0..line.len() {
+                let n = line.len();
+                let (a, p, b) = (*line.at(i.plus(n).minus(1).modulo(n)), *line.at(i), *line.at(i.plus(1).modulo(n)));
+                let (e, f) = (p.sub(a).cross(AXES[1]).norm(), b.sub(p).cross(AXES[1]).norm());
+                if p.x >= size * -1e-6 && core.len() < 40 {
+                    core.put((p, e.add(f).mul(rl(1.0) / fmax(e.dot(f) + 1.0, rl(0.2)))));
+                }
+            }
+            break;
+        }
+        let ball = ring && core.len() == 1;
+        // The skin is a small part of how thin the shape is.
+        let mut thin = size;
+        for t in &faces {
+            let n = tri_normal(t[0], t[1], t[2]).norm();
+            let mut deep = rl(0.0);
+            for p in &corners {
+                deep = fmax(deep, t[0].sub(p.0).dot(n));
+            }
+            thin = fmin(thin, deep);
+        }
+        let skin = if ball { size } else { thin * 0.015 };
+        if !ring {
+            for (p, w) in &corners {
+                core.put((p.sub(from), *w));
+            }
+        }
+        let mut pts = Vec::new();
+        for (p, w) in &core {
+            pts.put(p.sub(w.mul(skin)));
+        }
+        let light = 1.0 / if way.mass > rl(0.0) { way.mass } else { way.density * vol };
+        // The inertia for a mass of 1 / light, and its inverse.
+        let k = 1.0 / (light * vol);
+        let i = [0usize, 1, 2].map(|i| AXES[i].mul(all).sub(c[i]).mul(k));
+        let det = i[0].dot(i[1].cross(i[2]));
+        let free = rows(i[1].cross(i[2]).mul(1.0 / det), i[2].cross(i[0]).mul(1.0 / det), i[0].cross(i[1]).mul(1.0 / det));
+        let mut looks = Vec::new();
+        for t in &faces {
+            looks.put(tri_normal(t[0], t[1], t[2]).norm());
+        }
+        let mut way = way;
+        way.mass = light;
+        free!(corners, faces, core, ps);
+        Some(Body { now: pts.clone(), pts, faces: looks, ring, axis, skin, size, from, at: from, q: Quat::one(), heavy: rows(i[0], i[1], i[2]), free, easy: free, way, calm: rl(0.0), pile: usize::MAX, path: Vec::new() })
+    }
+
+    fn form(&self) -> Form {
+        Form { pts: if self.ring { &self.pts } else { &self.now }, ring: self.ring, axis: self.q.turn(self.axis), mid: self.at, skin: self.skin }
+    }
+
+    /// How fast it turns with the turning force `l` if it stands as `q` says.
+    fn spin(&self, q: Quat, l: V3) -> V3 {
+        q.turn(self.free.vector(q.inv().turn(l)))
+    }
+
+    /// Works out what follows from where it is.
+    #[inline(never)]
+    fn settle(&mut self) {
+        let q = self.q;
+        for (p, o) in self.pts.iter().zip(self.now.iter_mut()) {
+            *o = q.turn(*p).add(self.at);
+        }
+        let [x, y, z] = AXES.map(|a| self.spin(q, a));
+        self.easy = rows(x, y, z);
+    }
+
+    fn sleeps(&self) -> bool {
+        self.pile != usize::MAX
+    }
+}
+
+/// `q` after turning by `w`.
+fn turned(q: Quat, w: V3) -> Quat {
+    let d = Quat { w: rl(0.0), v: w.mul(rl(0.5)) }.mul(q);
+    Quat { w: q.w + d.w, v: q.v.add(d.v) }.unit()
+}
+
+impl Row {
+    /// How fast, or how far, `a` goes away from `b` along the row.
+    #[inline(always)]
+    fn along(&self, av: V3, aw: V3, bv: V3, bw: V3) -> Real {
+        self.d.dot(av.sub(bv)) + self.la.dot(aw) - self.lb.dot(bw)
+    }
+
+    /// Pushes both apart by `x`.
+    #[inline(always)]
+    fn push(&self, x: Real, a: &mut Go, b: &mut Go) {
+        a.v = a.v.add(self.d.mul(x * a.light));
+        a.w = a.w.add(self.ia.mul(x));
+        b.v = b.v.sub(self.d.mul(x * b.light));
+        b.w = b.w.sub(self.ib.mul(x));
+    }
+}
+
+impl Tumble {
+    /// The world in which the meshes of `falls` move and those of `stands` do not, nor the ground at `floor`. `g`
+    /// is gravity. The number of a part that has no size is an error.
+    pub fn new(falls: &Vec<(Shared, Way)>, stands: &Vec<Shared>, floor: Real, g: Real) -> Result<Tumble, usize> {
+        let mut w = Tumble { bodies: Vec::new(), go: Vec::new(), walls: Vec::new(), grid: Grid::new(Vec::new()), touches: Vec::new(), g, h: rl(1.0) / 60.0, step: 0, work: 0, rest: false };
+        for (i, (m, way)) in falls.iter().enumerate() {
+            let Some(b) = Body::new(m, *way) else { return Err(i) };
+            // Small things are quick.
+            w.h = fmin(w.h, fmax(fmin((b.size / g).sqrt() * 0.12, b.size * 0.7 / fmax(way.speed.len(), rl(1e-300))), rl(1.0) / 960.0));
+            w.go.put(Go { v: way.speed, w: way.spin, by: V3::zero(), turn: V3::zero(), light: b.way.mass });
+            w.bodies.put(b);
+        }
+        for v in w.go.iter_mut() {
+            // Half a part of a step behind: then what falls freely is right at the end of each.
+            v.v.z += g * w.h * 0.5 / PARTS.f64();
+        }
+        w.go.put(Go { v: V3::zero(), w: V3::zero(), by: V3::zero(), turn: V3::zero(), light: rl(0.0) });
+        // The ground is the first wall, and in no box.
+        let far = rl(1e6);
+        w.walls.put(Wall { p: [v3(-far, -far, floor), v3(far * 3.0, -far, floor), v3(-far, far * 3.0, floor)], out: AXES[2], past: [V3::zero(); 3] });
+        for m in stands {
+            w.wall(m);
+        }
+        let mut boxes = Vec::new();
+        for t in w.walls.iter().skip(1) {
+            boxes.put(crate::csg::tri_box(t.p[0], t.p[1], t.p[2]));
+        }
+        replace_by(&mut w.grid, Grid::new(boxes));
+        Ok(w)
+    }
+
+    /// Adds the triangles of `m`.
+    #[inline(never)]
+    fn wall(&mut self, m: &Mesh) {
+        let mut m = m.dup();
+        let (lo, hi) = m.bbox();
+        weld(&mut m, hi.sub(lo).len() * 1e-7);
+        let (vs, ts) = m.tri_mesh();
+        let first = self.walls.len();
+        let mut keys = room(ts.len().times(3));
+        for t in &ts {
+            let p = tri_points(&vs, t);
+            self.walls.put(Wall { p, out: tri_normal(p[0], p[1], p[2]).norm(), past: [V3::zero(); 3] });
+            for i in 0..3 {
+                keys.put(ekey(t[i], t[(i + 1) % 3]));
+            }
+        }
+        let mut ord = sort_order(&keys);
+        for i in 1..ord.len() {
+            calm();
+            let (x, y) = (*ord.at(i.minus(1)), *ord.at(i));
+            if *keys.at(x) == *keys.at(y) {
+                for (x, y) in [(x, y), (y, x)] {
+                    let n = self.walls.at(first.plus(y / 3)).out;
+                    let w = self.walls.at_mut(first.plus(x / 3));
+                    let k = x % 3;
+                    w.past[k] = w.p[(k + 1) % 3].sub(w.p[k]).cross(n).norm();
+                }
+            }
+        }
+        let_go(m);
+        free!(keys, ord);
+    }
+
+    /// Goes on until `t`, or until all is at rest. False if that would take too long.
+    pub fn run(&mut self, t: Real) -> bool {
+        // The step that `t` is in must have an end.
+        while !self.rest && self.time() < t + self.h * 2.0 {
+            if self.work > MOST {
+                return false;
+            }
+            self.go_on();
+        }
+        true
+    }
+
+    /// The time worked out so far.
+    pub fn time(&self) -> Real {
+        self.h * self.step.f64()
+    }
+
+    /// How body `i` has moved after `t`. None if there is no such body.
+    pub fn moved(&self, i: usize, t: Real) -> Option<Mat> {
+        let b = self.bodies.get(i)?;
+        let f = fmax(t, rl(0.0)) / self.h;
+        let k = f.floor().to_usize();
+        let (mut lo, mut hi) = (0usize, b.path.len());
+        while lo.plus(1) < hi {
+            let mid = lo.plus(hi) / 2;
+            if b.path.at(mid).0 <= k { lo = mid } else { hi = mid }
+        }
+        let (n, mut p, mut q) = b.path.get(lo).map_or((0, b.at, b.q), |x| *x);
+        if let Some((m, p1, q1)) = b.path.get(lo.plus(1)) {
+            if n == k && *m == k.plus(1) {
+                let x = f - k.f64();
+                p = p.lerp(*p1, x);
+                q = q.toward(*q1, x);
+            }
+        }
+        let [x, y, z] = AXES.map(|a| q.inv().turn(a));
+        Some(Mat::translate(p).mul(&rows(x, y, z)).mul(&Mat::translate(b.from.neg())))
+    }
+
+    /// Notes where body `i` is as the step begins.
+    fn note(&mut self, i: usize) {
+        let b = self.bodies.at_mut(i);
+        let now = (self.step, b.at, b.q);
+        b.path.push(now);
+    }
+
+    /// The bodies that may touch in the next step, and those that sleep and do: their numbers in one, in order.
+    #[inline(never)]
+    fn pairs(&self) -> Vec<u64> {
+        let n = self.bodies.len();
+        let mut out = Vec::new();
+        let (mut keys, mut boxes) = (Vec::new(), Vec::new());
+        for (i, b) in self.bodies.iter().enumerate() {
+            let r = V3::splat(b.size * 1.02 + self.go.at(i).v.len() * self.h);
+            let (lo, hi) = (b.at.sub(r), b.at.add(r));
+            keys.put(fkey(lo.x));
+            boxes.put((lo, hi));
+            if !b.sleeps() {
+                out.put(pkey(i.u32(), n.u32()));
+            }
+        }
+        let mut ord = sort_order(&keys);
+        for (k, i) in ord.iter().enumerate() {
+            let (lo, hi) = *boxes.at(*i);
+            for j in ord.iter().skip(k.plus(1)) {
+                calm();
+                let (l, h) = *boxes.at(*j);
+                if l.x > hi.x {
+                    break;
+                }
+                if crate::csg::boxes_overlap(lo, hi, l, h, rl(0.0)) && !(self.bodies.at(*i).sleeps() && self.bodies.at(*j).sleeps()) {
+                    out.put(pkey((*i).min(*j).u32(), (*i).max(*j).u32()));
+                }
+            }
+        }
+        for t in &self.touches {
+            let (a, b) = self.of(t);
+            if self.bodies.at(a).sleeps() && self.bodies.get(b).map_or(true, |b| b.sleeps()) {
+                out.put(t.key);
+            }
+        }
+        sort_dedup(&mut out);
+        free!(keys, boxes, ord);
+        out
+    }
+
+    /// The bodies that touch.
+    #[inline(always)]
+    fn of(&self, t: &Touch) -> (usize, usize) {
+        ((t.key >> 32) as usize, (t.key & 0xffff_ffff) as usize)
+    }
+
+    /// Wakes the pile of body `i`.
+    fn wake(&mut self, i: usize) {
+        let Some(b) = self.bodies.get(i) else { return };
+        let pile = b.pile;
+        if pile == usize::MAX {
+            return;
+        }
+        for i in 0..self.bodies.len() {
+            if self.bodies.at(i).pile == pile {
+                // It stood still until now.
+                self.note(i);
+                let b = self.bodies.at_mut(i);
+                b.pile = usize::MAX;
+                b.calm = rl(0.0);
+            }
+        }
+    }
+
+    /// Where body `a` touches `b` or may within the step, as ways to push with the points for each.
+    #[inline(never)]
+    fn meet(&mut self, a: usize, b: usize, near: &mut Vec<u32>) -> Vec<(V3, Vec<(V3, Real)>)> {
+        let mut out: Vec<(V3, Vec<(V3, Real)>)> = Vec::new();
+        let (x, go) = (self.bodies.at(a), self.go.at(a));
+        let f = x.form();
+        let mut reach = (go.v.len() + go.w.len() * x.size + self.g * self.h) * self.h + x.skin.min(x.size * 0.01);
+        if let Some(y) = self.bodies.get(b) {
+            let (o, e) = (self.go.at(b), y.form());
+            reach += (o.v.len() + o.w.len() * y.size) * self.h;
+            let size = fmin(x.size, y.size);
+            let (n, at) = match apart(&f, &e, reach + f.skin + e.skin, size) {
+                Some((_, q)) if q.x > rl(1e200) => return out,
+                Some(at) => (at.0.sub(at.1).norm(), at),
+                None => {
+                    // The cores meet: the shortest way out.
+                    let mut best = (rl(1e300), V3::zero());
+                    let mut look = |n: V3| {
+                        let deep = e.far(n).sub(f.far(n.neg())).dot(n);
+                        if deep < best.0 {
+                            best = (deep, n);
+                        }
+                    };
+                    look(x.at.sub(y.at).norm());
+                    for n in &x.faces {
+                        look(x.q.turn(*n).neg());
+                    }
+                    for n in &y.faces {
+                        look(y.q.turn(*n));
+                    }
+                    let n = best.1;
+                    let p = f.far(n.neg()).lerp(e.far(n), rl(0.5));
+                    (n, (p.sub(n.mul(best.0 * 0.5)), p.add(n.mul(best.0 * 0.5))))
+                }
+            };
+            let mut ps = Vec::new();
+            patch(&f, &e, n, at, reach, size, &mut ps);
+            out.put((n, ps));
+        } else {
+            let r = V3::splat(x.size * 1.02);
+            self.grid.query(x.at.sub(r), x.at.add(r), reach, near);
+            near.put(u32::MAX);
+            for i in near.iter() {
+                let i = (*i).wrapping_add(1) as usize;
+                let w = self.walls.at(i);
+                let e = Form { pts: &w.p, ring: false, axis: V3::zero(), mid: w.p[0].add(w.p[1]).add(w.p[2]).mul(rl(1.0 / 3.0)), skin: rl(0.0) };
+                // The nearest corner, and the point of the plane under it.
+                let p = f.far(w.out.neg());
+                let gap = p.sub(w.p[0]).dot(w.out);
+                if gap > reach + f.skin {
+                    continue;
+                }
+                let mut at = (p, p.sub(w.out.mul(gap)));
+                if i > 0 {
+                    match apart(&f, &e, reach + f.skin, x.size) {
+                        Some((_, q)) if q.x > rl(1e200) => continue,
+                        Some(x) => at = x,
+                        None if x.at.sub(w.p[0]).dot(w.out) < -x.size * 0.5 => continue,
+                        None => {}
+                    }
+                }
+                let d = at.0.sub(at.1);
+                let n = if i == 0 || at.0 == p && gap <= rl(0.0) || d.dot(w.out) > d.len() * 0.99999 { w.out } else { d.norm() };
+                // Behind it, or nearer to its neighbour, which then has the contact.
+                if n.dot(w.out) < rl(0.0) {
+                    continue;
+                }
+                if (0..3).any(|k| {
+                    let (a, b) = (w.p[k], w.p[(k + 1) % 3]);
+                    n.dot(w.past[k]) > rl(1e-4) && b.sub(a).cross(at.1.sub(a)).len2() <= b.sub(a).len2() * x.size * x.size * 1e-12
+                }) {
+                    continue;
+                }
+                let k = out.iter().position(|g| g.0.dot(n) > rl(0.9999)).unwrap_or(out.len());
+                if k == out.len() {
+                    out.put((n, Vec::new()));
+                }
+                let g = out.at_mut(k);
+                patch(&f, &e, g.0, at, reach, x.size, &mut g.1);
+            }
+        }
+        out
+    }
+
+    /// The row that pushes along `d`, at `ra` from the middle of a and `rb` from that of b.
+    #[inline(never)]
+    fn row(&self, (a, b): (usize, usize), d: V3, ra: V3, rb: V3) -> Row {
+        let (la, lb) = (ra.cross(d), rb.cross(d));
+        let ia = self.bodies.at(a).easy.vector(la);
+        let ib = self.bodies.get(b).map_or(V3::zero(), |b| b.easy.vector(lb));
+        Row { d, la, lb, ia, ib, m: 1.0 / (self.go.at(a).light + self.go.at(b).light + la.dot(ia) + lb.dot(ib)), j: rl(0.0) }
+    }
+
+    /// Finds all touches for the next step. What they pushed in the last one is where they start.
+    fn touch(&mut self) {
+        let mut pairs = self.pairs();
+        let mut old = std::mem::take(&mut self.touches);
+        let mut near = Vec::new();
+        let mut from = 0;
+        for key in &pairs {
+            while from < old.len() && old.at(from).key < *key {
+                from = from.plus(1);
+            }
+            let mut to = from;
+            while to < old.len() && old.at(to).key == *key {
+                to = to.plus(1);
+            }
+            let (a, b) = ((*key >> 32) as usize, (*key & 0xffff_ffff) as usize);
+            let still = self.bodies.at(a).sleeps() && self.bodies.get(b).map_or(true, |b| b.sleeps());
+            if still {
+                for i in from..to {
+                    self.touches.push(*old.at(i));
+                }
+                continue;
+            }
+            for (n, mut ps) in self.meet(a, b, &mut near) {
+                few(&mut ps, n);
+                let (x, y) = (self.bodies.at(a), self.bodies.get(b));
+                let (bounce, rub) = y.map_or((x.way.bounce, x.way.rub), |y| (fmax(x.way.bounce, y.way.bounce), (x.way.rub * y.way.rub).sqrt()));
+                // What rolls on a point or a line is slowed a little.
+                let roll = fmin(if x.ring { x.size } else { rl(1e300) }, y.map_or(rl(1e300), |y| if y.ring { y.size } else { rl(1e300) }));
+                let roll = if roll < rl(1e300) { roll * rub * 0.03 } else { rl(0.0) };
+                let (size, xa, xb) = (y.map_or(x.size, |y| fmin(x.size, y.size)), x.at, y.map_or(V3::zero(), |y| y.at));
+                let mut hits = false;
+                for (p, gap) in &ps {
+                    let (ra, rb) = (p.sub(xa), p.sub(xb));
+                    let t1 = perp(n);
+                    let ways = [n, t1, n.cross(t1)];
+                    let mut t = Touch { key: *key, rows: ways.map(|d| self.row((a, b), d, ra, rb)), p: *p, gap: *gap, hit: rl(0.0), leave: rl(0.0), bounce, rub, roll, slow: V3::zero() };
+                    let (u, v) = (self.go.at(a), self.go.at(b));
+                    t.hit = t.rows[0].along(u.v, u.w, v.v, v.w);
+                    hits = hits || *gap + fmin(t.hit, rl(0.0)) * self.h < size * 0.01;
+                    // The last one that was near and pushed the same way.
+                    let mut best = size * 0.2;
+                    for i in from..to {
+                        let o = old.at(i);
+                        let d = o.p.to(*p);
+                        if d < best && o.rows[0].d.dot(n) > rl(0.9) {
+                            best = d;
+                            let push = o.rows[1].d.mul(o.rows[1].j).add(o.rows[2].d.mul(o.rows[2].j));
+                            t.rows[0].j = o.rows[0].j;
+                            t.rows[1].j = push.dot(t.rows[1].d);
+                            t.rows[2].j = push.dot(t.rows[2].d);
+                            t.slow = o.slow;
+                        }
+                    }
+                    self.touches.push(t);
+                }
+                if hits {
+                    self.wake(a);
+                    self.wake(b);
+                }
+                free!(ps);
+            }
+        }
+        free!(pairs, old, near);
+    }
+
+    /// Takes away the speeds at which the bodies of each touch come nearer and slide. With `soft`, those that are
+    /// in each other also go apart.
+    #[inline(never)]
+    fn solve(&mut self, h: Real, soft: bool) {
+        let mut ts = std::mem::take(&mut self.touches);
+        for t in ts.iter_mut() {
+            let (ia, ib) = self.of(t);
+            if self.asleep(ia) {
+                continue;
+            }
+            let (mut a, mut b) = (*self.go.at(ia), *self.go.at(ib));
+            // Sliding, up to what the friction can hold.
+            let most = t.rub * t.rows[0].j;
+            let mut j = [rl(0.0); 2];
+            for (x, r) in j.iter_mut().zip(t.rows.iter().skip(1)) {
+                *x = r.j - r.m * r.along(a.v, a.w, b.v, b.w);
+            }
+            let l = (j[0] * j[0] + j[1] * j[1]).sqrt();
+            let k = if l > most { most / l } else { rl(1.0) };
+            for (x, r) in j.iter().zip(t.rows.iter_mut().skip(1)) {
+                r.push(*x * k - r.j, &mut a, &mut b);
+                r.j = *x * k;
+            }
+            if t.roll > rl(0.0) {
+                let (ea, eb) = (&self.bodies.at(ia).easy, self.bodies.get(ib).map(|b| &b.easy));
+                let ease = |m: &Mat| m.m[0] + m.m[5] + m.m[10];
+                let s = t.slow.sub(a.w.sub(b.w).mul(1.0 / (ease(ea) + eb.map_or(rl(0.0), ease))));
+                let (l, most) = (s.len(), t.roll * t.rows[0].j);
+                let s = if l > most { s.mul(most / l) } else { s };
+                let d = s.sub(t.slow);
+                a.w = a.w.add(ea.vector(d));
+                if let Some(m) = eb {
+                    b.w = b.w.sub(m.vector(d));
+                }
+                t.slow = s;
+            }
+            let r = &mut t.rows[0];
+            let u = r.along(a.v, a.w, b.v, b.w);
+            let gap = t.gap + r.along(a.by, a.turn, b.by, b.turn);
+            let kick = -t.hit * t.bounce;
+            let x = if t.leave > rl(0.0) || gap + u * h <= rl(0.0) && soft && kick > rl(0.0) {
+                // It hits in this part of the step.
+                t.leave = fmax(t.leave, kick);
+                t.leave - u
+            } else if gap > rl(0.0) {
+                // Later it may come as near as it is, but what will bounce keeps its speed until then.
+                fmin(-gap / h - u, if soft || kick <= rl(0.0) { rl(1e300) } else { rl(0.0) })
+            } else if soft {
+                // As a stiff spring that does not swing.
+                (fmax(gap * -0.0378, rl(0.0)) / h - u) * 0.942 - r.j * 0.0577 / r.m
+            } else {
+                -u
+            };
+            let j = fmax(r.j + r.m * x, rl(0.0));
+            r.push(j - r.j, &mut a, &mut b);
+            r.j = j;
+            *self.go.at_mut(ia) = a;
+            *self.go.at_mut(ib) = b;
+        }
+        self.touches = ts;
+    }
+
+    fn asleep(&self, i: usize) -> bool {
+        self.bodies.at(i).sleeps()
+    }
+
+    /// One step.
+    fn go_on(&mut self) {
+        let n = self.bodies.len();
+        for i in 0..n {
+            if !self.asleep(i) {
+                self.note(i);
+                self.bodies.at_mut(i).settle();
+                let g = self.go.at_mut(i);
+                (g.by, g.turn) = (V3::zero(), V3::zero());
+                self.work = self.work.plus(1);
+            }
+        }
+        self.touch();
+        let h = self.h / PARTS.f64();
+        let down = v3(rl(0.0), rl(0.0), -self.g * h);
+        for _ in 0..PARTS {
+            for i in 0..n {
+                if !self.asleep(i) {
+                    let g = self.go.at_mut(i);
+                    g.v = g.v.add(down);
+                }
+            }
+            // What they pushed before they push again.
+            let mut ts = std::mem::take(&mut self.touches);
+            for t in ts.iter_mut() {
+                let (ia, ib) = self.of(t);
+                if self.asleep(ia) {
+                    continue;
+                }
+                let (mut a, mut b) = (*self.go.at(ia), *self.go.at(ib));
+                if ib == n {
+                    t.hit += down.dot(t.rows[0].d);
+                }
+                if t.leave > rl(0.0) {
+                    (t.leave, t.hit, t.rows[0].j) = (rl(0.0), rl(0.0), rl(0.0));
+                }
+                // Slow ones do not bounce.
+                if t.hit * t.hit < self.g * self.bodies.at(ia).size * 0.1 {
+                    t.hit = rl(0.0);
+                }
+                for r in &t.rows {
+                    r.push(r.j, &mut a, &mut b);
+                }
+                a.w = a.w.add(self.bodies.at(ia).easy.vector(t.slow));
+                if let Some(y) = self.bodies.get(ib) {
+                    b.w = b.w.sub(y.easy.vector(t.slow));
+                }
+                *self.go.at_mut(ia) = a;
+                *self.go.at_mut(ib) = b;
+            }
+            self.touches = ts;
+            self.solve(h, true);
+            for i in 0..n {
+                if self.asleep(i) {
+                    continue;
+                }
+                let (b, g) = (self.bodies.at_mut(i), self.go.at_mut(i));
+                b.at = b.at.add(g.v.mul(h));
+                g.by = g.by.add(g.v.mul(h));
+                g.turn = g.turn.add(g.w.mul(h));
+                // What turns by itself keeps its momentum, not its speed.
+                let l = b.q.turn(b.heavy.vector(b.q.inv().turn(g.w)));
+                let half = turned(b.q, g.w.mul(h * 0.5));
+                b.q = turned(b.q, b.spin(half, l).mul(h));
+                g.w = b.spin(b.q, l);
+            }
+            self.solve(h, false);
+        }
+        self.step = self.step.plus(1);
+        self.lull();
+    }
+
+    /// Lets piles sleep that have not moved for a while.
+    #[inline(never)]
+    fn lull(&mut self) {
+        let n = self.bodies.len();
+        let mut up: Vec<u32> = iota32(n.u32());
+        for t in &self.touches {
+            calm();
+            let (a, b) = self.of(t);
+            if b < n && t.gap < self.bodies.at(a).size * 0.02 {
+                unite(&mut up, a, b);
+            }
+        }
+        // The least time that one of a pile was calm for, over what it needs.
+        let mut least = filled(n, rl(1e300));
+        self.rest = true;
+        for i in 0..n {
+            let r = root(&mut up, i);
+            let g = self.go.at_mut(i);
+            let b = self.bodies.at_mut(i);
+            if b.pile == usize::MAX {
+                if !(g.v.len2() + g.w.len2() + b.at.len2() < rl(1e24)) {
+                    // Off to where numbers end: it stays where it was.
+                    if let Some(p) = b.path.last() {
+                        (b.at, b.q) = (p.1, p.2);
+                    }
+                    (g.v, g.w) = (V3::zero(), V3::zero());
+                }
+                let e = g.v.len() + g.w.len() * b.size;
+                b.calm = if e * e < self.g * b.size * 2e-4 { b.calm + self.h } else { rl(0.0) };
+                let l = least.at_mut(r);
+                *l = fmin(*l, b.calm * b.calm * self.g - b.size * 16.0);
+            }
+        }
+        for i in 0..n {
+            let r = root(&mut up, i);
+            if self.bodies.at(i).pile == usize::MAX {
+                if *least.at(r) > rl(0.0) {
+                    self.note(i);
+                    self.bodies.at_mut(i).pile = r.plus(self.step.times(n));
+                    let g = self.go.at_mut(i);
+                    (g.v, g.w) = (V3::zero(), V3::zero());
+                } else {
+                    self.rest = false;
+                }
+            }
+        }
+        free!(up, least);
+    }
+}
