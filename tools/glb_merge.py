@@ -44,6 +44,8 @@ def alone(doc):
         volume = sum(m[k] * (m[4 + (k + 1) % 3] * m[8 + (k + 2) % 3] - m[4 + (k + 2) % 3] * m[8 + (k + 1) % 3]) for k in range(3))
         if len(mesh['primitives']) == 1 and mesh.keys() <= {'name', 'primitives'} and prim.keys() <= {'attributes', 'indices', 'material', 'mode'} \
                 and 'indices' in prim and prim.get('mode', 4) == 4 and {'POSITION', 'NORMAL'} <= prim['attributes'].keys() and volume > 0:
+            if any('sparse' in doc['accessors'][k] for k in (prim['indices'], *prim['attributes'].values())):
+                continue
             out[i] = prim
     return out
 
@@ -88,7 +90,9 @@ def tidy(doc, binary):
     uses += [(s, k) for a in doc.get('animations', []) for s in a['samplers'] for k in ('input', 'output')]
     uses += [(s, 'inverseBindMatrices') for s in doc.get('skins', []) if 'inverseBindMatrices' in s]
     doc['accessors'] = keep(doc['accessors'], uses)
-    doc['bufferViews'] = keep(doc['bufferViews'], [(o, 'bufferView') for o in doc['accessors'] + doc.get('images', []) if 'bufferView' in o])
+    views = [(o, 'bufferView') for o in doc['accessors'] + doc.get('images', []) if 'bufferView' in o]
+    views += [(a['sparse'][k], 'bufferView') for a in doc['accessors'] if 'sparse' in a for k in ('indices', 'values')]
+    doc['bufferViews'] = keep(doc['bufferViews'], views)
     out = bytearray()
     for view in doc['bufferViews']:
         out.extend(b'\0' * (-len(out) % 4))
@@ -108,7 +112,9 @@ def merge(doc, binary):
         for i in parent[0].get(parent[1], []):
             if i in can:
                 prim = can[i]
-                kinds = tuple(sorted((a, doc['accessors'][k]['componentType'], doc['accessors'][k]['type']) for a, k in prim['attributes'].items()))
+                accessors = doc['accessors']
+                kinds = tuple(sorted((a, accessors[k]['componentType'], accessors[k]['type'], accessors[k].get('normalized', False))
+                                     for a, k in prim['attributes'].items()))
                 groups.setdefault((prim.get('material'), kinds), []).append(i)
         for (material, _), group in groups.items():
             if len(group) < 2:
