@@ -71,9 +71,13 @@ def film(script, *args):
         box = out["parts"][name]
         lo, hi = box["bbox_min"], box["bbox_max"]
         o = [(lo[0] + hi[0]) / 2, (lo[2] + hi[2]) / 2, -(lo[1] + hi[1]) / 2]
+        node = next(n for n in j["nodes"] if n.get("name") == name)
+        ways = m.get("translation", [node.get("translation", (0, 0, 0))] * 121)
+        # All start as they are modelled; the node is where the part turns about.
+        o = [a - b for a, b in zip(o, ways[0])]
         turns = m.get("rotation", [(0, 0, 0, 1)] * 121)
         turns = [[x / math.hypot(*q) for x in q] for q in turns]
-        at = [[a + b for a, b in zip(turned(q, o), p)] for q, p in zip(turns, m.get("translation", [(0, 0, 0)] * 121))]
+        at = [[a + b for a, b in zip(turned(q, o), p)] for q, p in zip(turns, ways)]
         paths[name] = [(x, -z, y) for x, y, z in at], [(x, -z, y, w) for x, y, z, w in turns]
     return paths, out
 
@@ -199,6 +203,32 @@ drop([a,b,c], speed=(0,0,-15), bounce=0)
             out = json.loads(r.stdout)
             self.assertEqual((r.returncode, out["ok"]), (1, False), line)
             self.assertIn(want, out["error"], line)
+
+    def test_piles_gain_no_energy_and_come_to_rest(self):
+        kinds = ("box({a},{b},{c})", "cyl(0.005,{c},axis=x)", "cyl({a},0.006)", "box({c},{b},0.01)", "cone({a},0,{c})", "torus({a},0.012)", "sphere({b})")
+        for kind in kinds + (None,):
+            r = random.Random(str(kind))
+            s = lambda k: round(k * r.uniform(0.5, 1), 4)
+            shapes = [(kind or r.choice(kinds)).format(a=s(0.1), b=s(0.15), c=s(0.3)) for _ in range(12)]
+            lines = [f"p{i} = {x} | rot({s(360)},{s(360)},{s(360)}) | move({s(0.2)},{s(0.2)},{0.3 + 0.2 * i:.2f})" for i, x in enumerate(shapes)]
+            script = "\n".join(lines) + "\ndrop([" + ",".join(f"p{i}" for i in range(12)) + "], bounce=0.4)\n"
+            for name, (at, _) in film(FILM + script)[0].items():
+                self.assertLess(max(p[2] for p in at), at[0][2] + 0.01, (kind, name))
+                # A thin rod that slaps down dips for a moment.
+                self.assertGreater(min(p[2] for p in at), -0.01, (kind, name))
+            out = json.loads(bob(script).stdout)
+            self.assertIn("at rest", out["log"][0], kind)
+            if kind:
+                self.assertGreater(min(p["bbox_min"][2] for p in out["parts"].values()), -0.003, kind)
+
+    def test_falls_when_what_carries_it_goes(self):
+        out = json.loads(bob("""top = box(0.2,0.1,0.1,at=(0,0,0.15))
+low = box(0.2,0.1,0.1,at=(0,0,0.05))
+ball = sphere(0.05,at=(0,-9,0.6))
+drop([top,low], friction=0.1)
+drop(ball, speed=(0,12,2.8), density=9000)
+""").stdout)
+        self.assertLess(out["parts"]["top"]["bbox_max"][2], 0.101)
 
     def test_random_scenes(self):
         a, b = map(int, os.environ.get("FUZZ", "0:40").split(":"))
