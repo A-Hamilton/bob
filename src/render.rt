@@ -575,7 +575,7 @@ impl Bvh {
     /// Closest hit; with `opaque`, an any-hit query that returns a hit on an
     /// opaque triangle as soon as one is found and otherwise multiplies the
     /// transmittance of every see-through triangle into `tr` (order-free).
-    fn traverse(&self, o: &V3, d: &V3, tmax: Real, shadow: Option<(&Vec<bool>, &Vec<Material>)>, tr: &mut V3, stack: &mut Stack) -> Option<Hit> {
+    fn traverse(&self, o: &V3, d: &V3, tmax: Real, shadow: Option<&Ctx>, tr: &mut V3, stack: &mut Stack) -> Option<Hit> {
         let mut ray = Ray::new(o, d, tmax);
         stack[0] = (0, -1.0);
         let mut at = [f64x4::splat(0.0); 4];
@@ -619,13 +619,13 @@ impl Bvh {
                                             best = Some(Hit { t: tt, u, v, tri: k });
                                         }
                                     }
-                                    Some((opaque, mats)) => {
+                                    Some(c) => {
                                         let mi = (*self.attrs.at(k)).mat as usize;
-                                        if (*opaque.at(mi)) {
+                                        if (*c.opaque.at(mi)) {
                                             return Some(Hit { t: tt, u, v, tri: k });
                                         }
                                         let t = &(*self.tris.at(k));
-                                        *tr = tr.hadamard(pass_through(&(*mats.at(mi)), across(t.e1, t.e2), *d, tt));
+                                        *tr = tr.hadamard(pass_through(&(*c.mats.at(mi)), c.there(mi, (k, u, v)), across(t.e1, t.e2), *d, tt));
                                         if tr.max_comp() < rl(1e-3) {
                                             return Some(Hit { t: tt, u, v, tri: k });
                                         }
@@ -777,8 +777,7 @@ impl Bvh {
 /// Fraction of light a shadow ray carries through a see-through surface:
 /// the alpha cutout passes untinted, glass passes what Fresnel does not
 /// reflect, tinted once on entry.
-fn pass_through(m: &Material, ng: V3, d: V3, t: Real) -> V3 {
-    let alpha = clamp(m.alpha, rl(0.0), rl(1.0));
+fn pass_through(m: &Material, alpha: Real, ng: V3, d: V3, t: Real) -> V3 {
     let tm = alpha * clamp(m.transmission, rl(0.0), rl(1.0)) * (1.0 - clamp(m.metallic, rl(0.0), rl(1.0)));
     let cos = ng.dot(d);
     let front = cos < rl(0.0);
@@ -1202,8 +1201,8 @@ fn eval_material(m: &Material, pw: &V3, n: &V3, tex: &Place, d: &V3, fp: Real, i
         rough += m.rough_var * 0.3 * smooth_step(rl(0.3), rl(0.85), if fp > rl(0.1) { rl(0.515) } else { fbm(turn(pw.sub(tex.0)).mul(rl(30.0)), 5) });
     }
     let mut coat = m.clearcoat;
-    if m.ti != [0; 5] {
-        (base, rough, nn, coat) = photo(m, imgs, *pw, nn, base, rough, uv, &mut emit);
+    if m.ti != [0; 6] {
+        (base, rough, nn, coat) = photo(m, imgs, *pw, nn, base, rough, uv, &mut emit, &mut metallic);
     }
     (
         Mat {
@@ -1352,16 +1351,25 @@ fn inside(o: &V3, e: &V3, wide: Real, bay: Real, r: Real) -> (Real, Real) {
 /// roughness, clearcoat weight, and heights one texel apart along the two tangents or a normal map
 /// tilting the normal. They lie by `uv` (see `Ctx::uv`) if the surface has it, else boxed.
 /// The light the surface gives off, `emit`, shows the picture too.
-fn photo(m: &Material, imgs: &Vec<Arc<Img>>, p: V3, n: V3, base: V3, rough: Real, uv: &[V3; 3], emit: &mut V3) -> (V3, Real, V3, Real) {
+fn photo(m: &Material, imgs: &Vec<Arc<Img>>, p: V3, n: V3, base: V3, rough: Real, uv: &[V3; 3], emit: &mut V3, metal: &mut Real) -> (V3, Real, V3, Real) {
     let t = |k: usize, off: V3| tri(imgs, (*m.ti.at(k)) as usize, p, off, n, if m.tscale < rl(0.0) { rl(1.0) } else { m.tscale }, uv);
     let mut r = (base, rough, n, m.clearcoat);
     if m.ti[0] > 0 {
         let c = t(0, V3::zero());
         r.0 = c.hadamard(m.color);
-        *emit = emit.hadamard(c);
+        if !m.gl {
+            *emit = emit.hadamard(c);
+        }
     }
     if m.ti[1] > 0 {
-        r.1 = t(1, V3::zero()).lum();
+        let c = t(1, V3::zero());
+        r.1 = if m.gl { c.y * m.roughness } else { c.lum() };
+        if m.gl {
+            *metal = *metal * c.z;
+        }
+    }
+    if m.ti[5] > 0 {
+        *emit = emit.hadamard(t(5, V3::zero()));
     }
     if m.ti[3] > 0 {
         r.3 = t(3, V3::zero()).lum();
@@ -2351,6 +2359,25 @@ impl<'a> Ctx<'a> {
         [V3::zero(); 3]
     }
 
+    /// How much of the material `mat` is there at the place `on`, by its alpha and that of its picture.
+    #[inline(never)]
+    fn there(&self, mat: usize, on: (usize, Real, Real)) -> Real {
+        let m = self.mats.at(mat);
+        let mut a = clamp(m.alpha, rl(0.0), rl(1.0));
+        if m.cut > rl(0.0) && on.0 < STRAND {
+            // Where the part was before a bend, as for its colours.
+            let t = self.bvh.tris.at(on.0);
+            let [p, q, r] = if m.rest > 0 { three(self.edges, (self.bvh.attrs.at(on.0).edge as usize).times(3).plus(m.rest as usize)) } else { [t.p0, t.p0.add(t.e1), t.p0.add(t.e2)] };
+            let (e1, e2) = (q.sub(p), r.sub(p));
+            let p = p.add(e1.mul(on.1)).add(e2.mul(on.2));
+            a = a * tri(self.imgs, (m.ti[0] as usize).plus(self.imgs.len() / 2), p, V3::zero(), across(e1, e2), if m.tscale < rl(0.0) { rl(1.0) } else { m.tscale }, &self.uv(mat, on, rl(0.0))).x;
+            if m.cut <= rl(1.0) {
+                a = rl(if a < m.cut { 0.0 } else { 1.0 });
+            }
+        }
+        a
+    }
+
     /// The material `mat` at the point p of a surface, whose normal there is n, seen along d. A part that
     /// bind() bent has it as it was before the bend, so that patterns and pictures stay on it: all
     /// directions turn with the triangle, there and back.
@@ -2549,7 +2576,7 @@ fn shadow(c: &Ctx, o: &V3, d: &V3, tmax: Real, st: &mut Stack) -> V3 {
         }
     }
     let mut tr = V3::splat(rl(1.0));
-    if c.bvh.traverse(o, d, tmax, Some((c.opaque, c.mats)), &mut tr, st).is_some() || !c.hair.tris.is_empty() && c.hair.strands(o, d, tmax, true, &mut tr, st).is_some() {
+    if c.bvh.traverse(o, d, tmax, Some(c), &mut tr, st).is_some() || !c.hair.tris.is_empty() && c.hair.strands(o, d, tmax, true, &mut tr, st).is_some() {
         return V3::zero();
     }
     tr
@@ -2581,8 +2608,8 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<LightSample> {
         return None; // emitters glow from their front side only
     }
     let pdf = le.lum() * dist2 / (c.emit_total * cos_l);
-    let plain = mt.ti[0] == 0 && (mt.sk == 0 || (mt.sk != SH_WINDOWS && mt.lit <= rl(0.0)));
-    let le = if plain { le } else { c.material(mi, &q, &ng, (k, r1 * (1.0 - r2), r1 * r2), &wi, rl(1e3), rl(0.0)).0.emit };
+    let plain = mt.ti[0] | mt.ti[5] == 0 && (mt.sk == 0 || (mt.sk != SH_WINDOWS && mt.lit <= rl(0.0)));
+    let le = if plain { le } else { c.material(mi, &q, &ng, (k, r1 * (1.0 - r2), r1 * r2), &wi, rl(1e3), rl(0.0)).0.emit.mul(if mt.cut > rl(0.0) { c.there(mi, (k, r1 * (1.0 - r2), r1 * r2)) } else { rl(1.0) }) };
     Some(LightSample { wi, dist: dist * (1.0 - 1e-5), radiance: le.mul(1.0 / pdf), pdf })
 }
 
@@ -2799,8 +2826,8 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         let eps = 1e-5 * (1.0 + s.p.len());
         // Alpha cutout / blend: passing straight through is not a bounce and
         // leaves emission and denoiser guides for the surface behind it. The strands on a part have none.
-        let alpha = clamp(raw.alpha, rl(0.0), rl(1.0));
-        if alpha < rl(1.0) && s.on.0 < STRAND && (alpha <= rl(0.0) || rng.f() >= alpha) {
+        let alpha = if s.on.0 < STRAND && !*c.opaque.at(s.mat) { c.there(s.mat, s.on) } else { rl(1.0) };
+        if alpha < rl(1.0) && (alpha <= rl(0.0) || rng.f() >= alpha) {
             if passes >= 64 {
                 break;
             }
@@ -4168,7 +4195,7 @@ fn rest_records(mt: &mut Material, idx: &Vec<u32>, vs: &Vec<V3>, eb: u32, edges:
 #[inline(never)]
 
 fn uv_records(mt: &mut Material, uv: &Vec<V3>, eb: u32, edges: &mut Vec<V3>) -> u32 {
-    if mt.ti == [0; 5] || uv.is_empty() {
+    if mt.ti == [0; 6] || uv.is_empty() {
         return eb;
     }
     mt.tscale = rl(-uv.len().f64());
@@ -4440,6 +4467,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     for m in parts {
         let sh = shade(m);
         let mut mt = (*m.mat).clone();
+        (mt.alpha, mt.cut) = sc.cut(&mt);
         if rs.photo && mt.fin == 0 {
             mt.fin = mt.finish_kind();
         }
@@ -4523,7 +4551,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
         world.horizon = V3::splat(rl(if own { 0.55 } else { 0.38 }));
         world.bottom = world.horizon;
         let g = &rs.ground_mat;
-        if g.sk == 0 && g.color.x == rl(0.6) && g.ti == [0; 5] {
+        if g.sk == 0 && g.color.x == rl(0.6) && g.ti == [0; 6] {
             world.sweep = lo.add(hi).mul(rl(0.5));
             world.sweep.z = hi.sub(lo).len() * 0.5;
             // White things stand out from the floor.
@@ -4566,10 +4594,10 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn(std::time::Instant
     }
     // The same for every ray through the air.
     world.dusk = sky_tr(&world, world.sun_dir.z, rl(0.15)).mul(rl(0.2));
-    let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last().map(|i| &**i) });
+    let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.get(sc.tex.len().wrapping_sub(1)).map(|i| &**i) });
     let mut opaque: Vec<bool> = room(mats.len());
     for m in &mats {
-        opaque.put(m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0)));
+        opaque.put(m.alpha >= rl(1.0) && m.cut <= rl(0.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0)));
     }
     // Light crosses a glass of water through six surfaces or more before it reaches a lamp.
     let bounces = if rs.deep && mats.iter().any(|m| m.transmission > rl(0.5)) { 12 } else { rs.bounces };
@@ -4979,11 +5007,11 @@ fn shape(parts: &Vec<&Mesh>, sc: &Scene, unit: Real) -> u64 {
             }
             h = !h;
         }
-        let [a, b, c, d, e] = m.ti;
-        h ^= u64::from_le_bytes([a, b, c, d, e, m.sk, m.fin, m.brush]);
+        let [a, b, c, d, e, f] = m.ti;
+        h ^= u64::from_le_bytes([a, b, c, d, e, f, m.sk, m.fin | m.brush << 4]);
         let more = [
             v3(m.alpha, m.metallic, m.roughness), v3(m.emission_strength, m.transmission, m.ior), v3(m.depth, m.clearcoat, m.sheen), v3(m.shader_scale, m.bump, m.snow),
-            v3(m.lit, m.aniso, m.rough_var), v3(m.fin_k, m.vary, m.tscale), v3(m.sss, p.smooth, rl(0.0)),
+            v3(m.lit, m.aniso, m.rough_var), v3(m.fin_k, m.vary, m.tscale), v3(m.sss, p.smooth, m.cut + if m.gl { 4.0 } else { 0.0 }),
         ];
         tally(&mut h, V3::zero(), &more);
         tally(&mut h, V3::zero(), &m.axes());

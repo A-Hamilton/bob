@@ -694,8 +694,10 @@ fn sheets(mt: &Material, on: bool, one: bool, pics: &mut Vec<u32>, mat: &mut Str
         if k == 0 && !shine {
             put!(*mat, t!("\"pbrMetallicRoughness\":{"));
         }
-        let id = if one { if shine { 2 } else { k } } else { (*mt.ti.at(k) as usize).times(8).plus(k) }.u32();
-        if on && *mt.ti.at(k) > 0 && (!shine || mt.emissive.max_comp() > rl(0.0)) {
+        // From a glTF file, what shines has a picture of its own, and that of roughness is as it is there.
+        let ti = *mt.ti.at(if shine && mt.gl { 5 } else { k });
+        let id = if one { if shine { 2 } else { k } } else { (ti as usize).times(8).plus(if mt.gl && k == 1 { 5 } else { k }) }.u32();
+        if on && ti > 0 && (!shine || mt.emissive.max_comp() > rl(0.0)) {
             let i = pics.iter().position(|p| *p == id).unwrap_or(pics.len());
             if i == pics.len() {
                 pics.put(id);
@@ -714,9 +716,10 @@ fn push_uvs(bin: &mut Vec<u8>, uv: &Vec<V3>) {
     }
 }
 
-/// Adds the pictures `pics` (see `sheets`) as buffer views from `n` on, and gives the JSON for them.
-fn pictures(scene: Option<&Scene>, whole: Option<&Merged>, pics: &Vec<u32>, n: usize, bin: &mut Vec<u8>, views: &mut String) -> String {
-    let (mut a, mut b) = (String::new(), String::new());
+/// Adds the pictures `pics` (see `sheets`) as buffer views from `from` on, and gives the JSON for them.
+fn pictures(scene: Option<&Scene>, whole: Option<&Merged>, pics: &Vec<u32>, from: usize, bin: &mut Vec<u8>, views: &mut String) -> String {
+    // The pictures, the textures and the samplers, and how many of the last.
+    let (mut a, mut b, mut s, mut n) = (String::new(), String::new(), String::new(), 0usize);
     for (i, id) in pics.iter().enumerate() {
         calm();
         while bin.len() % 4 != 0 {
@@ -725,14 +728,28 @@ fn pictures(scene: Option<&Scene>, whole: Option<&Merged>, pics: &Vec<u32>, n: u
         let at = bin.len();
         if let (Some(a), true) = (whole, *id < 8) {
             add(bin, &a.png(*id as usize));
-        } else if let Some(im) = scene.and_then(|s| s.images.get((*id as usize / 8).minus(1))) {
-            picture(im, *id & 7, bin);
+        } else if let Some(s) = scene {
+            let i = (*id as usize / 8).minus(1);
+            if let Some(im) = s.images.get(i) {
+                picture(im, *id & 7, if im.cut > 0 { s.images.get(i.plus(s.images.len() / 2)) } else { None }, bin);
+            }
         }
         put!(*views, Sep, t!("{\"buffer\":0,\"byteOffset\":"), at, ",\"byteLength\":", bin.len().minus(at), '}');
-        put!(a, Sep, t!("{\"mimeType\":\"image/png\",\"bufferView\":"), n.plus(i), '}');
-        put!(b, Sep, w!("{\"source\":"), i, '}');
+        put!(a, Sep, t!("{\"mimeType\":\"image/png\",\"bufferView\":"), from.plus(i), '}');
+        put!(b, Sep, w!("{\"source\":"), i);
+        let wrap = scene.and_then(|s| s.images.get((*id as usize / 8).wrapping_sub(1))).map_or(0, |im| im.wrap & 15);
+        if wrap > 0 {
+            put!(b, w!(",\"sampler\":"), n);
+            n = n.up();
+            let way = |k: usize| [10497usize, 33071, 33648, 10497][k & 3];
+            put!(s, Sep, w!("{\"wrapS\":"), way(wrap), w!(",\"wrapT\":"), way(wrap >> 2), '}');
+        }
+        put!(b, '}');
     }
-    if a.is_empty() { a } else { cat!(w!(",\"images\":["), a, "],\"textures\":[", b, ']') }
+    if !s.is_empty() {
+        s = cat!(w!(",\"samplers\":["), s, ']');
+    }
+    if a.is_empty() { a } else { cat!(w!(",\"images\":["), a, "],\"textures\":[", b, ']', s) }
 }
 
 /// `x` as a byte, as sRGB if it is linear light.
@@ -742,16 +759,22 @@ pub fn level(x: Real, light: bool) -> u8 {
 }
 
 /// Adds the PNG of a picture for a glTF material, as map `k` of `Material::ti`: sRGB colour, or
-/// roughness in green (metallicFactor counts for blue at its full), or as it is.
+/// roughness in green (metallicFactor counts for blue at its full), or as it is. Colours have how much of them is there.
 #[inline(never)]
-fn picture(im: &Img, k: u32, bin: &mut Vec<u8>) {
+fn picture(im: &Img, k: u32, alpha: Option<&std::sync::Arc<Img>>, bin: &mut Vec<u8>) {
     let mut px: Vec<u8> = Vec::new();
-    for i in 0..im.w.times(im.h).times(3) {
-        let c = im.at(i / 3);
-        let x = if k != 1 { c.axis(i % 3) } else if i % 3 == 1 { c.lum() } else { rl(1.0) };
-        px.put(level(x, k == 0));
+    let n = if alpha.is_some() { 4 } else { 3 };
+    for i in 0..im.w.times(im.h) {
+        let c = im.at(i);
+        for j in 0..3usize {
+            let x = if k != 1 { c.axis(j) } else if j == 1 { c.lum() } else { rl(1.0) };
+            px.put(level(x, k == 0));
+        }
+        if let Some(a) = alpha {
+            px.put(level(a.at(i).x, false));
+        }
     }
-    add(bin, &png(im.w, im.h, 3, &px));
+    add(bin, &png(im.w, im.h, n, &px));
     free!(px);
 }
 
@@ -783,15 +806,21 @@ fn material(mt: &Material, one: bool, scene: Option<&Scene>, pics: &mut Vec<u32>
         uses(ext_used, "KHR_materials_sheen");
     }
     let base = mean_color(mt);
-    let alpha = normalized_factor(mt.alpha);
+    let (alpha, cut) = scene.filter(|_| sheet).map_or((mt.alpha, rl(0.0)), |s| s.cut(mt));
+    let alpha = normalized_factor(alpha);
     let mut mat = String::new();
     put!(mat, "{\"name\":", Quoted(&mt.name, false), ',');
     sheets(mt, sheet && (one || scene.map_or(false, |s| !s.images.is_empty())), one, pics, &mut mat);
     put!(mat, t!("\"baseColorFactor\":["),
         Jfs(&[normalized_factor(base.x), normalized_factor(base.y), normalized_factor(base.z), alpha]),
-        "],\"metallicFactor\":", Jf(normalized_factor(mt.metallic)), ",\"roughnessFactor\":", Jf(if sheet && mt.ti[1] > 0 { rl(1.0) } else { normalized_factor(mt.roughness) }),
+        "],\"metallicFactor\":", Jf(normalized_factor(mt.metallic)), ",\"roughnessFactor\":", Jf(if sheet && mt.ti[1] > 0 && !mt.gl { rl(1.0) } else { normalized_factor(mt.roughness) }),
         "},\"emissiveFactor\":", &mt.emissive.max(V3::zero()).min(V3::splat(rl(1.0))),
-        if alpha < rl(1.0) { ",\"alphaMode\":\"BLEND\"" } else { "" });
+        if cut > rl(0.0) { t!(",\"doubleSided\":true") } else { t!("") });
+    if cut > rl(0.0) && cut <= rl(1.0) {
+        put!(mat, t!(",\"alphaMode\":\"MASK\",\"alphaCutoff\":"), Jf(cut));
+    } else if cut > rl(0.0) || alpha < rl(1.0) {
+        put!(mat, ",\"alphaMode\":\"BLEND\"");
+    }
     if !ext.is_empty() {
         put!(mat, ",\"extensions\":{", ext, '}');
     }
