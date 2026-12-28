@@ -14,6 +14,7 @@ use core::alloc::{AllocError, Allocator, write_zeros};
 use core::marker::Owns;
 use core::operations::{addr, copy_nonoverlapping, map_pages, store, with_addr};
 use crate::size::{MAPPING_UNIT, MAX_SMALL, SEGMENT};
+use crate::stack::Block;
 
 /// These add up to the heap's largest block, since it aligns by taking more.
 const MAX_BLOCK: usize = 258048;
@@ -44,18 +45,26 @@ unsafe impl Allocator for Heap {
     ghost heap = { λ _. specs.alloc.the_heap };
     ghost Extra = { specs.alloc.Rest };
 
-    /// It isn't `inline`, since a build with fuel would compile each layer below it again, as a call of its own.
+    /// As `deallocate`.
+    #[inline(always)]
     fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
-        let block = HEAPS.allocate(size, align);
+        let block = if align <= MIN_BLOCK { allocate_natural(size) as *mut u8 } else { HEAPS.allocate_wide(size, align) };
         if unsafe { addr(block) } == 0 {
             return Err(AllocError);
         }
         Ok(block)
     }
 
-    /// It isn't `inline`, since a build with fuel would copy it into every loop that drops something.
+    /// Every call has this in place. Its alignment is a constant there, so nearly all of them pass on two words only.
+    #[inline(always)]
     unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize) {
-        unsafe { HEAPS.deallocate(block, size, align) }
+        unsafe {
+            if align <= MIN_BLOCK {
+                free_natural(block as *mut Block, size);
+            } else {
+                HEAPS.deallocate(block, size, align);
+            }
+        }
     }
 
     fn allocate_zeroed(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
@@ -86,7 +95,7 @@ const MOST_UNFILLED: usize = 65536;
 
 /// Where there is no memory, a method returns null.
 impl Heaps {
-    #[inline(never)]
+    #[inline(always)]
     fn allocate(&self, size: usize, align: usize) -> *mut u8
         requires { specs.IsAlignment align }
         ensures* { specs.alloc.backed result size align }
@@ -101,6 +110,15 @@ impl Heaps {
             }
         }
         self.allocate_slowly(size, align)
+    }
+
+    /// `allocate`, by a call.
+    #[inline(never)]
+    fn allocate_wide(&self, size: usize, align: usize) -> *mut u8
+        requires { specs.IsAlignment align }
+        ensures* { specs.alloc.backed result size align }
+    {
+        self.allocate(size, align)
     }
 
     /// For a large block, or a small one that the host refused.
@@ -127,7 +145,7 @@ impl Heaps {
         if gets_new_zeros(size) {
             return self.map(size, align, declining(size));
         }
-        let block = self.allocate(size, align);
+        let block = self.allocate_wide(size, align);
         unsafe {
             if addr(block) != 0 {
                 write_zeros(block, size);
@@ -136,7 +154,7 @@ impl Heaps {
         block
     }
 
-    #[inline(always)]
+    #[inline(never)]
     unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize)
         requires* { specs.bytes_at block size }
         requires* { specs.alloc.backing block size align }
@@ -186,7 +204,7 @@ impl Heaps {
         requires* { specs.growing.in_heaps prefix align block size }
         ensures* { specs.growing.grown (specs.growing.in_heaps prefix align) block size result new_size }
     {
-        let new = self.allocate(new_size, align);
+        let new = self.allocate_wide(new_size, align);
         if unsafe { addr(new) } == 0 {
             return new;
         }
@@ -215,6 +233,32 @@ impl Heaps {
         kept::release();
         crate::trim();
         map_aligned(size, align, extra)
+    }
+}
+
+/// A block of the alignment that every block has.
+#[inline(never)]
+fn allocate_natural(size: usize) -> *mut Block
+    ensures* { specs.alloc.backed result size 16 }
+{
+    HEAPS.allocate(size, MIN_BLOCK) as *mut Block
+}
+
+/// Frees a block of an alignment that every block has.
+#[inline(never)]
+unsafe fn free_natural(block: *mut Block, size: usize)
+    requires* { specs.bytes_at block size }
+    requires* { specs.alloc.natural_backing block size }
+{
+    if size == 0 {
+        return;
+    }
+    unsafe {
+        if size <= MAX_BLOCK {
+            crate::deallocate(block as *mut u8, size, MIN_BLOCK)
+        } else {
+            kept::keep(block as *mut u8, size)
+        }
     }
 }
 

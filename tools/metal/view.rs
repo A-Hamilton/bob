@@ -11,6 +11,7 @@ use super::{eval_loaded, parse_opts, prepare_frame, read_script, render_image, I
 use crate::math::{vf, V3};
 use crate::real::Real;
 use crate::text::Fail;
+use std::collections::HashSet;
 use std::ffi::{c_char, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -514,9 +515,10 @@ fn cameras(it: &Interp, aspect_hw: f64) -> (Option<Orbit>, Orbit, Option<f64>) {
 /// Triangles of the parts a render shows (parts that only fed another are left out).
 fn triangles(it: &Interp) -> Vec<[f64; 9]> {
     let sc = &it.scene;
+    let used: HashSet<_> = sc.used.iter().collect();
     let mut v = Vec::new();
     for (name, m) in &sc.parts {
-        if sc.used.iter().any(|u| u == name) {
+        if used.contains(name) {
             continue;
         }
         for f in &m.faces {
@@ -574,7 +576,7 @@ fn render_view(it: &mut Interp, o: &Opts, orb: Orbit, ground: Option<f64>, w: us
     // From below, the opaque ground would hide everything behind its unlit back face.
     sc.render.ground = ground.is_some_and(|z| p[2] >= z);
     // Every view of a script keeps the exposure of its first one.
-    render_image(sc, o, &mut Vec::new(), 0, true, &mut it.held)
+    render_image(sc, o, &mut (Vec::new(), None), 0, true, &mut it.held)
 }
 
 fn present(rgb: &[u8], w: usize, h: usize) {

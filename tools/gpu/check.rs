@@ -147,7 +147,7 @@ impl Check {
 }
 
 fn picture(png: &[u8]) -> Option<Picture> {
-    let mut im = crate::mesh::Img::new(String::new());
+    let mut im = crate::mesh::Img::default();
     if !crate::uv::decode_png(png, false, &mut im) {
         return None;
     }

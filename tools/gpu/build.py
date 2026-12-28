@@ -179,6 +179,9 @@ def prepare(work, windows):
     s = re.sub(r'"(?:[^"\\\n]|\\.)*"', lambda m: m[0].replace("Metal bridge", "GPU bridge").replace("Metal", "The GPU")
                .replace("bob-metal", "bob-gpu").replace("backend=metal", "backend=gpu"), s)
     (work / "render/gpu.rs").write_text(s, encoding="utf-8")
+    # The packer takes samples per moment. Report samples per frame, as the CPU does.
+    edit(work / "render/gpu.rs",
+         ("    let stats = format!(", "    let spp = spp * (super::bridge::MOMENT.get().0 as usize + 1);\n    let stats = format!("))
 
     edit(work / "render.rs",
          ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, halves, render, wanted};"),
@@ -205,7 +208,7 @@ def prepare(work, windows):
           "    c.hair = if c.bvh.quads.is_empty() {\n        Bvh { wides: Vec::new(), quads: Vec::new(), locks: Vec::new(), tris, attrs }\n"
           "    } else {\n        Bvh::build(tris, attrs, true, threads)\n    };"))
     edit(work / "cli.rs",
-         ("fn path_key(path: &str)", "pub(crate) fn path_key(path: &str)"),
+         ("fn path_key(", "pub(crate) fn path_key("),
          ("    let nset = o.sets.len();\n    let mut r = Ok(());\n",
           "    if o.metal && exts.iter().any(|e| e == \"png\") {\n        if let Some(r) = render::halves(&scripts, vs.len(), &exts, &o.out_dir) {\n            return r.map_err(fail);\n        }\n    }\n"
           "    let nset = o.sets.len();\n    let mut r = Ok(());\n"),

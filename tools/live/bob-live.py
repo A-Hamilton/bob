@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+from contextlib import closing, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -61,7 +62,7 @@ mcp = load_mcp()
 # What the script says that a GLB cannot hold: sky, exposure, tone curve, ground and units. Only
 # plain values are read; anything computed is left at Bob's default.
 
-STRING = r"\"[^\"\n]*\"|'[^'\n]*'"
+STRING = r"\"[^\"]*\"|'[^']*'"
 
 
 def linear(c):
@@ -88,13 +89,17 @@ def value(s):
 
 def hints(src):
     src = re.sub("(%s)|#[^\n]*" % STRING, lambda m: m.group(1) or "", src)
+    delimiters = re.compile(STRING + r"|[()]")
     out = {}
     for m in re.finditer(r"^[ \t]*(world|sky|render|ground|units)[ \t]*\(", src, re.M):
-        depth, i = 1, m.end()
-        while i < len(src) and depth:
-            depth += (src[i] == "(") - (src[i] == ")")
-            i += 1
-        body, name = src[m.end() : i - 1], m.group(1)
+        depth = 1
+        for token in delimiters.finditer(src, m.end()):
+            depth += (token[0] == "(") - (token[0] == ")")
+            if not depth:
+                break
+        else:
+            continue
+        body, name = src[m.end() : token.start()], m.group(1)
         args = {}
         for k, v in re.findall(r"(\w+)\s*=\s*(\([^()]*\)|%s|[^,()\s]+)" % STRING, body):
             v = value(v)
@@ -129,8 +134,9 @@ def hints(src):
 
 def named_files(src):
     """Files the script loads: watched too, so saving a mesh or picture updates the view."""
+    src = re.sub("(%s)|#[^\n]*" % STRING, lambda m: m.group(1) or "", src)
     found = [a or b for a, b in re.findall(r"\"([^\"\n]{1,400})\"|'([^'\n]{1,400})'", src)]
-    return sorted({f for f in found if re.search(r"\.(obj|stl|hdr|pipe)$", f, re.I)})
+    return sorted({f for f in found if re.search(r"\.(stl|obj|ply|off|3mf|glb|gltf|hdr|png|pipe)$", f, re.I)})
 
 
 def stamp(path):
@@ -181,7 +187,21 @@ class Run:
                 )
             except OSError as e:
                 raise mcp.ToolError("could not start %s: %s" % (cmd[0], e))
-        out, err = self.proc.communicate(stdin)
+        try:
+            out, err = self.proc.communicate(stdin)
+        except BaseException:
+            try:
+                self.stop()
+            except Exception:
+                with suppress(Exception):
+                    self.proc.kill()
+                    self.proc.wait(timeout=1)
+            # Closing a pipe can block on a reader thread while the child is alive.
+            if self.proc.returncode is not None:
+                for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                    with suppress(Exception):
+                        pipe.close()
+            raise
         if self.stopped:
             raise mcp.Cancelled()
         try:
@@ -691,10 +711,10 @@ def lan_address():
 def already_open(port, preview_id):
     """Whether the server on port is a bob-live showing the same script from the same folder."""
     try:
-        c = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
-        c.request("GET", "/state")
-        r = c.getresponse()
-        return r.status == 200 and json.loads(r.read(1 << 24)).get("id") == preview_id
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=1)) as c:
+            c.request("GET", "/state")
+            with c.getresponse() as r:
+                return r.status == 200 and json.loads(r.read(1 << 24)).get("id") == preview_id
     except (OSError, ValueError, AttributeError, http.client.HTTPException):
         return False
 

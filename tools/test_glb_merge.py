@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 import glb_merge
-from glb_shapes import numbers
+from glb_shapes import append, numbers
 from glb_uv import places, placed, read_glb
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -44,6 +44,47 @@ def apart(path):
 
 
 class Merge(unittest.TestCase):
+    def test_normalized_attributes_stay_apart_from_raw_ones(self):
+        from test_glb_shapes import glb, sheet, flat
+
+        doc, binary = glb([(name, sheet(flat, 1)[0]) for name in ('normalized', 'raw', 'default')])
+        for mesh in doc['meshes']:
+            attrs = mesh['primitives'][0]['attributes']
+            attrs['_DATA'] = attrs.pop('COLOR_0')
+            acc = doc['accessors'][attrs['_DATA']]
+            if mesh['name'] == 'raw':
+                acc['normalized'] = False
+            if mesh['name'] == 'default':
+                del acc['normalized']
+        glb_merge.merge(doc, binary)
+        self.assertEqual(['mesh' in node for node in doc['nodes']], [True, False, False, True])
+        for mesh, normalized in zip(doc['meshes'], (True, False)):
+            index = mesh['primitives'][0]['attributes']['_DATA']
+            self.assertEqual(doc['accessors'][index].get('normalized', False), normalized)
+
+    def test_sparse_accessors_survive_other_merges(self):
+        from test_glb_shapes import glb, sheet, flat
+
+        for field, raw in [('COLOR_0', b'\xff\x00\x00\xff'), ('indices', b'\x02\x00')]:
+            with self.subTest(field=field):
+                doc, binary = glb([(name, sheet(flat, 1)[0]) for name in ('a', 'b', 'sparse')])
+                prim = doc['meshes'][2]['primitives'][0]
+                holder = prim if field == 'indices' else prim['attributes']
+                sparse = {'count': 1, 'indices': {'componentType': 5121}, 'values': {}}
+                doc['accessors'][holder[field]]['sparse'] = sparse
+                data = {'indices': b'\x01', 'values': raw}
+                for key, payload in data.items():
+                    sparse[key]['bufferView'] = append(doc, binary, payload)
+                    del doc['bufferViews'][-1]['target']
+                doc['buffers'][0]['byteLength'] = len(binary)
+                binary = glb_merge.merge(doc, binary)
+                self.assertEqual(['mesh' in node for node in doc['nodes']], [False, False, True, True])
+                sparse = doc['accessors'][holder[field]]['sparse']
+                for key, payload in data.items():
+                    view = doc['bufferViews'][sparse[key]['bufferView']]
+                    start = view['byteOffset']
+                    self.assertEqual(binary[start:start + view['byteLength']], payload)
+
     def test_root_shared_between_scenes_keeps_its_mesh(self):
         from test_glb_shapes import glb, sheet, flat
 

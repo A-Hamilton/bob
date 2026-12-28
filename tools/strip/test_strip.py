@@ -58,7 +58,8 @@ class Strip(unittest.TestCase):
             self.assertLessEqual(filesz, memsz)
             self.assertNotEqual(flags & 3, 3, "writable and executable")
         for a, b in zip(loads, loads[1:]):
-            self.assertLessEqual(a[1] + a[3], b[1], "in the file")
+            if b[3]:
+                self.assertLessEqual(a[1] + a[3], b[1], "in the file")
             self.assertLessEqual(a[2] + a[4], b[2], "in memory")
         self.assertEqual(max(offset + filesz for _, offset, _, filesz, _ in loads), len(self.data))
         entry, = struct.unpack_from("<Q", self.data, 24)
@@ -86,6 +87,29 @@ class Strip(unittest.TestCase):
             changed = sum(x != y for x, y in zip(old, new))
             # The two instructions that name the table have four bytes each for its address.
             self.assertLessEqual(changed, 8 if flags & 1 else 0, hex(address))
+
+    def test_data_are_written_at_the_start(self):
+        """The writable data are not in the file: a list behind the start tells what they hold."""
+        load, = [x for x in segments(self.data, LOAD) if x[0] & 2]
+        if load[3]:
+            self.skipTest("the data are in the file")
+        start, = struct.unpack_from("<Q", self.data, 24)
+        far, near, count = [struct.unpack_from("<I", self.data, start + at)[0] for at in (10, 3, 15)]
+        self.assertEqual(start + 14 + far, load[2])
+        at, made = start + 7 + near, bytearray()
+        for skip, x in struct.iter_unpack("BB", self.data[at:at + 2 * count]):
+            made += bytes(skip) + bytes([x])
+        self.assertEqual(at + 2 * count, segments(self.data, LOAD)[0][3])
+        if not WHOLE.is_file():
+            self.skipTest("needs bob_with_symbols")
+        whole = WHOLE.read_bytes()
+        data = memory(whole)[load[2]]
+        self.assertEqual(bytes(made), data[:len(made)])
+        # The linker fills up the last page with 0xcc.
+        self.assertFalse(any(data[len(made):].rstrip(b"\xcc")))
+        # It goes on where the whole program starts.
+        back, = struct.unpack_from("<I", self.data, start + 30)
+        self.assertEqual(start + 34 + back, struct.unpack_from("<Q", whole, 24)[0])
 
     def test_it_starts(self):
         for args, text in ((["--version"], None), (["eval", "--json"], "box(10,20,30)\n")):

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from glb_shapes import add_shapes, items, main, mesh_spots, numbers, partners, vectors
 from glb_uv import add_uvs, placed, read_glb, write_glb
@@ -108,9 +109,24 @@ class Shapes(unittest.TestCase):
             doc, binary = {'accessors': [], 'bufferViews': []}, bytearray()
             with self.assertRaises(OverflowError):
                 vectors(doc, binary, [(0, 0, -4e38)], bounds=bounds)
+            for x in (math.inf, -math.inf, math.nan):
+                with self.assertRaisesRegex(ValueError, 'finite float32'):
+                    vectors(doc, binary, [(0, x, 0)], bounds=bounds)
             self.assertEqual((doc['accessors'], doc['bufferViews'], binary), ([], [], b''))
             vectors(doc, binary, [(0, 0, 3.4e38)], bounds=bounds)
             self.assertEqual(binary, struct.pack('<3f', 0, 0, 3.4e38))
+
+    def test_blink_skips_correspondence_on_unchanged_body(self):
+        body = sheet(flat)[0]
+        def character(eye):
+            return glb([('body', body), ('eyes', sheet(eye)[0])])
+
+        doc, binary = character(flat)
+        with patch('glb_shapes.partners', wraps=partners) as match:
+            result = add_shapes(doc, binary, [('blink', *character(slope))])
+        self.assertEqual(result, {'eyes': ['blink']})
+        self.assertTrue(all(a != b for (a, b), _ in match.call_args_list))
+        self.assertNotIn('targets', doc['meshes'][0]['primitives'][0])
 
     def test_same_mesh_name_with_different_shapes(self):
         def pair(a, b):
@@ -136,6 +152,16 @@ class Shapes(unittest.TestCase):
         (base, grid), (new, other) = sheet(tilt), sheet(lambda x, y: (*turn(x, y)[:2], tilt(x, y)[2]))
         self.assertNotEqual(grid[:6], other[:6])
         self.assertEqual([other[c] for c in partners(base, new)], grid)
+
+    def test_partners_retry_a_flipped_quad_at_the_centre_of_a_fan(self):
+        # Point 0 is shared by the flipped quad and every triangle in the fan.
+        # Only the last turn of the quad puts it back at the centre.
+        fan = [p for i in range(3, 259) for p in (0, i, i + 1)]
+        base = [0, 1, 2, 0, 2, 3] + fan
+        new = [1, 2, 3, 1, 3, 0] + fan
+        self.assertEqual(partners(base, new), [5, 0, 1, 5, 1, 2] + list(range(6, len(base))))
+        new[-3] = -1
+        self.assertIsNone(partners(base, new))
 
     def test_another_mesh_has_no_partners(self):
         base = sheet(flat)[0]

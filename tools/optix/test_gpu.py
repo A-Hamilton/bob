@@ -1,6 +1,7 @@
 """Packing and failure tests, plus optional end-to-end GPU checks."""
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -90,6 +91,30 @@ class PackingTests(unittest.TestCase):
 
         out = _normals(tris.reshape(-1, 3), nrm, np.zeros(3, np.uint32), mats)
         self.assertFalse(np.any(out[9:]))
+
+    def test_invalid_dimensions(self):
+        data = read_scene(SCENE)
+        bad = (
+            (0, 32),
+            (-1, 32),
+            (64, 0),
+            (64, -1),
+            (math.nan, 32),
+            (64, math.nan),
+            (math.inf, 32),
+            (64, math.inf),
+            (-math.inf, 32),
+            (64, -math.inf),
+            (True, 32),
+            (64, True),
+            (False, 32),
+            (64, False),
+            (np.bool_(True), 32),
+            (64, np.bool_(True)),
+        )
+        for width, height in bad:
+            with self.subTest(width=width, height=height), self.assertRaisesRegex(ValueError, "positive finite"):
+                prepare(data, width, height)
 
     def test_invalid_geometry(self):
         data = read_scene(SCENE)

@@ -11,6 +11,7 @@ Read `src/` from `lib.rt` through `alloc.rt`, `local.rt`, `recent.rt`, `abandone
 - **Four empty segments stay mapped, not up to 64.** Pictures of a film need the same ones again, and more only raised the peak.
 - **A growing large block gets what was asked for.** The library may hand it a kept mapping of up to 16 MiB with room to grow. For a few lists at a time that was most of the memory of a small film.
 - **A zeroed block of 8 KiB to 256 KiB is cleared by writing,** not cut from pages that are known to be still zeros.
+- **Taking or freeing a block is a call with only its size (and the block),** where the alignment is at most 16, as nearly all are. It is known at each such place, which then needs no code to pass it on.
 - Slow paths are kept out of line (`#[inline(never)]`).
 
 ## Limits

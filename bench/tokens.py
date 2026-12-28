@@ -174,6 +174,8 @@ class Count:
         self.count, self.read, self.back, self.wrote = count, 0, 0, 0
 
     def picture(self, png):
+        if len(png) < 24:
+            raise ValueError("PNG too short to read dimensions")
         w, h = struct.unpack(">II", png[16:24])
         self.back += round(w * h / 750)
 
@@ -207,7 +209,7 @@ def shell(side, job, d):
             png = os.path.join(d, "s.png")
             RUNS[key] = r, open(png, "rb").read(24) if "s.png" in argv else None
         r, png = RUNS[key]
-        if png:
+        if png is not None:
             c.picture(png)
         n = c.count(r.stderr + r.stdout)
         if reading:

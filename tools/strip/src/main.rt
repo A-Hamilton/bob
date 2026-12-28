@@ -5,14 +5,17 @@
 //   the segment is writable and reserves more memory than it reads from the file: the loader fills
 //   the rest of its memory with zeros.
 // - The page of the table of relocations, when the table fits behind the headers: see `join`.
+// - The writable data, which are nearly all zeros, when what they hold fits there too: see `sow`.
 
 #![targets("x86_64-linux")]
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_PHDR: u32 = 6;
+const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const SHF_ALLOC: u64 = 2;
+const SHF_EXECINSTR: u64 = 4;
 const SHT_NOBITS: u32 = 8;
 const DT_RELA: u64 = 7;
 const DT_RELASZ: u64 = 8;
@@ -53,6 +56,8 @@ fn strip(mut b: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     let mut end = phoff.checked_add(phentsize.checked_mul(phnum).ok_or(bad)?).ok_or(bad)?;
     // The loadable segment that reaches furthest into the file.
     let mut last: Option<usize> = None;
+    // The bytes of the section with the code; 0 if there are more.
+    let mut code: Option<usize> = None;
     let mut i = 0;
     while i < phnum {
         let h = phoff + i * phentsize;
@@ -75,11 +80,11 @@ fn strip(mut b: Vec<u8>) -> Result<Vec<u8>, &'static str> {
         let offset = word(&b, h + 8, 8).ok_or(bad)? as usize;
         let filesz = word(&b, h + 32, 8).ok_or(bad)?;
         let memsz = word(&b, h + 40, 8).ok_or(bad)?;
-        if flags & PF_W != 0 && memsz > filesz {
+        let shoff = word(&b, 40, 8).ok_or(bad)? as usize;
+        let shnum = word(&b, 60, 2).ok_or(bad)? as usize;
+        if flags & PF_W != 0 && memsz > filesz && shoff != 0 && shnum != 0 {
             // Where the contents of the sections in this segment end.
-            let shoff = word(&b, 40, 8).ok_or(bad)? as usize;
             let shentsize = word(&b, 58, 2).ok_or(bad)? as usize;
-            let shnum = word(&b, 60, 2).ok_or(bad)? as usize;
             let mut used = offset;
             let mut i = 0;
             while i < shnum {
@@ -87,7 +92,11 @@ fn strip(mut b: Vec<u8>) -> Result<Vec<u8>, &'static str> {
                 let kind = word(&b, s + 4, 4).ok_or(bad)? as u32;
                 let sflags = word(&b, s + 8, 8).ok_or(bad)?;
                 let start = word(&b, s + 24, 8).ok_or(bad)? as usize;
-                let stop = start.checked_add(word(&b, s + 32, 8).ok_or(bad)? as usize).ok_or(bad)?;
+                let size = word(&b, s + 32, 8).ok_or(bad)?;
+                let stop = start.checked_add(size as usize).ok_or(bad)?;
+                if sflags & SHF_EXECINSTR != 0 {
+                    code = if code.is_none() { Some(size as usize) } else { Some(0) };
+                }
                 if sflags & SHF_ALLOC != 0 && kind != SHT_NOBITS && start >= offset && stop <= end && stop > used {
                     used = stop;
                 }
@@ -105,7 +114,8 @@ fn strip(mut b: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     set(&mut b, 40, 8, 0);
     set(&mut b, 60, 2, 0);
     set(&mut b, 62, 2, 0);
-    Ok(join(&b).unwrap_or(b))
+    let b = join(&b).unwrap_or(b);
+    Ok(code.and_then(|n| sow(&b, n)).unwrap_or(b))
 }
 
 /// The same program in one page less, if it is laid out as Rattle's linker does: a page of headers
@@ -133,6 +143,9 @@ fn join(b: &[u8]) -> Option<Vec<u8>> {
             used = at.checked_add(word(b, h + 32, 8)? as usize)?;
             let mut d = at;
             while d < used {
+                if d.checked_add(16)? > used {
+                    return None;
+                }
                 let value = word(b, d + 8, 8)? as usize;
                 match word(b, d, 8)? {
                     DT_RELA => {
@@ -206,6 +219,102 @@ fn join(b: &[u8]) -> Option<Vec<u8>> {
         i += 1;
     }
     out.drain(PAGE..PAGE + gap);
+    Some(out)
+}
+
+/// The same program without its writable data in the file, for what `join` made: the segment of the
+/// headers, one of constants, the code, the data. The data are zeros but for some small numbers, so
+/// the loader makes the whole segment of zeros, and the program starts at a few instructions behind
+/// the table of relocations that write the numbers, then go on where it began before. These read
+/// a list of pairs of bytes: how many zeros to pass over, and what comes then. The file ends with
+/// the last byte of the code, which is `size` bytes. The first page has to be executable for this.
+fn sow(b: &[u8], size: usize) -> Option<Vec<u8>> {
+    let phoff = word(b, 32, 8)? as usize;
+    let phnum = word(b, 56, 2)? as usize;
+    if word(b, 54, 2)? as usize != SEGMENT {
+        return None;
+    }
+    let mut loads = Vec::new();
+    let mut i = 0;
+    while i < phnum {
+        let h = phoff + i * SEGMENT;
+        if word(b, h, 4)? as u32 == PT_LOAD {
+            loads.push(h);
+        }
+        i += 1;
+    }
+    let (first, code, data) = match loads.as_slice() {
+        [first, _, code, data] => (*first, *code, *data),
+        _ => return None,
+    };
+    let start = word(b, data + 8, 8)? as usize;
+    let from = word(b, code + 8, 8)? as usize;
+    let pages = start.checked_sub(from)?;
+    // The headers' segment is the first page, the code ends where the data start, and these are
+    // the last in the file and take whole pages in memory from their first address on.
+    if word(b, first + 8, 8)? != 0
+        || word(b, first + 16, 8)? != 0
+        || word(b, code + 4, 4)? as u32 & (PF_X | PF_W) != PF_X
+        || word(b, data + 4, 4)? as u32 & PF_W == 0
+        || word(b, code + 32, 8)? as usize != pages
+        || word(b, code + 40, 8)? as usize != pages
+        || size > pages
+        || pages - size >= PAGE
+        || start.checked_add(word(b, data + 32, 8)? as usize)? != b.len()
+        || word(b, data + 16, 8)? as usize % PAGE != 0
+    {
+        return None;
+    }
+    let mut list: Vec<u8> = Vec::new();
+    let (mut count, mut skip) = (0usize, 0usize);
+    for x in b.get(start..)? {
+        if *x == 0 && skip < 255 {
+            skip += 1;
+        } else {
+            list.push((skip & 0xff) as u8);
+            list.push(*x);
+            count += 1;
+            skip = 0;
+        }
+    }
+    let at = (word(b, first + 32, 8)? as usize).checked_add(15)? / 16 * 16;
+    let mut out = b.to_vec();
+    let mut more = vec![
+        0x48, 0x8d, 0x35, 0, 0, 0, 0, // lea rsi, [rip + list]
+        0x48, 0x8d, 0x3d, 0, 0, 0, 0, // lea rdi, [rip + data]
+        0xb9, 0, 0, 0, 0, // mov ecx, count
+        0xac, // again: lodsb
+        0x0f, 0xb6, 0xc0, // movzx eax, al
+        0x48, 0x01, 0xc7, // add rdi, rax
+        0xa4, // movsb
+        0xe2, 0xf6, // loop again
+        0xe9, 0, 0, 0, 0, // jmp to where it began
+    ];
+    let own = more.len();
+    let total = at.checked_add(own)?.checked_add(list.len())?;
+    if count == 0 || total > PAGE || b.get(at..total)?.iter().any(|x| *x != 0) {
+        return None;
+    }
+    set(&mut more, 3, 4, (own - 7) as u64);
+    set(&mut more, 10, 4, word(b, data + 16, 8)?.checked_sub(at as u64 + 14)?);
+    set(&mut more, 15, 4, count as u64);
+    set(&mut more, own - 4, 4, word(b, 24, 8)?.checked_sub((at + own) as u64)?);
+    more.append(&mut list);
+    let mut i = 0;
+    while i < more.len() {
+        *out.get_mut(at + i)? = *more.get(i)?;
+        i += 1;
+    }
+    set(&mut out, 24, 8, at as u64);
+    let flags = word(b, first + 4, 4)?;
+    set(&mut out, first + 4, 4, flags | PF_X as u64);
+    set(&mut out, first + 32, 8, total as u64);
+    set(&mut out, first + 40, 8, total as u64);
+    set(&mut out, data + 8, 8, 0);
+    set(&mut out, data + 32, 8, 0);
+    set(&mut out, code + 32, 8, size as u64);
+    set(&mut out, code + 40, 8, size as u64);
+    out.truncate(from + size);
     Some(out)
 }
 

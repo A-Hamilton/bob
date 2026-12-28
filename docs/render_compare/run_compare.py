@@ -38,6 +38,8 @@ def run(cmd):
         sys.exit('%s timed out after %g s (set COMPARE_TIMEOUT to change)' % (cmd[0], TIMEOUT))
     except OSError as e:
         sys.exit('cannot run %s: %s (build bob with: bazel build //:bob, or set BOB)' % (cmd[0], e))
+    if p.returncode:
+        sys.exit('%s exited %d:\n%s' % (cmd[0], p.returncode, (p.stdout + p.stderr)[-2000:]))
     return time.perf_counter() - t, p.stdout + p.stderr
 
 
@@ -47,16 +49,20 @@ def loadavg():
 
 def main():
     spp, reps = arg('--spp', 64), arg('--reps', 2)
-    src = open(os.path.join(HERE, 'scene.pipe')).read()
+    with open(os.path.join(HERE, 'scene.pipe')) as f:
+        src = f.read()
     res = {'spp': spp, 'reps': reps, 'size': '640x480', 'threads': 4, 'load_before': loadavg(), 'runs': {}}
     for dn in (0, 1):
         tag = 'denoised' if dn else 'raw'
         pipe = os.path.join(HERE, '_scene_%s.pipe' % tag)
-        open(pipe, 'w').write(src.replace('tonemap="none")', 'tonemap="none", threads=4, denoise=%s)' % ('true' if dn else 'false')))
         bob_png = os.path.join(HERE, 'bob_%s.png' % tag)
         cy_png = os.path.join(HERE, 'cycles_%s.png' % tag)
         r = {'bob_wall': [], 'bob_render': [], 'blender_wall': [], 'blender_render': []}
+        wrote = False
         try:
+            with open(pipe, 'w') as f:
+                wrote = True
+                f.write(src.replace('tonemap="none")', 'tonemap="none", threads=4, denoise=%s)' % ('true' if dn else 'false')))
             for _ in range(reps):
                 w, out = run([BOB, 'eval', '--render', bob_png, '--spp', str(spp), pipe])
                 m = re.search(r'trace=([\d.]+)ms denoise=([\d.]+)ms', out)
@@ -72,7 +78,7 @@ def main():
                     sys.exit('blender produced no RENDER_SECONDS line; last output:\n' + out[-2000:])
                 r['blender_render'].append(float(bm.group(1)))
         finally:
-            if os.path.exists(pipe):
+            if wrote and os.path.exists(pipe):
                 os.remove(pipe)
         res['runs'][tag] = r
         try:
@@ -91,7 +97,8 @@ def main():
         except ImportError:
             pass
     res['load_after'] = loadavg()
-    json.dump(res, open(os.path.join(HERE, 'results.json'), 'w'), indent=1)
+    with open(os.path.join(HERE, 'results.json'), 'w') as f:
+        json.dump(res, f, indent=1)
     print(json.dumps(res, indent=1))
 
 

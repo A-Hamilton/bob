@@ -6,8 +6,8 @@ driver of the card and nothing else, but on Linux with an AMD card also ROCm's H
 Linux has to be glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9 and what came after.
 
 ```sh
-curl -LO https://github.com/Bndrwe/bob/releases/download/v1.3.2/bob-gpu-linux-x86_64
-curl -LO https://github.com/Bndrwe/bob/releases/download/v1.3.2/SHA256SUMS-gpu
+curl -LO https://github.com/Bndrwe/bob/releases/download/v1.3.3/bob-gpu-linux-x86_64
+curl -LO https://github.com/Bndrwe/bob/releases/download/v1.3.3/SHA256SUMS-gpu
 sha256sum -c --ignore-missing SHA256SUMS-gpu
 mkdir -p ~/.local/bin && install -m 755 bob-gpu-linux-x86_64 ~/.local/bin/bob-gpu
 ```
@@ -15,7 +15,7 @@ mkdir -p ~/.local/bin && install -m 755 bob-gpu-linux-x86_64 ~/.local/bin/bob-gp
 On Windows, in PowerShell:
 
 ```powershell
-curl.exe -Lo bob-gpu.exe https://github.com/Bndrwe/bob/releases/download/v1.3.2/bob-gpu-windows-x86_64.exe
+curl.exe -Lo bob-gpu.exe https://github.com/Bndrwe/bob/releases/download/v1.3.3/bob-gpu-windows-x86_64.exe
 .\bob-gpu.exe devices
 ```
 
@@ -70,13 +70,14 @@ Without a card of your own, open [colab.ipynb](colab.ipynb) in Google Colab and 
 | AMD RX 7000 (RDNA 3) | only compiled. [Another HIP renderer for Bob](https://github.com/Bndrwe/bob/pull/104) ran on an RX 7900 XTX in WSL | a first run |
 | AMD Radeon 880M (RDNA 3.5, gfx1150), Ubuntu, HIP 7.1 | [`check` passed](https://github.com/Bndrwe/bob/issues/112#issuecomment-8022042466) as reported by users, version 1.2.1: 16 comparisons with the CPU's pictures and 3 repeats | |
 | The other AMD Radeon 800M and Ryzen AI (RDNA 3.5) | only compiled | a first run |
-| AMD RX 6000 (RDNA 2) | only compiled. [Another HIP renderer for Bob](https://github.com/Bndrwe/bob/pull/127) ran on an RX 6900 XT in Windows, and this one makes its calls the same way | a first run |
+| AMD Radeon RX 6900 XT (RDNA 2, gfx1030), Windows 11, HIP 6.4 | The Windows release of 1.3.2 [passed `check`](https://github.com/Bndrwe/bob/pull/252) in 16 CPU comparisons and 3 repeats | |
+| The other AMD RX 6000 cards (RDNA 2) | only compiled | a first run |
 | AMD RX 5000 (RDNA 1), Vega, Instinct MI25 to MI300 | only compiled. ROCm does not support all of them itself | a first run |
-| AMD on Windows | the program runs under Wine with the stand-in below, and its pictures have the same bytes as on Linux | a first run with a real driver |
+| AMD on Windows | `check` passed with a real driver on the RX 6900 XT. [Another HIP renderer for Bob](https://github.com/Bndrwe/bob/pull/127) also ran on that card. Under Wine the stand-in gives the same pictures as on Linux | more cards |
 | AMD in WSL | not tried | a first run |
 
-**This code has run on one AMD card, a Radeon 880M on Linux.** Users reported it; we have not seen the card ourselves.
-AMD on Windows and all other kinds of AMD card have not run yet, so AMD is still experimental. What is known without a
+**Users have reported that `check` passed on a Radeon 880M on Linux and a Radeon RX 6900 XT on Windows 11.**
+AMD is still experimental until more kinds of card have run. What is known without a
 card: there is code for 30 kinds from Vega (gfx900) to RDNA 4 (gfx1201), and it asks for nothing that is missing; the
 calls are those in the headers of HIP 5.0 to 7; and they work with the stand-in. The Instinct MI350 is not among them:
 the compiler used does not know it.

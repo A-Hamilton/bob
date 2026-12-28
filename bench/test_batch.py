@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BOB = os.path.abspath(os.environ.get("BOB", os.path.join(ROOT, "bazel-bin", "bob")))
@@ -47,6 +48,71 @@ def report(line):
     return j
 
 
+def png_width(path):
+    with open(path, "rb") as f:
+        header = f.read(20)
+    return struct.unpack(">I", header[16:20])[0] if len(header) == 20 else None
+
+
+def same_glb(a, b):
+    with open(a, "rb") as first, open(b, "rb") as second:
+        return first.read() == second.read()
+
+
+def test_files_that_scripts_share(d):
+    # What one script has read serves the next. A model that has been written to in between, and a picture that
+    # could not be read, do not.
+    def png(name, rows, cut=False):
+        z = zlib.compress(b"".join(b"\0" + r for r in rows), 0)
+        part = lambda tag, b: struct.pack(">I", len(b)) + tag + b + struct.pack(">I", zlib.crc32(tag + b))
+        head = struct.pack(">IIBBBBB", len(rows[0]) // 3, len(rows), 8, 2, 0, 0, 0)
+        z = part(b"IDAT", z[:20] if cut else z)
+        with open(os.path.join(d, name), "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", head) + z + part(b"IEND", b""))
+
+    png("red.png", [bytes([200, 9, 9, 9, 200, 9] * 8)] * 16)
+    png("cut.png", [bytes([200, 9, 9, 9, 200, 9] * 8)] * 16, True)
+    end = "camera((3,-4,3),(0,0,0))\nrender(size=(24,16),spp=2)\n"
+    made = os.path.join(d, "s", "made.obj")
+    scripts = {
+        "made": 'p = box(1) | mat("m",texture="red.png")\n' + end,
+        "one": f'p = load("{made}") | mat("m",texture="red.png")\n' + end,
+        "bad": 'p = box(1) | mat("m",texture="cut.png")\n' + end,
+        "bad2": 'p = box(1) | mat("m",texture="cut.png")\n' + end,
+        "two": f'p = load("{made}") | scale(1.5) | mat("m",texture="red.png")\n' + end,
+    }
+    paths = []
+    for name, text in scripts.items():
+        paths.append(os.path.join(d, name + ".pipe"))
+        with open(paths[-1], "w") as f:
+            f.write(text)
+    for out in ("s", "t"):
+        os.mkdir(os.path.join(d, out))
+    eval_ = ["eval", "--ext", "obj", "--ext", "png", "--out-dir"]
+
+    def run(out, *paths):
+        r = subprocess.run([BOB, *eval_, out, *paths], capture_output=True, text=True, cwd=d, timeout=300)
+        return [json.loads(x) for x in r.stdout.splitlines()] or [r.stderr]
+
+    run(os.path.join(d, "s"), paths[0])
+    together = run(os.path.join(d, "t"), *paths[1:])
+    alone = [run(os.path.join(d, "s"), p)[0] for p in paths[1:]]
+    check(len(together) == 4 and [r["ok"] for r in together] == [True, False, False, True]
+          and "cut.png" in together[2]["error"], "batch: a picture that is cut short is an error each time")
+    same = all(open(os.path.join(d, "s", f), "rb").read() == open(os.path.join(d, "t", f), "rb").read()
+               for f in ("one.png", "one.obj", "two.png", "two.obj"))
+    check(same and "cut.png" in str(alone[1]), "batch: files that scripts share give the same as runs of their own")
+    with open(paths[0], "w") as f:
+        f.write("p = box(3)\n")
+    third = os.path.join(d, "third.pipe")
+    with open(third, "w") as f:
+        f.write(f'p = load("{made}")\n')
+    for name in ("one", "two"):
+        os.remove(os.path.join(d, "s", name + ".obj"))
+    size = [r["parts"]["p"]["bbox_max"][0] for r in run(os.path.join(d, "s"), paths[1], paths[0], third)]
+    check(size == [0.5, 1.5, 1.5], "batch: a model that the batch wrote anew is read again")
+
+
 def test_frame_collision(d):
     # The still has the name of the second frame. Reject the later job
     # before writing even its GLB, and leave the next job runnable.
@@ -63,8 +129,7 @@ def test_frame_collision(d):
         rows = list(map(json.loads, lines.splitlines()))
         check(code == 1 and [r["ok"] for r in rows] == [True, False, True]
               and "cup_0001.png" in rows[1].get("error", ""), "batch: a frame and a still cannot share a file")
-        with open(os.path.join(out, "cup_0001.png"), "rb") as f:
-            width = struct.unpack(">I", f.read(20)[16:20])[0]
+        width = png_width(os.path.join(out, "cup_0001.png"))
         check(width == (32 if first == 0 else 16)
               and sorted(os.listdir(out)) == sorted(["cup_0001.png", "cup_0002.png", "cup_0002.glb"]
                                                     + (["cup.glb", "cup_0000.png"] if first == 0 else ["cup_0001.glb"])),
@@ -84,8 +149,7 @@ def test_frame_case(d):
         code, lines, _ = bob("eval", "--out-dir", out, "--ext", "png", *order)
         rows = list(map(json.loads, lines.splitlines()))
         if os.path.exists(os.path.join(out, "CHAIR_0000.png")):
-            with open(os.path.join(out, "chair_0000.png"), "rb") as f:
-                width = struct.unpack(">I", f.read(20)[16:20])[0]
+            width = png_width(os.path.join(out, "chair_0000.png"))
             check(code == 1 and [r["ok"] for r in rows] == [True, False]
                   and "batch already wrote" in rows[1]["error"] and width == (32 if order == paths else 16),
                   "batch: a change of case cannot overwrite the first picture")
@@ -111,8 +175,7 @@ def test_linked_outputs(d):
             return
         code, lines, _ = bob("eval", "--out-dir", out, "--ext", "png", *(os.path.join(d, n + ".pipe") for n in (first, second, "three")))
         rows = list(map(json.loads, lines.splitlines()))
-        with open(a, "rb") as f:
-            width = struct.unpack(">I", f.read(20)[16:20])[0]
+        width = png_width(a)
         check(code == 1 and [r["ok"] for r in rows] == [True, False, True] and "batch already wrote" in rows[1].get("error", "")
               and width == (16 if first == "one" else 24), "batch: a second name of a file cannot overwrite it")
 
@@ -143,6 +206,13 @@ def test_linked_frames(d):
               and not os.path.exists(os.path.join(out, "loop.glb"))
               and os.path.exists(os.path.join(out, "loop_0000.png")),
               "batch: a linked pair of frames fails before any write and reserves nothing")
+    # --render also writes numbered PNGs when a tool uses a temporary suffix.
+    for i in (0, 1):
+        os.link(one, os.path.join(out, f"still.png_{i:04d}.tmp"))
+    code, line, _ = bob("eval", "--json", "--render", os.path.join(out, "still.png.tmp"), paths[0])
+    with open(one, "rb") as f:
+        check(code == 1 and "same file" in json.loads(line).get("error", "") and f.read() == b"keep",
+              "batch: check linked frames with a temporary suffix")
 
 
 def test_repeated_output(d):
@@ -184,13 +254,13 @@ def test_partial_sequence(d):
     rows = list(map(json.loads, lines.splitlines()))
     check(code == 1 and [r["ok"] for r in rows] == [False] + [True] * 33 + [False, True]
           and "spin_0000.png" in rows[-2].get("error", ""), "batch: keep files from a partial sequence")
-    with open(os.path.join(out, "spin_0000.png"), "rb") as f:
-        check(struct.unpack(">I", f.read(20)[16:20])[0] == 32, "batch: first frame survives a later failure")
+    check(png_width(os.path.join(out, "spin_0000.png")) == 32, "batch: first frame survives a later failure")
 
 
 def main():
     d = tempfile.mkdtemp(prefix="bob_batch_test_")
     try:
+        test_files_that_scripts_share(d)
         test_frame_collision(d)
         test_frame_case(d)
         test_linked_outputs(d)
@@ -215,7 +285,7 @@ def main():
             glb = os.path.join(d, "b", stem + ".glb")
             ok = rep1 == report(line) and (c1 == 0) == json.loads(line)["ok"]
             if os.path.exists(one) or os.path.exists(glb):
-                ok = ok and open(one, "rb").read() == open(glb, "rb").read()
+                ok = ok and same_glb(one, glb)
             same += ok
             if not ok:
                 diffs.append(f)
@@ -223,13 +293,15 @@ def main():
 
         # --set replaces a top-level assignment; the result equals the edited script.
         p = os.path.join(d, "table.pipe")
-        open(p, "w").write(TABLE)
+        with open(p, "w") as f:
+            f.write(TABLE)
         edited = os.path.join(d, "edited.pipe")
-        open(edited, "w").write(TABLE.replace("w = 1.2", "w = 2").replace('"walnut"', '"steel"'))
+        with open(edited, "w") as f:
+            f.write(TABLE.replace("w = 1.2", "w = 2").replace('"walnut"', '"steel"'))
         a, b = os.path.join(d, "a.glb"), os.path.join(d, "e.glb")
         c1, o1, _ = bob("eval", "--json", "--set", "w=2", "--set", 'top="steel"', "--out", a, p)
         c2, o2, _ = bob("eval", "--json", "--out", b, edited)
-        check(c1 == 0 and report(o1) == report(o2) and open(a, "rb").read() == open(b, "rb").read(),
+        check(c1 == 0 and c2 == 0 and report(o1) == report(o2) and same_glb(a, b),
               "--set: same report and GLB as editing the script")
         c1, o1, _ = bob("eval", "--json", "--set", 'w=1;w=2;top="steel"', p)
         check(c1 == 0 and report(o1) == report(o2), "--set: several in one, the later wins")
@@ -247,7 +319,7 @@ def main():
         check(code == 1 and [r["ok"] for r in reps] == [True, True, False] and reps[1]["set"] == 'w=2;top="steel"',
               "--variant: one line each, a failing one does not stop the rest")
         check(sorted(os.listdir(os.path.join(d, "v"))) == ["table_0.glb", "table_1.glb"]
-              and open(os.path.join(d, "v", "table_1.glb"), "rb").read() == open(b, "rb").read(),
+              and same_glb(os.path.join(d, "v", "table_1.glb"), b),
               "--variant: <stem>_<k>.glb, byte-identical to the edited script")
         code, out, _ = bob("eval", "--variant", "w=0.8", "--variant", "w=2", "-", stdin=TABLE)
         reps = [json.loads(x) for x in out.splitlines()]

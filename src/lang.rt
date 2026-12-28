@@ -339,7 +339,6 @@ impl Parser {
         Expr::Num(rl(0.0))
     }
     /// Goes a level deeper, if that isn't too deep.
-    #[inline(never)]
     fn enter(&mut self) -> bool {
         if self.depth > 200 {
             self.fail(words!(self.at(), m!(": recursion too deep")));
@@ -1033,7 +1032,7 @@ pub struct Scene {
     pub used: Vec<String>,
     /// Pictures the script names, read by the caller before rendering: the textures, in the
     /// order of `tex` (their paths), then the environment.
-    pub images: Vec<Img>,
+    pub images: Vec<Arc<Img>>,
     pub tex: Vec<String>,
     pub clips: Vec<Clip>,
     /// Metres a second that a ready-made motion of this clip covers.
@@ -1222,7 +1221,6 @@ pub struct Func {
 
 #[derive(Drop)]
 pub struct Interp {
-    pub scene: Scene,
     vars: Vec<(String, Value)>,
     /// Shared, so a call holds its function without copying the body.
     funcs: Vec<std::rc::Rc<Func>>,
@@ -1234,7 +1232,7 @@ pub struct Interp {
     /// Where the innermost failed call is, for the error.
     err_at: Option<Pos>,
     /// Mesh files read by the CLI, keyed by their path.
-    pub assets: Vec<Loaded>,
+    pub assets: Vec<Box<Loaded>>,
     /// Mesh paths the script asked for that are not loaded yet, with their line.
     pub missing_assets: Vec<(String, usize)>,
     /// Whether a self-crossing outline is an error (`--strict`, the default) or a warning.
@@ -1274,6 +1272,8 @@ pub struct Interp {
     /// Whether to put parts in `kept`: when the script runs for several frames, and not inside a
     /// function or a comprehension, where a place in the script has more than one value.
     pub keep: bool,
+    /// 1 if there is --set: what comes with it is on the first line of a text of its own, so that line is not kept.
+    pub set: u32,
     /// Parts that come out the same in every frame, each with the variables that hold a part and were
     /// read for it, and where the script makes them.
     kept: Vec<(String, Shared)>,
@@ -1289,6 +1289,7 @@ pub struct Interp {
     moved: String,
     /// The variables with a part that were read.
     read: String,
+    pub scene: Scene,
 }
 
 #[derive(Drop)]
@@ -2001,7 +2002,7 @@ fn z_sections(xs: &Vec<Value>) -> Vec<(Real, Vec<(Real, Real)>)> {
     let mut zs: Vec<(Real, Vec<(Real, Real)>)> = Vec::new();
     for x in xs {
         if let Value::List(p) = x {
-            if let (2, Value::Num(z)) = (p.len(), p.at(0)) {
+            if let (2, Some(Value::Num(z))) = (p.len(), p.first()) {
                 if let Some(q) = to_pts2(p.at(1)) {
                     zs.put((*z, q));
                     let mut i = zs.len() - 1;
@@ -2020,6 +2021,7 @@ fn z_sections(xs: &Vec<Value>) -> Vec<(Real, Vec<(Real, Real)>)> {
 }
 
 /// One number, or a list of numbers; `dflt` when absent.
+#[inline(never)]
 fn nums(v: Option<&Value>, dflt: Real) -> Option<Vec<Real>> {
     match v {
         None => Some(one(dflt)),
@@ -2194,7 +2196,7 @@ pub fn once(warn: &mut Vec<String>, w: String) {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), defs: [1, 1], texts: Vec::new(), moving: false, swings: Vec::new(), pick: 0, posing: false, still: false, clip: 0, again: 0, asked: None, push: V3::zero(), inst: false, keep: false, kept: Vec::new(), kept_at: Vec::new(), owed: Vec::new(), named: String::new(), more: false, timed: false, moved: String::new(), read: String::new() }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), defs: [1, 1], texts: Vec::new(), moving: false, swings: Vec::new(), pick: 0, posing: false, still: false, clip: 0, again: 0, asked: None, push: V3::zero(), inst: false, keep: false, set: 0, kept: Vec::new(), kept_at: Vec::new(), owed: Vec::new(), named: String::new(), more: false, timed: false, moved: String::new(), read: String::new() }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -2217,7 +2219,6 @@ impl Interp {
     }
 
     /// Forgets the variables, which hold a copy of each part, once the script has run.
-    #[inline(never)]
     pub fn forget(&mut self) {
         self.vars.clear();
     }
@@ -2561,6 +2562,7 @@ impl Interp {
         m
     }
 
+    #[inline(never)]
     fn eval(&mut self, e: &Expr) -> Result<Value, Fail> {
         if self.eval_depth > 1000 {
             return Err(m!("recursion too deep").fail());
@@ -2568,8 +2570,7 @@ impl Interp {
         self.eval_depth = self.eval_depth.plus(1);
         let r = match e {
             Expr::Num(v) => Ok(Value::Num(*v)),
-            // What comes with --set is on the first line of a text of its own.
-            Expr::Call(_, at, _) | Expr::Bin(_, _, _, at) if self.keep && at.0 > 1 => self.eval_kept(e, *at),
+            Expr::Call(_, at, _) | Expr::Bin(_, _, _, at) if self.keep && at.0 > self.set => self.eval_kept(e, *at),
             _ => self.eval_inner(e),
         };
         self.eval_depth = self.eval_depth.minus(1);
@@ -3198,6 +3199,7 @@ impl Interp {
     }
 
     /// The pose that this statement gives jiggle() at the time set now.
+    #[inline(never)]
     fn pose_then(&mut self) -> Result<Value, Fail> {
         let done = std::mem::take(&mut self.done);
         let keep = std::mem::replace(&mut self.keep, false);
@@ -3550,8 +3552,23 @@ impl Interp {
                     let from = known_unit(a.word(99, w!("from"), if f.unit.is_empty() { "mm" } else { &f.unit }))?;
                     let to = known_unit(a.word(99, w!("to"), &from))?;
                     let k = unit_mm(&from) / unit_mm(&to);
-                    for (n, m) in &f.parts {
-                        self.scene.set_part(n, shared(m.transformed(&Mat::scale(V3::splat(k)))), None);
+                    for (i, p) in f.parts.iter().enumerate() {
+                        // A part of more than one colour comes as one part for each.
+                        let (mut j, mut nth) = (0, 0);
+                        while j <= f.shades.len() {
+                            let s = f.shades.get(j);
+                            j = j.up();
+                            let (mut name, m) = match s {
+                                Some(s) if s.0 >> 24 == i => {
+                                    nth = nth.up();
+                                    (cat!(p.0, "_color", nth), &s.1)
+                                }
+                                None if nth == 0 => (st(&p.0), &p.1),
+                                _ => continue,
+                            };
+                            self.scene.set_part(&name, shared(m.transformed(&Mat::scale(V3::splat(k)))), None);
+                            free!(name);
+                        }
                     }
                     self.scene.units = to;
                 }
@@ -4171,7 +4188,6 @@ fn bone_at(r: &Rig, fname: &str, w: &str) -> Result<usize, Fail> {
 }
 
 /// The skeleton in a value.
-#[inline(never)]
 pub fn rig_of(v: &Value) -> Option<&Rig> {
     match v { Value::Rig(r) => Some(r), _ => None }
 }
@@ -5257,7 +5273,6 @@ fn math_fn(k: usize, name: &str, a: &Args) -> Result<Option<Value>, Fail> {
 }
 
 /// The loops of a sketch: a list of points, or a list of loops or sketches.
-#[inline(never)]
 fn loops_of(v: &Value) -> Option<flat::Loops> {
     let mut out = Vec::new();
     if add_loops(v, &mut out) && !out.is_empty() { Some(out) } else { None }
@@ -5557,7 +5572,7 @@ fn extruded(a: &Args, z0: Real, z1: Real, strict: bool, warn: &mut Vec<String>, 
     ok.map(|_| m)
 }
 
-fn primitive(name: &str, a: &Args, assets: &mut Vec<Loaded>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool, warn: &mut Vec<String>) -> Result<Option<BoxMesh>, Fail> {
+fn primitive(name: &str, a: &Args, assets: &mut Vec<Box<Loaded>>, missing: &mut Vec<(String, usize)>, line: usize, strict: bool, warn: &mut Vec<String>) -> Result<Option<BoxMesh>, Fail> {
     let k = which(name, "box cube cyl cylinder cone sphere uvsphere icosphere torus pipe tube_cyl revolve lathe extrude2d prism polygon ngon tube sweep loft sheet arc_tube terrain text3d text plane gear thread helix load import");
     let mut m = match k {
         /* box cube */ 0 | 1 => {
@@ -5760,7 +5775,7 @@ fn primitive(name: &str, a: &Args, assets: &mut Vec<Loaded>, missing: &mut Vec<(
 
 /// The file that load() names, or None if it is still to be read, which `missing` then says.
 #[inline(never)]
-fn loaded<'a>(a: &Args, assets: &'a Vec<Loaded>, missing: &mut Vec<(String, usize)>, line: usize) -> Result<Option<&'a Loaded>, Fail> {
+fn loaded<'a>(a: &Args, assets: &'a Vec<Box<Loaded>>, missing: &mut Vec<(String, usize)>, line: usize) -> Result<Option<&'a Loaded>, Fail> {
     let pv = match a.kw(w!("path")) {
         Some(v) => Some(v),
         None => match a.kw(w!("file")) {
@@ -5773,11 +5788,11 @@ fn loaded<'a>(a: &Args, assets: &'a Vec<Loaded>, missing: &mut Vec<(String, usiz
         Some(Value::Sym(s)) => st(s),
         _ => return Err(m!("load: missing path string").fail()),
     };
-    let f = assets.iter().find(|f| f.path == path);
-    if f.is_none() {
-        missing.push((path, line));
+    let f = assets.iter().find(|f| f.how == 0 && is(&f.path, &path));
+    if f.is_none() && !missing.iter().any(|m| is(&m.0, &path)) {
+        missing.put((path, line));
     }
-    Ok(f)
+    Ok(f.map(|f| &**f))
 }
 
 /// thread(r_minor, r_major=1.15 r_minor, pitch=0.3 r_minor, turns=4, segs=28): Sculta's screw
@@ -6094,6 +6109,7 @@ pub fn spec_text(t: &str) -> String {
 }
 
 /// Whether `s` has `t`, or more than one of it (`windows`), with no letter, digit or _ beside it.
+#[inline(never)]
 fn has_word(s: &str, t: &str) -> bool {
     let b = s.as_bytes();
     let part = |i: usize| b.get(i).is_some_and(|c| is_id_start(*c) || is_digit(*c));

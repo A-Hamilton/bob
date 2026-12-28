@@ -18,12 +18,18 @@ impl Big {
         let mut b = Big(Vec::new());
         b.scale(1, n >> 32);
         b.scale(1 << 32, n & 0xffff_ffff);
+        b.grow(k, times);
+        b
+    }
+
+    /// Makes it `self * k^times`, or leaves it for `times` below 1.
+    #[inline(never)]
+    fn grow(&mut self, k: u64, times: i32) {
         let mut i = 0;
         while i < times {
-            b.scale(k, 0);
+            self.scale(k, 0);
             i = i.up();
         }
-        b
     }
 
     /// Makes it `self * k + c`, for `k` up to 2^32 and `c` below that.
@@ -369,9 +375,9 @@ pub fn parse_f64(s: &str) -> Option<f64> {
     let b = s.as_bytes();
     let c = byte(b, 0);
     let mut i = if c == b'-' || c == b'+' { 1usize } else { 0 };
-    // The digits from the first that isn't 0, also as a number while they fit, and the power
-    // of ten that they are to be multiplied by.
-    let mut digits = Vec::new();
+    // How many digits there are from the first that isn't 0, them as a number while they fit, and the
+    // power of ten that they are to be multiplied by.
+    let mut n = 0usize;
     let (mut d, mut e, mut any, mut dot) = (0u64, 0i32, false, false);
     loop {
         let c = byte(b, i);
@@ -380,17 +386,13 @@ pub fn parse_f64(s: &str) -> Option<f64> {
         } else if c >= b'0' && c <= b'9' {
             any = true;
             let v = (c - b'0') as u64;
-            if digits.len() < 800 {
-                if v > 0 || !digits.is_empty() {
-                    digits.put(v);
+            if n < 800 {
+                if v > 0 || n > 0 {
+                    n = n.wrapping_add(1);
                     d = d.wrapping_mul(10).wrapping_add(v);
                 }
                 e = e.wrapping_sub(dot as i32);
             } else {
-                // Too far down to matter, but for not being 0.
-                if v > 0 {
-                    (*digits.at_mut(799)) = 1;
-                }
                 e = e.wrapping_add(!dot as i32);
             }
         } else {
@@ -422,12 +424,11 @@ pub fn parse_f64(s: &str) -> Option<f64> {
         if i != b.len() {
             return None;
         }
-        let n = digits.len();
         let size = e.wrapping_add((n & 1023) as i32);
         if n > 0 && size > 310 {
             x = f64::INFINITY;
         } else if n > 0 && size > -330 {
-            x = if n <= 19 && e >= -27 && e <= 27 { scaled(d, e) } else { exact(&digits, e) };
+            x = if n <= 19 && e >= -27 && e <= 27 { scaled(d, e) } else { exact(b, e) };
         }
     } else {
         let w = lower(s.get(i..).unwrap_or(""));
@@ -442,31 +443,35 @@ pub fn parse_f64(s: &str) -> Option<f64> {
     Some(if c == b'-' { -x } else { x })
 }
 
-/// The nearest number to any digits times `10^e`.
+/// The nearest number to the digits of `b` up to an `e`, times `10^e`.
 #[inline(never)]
-fn exact(digits: &Vec<u64>, e: i32) -> f64 {
-    let mut a = Big(Vec::new());
-    for v in digits {
-        a.scale(10, *v);
+fn exact(b: &[u8], e: i32) -> f64 {
+    let (mut a, mut last, mut n) = (Big(Vec::new()), 0, 0usize);
+    for c in b {
+        crate::math::calm();
+        let v = c.wrapping_sub(b'0') as u64;
+        if *c | 32 == b'e' {
+            break;
+        }
+        if v > 9 {
+            continue;
+        }
+        if n < 800 {
+            a.scale(10, last);
+            last = v;
+            n = n.wrapping_add((n > 0 || v > 0) as usize);
+        } else if v > 0 {
+            // Too far down to matter, but for not being 0.
+            last = 1;
+        }
     }
-    let mut i = 0;
-    while i < e {
-        a.scale(10, 0);
-        i = i.up();
-    }
+    a.scale(10, last);
+    a.grow(10, e);
     let mut b = Big::new(1, 10, e.wrapping_neg());
     // `a / b` between 1/2 and 2, then its first 64 bits.
     let k = b.bits().wrapping_sub(a.bits());
-    let mut i = 0;
-    while i < k {
-        a.scale(2, 0);
-        i = i.up();
-    }
-    let mut i = 0;
-    while i > k {
-        b.scale(2, 0);
-        i -= 1;
-    }
+    a.grow(2, k);
+    b.grow(2, k.wrapping_neg());
     let mut q = 0u64;
     for i in 0..64 {
         q = q << 1 | a.take(&b) as u64;

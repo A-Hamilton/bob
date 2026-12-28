@@ -38,9 +38,16 @@ def run(binary, path):
         try:
             d = json.loads(out.stdout)
         except Exception:
-            return {"ok": False, "error": out.stderr[-300:]}
+            detail = out.stderr.strip() or out.stdout.strip()
+            err = detail[-300:] if detail else (f"exit {out.returncode}" if out.returncode else "empty output")
+            return {"ok": False, "error": err}
         if not isinstance(d, dict):
             return {"ok": False, "error": "bad JSON output: " + out.stdout[:300]}
+        if d.get("ok") is False:
+            return d
+        if out.returncode != 0:
+            detail = out.stderr.strip() or out.stdout.strip()
+            return {"ok": False, "error": (detail or f"exit {out.returncode}")[-300:]}
         times.append(d.get("elapsed_ms", 0.0))
         best = d
     best["elapsed_ms"] = statistics.median(times)
@@ -54,7 +61,8 @@ def main():
     ratios = []
     layout = []
     for t in tasks:
-        src = open(t).read()
+        with open(t) as f:
+            src = f.read()
         name = last_name(src)
         b = run(BOB, t)
         s = run(SCULTA, t)

@@ -1,7 +1,7 @@
 //! Which renderer a scene gets: the cards, the choice on the command line, and what still needs the CPU.
 use super::bridge;
 use crate::process;
-use super::{Hair, Held, Image, Mesh, Real, Rows, Scene};
+use super::{Hair, Held, Image, Mesh, Past, Real, Scene};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Without a flag, a GPU renders if there is one.
@@ -27,7 +27,7 @@ pub fn devices() -> String {
 
 /// Bob's `render`. If nobody asked for a card, one that fails leaves this picture and the rest to the CPU.
 #[allow(clippy::too_many_arguments)]
-pub fn render(sc: &Scene, parts: &Vec<&Mesh>, gpu: bool, clock: &dyn Fn(std::time::Instant) -> Real, start: std::time::Instant, sum: &mut Rows, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Result<Image, String> {
+pub fn render(sc: &Scene, parts: &Vec<&Mesh>, gpu: bool, clock: &dyn Fn(std::time::Instant) -> Real, start: std::time::Instant, sum: &mut Past, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Result<Image, String> {
     static LOST: AtomicBool = AtomicBool::new(false);
     let gpu = gpu && !LOST.load(Ordering::Relaxed);
     let image = super::render_on(sc, parts, gpu, clock, start, sum, moment, last, held, hair);
@@ -75,7 +75,7 @@ fn separate_files(dir: &str, stems: &std::collections::HashSet<String>, exts: &[
         }
         if stems.contains(base) {
             // A dangling link can start resolving when another worker writes.
-            if entry.file_type().ok()?.is_symlink() || !files.insert(crate::cli::path_key(entry.path().to_str()?)) {
+            if entry.file_type().ok()?.is_symlink() || !files.insert(crate::cli::path_key(entry.path().to_str()?, false)) {
                 return None;
             }
         }
@@ -124,6 +124,9 @@ pub fn halves(scripts: &[String], variants: usize, exts: &[String], out_dir: &st
         return None;
     }
     let team = bridge::team();
+    if team.is_empty() {
+        return None;
+    }
     // Who holds the lock on its card's file has the card: two at once would only slow each other down.
     let turns: Vec<_> = team.iter().map(|n| std::env::temp_dir().join(format!("bob-gpu-{}-{n}", std::process::id()))).collect();
     for turn in &turns {

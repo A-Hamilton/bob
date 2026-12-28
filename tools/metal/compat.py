@@ -23,7 +23,9 @@ def translate(work: Path) -> None:
 
 # rustc has no fstat: its own way to ask for the disk and the number of a file.
 PLACE = """    use std::os::unix::fs::MetadataExt;
-    let stat = std::fs::metadata(path).map_or(vec![], |m| [m.dev(), m.ino()].map(u64::to_ne_bytes).concat());
+    let stat = std::fs::metadata(path).map_or(vec![], |m| {
+        [m.dev(), m.ino(), m.len(), m.mtime() as u64, m.mtime_nsec() as u64, m.ctime() as u64, m.ctime_nsec() as u64].map(u64::to_ne_bytes).concat()
+    });
     let there = !stat.is_empty();
 """
 
@@ -45,7 +47,7 @@ def convert(name: str, source: str) -> str:
     if name != "render":
         source = source.replace(" + Unconditional)", ")")
     # Unstable in rustc. The room is there, so it is the same as push.
-    source = re.sub(r"let _ = (\w+)\.push_within_capacity\(", r"\1.push(", source)
+    source = re.sub(r"let _ = ([\w.]+)\.push_within_capacity\(", r"\1.push(", source)
     source = re.sub(r"^( *)(while .+) && (\w+)\.push_within_capacity\((\w+)\)\.is_ok\(\) \{$", r"\1\2 {\n\1    \3.push(\4);", source, flags=re.M)
     if name in ("main", "kernel"):
         edit('#![targets("x86_64-linux")]', "")
@@ -65,6 +67,8 @@ def convert(name: str, source: str) -> str:
         start = source.index("    use std::os::{fd::AsRawFd, linux::fstat")
         edit(source[start:source.index("    let name = if there {", start)], PLACE)
         edit("film.into_inner().2", 'film.into_inner().expect("a frame panicked").2')
+        edit("all.into_inner().2", 'all.into_inner().expect("a reader panicked").2')
+        source = source.replace(".lock()", ".lock().unwrap()")
         source += '\nfn write_failed(msg: &str, _: &[u8]) -> ! { panic!("{msg}") }\n'
     elif name == "lang":
         edit("asked.span(", "asked.as_str().span(")
@@ -72,14 +76,14 @@ def convert(name: str, source: str) -> str:
         # Bob 1.0 uses portable SIMD, still unstable in rustc. Keep stable Rust installs working.
         edit("mod draw;", '#[path = "draw.rs"]\nmod draw;')
         edit("use std::simd::cmp::SimdPartialOrd;", "mod lanes;")
-        edit("use std::simd::{f32x8, f64x2, f64x4, simd_swizzle, Select};", "use lanes::{f32x8, f64x2, f64x4};")
+        edit("use std::simd::{f32x4, f32x8, f64x2, f64x4, simd_swizzle, Select};", "use lanes::{f32x4, f32x8, f64x2, f64x4};")
         source = re.sub(r"simd_swizzle!\((\w+), ", r"lanes::swizzle(\1, ", source)
         edit("use std::simd::num::SimdFloat;", "")
         edit("use std::simd::StdFloat;", "")
         edit("(dyn Fn(std::time::Instant) -> Real + Unconditional)", "dyn Fn(std::time::Instant) -> Real")
         edit("(dyn Fn() + Sync + Unconditional)", "(dyn Fn() + Sync)")
         # Its locks can not be left broken by a panic, as the program ends with it.
-        edit("use std::sync::Mutex;", "use lanes::Mutex;")
+        edit("use std::sync::{Arc, Mutex};", "use std::sync::Arc;\nuse lanes::Mutex;")
         # rustc's frames are larger than Rattle's, and Windows gives its first thread 16 MB as well.
         edit("scope.spawn_with_stack(1 << 23, move || f());", 'std::thread::Builder::new().stack_size(1 << 24).spawn_scoped(scope, move || f()).expect("cannot start a thread");')
     elif name == "draw":
@@ -107,10 +111,8 @@ def convert(name: str, source: str) -> str:
         edit("pub fn to_f32(self) -> f32 {\n        std::num::casts::FloatCast::cast(self.0)",
              "pub fn to_f32(self) -> f32 {\n        self.0 as f32")
         # As Rattle works them out: the system's own differ in the last bit.
-        for f in ("sin", "cos", "tan", "asin", "acos", "atan", "exp", "ln"):
-            edit(f"self.0.{f}()", f"crate::elementary::{f}(self.0)")
-        for f, e in (("atan2", "x.0"), ("powf", "e.0"), ("powi", "e")):
-            edit(f"self.0.{f}({e})", f"crate::elementary::{f}(self.0, {e})")
+        edit("x.$f($($y)?)", "crate::elementary::$f(x $(, $y)?)")
+        edit("self.0.powi(e)", "crate::elementary::powi(self.0, e)")
 
     # Keep rustc style allowances local to translated modules.
     if name != "main":

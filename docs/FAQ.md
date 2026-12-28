@@ -162,7 +162,7 @@ models as the Linux program, byte for byte, and passes the other tests. A separa
 
 ## What are the system requirements?
 
-- One program of about 1.27 MB (1,265,689 bytes on Linux), no libraries to install and no extra data files.
+- One program of about 1.25 MB (1,249,792 bytes on Linux), no libraries to install and no extra data files.
 - Any 64-bit processor from Intel or AMD, or Apple Silicon. The usual programs need AVX2, which most processors
   since 2013 have, but not every Pentium, Celeron and Atom. For the others there are programs that end in `-noavx`:
   the same models and pictures, but pictures take about twice as long as on the same machine with AVX2.
@@ -176,8 +176,8 @@ models as the Linux program, byte for byte, and passes the other tests. A separa
   `bob render --out f.png --size 1920x1080 scene.pipe`; for 4K, `--size 3840x2160` or
   `render(size=(3840,2160))` in the script. Image size is at most 8,192×4,096 pixels in all.
 - To render on a graphics card there is [`bob-gpu`](../tools/gpu/README.md), a separate download. Its check has
-  passed on NVIDIA cards and, as reported by users, on one AMD card on Linux (Radeon 880M). AMD on Windows and all
-  other kinds of AMD card have not run yet, so AMD is still experimental.
+  passed on NVIDIA cards. Users also report that it passed on an AMD Radeon 880M on Linux and a Radeon RX 6900 XT
+  on Windows 11. AMD support is still experimental.
 - The Linux release binary does not publish a minimum RAM or OS version. Modeling fits on a small
   Linux machine; a large render needs RAM for the image, the BVH and the mesh. The programs for
   macOS need macOS 13 or later.
@@ -205,6 +205,12 @@ same call. `yup=true` rotates a Y-up file into Bob's Z-up space; a GLB is turned
 `load("file.glb", part="lid")` takes one part of a file, and `load("file.glb", parts=true)` on a line of
 its own adds all of them under their names. Colours and the other factors of a material come along,
 textures and animation do not.
+
+The vertex colours of a GLB or glTF (`COLOR_0`) come along too, times the colour of the material. A part
+has one material, so `parts=true`, which is also what `bob eval file.glb` and `convert` do, adds a mesh of
+several colours as one part for each (`name_color1`, `name_color2`, ...). These are open surfaces: for
+booleans or a closed solid use `load()` or `part=`, which keep the mesh whole in the mean of its colours.
+A mesh of more than 64 colours, as with a gradient, is not split.
 
 `.blend` is not a mesh format Bob reads. `load("file.blend")` stops with
 `unsupported mesh format`. The same applies to STEP, which Bob writes only. An optional

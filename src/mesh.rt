@@ -11,7 +11,7 @@ use crate::text::{is, st};
 use std::sync::Arc;
 
 /// A picture read from a file, top row first.
-#[derive(Drop)]
+#[derive(Drop, Default)]
 pub struct Img {
     pub w: usize,
     pub h: usize,
@@ -22,28 +22,27 @@ pub struct Img {
     /// each value of the first three is, in a file without the fourth.
     pub px: Vec<[f32; 3]>,
     pub tones: usize,
-    /// Its path, after a 1 or 0 for whether it has those and one for whether it is a colour.
-    pub of: String,
 }
 
 impl Img {
-    pub fn new(of: String) -> Img {
-        Img { w: 0, h: 0, raw: Vec::new(), px: Vec::new(), tones: 0, of }
-    }
-
-    /// Pixel `i` in linear light. The smaller copies count on from the picture.
+    /// Pixel `i` in linear light. The smaller copies count on from the picture, and past the smallest is that.
     #[inline(never)]
     pub fn at(&self, i: usize) -> V3 {
-        // Past the smallest copy is the smallest.
-        let i = i.min(self.len().minus(1));
+        self.at_in(i.min(self.len().wrapping_sub(1)))
+    }
+
+    /// The same for one that is there.
+    #[inline(always)]
+    pub fn at_in(&self, i: usize) -> V3 {
         let px = |i: usize| self.px.at(i).map(|x| rl(f64::from(x)));
         let Some(c) = self.raw.get(i) else {
-            let [r, g, b] = px(i.minus(self.raw.len()).plus(self.tones));
+            let [r, g, b] = px(i.wrapping_sub(self.raw.len()).wrapping_add(self.tones));
             return v3(r, g, b);
         };
         let e = (c >> 24) as u64;
         let (r, g, b) = (*c & 255, (c >> 8) & 255, (c >> 16) & 255);
-        if self.tones > 0 {
+        // Not known to be the same all along, or the compiler makes a loop for each kind.
+        if self.tones > i >> 48 {
             let of = |k: u32| px(k as usize)[0];
             return v3(of(r), of(g), of(b));
         }
@@ -53,7 +52,8 @@ impl Img {
     /// Between the four pixels about (x, y), neither below 0, of the copy that starts at `at`, which repeats.
     #[inline(never)]
     pub fn blend(&self, at: (usize, usize, usize), x: Real, y: Real) -> V3 {
-        let (s, i, j) = (x - x.floor(), x.to_usize(), y.to_usize());
+        // They are apart by less than the size, so that a long division for each is not needed.
+        let (s, i, j) = (x - x.floor(), x.to_usize().modulo(at.1), y.to_usize().modulo(at.2));
         let mut c = [V3::zero(); 4];
         for k in 0..4 {
             c[k] = self.pixel(&at, i.plus(k % 2), j.plus(k / 2));
@@ -63,7 +63,8 @@ impl Img {
 
     #[inline(never)]
     fn pixel(&self, at: &(usize, usize, usize), x: usize, y: usize) -> V3 {
-        self.at(at.0.plus(y.modulo(at.2).times(at.1)).plus(x.modulo(at.1)))
+        let (x, y) = (if x < at.1 { x } else { 0 }, if y < at.2 { y } else { 0 });
+        self.at(at.0.plus(y.times(at.1)).plus(x))
     }
 
     /// Adds a pixel to the smaller copies.
@@ -74,7 +75,7 @@ impl Img {
 
     /// How many pixels there are, those of the smaller copies too.
     pub fn len(&self) -> usize {
-        self.raw.len().plus(self.px.len()).minus(self.tones)
+        self.raw.len().wrapping_add(self.px.len()).wrapping_sub(self.tones)
     }
 }
 
@@ -275,6 +276,11 @@ impl Material {
         self.more.as_ref().map_or(&[], |m| &m.uv)
     }
 
+    /// The UVs to change them, after `set` only.
+    pub fn uv_mut(&mut self) -> Option<&mut Vec<V3>> {
+        self.more.as_mut().and_then(Arc::get_mut).map(|m| &mut m.uv)
+    }
+
     /// Sets the UVs, and with some `bind` how bind() bent the part.
     #[inline(never)]
     pub fn set(&mut self, bind: Option<Arc<Bind>>, uv: Vec<V3>) {
@@ -312,7 +318,6 @@ impl Material {
     /// Whether the look turns with the part. What tells up from down (land, water, a gradient; bricks
     /// and windows unless the part still stands upright) and boxed pictures do not. Fur does, and all
     /// on the part with it.
-    #[inline(never)]
     pub fn turns(&self) -> bool {
         self.fur().is_some() || self.ti == [0; 5] && match self.sk {
             0 => self.fin > FN_NONE || self.brush > 0 || self.fx.y > rl(0.0) || self.rough_var > rl(0.0),
@@ -437,8 +442,15 @@ pub struct Pivot {
 }
 
 /// The corners of the box around `vs`.
-#[inline(never)]
+#[inline(always)]
 pub fn extent(vs: &Vec<V3>) -> (V3, V3) {
+    let [lo, hi] = corners(vs);
+    (lo, hi)
+}
+
+/// A list is given in memory, where six numbers would each take a register and a move out of it.
+#[inline(never)]
+fn corners(vs: &Vec<V3>) -> [V3; 2] {
     let mut lo = V3::splat(rl(1e300));
     let mut hi = V3::splat(rl(-1e300));
     for p in vs {
@@ -446,9 +458,9 @@ pub fn extent(vs: &Vec<V3>) -> (V3, V3) {
         hi = hi.max(*p);
     }
     if vs.is_empty() {
-        (V3::zero(), V3::zero())
+        [V3::zero(), V3::zero()]
     } else {
-        (lo, hi)
+        [lo, hi]
     }
 }
 
@@ -465,7 +477,6 @@ impl Mesh {
 
     /// The crease angle to shade with, 0 for flat faces. A part that says nothing is smooth across
     /// edges up to 35 degrees, so round shapes look round and corners stay sharp.
-    #[inline(never)]
     pub fn crease(&self) -> Real {
         if self.smooth == rl(0.0) { rl(35.0) } else { fmax(self.smooth, rl(0.0)) }
     }
@@ -494,7 +505,6 @@ impl Mesh {
     }
 
     /// Turns every face to the other side.
-    #[inline(never)]
     pub fn invert(&mut self) {
         for f in self.faces.iter_mut() {
             back(f);
@@ -893,7 +903,7 @@ pub fn splits(m: &Mesh) -> Vec<usize> {
             let k = diag_key(m.faces.at(i), w);
             if fan.binary_search(&k).is_ok() || seen.contains(&k) {
                 *ws.at_mut(i) = if w == 1 { 2 } else { 1 };
-            } else if dup.contains(&k) {
+            } else if dup.binary_search(&k).is_ok() {
                 seen.put(k);
             }
         }

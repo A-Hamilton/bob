@@ -4,22 +4,31 @@
 
 use crate::at::cold::{At, AtMut, StrSpan};
 use crate::conv::{Shift, Strict, ToF64, ToU32};
+use crate::export::level;
 use crate::lang::{hex, lin};
 use crate::math::*;
 use crate::mesh::*;
 use crate::rig::Quat;
 use crate::num::parse_f64;
 use crate::text::{after, ends, find as find_text, has, nth, starts, is, parse_usize, st, which, Fail};
-use crate::uv::{byte, inflate};
+use crate::uv::{byte, corners, inflate};
+use std::sync::Arc;
 
 /// The parts of a file with their names.
 pub type Parts = Vec<(String, BoxMesh)>;
 
+/// The most colours that a part is split into by those of its vertices; one with more has their mean.
+const COLOURS: usize = 64;
+/// One of these, with 8 bits each of red, green and blue and above them the place of the part in `parts`.
+type Shade = (usize, BoxMesh);
+
 /// A file that load() read.
-#[derive(Drop)]
+#[derive(Drop, Default)]
 pub struct Loaded {
     pub path: String,
     pub parts: Parts,
+    /// The colours of parts of more than one, which load(parts=true) adds in their stead.
+    pub shades: Vec<Shade>,
     /// The unit of its numbers, "" if it does not say.
     pub unit: String,
     /// Whether the file is broken or cut short.
@@ -28,12 +37,23 @@ pub struct Loaded {
     pub why: String,
     /// How much may still be made of it: a small file can name a mesh again and again.
     pub left: usize,
+    /// What the file was like, see `path_key`; 0 if others belong to it.
+    pub key: u64,
+    /// 0, or for a picture 4, and 2 if it has smaller copies, and 1 if it is a colour.
+    pub how: usize,
+    pub im: Option<Arc<Img>>,
 }
 
 /// Nothing: an index that is missing.
 const NO: usize = usize::MAX;
 
 impl Loaded {
+    /// Whether this is the picture `w`, its path and its `how`.
+    #[inline(never)]
+    pub fn is(&self, w: &(String, usize)) -> bool {
+        self.how == w.1 && is(&self.path, &w.0)
+    }
+
     /// The mesh of the parts of that name, or of all without one.
     #[inline(never)]
     pub fn mesh(&self, part: &str) -> BoxMesh {
@@ -138,7 +158,7 @@ pub struct Json<'a> {
 }
 
 /// The keys of glTF that are read. The first six are those of `Gltf::lists`.
-const KEYS: &str = "accessors bufferViews nodes meshes materials scenes extensionsRequired buffers uri bufferView buffer componentType count byteStride byteOffset normalized pbrMetallicRoughness extensions name baseColorFactor emissiveFactor metallicFactor roughnessFactor emissiveStrength transmissionFactor ior clearcoatFactor POSITION indices mode translation rotation scale matrix primitives material scene mesh attributes children TEXCOORD_0";
+const KEYS: &str = "accessors bufferViews nodes meshes materials scenes extensionsRequired buffers uri bufferView buffer componentType count byteStride byteOffset normalized pbrMetallicRoughness extensions name baseColorFactor emissiveFactor metallicFactor roughnessFactor emissiveStrength transmissionFactor ior clearcoatFactor POSITION indices mode translation rotation scale matrix primitives material scene mesh attributes children TEXCOORD_0 COLOR_0 type";
 
 /// The place of `w` in `KEYS`, found when Bob is built.
 const fn key(w: &str) -> usize {
@@ -392,7 +412,8 @@ impl<'a> Gltf<'a> {
         let size = *SIZES.at(t & 7) as usize;
         let (count, mut step) = (whole(a, k!("count")), whole(v, k!("byteStride")));
         if step == 0 {
-            step = size.wrapping_mul(n);
+            // A colour may have an alpha, which is stepped over.
+            step = size.wrapping_mul(if w!("VEC4").is(j.text(j.get(a, k!("type")))) { 4 } else { n });
         }
         let mut i = whole(v, k!("byteOffset")).wrapping_add(whole(a, k!("byteOffset")));
         // The highest number of the type may stand for 1.
@@ -509,10 +530,72 @@ impl<'a> Gltf<'a> {
             if k != NO {
                 self.material(k, &mut m.mat);
             }
+            let mut colors = self.values(j.int(j.get(*p, k!("attributes")), k!("COLOR_0")), 3);
+            let from = got.shades.len();
+            if !got.bad && !m.faces.is_empty() && colors.len() == m.verts.len() {
+                // They are times the colour of the material, and without one they are on white.
+                if k == NO {
+                    m.mat.color = V3::splat(rl(1.0));
+                }
+                let mean = shading(&colors, &m, got.parts.len(), &mut got.shades);
+                m.mat.color = m.mat.color.hadamard(mean);
+                got.go(colors.len().times(got.shades.len().minus(from)));
+            }
+            free!(colors);
             got.add(&name, m);
         }
         free!(name);
     }
+}
+
+/// The mean over the area of `m` of the colours `c` of its vertices, each triangle in that of its
+/// corners. If the triangles have 2 to `COLOURS` colours, `out` gets a mesh of each in that, for part `at`.
+#[inline(never)]
+fn shading(c: &Vec<V3>, m: &Mesh, at: usize, out: &mut Vec<Shade>) -> V3 {
+    let (one, from) = (V3::splat(rl(1.0)), out.len());
+    let (mut sum, mut area, mut many) = (V3::zero(), rl(0.0), false);
+    for (i, f) in m.faces.iter().enumerate() {
+        calm();
+        let f = [*f.at(0), *f.at(1), *f.at(2)];
+        // Those that a broken file lacks are 0 here, and finish() says so.
+        let (v, p) = (corners(c, &f), corners(&m.verts, &f));
+        // 0 to 1, and 0 for what is no number.
+        let v = v[0].add(v[1]).add(v[2]).mul(one.x / rl(3.0)).max(V3::zero()).min(one);
+        let size = fmax(p[1].sub(p[0]).cross(p[2].sub(p[0])).len(), rl(1e-300));
+        sum = sum.add(v.mul(size));
+        area += size;
+        // Steps of 255 in the root of the light are about even to the eye.
+        let key = [v.x, v.y, v.z].iter().fold(at, |k, x| k << 8 | level(x.sqrt(), false) as usize);
+        let mut g = from;
+        while g < out.len() && out.at(g).0 != key {
+            calm();
+            g = g.up();
+        }
+        many = many || g == from.plus(COLOURS);
+        if many {
+            continue;
+        }
+        if g == out.len() {
+            let mut s = Mesh::new();
+            replace_by(&mut s.mat, m.mat.clone());
+            s.mat.color = m.mat.color.hadamard(v);
+            s.mat.set(None, Vec::new());
+            out.put((key, s));
+        }
+        let s = &mut out.at_mut(g).1;
+        let [a, b, d] = p.map(|p| s.add_vert(p));
+        s.tri(a, b, d);
+        // Three points and three UVs of each triangle, as `uv::face` puts them.
+        if let (Some(x), Some(y)) = (m.mat.uv().get(i.times(6)..i.times(6).plus(6)), s.mat.uv_mut()) {
+            for q in x {
+                y.put(*q);
+            }
+        }
+    }
+    if many || out.len() == from.up() {
+        out.truncate(from);
+    }
+    sum.mul(one.x / area)
 }
 
 /// The parts of a glTF file, Z up: one for each mesh that a node of its scene shows, by the name of the
@@ -744,6 +827,7 @@ impl<'a> Model<'a> {
                     if n == 0 {
                         renew(&mut m.mat.name, plain(l.2));
                         m.mat.color = *self.colors.at(k);
+                        break;
                     }
                     n = n.wrapping_sub(1);
                 }

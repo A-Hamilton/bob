@@ -134,11 +134,22 @@ class Live:
             [sys.executable, str(LIVE), self.script, "--json", "--no-open", *(["--port", "0"] if "--port" not in flags else []), *flags]
             + (["--stdin"] if stdin or WINDOWS else []),
             cwd=self.dir, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        line = self.p.stdout.readline()
-        self.info = json.loads(line) if line else {}
-        self.url = self.info.get("url", "")
-        self.port = int(self.url.split(":")[2].split("/")[0]) if self.url else 0
-        self.key = self.url.partition("?k=")[2]
+        try:
+            line = self.p.stdout.readline()
+            self.info = json.loads(line) if line else {}
+            self.url = self.info.get("url", "")
+            self.port = int(self.url.split(":")[2].split("/")[0]) if self.url else 0
+            self.key = self.url.partition("?k=")[2]
+        except BaseException:
+            try:
+                self.p.kill()
+            except Exception:
+                pass
+            try:
+                self.stop()
+            except Exception:
+                pass
+            raise
 
     def save(self, text):
         with open(self.script, "w") as f:
@@ -262,6 +273,15 @@ class Updates(Case):
         self.assertEqual(v.state()["rev"], 3, "the same text again is not a change")
         os.remove(v.script)
         self.assertIn("not there", v.until(lambda s: s["status"] == "error")["error"]["message"])
+
+    def test_loaded_glb_rebuilds_on_save(self):
+        v = self.live('m = load("m.glb")\n')
+        v.until(lambda s: s["status"] == "error")
+        mesh = os.path.join(v.dir, "m.glb")
+        subprocess.run([BOB, "eval", "-", "--out", mesh], input="p = box(1)\n", text=True, check=True, capture_output=True)
+        v.until(lambda s: s["rev"] == 1)
+        subprocess.run([BOB, "eval", "-", "--out", mesh], input="p = sphere(1)\n", text=True, check=True, capture_output=True)
+        self.assertGreater(v.until(lambda s: s["rev"] == 2)["parts"]["m"]["faces"], 12)
 
     @unittest.skipIf(os.name == "nt", "needs a shell script as bob")
     def test_slow_save_is_one_update(self):
@@ -443,8 +463,10 @@ class Access(Case):
         ip = module().lan_address()
         if not ip or ip.startswith("127."):
             self.skipTest("this machine has no network address")
+        c = http.client.HTTPConnection(ip, v.port, timeout=3)
+        self.addCleanup(c.close)
         with self.assertRaises(OSError):
-            http.client.HTTPConnection(ip, v.port, timeout=3).connect()
+            c.connect()
 
 
 @unittest.skipIf(os.name == "nt", "shell scripts")

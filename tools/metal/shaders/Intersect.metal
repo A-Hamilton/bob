@@ -53,7 +53,7 @@ inline float3 geometric_normal(const thread Scene &sc, uint tri) {
 }
 
 inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thread Hit &s,
-                    float minT = 1e-7f) {
+                    float minT = 1e-7f, bool enterFirst = false) {
 #ifdef BOB_FUR
     s.strand = false;
 #endif
@@ -72,13 +72,26 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
         isect.assume_geometry_type(geometry_type::triangle);
         isect.force_opacity(forced_opacity::opaque);
 #ifdef BOB_ENTER_FIRST
-        isect.enter_first();
+        if (enterFirst) isect.enter_first();
 #endif
         auto h = isect.intersect(ray(o, d, minT, reach), sc.geometry);
 #ifdef BOB_FUR
         if (strand_hit(sc, o, d, minT, h.type != intersection_type::none ? h.distance : reach, s)) return true;
 #endif
         if (h.type != intersection_type::none) {
+#ifndef BOB_ENTER_FIRST
+            // Where two surfaces meet (a glass standing on a table), prefer entering the next
+            // surface over leaving the first into a rounding gap, matching CPU and CUDA/HIP.
+            if (enterFirst && !h.triangle_front_facing) {
+                float pad = h.distance * 4e-6f + 0.1f * epsilon_at(o + d * h.distance);
+                intersector<triangle_data> front;
+                front.assume_geometry_type(geometry_type::triangle);
+                front.force_opacity(forced_opacity::opaque);
+                front.set_triangle_cull_mode(triangle_cull_mode::back);
+                auto f = front.intersect(ray(o, d, max(minT, h.distance - pad), min(reach, h.distance + pad)), sc.geometry);
+                if (f.type != intersection_type::none) h = f;
+            }
+#endif
             uint tri = h.primitive_id;
             const device Attr &at = sc.attrs[tri];
             float2 uv = h.triangle_barycentric_coord;

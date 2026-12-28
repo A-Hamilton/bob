@@ -1,0 +1,116 @@
+// --merge: the parts of a scene as one mesh with one material, so that a game draws them in one go.
+//
+// Their colours are squares of 4 x 4 pixels in small pictures, and all corners of a part point at the
+// middle of its own. A part that this can't show as it is stays on its own, and is named.
+// tools/glb_atlas.py does the same for parts with pictures.
+
+use crate::at::cold::At;
+use crate::conv::{Strict, ToF64, ToU32};
+use crate::export::*;
+use crate::lang::*;
+use crate::math::*;
+use crate::mesh::*;
+use crate::text::Sep;
+use crate::uv::three;
+
+#[derive(Drop)]
+pub struct Merged {
+    /// Whether each part is in it.
+    pub on: Vec<bool>,
+    /// Of each square its colour, then clearcoat, roughness and metallic, then the light it gives.
+    looks: Vec<V3>,
+    /// How many squares there are in a row, and rows.
+    side: usize,
+    /// What all of them are, and the box around them with the material.
+    pub soup: Box<Shaded>,
+    pub mesh: BoxMesh,
+}
+
+impl Merged {
+    /// Picture `k` as a PNG: 0 the colours, 1 clearcoat, roughness and metallic, 2 the light.
+    #[inline(never)]
+    pub fn png(&self, k: usize) -> Vec<u8> {
+        let (w, mut px) = (self.side.times(4), Vec::new());
+        let share = if k > 1 { 1.0 / self.mesh.mat.emission_strength } else { rl(1.0) };
+        for y in 0..w {
+            for x in 0..w {
+                let i = (y / 4).times(self.side).plus(x / 4);
+                let c = self.looks.get(i.times(3).plus(k)).copied().unwrap_or(V3::zero()).mul(share);
+                for x in [c.x, c.y, c.z] {
+                    calm();
+                    px.put(level(x, k != 1));
+                }
+            }
+        }
+        png(w, w, 3, &px)
+    }
+}
+
+/// Makes one part of those that fit. `told` gets how many there are, and which are not among them.
+#[inline(never)]
+pub fn merge(parts: &Vec<(&str, &Mesh)>, takes: &Vec<Take>, told: &mut String) -> Box<Merged> {
+    let mut out = Box::new(Merged { on: Vec::new(), looks: Vec::new(), side: 1, soup: Shaded::none(), mesh: Mesh::new() });
+    let a: &mut Merged = &mut out;
+    let (one, mut light, mut coat) = (rl(1.0), rl(0.0), rl(0.0));
+    for (i, (name, m)) in parts.iter().enumerate() {
+        let mt = &m.mat;
+        let take = takes.at(i);
+        let furry = |i: usize| parts.get(i).map_or(false, |p| p.1.mat.rest > 0);
+        let why = if furry(i) || furry(i.up()) {
+            w!("fur")
+        } else if !(take.poses.is_empty() && take.path.is_empty()) {
+            w!("moving")
+        } else if mt.alpha < one || mt.transmission > rl(0.0) {
+            w!("see-through")
+        } else if mt.sheen > rl(0.0) {
+            w!("sheen")
+        } else if mt.ti != [0; 5] {
+            w!("textured")
+        } else {
+            w!("")
+        };
+        a.on.put(why.0 == 0);
+        if why.0 != 0 {
+            put!(*told, Sep, name, " (", why, ')');
+            continue;
+        }
+        let look = [mean_color(mt), v3(mt.clearcoat, mt.roughness, mt.metallic), mt.emissive.mul(mt.emission_strength)];
+        (light, coat) = (fmax(light, look[2].max_comp()), fmax(coat, mt.clearcoat));
+        let mut k = 0usize;
+        while k < a.looks.len() && three(&a.looks, k).iter().zip(&look).any(|(a, b)| a != b) {
+            k = k.plus(3);
+        }
+        if k == a.looks.len() {
+            for c in look {
+                a.looks.put(c);
+            }
+        }
+        let sh = shade(m);
+        a.soup.join(&sh);
+        while a.soup.uv.len() < a.soup.idx.len() {
+            calm();
+            a.soup.uv.put(V3::splat(rl((k / 3).f64())));
+        }
+    }
+    while a.side.times(a.side).times(3) < a.looks.len() {
+        a.side = a.side.times(2);
+    }
+    let n = rl(a.side.f64());
+    for t in a.soup.uv.iter_mut() {
+        calm();
+        let y = (t.x / n).floor();
+        *t = v3((t.x - y * n + 0.5) / n, 1.0 - (y + 0.5) / n, one);
+    }
+    let (lo, hi) = extent(&a.soup.pos);
+    for p in [lo, hi] {
+        a.mesh.verts.put(p);
+    }
+    let mt: &mut Material = &mut a.mesh.mat;
+    mt.name = w!("merged").text();
+    (mt.color, mt.roughness, mt.metallic, mt.clearcoat) = (V3::splat(one), one, one, coat);
+    (mt.emissive, mt.emission_strength) = (V3::splat(if light > rl(0.0) { one } else { light }), light);
+    mt.ti = [1, 1, 1, 0, 0];
+    // It has UVs.
+    mt.set(None, crate::math::one(lo));
+    out
+}

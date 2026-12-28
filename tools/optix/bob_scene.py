@@ -441,6 +441,7 @@ def _geometry(raw, scene, rounds, warnings):
     # Keep a material slot per part even when several nodes use the same mesh.
     # The modeling tools look up the slot by node name, as do the round probes.
     mats, mesh_names = [], []
+    material_warnings = []
     offsets = _group_offsets(doc)
     for i, node in enumerate(doc.get("nodes", [])):
         if "mesh" not in node:
@@ -492,20 +493,22 @@ def _geometry(raw, scene, rounds, warnings):
             mat["round"] = rounds.get(name, 0.0)
             mats.append(mat)
             if mat.get("extras", {}).get("bob_shader"):
-                warnings.append(f"Using the mean color for procedural material {mat['name']}.")
+                material_warnings.append(f"Using the mean color for procedural material {mat['name']}.")
     if not ids or not any(x.size for x in ids):
         raise ValueError(
             "No triangles to render. Assign a solid to a name without a leading underscore."
         )
-    scene.update(
+    geometry = dict(
         vertices=verts[0] if len(verts) == 1 else np.concatenate(verts),
         normals=normals[0] if len(normals) == 1 else np.concatenate(normals),
         ids=ids[0] if len(ids) == 1 else np.concatenate(ids),
         materials=mats,
         mesh_names=mesh_names,
     )
-    if not (np.isfinite(scene["vertices"]).all() and np.isfinite(scene["normals"]).all()):
+    if not (np.isfinite(geometry["vertices"]).all() and np.isfinite(geometry["normals"]).all()):
         raise ValueError("Bob returned non-finite triangle data")
+    scene.update(geometry)
+    warnings.extend(material_warnings)
     return doc
 
 

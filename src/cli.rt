@@ -2,43 +2,45 @@
 
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::num::parse_f64;
 use crate::uv::{self, byte, decode_png, shrink};
-use crate::text::{fail, Fail, Words, find, has, is, parse_i64, parse_usize, st, after, ends, nth, starts, word, Fixed, Piece, Quoted, Sep, lower, which};
-use crate::{coat, export, files, read, render};
+use crate::text::{fail, Fail, Words, find, has, is, among, parse_i64, parse_usize, st, after, ends, nth, starts, word, Fixed, Piece, Quoted, Sep, lower, which};
+use crate::{coat, export, files, merge, read, render};
 use crate::conv::{Strict, ToF64, ToUsize};
 use crate::at::cold::{At, AtMut, StrSpan};
 
-const VERSION: &str = "1.3.2";
+const VERSION: &str = "1.3.3";
 const PROJECT_URL: &str = "https://github.com/Bndrwe/bob";
 
 #[derive(Drop)]
 struct Opts {
     json: bool,
-    outs: Vec<String>,
-    /// `--format glb|stl|obj`: the type written by `--out`, whatever its name ends in.
-    format: String,
-    renders: Vec<String>,
     scene: bool,
+    /// All parts of a GLB in one mesh with one material.
+    merge: bool,
     /// `--visibility`: report per-part visible pixels in the JSON output.
     visibility: bool,
-    spp: usize,
-    size: (usize, usize),
-    script: String,
     quiet: bool,
-    frames: usize,
-    fps: usize,
     /// `--json` with every field at full precision, as before compact output.
     full: bool,
     preview: bool,
     fast: bool,
     /// Strict validation rejects self-crossing outlines and discarded parts.
     strict: bool,
+    spp: usize,
+    size: (usize, usize),
+    frames: usize,
+    fps: usize,
+    outs: Vec<String>,
+    /// `--format glb|stl|obj`: the type written by `--out`, whatever its name ends in.
+    format: String,
+    renders: Vec<String>,
+    script: String,
     /// Every script named; more than one, `--out-dir`, `--ext` or `--variant` runs a batch.
     scripts: Vec<String>,
     /// `--set name=value`: replaces the value of the script's first top-level `name = ...`.
@@ -52,46 +54,15 @@ struct Opts {
     units: [String; 2],
 }
 
-/// ASCII lowercase of a byte.
-fn ascii_lower(c: u8) -> u8 {
-    if c >= b'A' && c <= b'Z' {
-        c + 32
-    } else {
-        c
-    }
-}
-
-/// Whether `path` ends with `suffix`, ignoring ASCII case.
-#[inline(never)]
-fn ends_with_ci(path: &str, suffix: &str) -> bool {
-    let p = path.as_bytes();
-    let s = suffix.as_bytes();
-    let n = s.len();
-    if p.len() < n {
-        return false;
-    }
-    let off = p.len().minus(n);
-    for i in 0..n {
-        if ascii_lower(*p.at(off.plus(i))) != ascii_lower(*s.at(i)) {
-            return false;
-        }
-    }
-    true
-}
-
 /// The formats that Bob reads, those that only load() has first, and writes.
 const READS: &str = "stl obj ply off 3mf glb gltf";
+const PICTURES: &str = "y4m gif png";
 const WRITES: &str = "stl obj glb 3mf step stp ply off amf dae x3d wrl usda usdz svg";
 
 /// Which of `list` the name of a file ends in, or `usize::MAX`.
 #[inline(never)]
 fn kind(path: &str, list: &str) -> usize {
-    let b = path.as_bytes();
-    let mut i = b.len();
-    while i > 0 && *b.at(i.minus(1)) != b'.' {
-        i = i.minus(1);
-    }
-    if i == 0 { usize::MAX } else { which(&lower(path.span(i, b.len())), list) }
+    if has(path, ".") { which(&lower(after(path, b'.')), list) } else { usize::MAX }
 }
 
 /// `reading PATH: ERROR` or `writing PATH: ERROR`.
@@ -167,12 +138,12 @@ fn usage() -> String {
 }
 
 fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, Fail> {
-    let mut o = Opts { json: false, outs: Vec::new(), format: String::new(), renders: Vec::new(), scene: false, visibility: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false, fast: false, strict: true, scripts: Vec::new(), sets: Vec::new(), variants: Vec::new(), out_dir: String::new(), exts: Vec::new(), units: [String::new(), String::new()] };
+    let mut o = Opts { json: false, outs: Vec::new(), format: String::new(), renders: Vec::new(), scene: false, merge: false, visibility: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false, fast: false, strict: true, scripts: Vec::new(), sets: Vec::new(), variants: Vec::new(), out_dir: String::new(), exts: Vec::new(), units: [String::new(), String::new()] };
     let mut i = start;
     while i < args.len() {
         calm();
         let a = args[i].as_str();
-        let k = which(a, "--json --full --preview --fast --quiet -q --scene --visibility --strict --no-strict --out -o --draw --render --set --from --to --variant --ext --format --out-dir --spp --frames --fps --size");
+        let k = which(a, "--json --full --preview --fast --quiet -q --scene --visibility --strict --no-strict --out -o --draw --render --set --from --to --variant --ext --format --out-dir --spp --frames --fps --size --merge");
         // From --out on they have a value.
         let mut v = String::new();
         if (10..25).contains(&k) {
@@ -189,7 +160,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, Fail> {
             /* --visibility */ 7 => o.visibility = true,
             /* --strict --no-strict */ 8 | 9 => o.strict = k == 8,
             /* --out -o --draw */ 10..=12 => {
-                if ends_with_ci(&v, ".png") || ends_with_ci(&v, ".gif") || ends_with_ci(&v, ".y4m") {
+                if kind(&v, PICTURES) < 99 {
                     once(&mut o.renders, v);
                 } else {
                     once(&mut o.outs, v);
@@ -197,11 +168,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, Fail> {
             }
             /* --render */ 13 => {
                 // A PNG by one of these names would not open. Others, as f.png.tmp, are fine.
-                let mut k = v.len();
-                while k > 0 && *v.as_bytes().at(k.minus(1)) != b'.' {
-                    k = k.minus(1);
-                }
-                if crate::text::among(v.as_str().span(k, v.len()), "jpg jpeg webp exr hdr tif tiff bmp avif mp4 mov webm mkv avi JPG MP4") {
+                if among(after(&v, b'.'), "jpg jpeg webp exr hdr tif tiff bmp avif mp4 mov webm mkv avi JPG MP4") {
                     return Err(words!(m!("--render writes .png, .gif or .y4m (for a video: ffmpeg -i f.y4m f.mp4), not "), v));
                 }
                 once(&mut o.renders, v);
@@ -231,6 +198,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, Fail> {
                 let w = n(v.as_str().span(0, at))?;
                 o.size = (w, if at < v.len() { n(v.as_str().span(at.up(), v.len()))? } else { w });
             }
+            /* --merge */ 25 => (o.scene, o.merge) = (true, true),
             _ => {
                 if starts(a, "--") {
                     return Err(words!("unknown option ", a));
@@ -459,12 +427,13 @@ fn write_file(path: &str, data: &Vec<u8>) -> Result<(), Fail> {
 fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usize) -> Result<(), Fail> {
     it.reset();
     it.strict = o.strict;
-    if f == rl(0.0) && o.scene {
+    if f == rl(0.0) && o.scene && !o.merge {
         renew(&mut it.scene.glb_instances, Some(GlbInstances { groups: 0, placements: Vec::new() }));
     }
     it.time = [f, rl(n.f64()), rl(fps.f64())];
     // Parts are kept if the script is going to run again: a clip has its frames or names in it.
-    it.keep = (n > 1 || has(src, "frames") || has(src, "clips")) && !(o.outs.is_empty() && o.renders.is_empty()) && !o.sets.iter().any(|s| has(s, "\n"));
+    it.keep = (n > 1 || has(src, "frames") || has(src, "clips") || has(src, "shutter")) && !(o.outs.is_empty() && o.renders.is_empty()) && !o.sets.iter().any(|s| has(s, "\n"));
+    it.set = u32::from(!o.sets.is_empty());
     let mut prog = it.parsed(src, usize::MAX, &o.sets)?;
     it.run(&prog)?;
     it.forget();
@@ -513,22 +482,17 @@ pub fn set_var(prog: &mut Vec<Stmt>, s: &str) -> Result<(), Fail> {
 /// `out.png` as `out_0007.png` for frame 7.
 #[inline(never)]
 fn numbered(path: &str, k: usize) -> String {
-    // Its last dot, if that isn't the one of a folder.
-    let b = path.as_bytes();
-    let mut i = b.len();
-    while i > 0 && !matches!(b.at(i.minus(1)), b'.' | b'/') {
-        i = i.minus(1);
-    }
-    i = if i > 0 && *b.at(i.minus(1)) == b'.' { i.minus(1) } else { b.len() };
+    let b = base(path);
+    let i = path.len().minus(b.len()).plus(dot(b));
     let d = cat!(k.plus(10000));
     cat!(path.span(0, i), '_', d.as_str().span(1, 5), path.span(i, path.len()))
 }
 
 
 /// Reads the pictures the scene names (paths from the working directory): the textures, then
-/// the environment. Those that are among the `old` ones are taken from there.
+/// the environment. Those that are among the `files` are taken from there, and the other pictures there go.
 #[unconfined]
-fn load_images(sc: &mut Scene, old: &mut Vec<Img>) -> Result<(), Fail> {
+fn load_images(sc: &mut Scene, files: &mut Vec<Box<read::Loaded>>) -> Result<(), Fail> {
     if !sc.images.is_empty() {
         return Ok(());
     }
@@ -538,27 +502,85 @@ fn load_images(sc: &mut Scene, old: &mut Vec<Img>) -> Result<(), Fail> {
     }
     sc.tex.put(st(&sc.world.hdri));
     let small = sc.uv_maps();
+    let mut wanted = Vec::new();
     for (i, f) in sc.tex.iter().enumerate() {
         if !f.is_empty() {
             let color = |m: &Material| m.ti[0] as usize == i.up();
             let color = sc.parts.iter().any(|p| color(&p.1.mat)) || color(&sc.render.ground_mat);
-            let of = cat!(usize::from(small).times(2).plus(usize::from(color)), f);
-            if let Some(j) = old.iter().position(|im| is(&im.of, &of)) {
-                sc.images.put(old.swap_remove(j));
-                continue;
-            }
-            let d = read_bytes("can't read the picture ", f)?;
-            let mut im = Img::new(of);
-            if !(if d.starts_with(b"\x89PNG") { decode_png(&d, color, &mut im) } else { decode_hdr(&d, &mut im) }) {
-                return Err(words!(m!("can't read the picture "), f, m!(": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)")));
-            }
-            if small {
-                shrink(&mut im);
-            }
-            sc.images.put(im);
+            wanted.put((st(f), usize::from(small).times(2).plus(usize::from(color)).plus(4)));
         }
     }
+    // What is left makes room.
+    keep(files, Some(&wanted), "");
+    fetch(&wanted, files, sc.render.threads, false)?;
+    for w in &wanted {
+        if let Some(im) = files.iter().find(|f| f.is(w)).and_then(|f| f.im.as_ref()) {
+            sc.images.put(im.clone());
+        }
+    }
+    free!(wanted);
     Ok(())
+}
+
+/// Leaves of `files` those of the pictures that are `wanted`, with all meshes, or without that those that are as they
+/// were and that the script `src` names.
+#[unconfined]
+#[inline(never)]
+fn keep(files: &mut Vec<Box<read::Loaded>>, wanted: Option<&Vec<(String, usize)>>, src: &str) {
+    let mut i = 0;
+    while let Some(f) = files.get(i) {
+        if match wanted {
+            Some(all) => f.how == 0 || all.iter().any(|w| f.is(w)),
+            None => has(src, &f.path) && f.key == path_key(&f.path, true),
+        } {
+            i = i.up();
+        } else {
+            let_go(files.swap_remove(i));
+        }
+    }
+}
+
+/// Reads the files that are `wanted` and not there, several at a time: pictures, with what is `Loaded::how` for them, or if there
+/// are `lines` meshes, with the line of the script. Gives the first error by their order.
+#[unconfined]
+#[inline(never)]
+fn fetch(wanted: &Vec<(String, usize)>, files: &mut Vec<Box<read::Loaded>>, threads: usize, lines: bool) -> Result<(), Fail> {
+    let next = AtomicUsize::new(0);
+    let all = Mutex::new((files, usize::MAX, Ok(())));
+    render::crew((if threads > 0 { threads } else { cores() }).min(wanted.len()), &|| {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(w) = wanted.get(i) else { break };
+            if !lines && all.lock().0.iter().any(|f| f.is(w)) {
+                continue;
+            }
+            let (path, n) = w;
+            let r = if lines { load_file(st(path)).map_err(|e| words!(w!("line "), n, w!(": "), e)) } else { read_image(path, *n) };
+            let mut all = all.lock();
+            match r {
+                Ok(f) => all.0.put(f),
+                Err(e) if i < all.1 => (all.1, all.2) = (i, Err(e)),
+                _ => {}
+            }
+        }
+    });
+    all.into_inner().2
+}
+
+/// Reads the picture at `path`.
+#[unconfined]
+fn read_image(path: &str, how: usize) -> Result<Box<read::Loaded>, Fail> {
+    let mut im = Img::default();
+    let key = path_key(path, true);
+    let mut d = read_bytes("can't read the picture ", path)?;
+    if !(if d.starts_with(b"\x89PNG") { decode_png(&d, how & 1 == 1, &mut im) } else { decode_hdr(&d, &mut im) }) {
+        return Err(words!(m!("can't read the picture "), path, m!(": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)")));
+    }
+    free!(d);
+    if how & 2 == 2 {
+        shrink(&mut im);
+    }
+    Ok(Box::new(read::Loaded { path: st(path), how, key, im: Some(Arc::new(im)), ..Default::default() }))
 }
 
 /// Radiance .hdr (run-length or flat scanlines), in linear light.
@@ -594,7 +616,7 @@ fn decode_hdr(b: &[u8], im: &mut Img) -> bool {
     let mut sl = filled(w.times(4), 0u8);
     while im.raw.len() < w.times(h) {
         calm();
-        if i > b.len() {
+        if i.plus(4) > b.len() {
             return false;
         }
         let mut j = 0;
@@ -611,20 +633,30 @@ fn decode_hdr(b: &[u8], im: &mut Img) -> bool {
             }
             j = sl.len();
         } else {
+            if (g(i.plus(2)) << 8 | g(i.plus(3))) != w {
+                return false;
+            }
             i = i.plus(4);
         }
-        while j < sl.len() && i <= b.len() {
+        while j < sl.len() {
             calm();
+            if i >= b.len() {
+                return false;
+            }
             let c = g(i);
             i = i.plus(1);
             let run = c > 128;
             let mut n = if run { c - 128 } else { c };
-            while n > 0 && j < sl.len() {
+            // A packet must fit in one channel. Code 128 is a literal of 128 bytes.
+            if n == 0 || j.modulo(w).plus(n) > w || i.plus(if run { 1 } else { n }) > b.len() {
+                return false;
+            }
+            while n > 0 {
                 *sl.at_mut(j) = (g(i) & 255) as u8;
                 if !run {
                     i = i.plus(1);
                 }
-                j += 1;
+                j = j.plus(1);
                 n -= 1;
             }
             if run {
@@ -654,10 +686,7 @@ fn cores() -> usize {
 /// render: the threads, the limits and the pictures it uses.
 #[unconfined]
 fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: usize, again: bool) -> Result<(), Fail> {
-    let mut old = Vec::new();
     if again {
-        // Pictures take long to read: those that the frame before had too are taken from it.
-        old = std::mem::take(&mut it.scene.images);
         eval_loaded(it, src, o, at, n, fps).map_err(|e| words!(w!("frame "), at.to_usize(), w!(": "), e))?;
     }
     let sc = &mut it.scene;
@@ -674,7 +703,7 @@ fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: 
     if sc.render.spp > 1 << 16 {
         return Err(m!("render: spp is at most 65536").fail());
     }
-    load_images(sc, &mut old)
+    load_images(sc, &mut it.assets)
 }
 
 /// Milliseconds since `start`.
@@ -692,7 +721,7 @@ fn clock() -> &'static (dyn Fn(std::time::Instant) -> Real + Unconditional) {
 
 /// Renders the scene as one of the moments of a frame, which `sum` adds up until the `last`.
 #[unconfined]
-fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, last: bool, held: &mut Held) -> Result<render::Image, Fail> {
+fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Past, moment: usize, last: bool, held: &mut Held) -> Result<render::Image, Fail> {
     // Renders show every finished part. Parts that only fed another
     // part (helpers) are left out, unless --scene asks for everything.
     let mut all: Vec<&Mesh> = Vec::new();
@@ -739,7 +768,6 @@ fn picture(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize)
         // In a box: a move of a scene copies 1,400 bytes.
         let mut was = Box::new(Scene::new());
         std::mem::swap(&mut *was, &mut it.scene);
-        std::mem::swap(&mut was.images, &mut it.scene.images);
         let (mut far, mut at, mut r) = (rl(0.0), open * 0.4, Ok(()));
         while at < open * 1.1 && r.is_ok() {
             r = prepare_frame(it, src, o, now + at, n, fps, true);
@@ -753,7 +781,7 @@ fn picture(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize)
     }
     look.3 = look.3.plus(moments).minus(1) / moments.max(1);
     let count = moments.f64();
-    let mut sum = Vec::new();
+    let mut sum = (Vec::new(), None);
     let mut j = 0;
     loop {
         if most > 1 {
@@ -861,9 +889,10 @@ fn write_frame(img: render::Image, o: &Opts, k: usize, n: usize, fps: usize, wri
     for path in &o.renders {
         let (w, h, px) = (img.w, img.h, &img.rgb);
         let mut f = st(path);
-        let d = if ends_with_ci(path, ".y4m") {
+        let to = kind(path, PICTURES);
+        let d = if to == 0 {
             export::y4m(w, h, fps, px, k == 0)
-        } else if ends_with_ci(path, ".gif") {
+        } else if to == 1 {
             let mut d = export::gif(w, h, fps, px, k);
             if k.up() == n {
                 d.put(0x3b);
@@ -1005,7 +1034,14 @@ fn film(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize, fps
 #[unconfined]
 fn animated(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize, fps: usize) -> Result<Vec<u8>, Fail> {
     let (takes, mut spans) = film(it, chosen, src, o, n, fps)?;
-    let data = export::glb(&picked(&it.scene, chosen), Some(&it.scene), &takes, &mut spans, fps);
+    let parts = picked(&it.scene, chosen);
+    let mut told = String::new();
+    let whole = if o.merge { Some(merge::merge(&parts, &takes, &mut told)) } else { None };
+    let data = export::glb(&parts, whole.as_deref(), Some(&it.scene), &takes, &mut spans, fps);
+    let_go(whole);
+    if !told.is_empty() {
+        once(&mut it.scene.warn, cat!(m!("--merge left these parts on their own: "), told));
+    }
     for c in &spans {
         calm();
         if !c.name.is_empty() {
@@ -1027,17 +1063,17 @@ fn animated(it: &mut Interp, chosen: &Vec<usize>, src: &str, o: &Opts, n: usize,
 /// each with its strands after it.
 #[unconfined]
 #[inline(never)]
-fn coats(sc: &mut Scene, chosen: &Vec<usize>, start: std::time::Instant, held: &mut Held) -> Result<Vec<usize>, Fail> {
+fn coats(sc: &mut Scene, chosen: &Vec<usize>, start: std::time::Instant, held: &mut Held, files: &mut Vec<Box<read::Loaded>>) -> Result<Vec<usize>, Fail> {
     let much = |sc: &Scene, i: usize| sc.parts.at(i).1.mat.fur().map_or(rl(0.0), |f| f.num[7]);
     let all = chosen.iter().fold(rl(0.0), |n, i| n + much(sc, *i));
     if all > rl(0.0) {
-        load_images(sc, &mut Vec::new())?;
+        load_images(sc, files)?;
         if sc.images.is_empty() {
             // As before, so that it can be asked again.
             empty(&mut sc.tex);
         }
     }
-    let (mut out, mut sum) = (Vec::new(), Vec::new());
+    let mut out = Vec::new();
     // The picture that comes with them is not kept.
     let size = (std::mem::replace(&mut sc.render.width, 8), std::mem::replace(&mut sc.render.spp, 1));
     for i in chosen {
@@ -1058,7 +1094,7 @@ fn coats(sc: &mut Scene, chosen: &Vec<usize>, start: std::time::Instant, held: &
         let mut one: Vec<&Mesh> = Vec::new();
         one.put(&rest);
         let mut hair = Vec::new();
-        let _ = render::render(sc, &one, clock(), start, &mut sum, 0, true, held, &mut hair);
+        let _ = render::render(sc, &one, clock(), start, &mut (Vec::new(), None), 0, true, held, &mut hair);
         free!(one);
         let mut looks = coat::looks(&hair);
         let (mut n, mut k) = (0usize, 0);
@@ -1079,7 +1115,6 @@ fn coats(sc: &mut Scene, chosen: &Vec<usize>, start: std::time::Instant, held: &
         let_go(m);
     }
     (sc.render.width, sc.render.spp) = size;
-    free!(sum);
     Ok(out)
 }
 
@@ -1095,6 +1130,7 @@ fn picked<'a>(sc: &'a Scene, chosen: &Vec<usize>) -> Vec<(&'a str, &'a Mesh)> {
 }
 
 /// Warns of the shown parts that are not among the `chosen` ones, which --out writes.
+#[inline(never)]
 fn left_out(sc: &mut Scene, chosen: &Vec<usize>) {
     let (mut left, mut n) = (st("--out left out"), 0usize);
     for (i, (p, _)) in sc.parts.iter().enumerate() {
@@ -1114,10 +1150,11 @@ fn left_out(sc: &mut Scene, chosen: &Vec<usize>) {
 }
 
 /// A number for a file, the same for two of them once in 10^19: of its place on the disk once it is
-/// there, as two paths can lead to it, else of its path.
+/// there, as two paths can lead to it, else of its path. With `all` it is another one once the file has
+/// been written to.
 #[unconfined]
 #[inline(never)]
-fn path_key(path: &str) -> u64 {
+fn path_key(path: &str, all: bool) -> u64 {
     use std::os::{fd::AsRawFd, linux::fstat, unix::fs::OpenOptionsExt};
     let mut stat = [0u8; 144];
     // Opened only for its place (O_PATH), which needs no right to read it and does not wait at a pipe.
@@ -1125,8 +1162,10 @@ fn path_key(path: &str) -> u64 {
         Ok(f) => fstat(f.as_raw_fd().cast_unsigned(), &mut stat) == 0,
         Err(_) => false,
     };
+    // When it was last read says nothing.
+    stat[72..88].fill(0);
     // The disk and the number of the file on it come first.
-    let name = if there { &stat[..16] } else { path.as_bytes() };
+    let name = if there { &stat[..if all { stat.len() } else { 16 }] } else { path.as_bytes() };
     name.iter().fold(5381, |h: u64, b| (h ^ *b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29))
 }
 
@@ -1147,9 +1186,10 @@ fn allowed(o: &Opts, n: usize, fps: usize, past: &Vec<u64>) -> Result<(), Fail> 
     let (mut i, mut k) = (0, 0);
     while i < m.plus(o.renders.len()) {
         let path = if i < m { o.outs.at(i) } else { o.renders.at(i.minus(m)) };
-        let many = n > 1 && i >= m && !ends_with_ci(path, ".gif") && !ends_with_ci(path, ".y4m");
+        // write_frame numbers every still, including a PNG with a temporary suffix.
+        let many = n > 1 && i >= m && kind(path, PICTURES) >= 2;
         let mut f = if many { numbered(path, k) } else { st(path) };
-        let key = path_key(&f);
+        let key = path_key(&f, false);
         if past.iter().any(|p| *p == key) {
             free!(planned);
             return Err(words!(m!("batch already wrote "), f));
@@ -1172,17 +1212,23 @@ fn allowed(o: &Opts, n: usize, fps: usize, past: &Vec<u64>) -> Result<(), Fail> 
 }
 
 /// Runs the script `src` read from `o.script`. `tag` goes first in its JSON line (a batch names the
-/// script there). `past` has the keys of the files that the batch has written.
+/// script there). `past` has the keys of the files that the batch has written, and `it` ran the script before: of what
+/// that has read, what this one names too need not be read again.
 #[unconfined]
 #[inline(never)]
-fn cmd_eval(o: &Opts, src: &Result<String, Fail>, tag: &str, past: &mut Vec<u64>) -> Result<(), Fail> {
-    let mut it = Interp::new();
+fn cmd_eval(o: &Opts, src: &Result<String, Fail>, tag: &str, past: &mut Vec<u64>, it: &mut Box<Interp>) -> Result<(), Fail> {
+    let mut was = std::mem::replace(it, Box::new(Interp::new()));
+    let s = src.as_ref().map_or("", |s| s);
+    // Of the files, those that are still as they were.
+    keep(&mut was.assets, None, s);
+    std::mem::swap(&mut was.assets, &mut it.assets);
+    let_go(was);
     let (mut chosen, mut written) = (Vec::new(), Vec::new());
-    let r = eval_with(&mut it, &mut chosen, &mut written, o, src, tag, past);
+    let r = eval_with(it, &mut chosen, &mut written, o, src, tag, past);
     // A batch also keeps the frames of a film that stopped halfway.
     if !tag.is_empty() {
         for f in &written {
-            past.put(path_key(f));
+            past.put(path_key(f, false));
         }
     }
     // Here, and not at each of the places where that returns.
@@ -1233,7 +1279,7 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
         chosen.put(i);
     }
     let many = it.scene.parts.len();
-    let mut all = coats(&mut it.scene, chosen, t0, &mut Held::new())?;
+    let mut all = coats(&mut it.scene, chosen, t0, &mut Held::new(), &mut it.assets)?;
     for path in &o.outs {
         calm();
         let name = if o.format.is_empty() { st(path) } else { cat!('.', o.format) };
@@ -1244,7 +1290,7 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
             export::obj(&picked(&it.scene, &all))
         } else if to == 2 {
             if it.scene.uv_maps() {
-                load_images(&mut it.scene, &mut Vec::new())?;
+                load_images(&mut it.scene, &mut it.assets)?;
             }
             animated(&mut it, &all, src, o, n, fps)?
         } else if to < 99 {
@@ -1268,7 +1314,7 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
     let mut log = std::mem::take(&mut it.scene.log);
     let sc = &it.scene;
     let mut warns = if o.quiet { found } else { warnings(sc, found) };
-    if sc.has_coat_map() && o.outs.iter().any(|p| ends_with_ci(p, ".glb")) {
+    if sc.has_coat_map() && o.outs.iter().any(|p| kind(p, "glb") == 0) {
         warns.put(cat!(m!("GLB export omits clearcoat_tex")));
     }
     if !o.outs.is_empty() && picked(sc, &chosen).iter().any(|p| p.1.mat.fur().map_or(false, |f| f.num[7] <= rl(0.0))) {
@@ -1448,7 +1494,10 @@ fn line_face(line: &str, n: usize, k: usize) -> Vec<u32> {
         let (mut from, mut end) = (0, 0);
         for n in 0..k.plus(1) {
             from = if n > 0 { end.plus(1) } else { 0 };
-            end = find(tok, "/", from).unwrap_or(tok.len());
+            end = from;
+            while tok.as_bytes().get(end).is_some_and(|b| *b != b'/') {
+                end = end.plus(1);
+            }
         }
         if let Some(i) = tok.get(from..end).and_then(parse_i64) {
             let idx = if i < 0 { i.saturating_add(n.min(u32::MAX as usize) as i64) } else { i - 1 };
@@ -1461,7 +1510,6 @@ fn line_face(line: &str, n: usize, k: usize) -> Vec<u32> {
 }
 
 /// An `f32` from its bits, widened; a NaN reads as 0.
-#[inline(never)]
 pub fn wide_f32(bits: u32) -> f64 {
     let x = f32::from_bits(bits);
     if x.is_nan() { 0.0 } else { x as f64 }
@@ -1471,6 +1519,13 @@ pub fn wide_f32(bits: u32) -> f64 {
 #[inline(never)]
 fn base(path: &str) -> &str {
     after(path, b'/')
+}
+
+/// Where the last dot of a file's name is, or the name's length.
+#[inline(never)]
+fn dot(b: &str) -> usize {
+    let e = after(b, b'.').len();
+    if e < b.len() { b.len().minus(e.plus(1)) } else { e }
 }
 
 /// The bytes of the file at `path`.
@@ -1500,7 +1555,10 @@ fn load_gltf(data: &Vec<u8>, f: &mut read::Loaded) {
         }
         let mut p = cat!(f.path.as_str().span(0, f.path.len().minus(base(&f.path).len())), name);
         match read_bytes("reading ", &p) {
-            Ok(b) => *d = b,
+            Ok(b) => {
+                f.key = 0;
+                *d = b;
+            }
             Err(e) => put!(f.why, w!(": "), *e),
         }
         free!(p);
@@ -1515,13 +1573,14 @@ fn load_gltf(data: &Vec<u8>, f: &mut read::Loaded) {
 /// Reads the mesh file at `path`.
 #[unconfined]
 #[inline(never)]
-fn load_file(path: String) -> Result<read::Loaded, Fail> {
+fn load_file(path: String) -> Result<Box<read::Loaded>, Fail> {
     let k = kind(&path, READS);
     if k > 99 {
         return Err(words!(m!("unsupported mesh format: "), path));
     }
+    let key = path_key(&path, true);
     let mut data = read_bytes("reading ", &path)?;
-    let mut all = read::Loaded { path, parts: Vec::new(), unit: String::new(), bad: false, why: String::new(), left: data.len().times(32).plus(1 << 27) };
+    let mut all = Box::new(read::Loaded { key, path, left: data.len().times(32).plus(1 << 27), ..Default::default() });
     let f: &mut read::Loaded = &mut all;
     let mut m = Mesh::new();
     match k {
@@ -1533,15 +1592,14 @@ fn load_file(path: String) -> Result<read::Loaded, Fail> {
     // A file of one mesh has it by the name of the file.
     if k < 4 {
         let b = base(&f.path);
-        let e = after(b, b'.').len();
-        let b = b.span(0, if e < b.len() { b.len().minus(e.plus(1)) } else { e });
+        let b = b.span(0, dot(b));
         f.bad = f.bad || k > 1 && m.faces.is_empty();
         f.parts.put((st(b), m));
     }
     if (f.bad || f.parts.is_empty()) && f.why.is_empty() {
         put!(f.why, m!(": the file is empty, broken or cut short"));
     }
-    for (_, m) in f.parts.iter_mut() {
+    for m in f.parts.iter_mut().map(|p| &mut p.1).chain(f.shades.iter_mut().map(|s| &mut s.1)) {
         calm();
         if k > 1 {
             finish(m, rl(0.0), &mut f.why);
@@ -1573,7 +1631,6 @@ fn finish(m: &mut Mesh, least: Real, why: &mut String) {
 }
 
 /// Reads an STL or OBJ file.
-#[inline(never)]
 fn load_mesh(data: &Vec<u8>, stl: bool, f: &mut read::Loaded, m: &mut Mesh) {
     let why = &mut f.why;
     let mut cut = false;
@@ -1652,16 +1709,7 @@ fn eval_loaded(it: &mut Interp, src: &str, o: &Opts, f: Real, n: usize, fps: usi
     let mut res = eval_at(it, src, o, f, n, fps);
     while !it.missing_assets.is_empty() && rounds < 1000 {
         let wanted = std::mem::take(&mut it.missing_assets);
-        let mut added = false;
-        for (path, line) in &wanted {
-            if !it.assets.iter().any(|f| is(&f.path, path)) {
-                it.assets.put(load_file(st(path)).map_err(|e| words!(w!("line "), line, w!(": "), e))?);
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
+        fetch(&wanted, &mut it.assets, it.held.threads, true)?;
         rounds = rounds.plus(1);
         res = eval_at(it, src, o, f, n, fps);
     }
@@ -1695,28 +1743,20 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
     if scripts.is_empty() {
         scripts.put(w!("-").text());
     }
-    let mut past = Vec::new();
+    let (mut past, mut it) = (Vec::new(), Box::new(Interp::new()));
     let nset = o.sets.len();
     let mut r = Ok(());
     for s in &scripts {
         // The file name without its folder and extension.
-        let b = s.as_bytes();
-        let (mut lo, mut hi, mut i) = (0, b.len(), 0);
-        while i < b.len() {
-            match *b.at(i) {
-                b'/' => (lo, hi) = (i.plus(1), b.len()),
-                b'.' if i > lo => hi = i,
-                _ => {}
-            }
-            i += 1;
-        }
+        let b = base(s);
+        let b = b.span(0, if dot(b) > 0 { dot(b) } else { b.len() });
         // Read once: a script from standard input serves every variant.
         let src = read_script(s, &o.units);
         let mut k = 0;
         while k == 0 || k < vs.len() {
             let mut tag = String::new();
             if batch {
-                let mut name = st(s.get(lo..hi).unwrap_or("bob"));
+                let mut name = st(b);
                 renew(&mut tag, cat!(w!("\"script\":"), Quoted(s, true), ','));
                 o.json = true;
                 o.quiet = false;
@@ -1733,12 +1773,12 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
                 for e in &exts {
                     calm();
                     let p = if o.out_dir.is_empty() { cat!(name, '.', e) } else { cat!(o.out_dir, '/', name, '.', e) };
-                    if w!("png").is(e) || w!("gif").is(e) || w!("y4m").is(e) { o.renders.put(p) } else { o.outs.put(p) }
+                    if among(e, PICTURES) { o.renders.put(p) } else { o.outs.put(p) }
                 }
                 free!(name);
             }
             o.script = st(s);
-            if let Err(e) = cmd_eval(o, &src, &tag, &mut past) {
+            if let Err(e) = cmd_eval(o, &src, &tag, &mut past, &mut it) {
                 r = Err(if batch {
                     say_error(&tag, &e);
                     fail(String::new())
@@ -1751,6 +1791,7 @@ fn run_all(o: &mut Opts) -> Result<(), Fail> {
         }
     }
     free!(past, vs, exts, scripts);
+    let_go(it);
     r
 }
 
@@ -1781,13 +1822,9 @@ fn real_main(args: &Vec<String>) -> Result<(), Fail> {
     }
     match which(args[1].as_str(), "eval render spec version --version -V inspect help --help -h convert") {
         /* eval render convert */ 0 | 1 | 10 => {
-            let mut i = 2;
-            while i < args.len() {
-                if w!("--help").is(&args[i]) || w!("-h").is(&args[i]) {
-                    say_line(&usage());
-                    return Ok(());
-                }
-                i += 1;
+            if args.iter().skip(2).any(|a| among(a, "--help -h")) {
+                say_line(&usage());
+                return Ok(());
             }
             let mut o = parse_opts(args, 2)?;
             if w!("convert").is(&args[1]) {
@@ -1843,11 +1880,7 @@ pub fn run() {
     match real_main(&args) {
         Ok(()) => {}
         Err(e) => {
-            let mut json = false;
-            for a in &args {
-                json = json || w!("--json").is(a) || w!("--full").is(a);
-            }
-            if json {
+            if args.iter().any(|a| among(a, "--json --full")) {
                 say_error("", &e);
             } else if !e.is_empty() {
                 complain(&e);

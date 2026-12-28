@@ -3,8 +3,8 @@
 `bob-fbx` is Bob with one more format: it writes FBX 7.4 binary files directly. It is a download of its own, works offline and needs no converter, Autodesk SDK or Blender installation. Run `bob-fbx spec fbx` for a short reference.
 
 ```sh
-curl -LO https://github.com/Bndrwe/bob/releases/download/v1.3.2/bob-fbx-linux-x86_64
-curl -LO https://github.com/Bndrwe/bob/releases/download/v1.3.2/SHA256SUMS-fbx
+curl -LO https://github.com/Bndrwe/bob/releases/download/v1.3.3/bob-fbx-linux-x86_64
+curl -LO https://github.com/Bndrwe/bob/releases/download/v1.3.3/SHA256SUMS-fbx
 sha256sum -c --ignore-missing SHA256SUMS-fbx
 mkdir -p ~/.local/bin && install -m 755 bob-fbx-linux-x86_64 ~/.local/bin/bob-fbx
 ```
@@ -12,14 +12,14 @@ mkdir -p ~/.local/bin && install -m 755 bob-fbx-linux-x86_64 ~/.local/bin/bob-fb
 On Windows, in PowerShell:
 
 ```powershell
-curl.exe -Lo bob-fbx.exe https://github.com/Bndrwe/bob/releases/download/v1.3.2/bob-fbx-windows-x86_64.exe
+curl.exe -Lo bob-fbx.exe https://github.com/Bndrwe/bob/releases/download/v1.3.3/bob-fbx-windows-x86_64.exe
 .\bob-fbx.exe spec fbx
 ```
 
 On a Mac (`bob-fbx-macos-x86_64` for one with an Intel processor):
 
 ```sh
-curl -fL --create-dirs -o ~/.local/bin/bob-fbx https://github.com/Bndrwe/bob/releases/download/v1.3.2/bob-fbx-macos-arm64
+curl -fL --create-dirs -o ~/.local/bin/bob-fbx https://github.com/Bndrwe/bob/releases/download/v1.3.3/bob-fbx-macos-arm64
 chmod +x ~/.local/bin/bob-fbx
 ```
 
@@ -107,12 +107,13 @@ When a channel moves in any clip, the other clips include keys for its value eve
 ## Interchange details
 
 - The file uses a right-handed coordinate system with Z up and stores lengths in centimetres. `units("mm")` converts a 10 mm edge to 1 cm. The default script unit is a metre.
-- Geometry is triangulated with Bob's shaded corner normals. An OBJ's UV seams survive. Other faces get a dominant-axis box projection. Smooth blending between projections is specific to the Bob renderer.
+- Geometry is triangulated with Bob's shaded corner normals. UVs from `unwrap()`, OBJ and GLB/glTF survive. Corners without UVs get a dominant-axis box projection. Smooth blending between projections is specific to the Bob renderer.
 - `group()` and `pivot()` set the hierarchy and local origins of unskinned meshes. Eligible static `inst()` copies in a scene share geometry and material. A separate mesh is needed for varying shapes, some nonuniform stretches or world-projected maps.
 - Each part has one material. The writer emits Phong properties and extra surface parameters. Colour, roughness, bump, clearcoat and normal maps are embedded as PNGs, with generated filenames. HDR inputs become 8-bit maps. The reader determines which material channels it uses.
 - Cameras and lights are included when the script defines them. The file samples camera and light transforms, perspective lens and focus, light intensity and colour. Keep lights in the same order across frames. Animated focus uses Blender's convention of thousandths of a scene unit. Check focus in other readers. Some readers may ignore light curves or show area lights as points. Materials use the first frame.
 - Procedural patterns export a representative colour. Weather, the environment, render-only ground and post-processing remain specific to the renderer. Bob writes FBX and does not read it.
-- Fur strands stay out unless `fur()` has `export=`: `fur(export=true)` writes about 20,000 of them, `export=N` about N, and 100,000 for all parts together at most. They are thicker than in a render, as fewer have to cover the part, and are closed tubes of three sides. Each of up to eight colours is a model of its own, named after the part: `coat.fur1`, `coat.fur2`. They move with the part and its skeleton. `--shape` targets and changes of the part's shape over the frames leave them where they are.
+- Fur strands stay out unless `fur()` has `export=`. Use `fur(export=true)` for about 20,000 strands or `export=N` for about N, with 100,000 at most across the scene. The strands are closed three-sided tubes, thicker than in a render. Each of up to eight colours is a separate model such as `coat.fur1`.
+- Strands follow transforms, bones and fixed-topology shapes. Roots stay on the original triangles. Each strand turns with its triangle and keeps its length when the surface stretches. A collapsed support triangle stops the export. For manual `--shape` sliders, set the same weight on the part and its fur models if your importer exposes separate sliders. Sampled shapes have their own matching keys. Reduce `export=N` for long clips to stay within the offset budget.
 - Output is assembled in memory. FBX 7.4 has 32-bit file offsets, so files must be smaller than 4 GiB. Shape storage is limited to 16 million changed vertex offsets. Reduce mesh detail or frame count for long deformations.
 
 ## Verification

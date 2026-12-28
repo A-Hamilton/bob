@@ -260,7 +260,7 @@ def check(path):
                     errs.append('mesh %d indices accessor must be unsigned integer SCALAR' % i)
                 else:
                     iv = values[ii]
-                    if iv and (min(iv[1]) < 0 or max(iv[1]) >= nv):
+                    if iv and _is_int(nv) and nv > 0 and (min(iv[1]) < 0 or max(iv[1]) >= nv):
                         errs.append('mesh %d index out of range' % i)
                     if not _is_int(acc[ii].get('count', 0)) or acc[ii].get('count', 0) % 3:
                         errs.append('mesh %d index count not a multiple of 3' % i)
@@ -303,7 +303,7 @@ def check(path):
         if 'rotation' in nd:
             if (not isinstance(rot, list) or len(rot) != 4
                     or not all(_is_num(c) for c in rot)
-                    or abs(math.sqrt(sum(c * c for c in rot)) - 1) > 1e-5):
+                    or abs(math.hypot(*rot) - 1) > 1e-5):
                 errs.append('node %d rotation not unit' % i)
                 rot = [0, 0, 0, 1]
         nde = nd.get('extensions') if isinstance(nd.get('extensions'), dict) else {}

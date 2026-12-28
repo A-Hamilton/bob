@@ -210,6 +210,8 @@ def test_tools(c, d):
     check(os.path.isfile(os.path.join(d, "out", "mug.glb")) and os.path.isfile(os.path.join(d, "out", "mug.stl")),
           "eval: exports into a new folder")
     check("wrote: " + os.path.join(d, "out", "mug.glb") in body(r), "eval: reports where it wrote")
+    r = c.call("eval", {"script": NEAR_MISS, "cwd": d, "out": ["one.glb"], "merge": True})
+    check(b'"meshes":[{"name":"merged"' in open(os.path.join(d, "one.glb"), "rb").read(), "eval: merge makes one mesh")
     r = c.call("eval", {"script": NEAR_MISS, "out": ["x.png"], "cwd": d})
     check(r["result"]["isError"], "eval: refuses an export it cannot write")
 
@@ -311,10 +313,11 @@ def test_batch(c, d):
     sized = "w = 2\nh = 1\nplate = box(w, h, 0.2) | mat(\"steel\")\n"
     r = c.call("eval", {"script": sized, "sets": [{"w": 1}, {"w": 3, "h": 2}, "w=0"], "out_dir": "var", "cwd": d})
     lines = body(r).splitlines()
-    reps = [json.loads(x) for x in lines[1:]]
     check(lines[0].startswith("2/3 ok") and r["result"]["isError"], "batch: one failing variant does not stop the others")
-    check([x["name"] for x in reps] == ["model_0", "model_1", "model_2"] and not reps[2]["ok"], "batch: one line per variant, in order")
-    check([x["parts"]["plate"]["bbox_max"][:2] for x in reps[:2]] == [[0.5, 0.5], [1.5, 1]], "batch: sets replace the variables")
+    check([x.split(":")[0] for x in lines[1:]] == ["model_0 plate", "model_1 plate", "model_2"] and lines[3].startswith("model_2: error: "),
+          "batch: one line per part, in order, or the error")
+    check(lines[1:3] == ["model_0 plate: F=6 WT=ok vol=0.2 bbox=[-0.5,-0.5,-0.1]..[0.5,0.5,0.1]",
+                         "model_1 plate: F=6 WT=ok vol=1.2 bbox=[-1.5,-1,-0.1]..[1.5,1,0.1]"], "batch: sets replace the variables")
     one = c.call("eval", {"script": sized.replace("w = 2\nh = 1", "w = 3\nh = 2"), "out": ["one.glb"], "cwd": d})
     same = open(os.path.join(d, "var", "model_1.glb"), "rb").read() == open(os.path.join(d, "one.glb"), "rb").read()
     check(not one["result"]["isError"] and same, "batch: a variant's GLB is byte-identical to the single run")
@@ -331,16 +334,16 @@ def test_batch(c, d):
         check(r["result"]["isError"] and "frame" in body(r) and not os.listdir(out),
               "batch: refuse colliding names before running either script")
     else:
-        rows = [json.loads(line) for line in body(r).splitlines()[1:]]
-        check(not r["result"]["isError"] and [list(row["parts"]) for row in rows] == [["red"], ["blue"]]
+        rows = [line.split(":")[0] for line in body(r).splitlines()[1:]]
+        check(not r["result"]["isError"] and rows == ["Frame red", "frame blue"]
               and sorted(os.listdir(out)) == ["Frame.glb", "frame.glb"], "batch: distinct names keep both scripts")
     r = c.call("eval", {"scripts": {"Frame": "red = box(1)", "frame": "blue = box(3)"}, "cwd": d})
     if os.path.exists(os.path.join(d, "CASES")):
         check(r["result"]["isError"] and "same file as another script" in body(r),
               "batch: refuse colliding temporary scripts without out_dir")
     else:
-        rows = [json.loads(line) for line in body(r).splitlines()[1:]]
-        check(not r["result"]["isError"] and [list(row["parts"]) for row in rows] == [["red"], ["blue"]],
+        rows = [line.split(":")[0] for line in body(r).splitlines()[1:]]
+        check(not r["result"]["isError"] and rows == ["Frame red", "frame blue"],
               "batch: distinct temporary scripts without out_dir keep both scripts")
     check(not [f for f in os.listdir(d) if f.startswith(".bob-batch-")], "batch: leaves no temporary scripts")
     r = c.call("eval", {"script": sized, "sets": [{"depth": 1}], "cwd": d})
@@ -349,8 +352,8 @@ def test_batch(c, d):
     check(r["result"]["isError"], "batch: a name with a path is refused")
     r = c.call("eval", {"scripts": {"cup": JOINED}, "cwd": d})
     lines = body(r).splitlines()
-    check(not r["result"]["isError"] and lines[0] == "1/1 ok" and json.loads(lines[1])["name"] == "cup",
-          "batch: one script in scripts is still reported as JSON")
+    check(not r["result"]["isError"] and lines[0] == "1/1 ok" and lines[1].startswith("cup "),
+          "batch: one script in scripts is a batch too")
     r = c.call("eval", {"scripts": {"cup": JOINED}, "ext": ["stl"], "cwd": d})
     check(not r["result"]["isError"] and os.path.isfile(os.path.join(d, "cup.stl")),
           "batch: ext without out_dir writes next to the working directory")
@@ -503,6 +506,19 @@ def test_thin_png_shrink(d):
           "png: thin RGBA banner shrinks to 400x1 with alpha preserved")
 
 
+def test_png_filters():
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    m = load_server()
+    a, b = bytes([0, 127, 255]), bytes([255, 129, 255])
+    total = bytes((x + y) & 255 for x, y in zip(a, b))
+    for w, h, raw, want in ((2, 1, b"\1" + a + b, [a + total]), (1, 2, b"\2" + a + b"\2" + b, [a, total])):
+        header = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+        check(m.png_read(data)[4] == want, "png: filter %d adds without carry between bytes" % raw[0])
+
+
 def test_preview_edges():
     m = load_server()
     for ch in (3, 4):
@@ -525,16 +541,30 @@ def test_preview_edges():
     rows = [bytes((x * x + 91 * x * y + 7 * y) & (255 if x % 4 < 3 else x) for x in range(23 * 4)) for y in range(17)]
     kept = m.png_read(m.png_write(23, 17, 4, 6, rows))[4]
     check(kept == rows, "png: written and read again")
-    for k in (2, 3, 5, 30):
-        w, h, small = m.png_shrink(23, 17, 4, rows, k)
+
+    def check_boxes(rows, k):
+        width, height = len(rows[0]) // 4, len(rows)
+        w, h, small = m.png_shrink(width, height, 4, rows, k)
+        check((w, h) == (max(1, width // k), max(1, height // k)), "png: %dx%d by %d" % (width, height, k))
         for oy in range(h):
             for ox in range(w):
-                box = [rows[y][4 * x:4 * x + 4] for y in range(oy * k, 17 if oy == h - 1 else oy * k + k)
-                       for x in range(ox * k, 23 if ox == w - 1 else ox * k + k)]
+                box = [rows[y][4 * x:4 * x + 4] for y in range(oy * k, height if oy == h - 1 else oy * k + k)
+                       for x in range(ox * k, width if ox == w - 1 else ox * k + k)]
                 a = sum(p[3] for p in box)
                 want = [(sum(p[c] * p[3] for p in box) + a // 2) // a if a else 0 for c in range(3)] + [(a + len(box) // 2) // len(box)]
                 if list(small[oy][4 * ox:4 * ox + 4]) != want:
                     check(False, "png: box %d, %d of factor %d" % (ox, oy, k))
+
+    for k in (2, 3, 5, 30):
+        check_boxes(rows, k)
+    opaque = [bytearray(r[:24]) for r in rows[:6]]
+    for r in opaque:
+        r[3::4] = b"\xff" * 6
+    check_boxes(opaque, 2)
+    check_boxes(opaque[:-1], 2)
+    check_boxes([r[:-4] for r in opaque], 2)
+    opaque[2][3] = 0
+    check_boxes(opaque, 2)
 
 
 def test_batch_output_case(d):
@@ -598,6 +628,24 @@ def test_fold_copies():
     check("copies" not in r and r["parts"] == 3 and r["sizes"] == "vary", "copies: different boxes are not called copies")
 
 
+def test_told():
+    """The lines of a report say all that its JSON does, as Bob's own text has it."""
+    m = load_server()
+    box = {"bbox_min": [0, 0, 0], "bbox_max": [1, 2, 0.5]}
+    leak = {"faces": 5, "watertight": False, "volume": 1, "boundary_edges": 4, "non_manifold_edges": 0, "open_at": [0, 1, 0.5]}
+    whole = {"faces": 6, "watertight": True, "components": 2, "genus": 1, "volume": 1, "material": "steel"}
+    rep = {"ok": True, "elapsed_ms": 3, "parts": {"a": dict(leak, **box), "b": dict(whole, **box)}, "lights": 1,
+           "warnings": ["w1"], "log": ["x = 1"], "written": ["f.png"], "visibility": {"width": 8}}
+    a = "a: F=5 WT=NO vol=1 B=4 NM=0 open_at=[0,1,0.5] bbox=[0,0,0]..[1,2,0.5]"
+    b = "b: F=6 WT=ok pieces=2 g=1 vol=1 bbox=[0,0,0]..[1,2,0.5]"
+    check(m.told(rep) == ["warning: w1", "- " + a, "- " + b, "x = 1", 'visibility: {"width":8}'], "told: a report in lines")
+    check(m.told(rep, "m_0", True) == ["m_0: warning: w1", "m_0 " + a, "m_0: x = 1", 'm_0: visibility: {"width":8}'],
+          "told: one of several, only what leaks")
+    check(m.told({"ok": False, "error": "line 1"}, "m_1") == ["m_1: error: line 1"], "told: an error")
+    three = {"x_%d" % i: dict(whole, bbox_min=[i, 0, 0], bbox_max=[i + 1 + i % 2, 1, 1]) for i in range(3)}
+    check(m.told({"parts": three}) == ["- x_0..2: F=6 WT=ok pieces=2 g=1 vol=1 bbox=[0,0,0]..[3,1,1] sizes vary"], "told: alike parts in one line")
+
+
 def test_live_waits_for_its_own_script(d):
     """What ends just after a save may be the build of the script before it."""
     m = load_server()
@@ -610,8 +658,8 @@ def test_live_waits_for_its_own_script(d):
     states = [state(5, old_id, "building"), state(6, old_id, "ok", "old"), state(6, old_id, "ok", "old"),
               state(7, new_id, "building"), state(8, new_id, "ok", "new", "two")]
     m.preview_state = lambda link: states.pop(0) if len(states) > 1 else states[0]
-    m._previews[path] = (types.SimpleNamespace(poll=lambda: None), {"url": "http://127.0.0.1:1/"})
-    out, bad = m.tool_live({"path": path, "script": new}, types.SimpleNamespace(cancelled=False))
+    m._previews[m.preview_key(path, d)] = (types.SimpleNamespace(poll=lambda: None), {"url": "http://127.0.0.1:1/"})
+    out, bad = m.tool_live({"path": path, "script": new, "cwd": d}, types.SimpleNamespace(cancelled=False))
     check(not bad and out[0]["text"].endswith("ok, 2 parts"), "live_preview: not the result of the script before")
 
 
@@ -726,6 +774,37 @@ def test_live(c, d):
         check(False, "live_preview: nothing left running")
     except OSError:
         check(True, "live_preview: nothing left running")
+    # Same script opened from two working directories keeps distinct previews and relative assets.
+    dir_a, dir_b = os.path.join(d, "live_a"), os.path.join(d, "live_b")
+    os.mkdir(dir_a)
+    os.mkdir(dir_b)
+    tet = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 3 1 4\n"
+    tet2 = "v 3 0 0\nv 4 0 0\nv 3 1 0\nv 3 0 1\nf 5 7 6\nf 5 6 8\nf 6 7 8\nf 7 5 8\n"
+    with open(os.path.join(dir_a, "part.obj"), "w") as f:
+        f.write("o one\n" + tet)
+    with open(os.path.join(dir_b, "part.obj"), "w") as f:
+        f.write("o one\n" + tet + "o two\n" + tet2)
+    shared = os.path.join(d, "shared.pipe")
+    with open(shared, "w") as f:
+        f.write('load("part.obj", parts=true)\n')
+    ra = c.call("live_preview", {"path": shared, "cwd": dir_a})
+    rb = c.call("live_preview", {"path": shared, "cwd": dir_b})
+    link_a, link_b = body(ra).split("\n")[0], body(rb).split("\n")[0]
+    ok_both = not ra["result"]["isError"] and not rb["result"]["isError"] and link_a != link_b
+    sa = json.loads(urllib.request.urlopen(link_a + "state", timeout=5).read()) if ok_both else {}
+    sb = json.loads(urllib.request.urlopen(link_b + "state", timeout=5).read()) if ok_both else {}
+    check(ok_both and sa.get("parts", {}).get("part", {}).get("faces") == 4
+          and sb.get("parts", {}).get("part", {}).get("faces") == 8,
+          "live_preview: same script in another cwd starts its own preview")
+    ra2 = c.call("live_preview", {"path": shared, "cwd": os.path.join(dir_a, ".")})
+    check(not ra2["result"]["isError"] and body(ra2).startswith(link_a + "\n"),
+          "live_preview: same cwd via another spelling reuses its preview")
+    check(body(c.call("live_preview", {"path": shared, "cwd": dir_b, "stop": True})) == "closed",
+          "live_preview: stop closes only the matching cwd")
+    check(b"<title>Bob" in urllib.request.urlopen(link_a, timeout=5).read(),
+          "live_preview: other cwd preview stays open")
+    check(body(c.call("live_preview", {"path": shared, "cwd": os.path.join(dir_a, "."), "stop": True})) == "closed",
+          "live_preview: close remaining cwd preview")
     check(c.call("live_preview", {"path": "none.pipe", "cwd": d})["result"]["isError"], "live_preview: a missing file is an error")
 
 
@@ -747,10 +826,12 @@ def main():
         test_timeout_and_cancel(d)
         test_cancel_before_worker_starts()
         test_thin_png_shrink(d)
+        test_png_filters()
         test_preview_edges()
         test_small_preview()
         test_set_values()
         test_fold_copies()
+        test_told()
         test_live_waits_for_its_own_script(d)
         test_bad_workdir(d)
         test_home_paths(d)

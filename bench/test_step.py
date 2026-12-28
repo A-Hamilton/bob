@@ -16,7 +16,7 @@ class Step:
     def __init__(self, text):
         assert text.startswith("ISO-10303-21;") and text.endswith("END-ISO-10303-21;\n")
         self.all = {}
-        for n, body in re.findall(r"#(\d+)=((?:'(?:[^']|'')*'|[^;'])*);", text.split("DATA;", 1)[1]):
+        for n, body in re.findall(r"#(\d+)=((?:'[^']*'|[^;'])*);", text.split("DATA;", 1)[1]):
             kind, rest = re.match(r"(\w*)\((.*)\)$", body, re.S).groups()
             assert int(n) not in self.all, n
             self.all[int(n)] = (kind, self.args(rest) if kind else rest)

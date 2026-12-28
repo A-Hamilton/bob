@@ -38,12 +38,27 @@ def prepare(work):
     for name in SHARED:
         edit(src / "export.rt", rf"^( *)(?:pub )?fn {name}\b", rf"\1pub fn {name}")
     cli = src / "cli.rt"
+    # Keep the renderer's triangle and barycentric coordinates for each run of tube vertices.
+    render = src / "render.rt"
+    for name in ("frame", "on"):
+        edit(render, rf"^fn {name}\(", rf"pub fn {name}(")
+    edit(render, r"^    pub near: u32,$", r"\g<0>\n    pub uv: (Real, Real),")
+    edit(render, r"Section \{ p:", "Section { uv: (u, v), p:")
+    coat = src / "coat.rt"
+    edit(coat, r"pub fn tubes\(", "pub fn tubes(roots: &mut Vec<crate::fbx_shape::Root>, ")
+    edit(coat, r"^        if on && a == u32::MAX \{$",
+         r"\g<0>\n            roots.put(crate::fbx_shape::Root { first: m.verts.len(), triangle: s.near as usize / 3, uv: s.uv });")
+    edit(cli, r"fn coats\(", "fn coats(roots: &mut Vec<Vec<crate::fbx_shape::Root>>, ")
+    edit(cli, r"let mut t = coat::tubes\((.*)\);$", r"""let mut run = Vec::new();
+            let mut t = coat::tubes(&mut run, \1);
+            roots.put(run);""")
+    edit(cli, r"let mut all = coats\(", "let mut roots = Vec::new();\n    let mut all = coats(&mut roots, ")
     # The loop over the arguments is in fbx_cli.rt, once for both uses, as ../native changes it for Windows.
     edit(cli, r"let mut args = Vec::new\(\);\n    for a in std::env::args\(\) \{\n        args\.put\(a\);\n    \}\n    match real_main\(&args\) \{$",
          "let args = fbx_given();\n    match fbx_main(&args) {")
     edit(cli, r"^    for path in &o\.outs \{$", r"""\g<0>
         if fbx_wanted(o, path) {
-            let data = fbx_file(&mut it, &all, src, o, n, fps)?;
+            let data = fbx_file(&mut it, &all, &roots, src, o, n, fps)?;
             write_file(path, &data)?;
             written.put(st(path));
             continue;

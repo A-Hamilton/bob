@@ -6,8 +6,8 @@
  struct Opts {
 +    metal: bool,
      json: bool,
-     outs: Vec<String>,
-     /// `--format glb|stl|obj`: the type written by `--out`, whatever its name ends in.
+     scene: bool,
+     /// All parts of a GLB in one mesh with one material.
 @@ -162,17 +163,35 @@
  
  fn usage() -> String {
@@ -20,8 +20,8 @@
  }
  
  fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, Fail> {
--    let mut o = Opts { json: false, outs: Vec::new(), format: String::new(), renders: Vec::new(), scene: false, visibility: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false, fast: false, strict: true, scripts: Vec::new(), sets: Vec::new(), variants: Vec::new(), out_dir: String::new(), exts: Vec::new(), units: [String::new(), String::new()] };
-+    let mut o = Opts { metal: true, json: false, outs: Vec::new(), format: String::new(), renders: Vec::new(), scene: false, visibility: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false, fast: false, strict: true, scripts: Vec::new(), sets: Vec::new(), variants: Vec::new(), out_dir: String::new(), exts: Vec::new(), units: [String::new(), String::new()] };
+-    let mut o = Opts { json: false, outs: Vec::new(), format: String::new(), renders: Vec::new(), scene: false, merge: false, visibility: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false, fast: false, strict: true, scripts: Vec::new(), sets: Vec::new(), variants: Vec::new(), out_dir: String::new(), exts: Vec::new(), units: [String::new(), String::new()] };
++    let mut o = Opts { metal: true, json: false, outs: Vec::new(), format: String::new(), renders: Vec::new(), scene: false, merge: false, visibility: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false, fast: false, strict: true, scripts: Vec::new(), sets: Vec::new(), variants: Vec::new(), out_dir: String::new(), exts: Vec::new(), units: [String::new(), String::new()] };
      let mut i = start;
      while i < args.len() {
          calm();
@@ -43,7 +43,7 @@
 +            i += 1;
 +            continue;
 +        }
-         let k = which(a, "--json --full --preview --fast --quiet -q --scene --visibility --strict --no-strict --out -o --draw --render --set --from --to --variant --ext --format --out-dir --spp --frames --fps --size");
+         let k = which(a, "--json --full --preview --fast --quiet -q --scene --visibility --strict --no-strict --out -o --draw --render --set --from --to --variant --ext --format --out-dir --spp --frames --fps --size --merge");
          // From --out on they have a value.
          let mut v = String::new();
 @@ -661,7 +680,7 @@
@@ -68,8 +68,8 @@
          let mut one: Vec<&Mesh> = Vec::new();
          one.put(&rest);
          let mut hair = Vec::new();
--        let _ = render::render(sc, &one, clock(), start, &mut sum, 0, true, held, &mut hair);
-+        let _ = render::render(sc, &one, false, clock(), start, &mut sum, 0, true, held, &mut hair).map_err(fail)?;
+-        let _ = render::render(sc, &one, clock(), start, &mut (Vec::new(), None), 0, true, held, &mut hair);
++        let _ = render::render(sc, &one, false, clock(), start, &mut (Vec::new(), None), 0, true, held, &mut hair).map_err(fail)?;
          free!(one);
          let mut looks = coat::looks(&hair);
          let (mut n, mut k) = (0usize, 0);
@@ -114,8 +114,8 @@
  /// `held` is what the pictures of a film share, filled in by the first. If it has `strands`, `hair` gets those for a
  /// file (see `grow`), and the picture is none to keep.
  #[inline(never)]
--pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &dyn Fn(std::time::Instant) -> Real, start: std::time::Instant, sum: &mut Rows, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Image {
-+pub fn render(sc: &Scene, parts: &Vec<&Mesh>, metal: bool, clock: &dyn Fn(std::time::Instant) -> Real, start: std::time::Instant, sum: &mut Rows, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Result<Image, String> {
+-pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &dyn Fn(std::time::Instant) -> Real, start: std::time::Instant, sum: &mut Past, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Image {
++pub fn render(sc: &Scene, parts: &Vec<&Mesh>, metal: bool, clock: &dyn Fn(std::time::Instant) -> Real, start: std::time::Instant, sum: &mut Past, moment: usize, last: bool, held: &mut Held, hair: &mut Hair) -> Result<Image, String> {
 +    // The CPU adds up the moments of motion blur.
 +    let metal = metal && last && moment == 0 && !sc.render.fast;
      let rs = &sc.render;
@@ -131,20 +131,20 @@
          let mi = mats.len().u32_in();
          if mt.fx.x == rl(0.0) {
              mt.fx.x = rs.round;
-@@ -4174,7 +4182,12 @@
-     }
-     (lo, hi) = (held.lo, held.hi);
-     let ntris = tris.len();
--    let bvh = Bvh::build(tris, attrs, false, if rs.fast { 0 } else { threads });
-+    // Metal builds a native acceleration structure. Bob's own is just for measuring the light and for a photo's focus.
-+    let bvh = if metal && !(rs.photo && sc.camera.focus <= rl(0.0) && sc.render.frames <= rl(1.0)) && (held.gain > rl(0.0) || !rs.meter || rs.tonemap > 2 && rs.tonemap < 6) {
-+        Bvh { wides: Vec::new(), quads: Vec::new(), locks: Vec::new(), tris, attrs }
-+    } else {
-+        Bvh::build(tris, attrs, false, if rs.fast { 0 } else { threads })
-+    };
-     let t_bvh = clock() - t_start;
-     let plain = (V3::zero(), rl(1.0), AXES[0], AXES[2]);
-     let ground = if rs.ground && !rs.transparent {
+@@ -4446,7 +4454,12 @@
+     let mut made = if let Some(m) = was {
+         m
+     } else {
+-        let bvh = Bvh::build(tris, attrs, false, if rs.fast { 0 } else { threads });
++        // Metal builds a native acceleration structure. Bob's own is just for measuring the light and for a photo's focus.
++        let bvh = if metal && !(rs.photo && sc.camera.focus <= rl(0.0) && sc.render.frames <= rl(1.0)) && (held.gain > rl(0.0) || !rs.meter || rs.tonemap > 2 && rs.tonemap < 6) {
++            Bvh { wides: Vec::new(), quads: Vec::new(), locks: Vec::new(), tris, attrs }
++        } else {
++            Bvh::build(tris, attrs, false, if rs.fast { 0 } else { threads })
++        };
+         Box::new(Made { key, bvh, mats, tex, edges })
+     };
+     // The ground, and flakes and drops, have the last ones, after those of the moments before.
 @@ -4292,6 +4305,11 @@
          held.gain = clamp((clamp(lev, rl(low), rl(top)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5));
      }

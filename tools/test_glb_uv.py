@@ -1,4 +1,5 @@
 """Run with python tools/test_glb_uv.py. Only the stdlib is needed."""
+import math
 import os
 import struct
 import subprocess
@@ -80,6 +81,17 @@ class UvTests(unittest.TestCase):
             main([self.src, self.dst, '--scale', '1e-39'])
         with open(self.dst, 'rb') as f:
             self.assertEqual(f.read(), b'keep')
+
+    def test_nonfinite_uvs_leave_the_mesh_alone(self):
+        tiny_glb(self.src)
+        doc, binary = read_glb(self.src)
+        for x, scale in ((math.inf, 1), (-math.inf, 1), (math.nan, 1), (1, 1e-310)):
+            struct.pack_into('<f', binary, 0, x)
+            before = bytes(binary)
+            with self.assertRaisesRegex(ValueError, 'finite float32'):
+                add_uvs(doc, binary, scale)
+            self.assertEqual(binary, before)
+        self.assertEqual(doc, read_glb(self.src)[0])
 
     def test_projection_matches_renderer_axes(self):
         tiny_glb(self.src)

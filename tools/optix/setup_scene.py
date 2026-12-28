@@ -157,6 +157,15 @@ def _lights(items):
 
 def prepare(data, width, height):
     """Return packed normals, materials, lights, scene and new warnings."""
+    if (
+        isinstance(width, (bool, np.bool_))
+        or isinstance(height, (bool, np.bool_))
+        or not math.isfinite(width)
+        or not math.isfinite(height)
+        or width <= 0
+        or height <= 0
+    ):
+        raise ValueError("Image width and height must be positive finite numbers")
     vertices = np.ascontiguousarray(data["vertices"], np.float32)
     ids = np.asarray(data["ids"]).reshape(-1)
     if not len(ids) or vertices.shape != (3 * len(ids), 3) or not np.isfinite(vertices).all():

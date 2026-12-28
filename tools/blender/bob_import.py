@@ -287,8 +287,23 @@ def read_glb_json(path):
         head = f.read(12)
         if head[:4] != b"glTF":
             return json.loads(head + f.read())
-        n, kind = struct.unpack("<II", f.read(8))
-        return json.loads(f.read(n))
+        if len(head) != 12:
+            raise ValueError("Truncated GLB header")
+        version, size = struct.unpack("<II", head[4:])
+        if version != 2:
+            raise ValueError("Expected GLB version 2")
+        chunk = f.read(8)
+        if len(chunk) != 8:
+            raise ValueError("Truncated GLB chunk header")
+        n, kind = struct.unpack("<I4s", chunk)
+        if kind != b"JSON":
+            raise ValueError("Expected JSON as the first GLB chunk")
+        if size != os.fstat(f.fileno()).st_size or 20 + n > size:
+            raise ValueError("Invalid GLB length")
+        payload = f.read(n)
+        if len(payload) != n:
+            raise ValueError("Truncated GLB JSON chunk")
+        return json.loads(payload)
 
 
 # ---------------------------------------------------------------------------

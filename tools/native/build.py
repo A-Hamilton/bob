@@ -91,16 +91,21 @@ def words(work):
 def windows(work):
     """Folders of Windows end in a backslash as well, and patterns such as *.pipe are left to the program."""
     edit(work / "cli.rs",
-         ("b'/' => (lo, hi)", "b'/' | b'\\\\' => (lo, hi)"),
-         ("b'.' | b'/')", "b'.' | b'/' | b'\\\\')"),
          ("after(path, b'/')", "path.split(['/', '\\\\']).last().unwrap_or(\"\")"),
          ("for a in std::env::args() {", "for a in crate::host::args() {"),
          # Hard links share a volume and file ID; fall back to the canonical path when FileIdInfo is unavailable.
-         (PLACE + "    let name = if there { &stat[..16] } else { path.as_bytes() };",
+         (PLACE + "    let name = if there { &stat[..if all { stat.len() } else { 16 }] } else { path.as_bytes() };",
           """    let stat = crate::host::file_id(path);
     let full = if stat.is_none() { std::fs::canonicalize(path).ok() } else { None };
     let path = full.as_deref().and_then(|p| p.to_str()).unwrap_or(path);
-    let name = match &stat { Some(id) => &id[..], None => path.as_bytes() };"""),
+    let name = match &stat { Some(id) => &id[..], None => path.as_bytes() };
+    // Input cache keys include a version. Output aliases depend only on identity.
+    let version;
+    let name = if let Some(m) = all.then(|| std::fs::metadata(path).ok()).flatten() {
+        use std::os::windows::fs::MetadataExt;
+        version = [name, &m.len().to_ne_bytes(), &m.last_write_time().to_ne_bytes()].concat();
+        version.as_slice()
+    } else { name };"""),
          ('memory("/proc/meminfo", "MemAvailable:")', "crate::host::memory().0"),
          ('memory("/proc/self/status", "VmHWM:")', "crate::host::memory().1"))
 

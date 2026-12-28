@@ -31,7 +31,7 @@ from operator import mul, sub
 import struct
 import sys
 
-from glb_uv import FLOAT, IDENTITY, node_matrix, packed_numbers, placed, read_glb, times, write_glb
+from glb_uv import FLOAT, IDENTITY, floats32, node_matrix, packed_numbers, placed, read_glb, times, write_glb
 
 SIZES = {5120: ('b', 1), 5121: ('B', 1), 5122: ('h', 2), 5123: ('H', 2), 5125: ('I', 4), FLOAT: ('f', 4)}
 PARTS = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}
@@ -75,10 +75,13 @@ def append(doc, binary, raw, target=34962):
 def vectors(doc, binary, values, bounds=False):
     """A new accessor of 3D vectors. Returns its number."""
     raw = struct.pack(f'<{len(values) * 3}f', *chain.from_iterable(values))
+    values32 = floats32(raw)
+    if not all(map(math.isfinite, values32)):
+        raise ValueError('value outside the finite float32 range')
     acc = {'bufferView': append(doc, binary, raw), 'componentType': FLOAT, 'count': len(values), 'type': 'VEC3'}
     if bounds:
-        kept = struct.unpack(f'<{len(values) * 3}f', raw)
-        acc.update(min=[min(kept[k::3]) for k in range(3)], max=[max(kept[k::3]) for k in range(3)])
+        cols = [values32[k::3] for k in range(3)]
+        acc.update(min=list(map(min, cols)), max=list(map(max, cols)))
     doc['accessors'].append(acc)
     return len(doc['accessors']) - 1
 
@@ -137,10 +140,16 @@ def partners(base, version):
                     yield [(3 * q + i, ring[(at + turn) % 4]) for i, at in enumerate((0, 1, 2, 0, 2, 3))]
 
     def follow(seed, first):
-        went, mine, todo = {}, {}, [seed]
+        went, mine, todo = {}, {}, [iter((seed,))]
+        # The stack visits the last neighbour first. Once visited, a triangle
+        # stays in mine for this attempt, so each point can resume one scan.
+        scans = {}
         while todo:
-            t = todo.pop()
-            if t in mine:
+            for t in todo[-1]:
+                if t not in mine:
+                    break
+            else:
+                todo.pop()
                 continue
             for way in [first] if not mine else ways(t):
                 if all(went.get(base[c], version[d]) == version[d] for c, d in way) and not any(c // 3 in mine for c, _ in way):
@@ -148,9 +157,12 @@ def partners(base, version):
             else:
                 return None
             for c, d in way:
-                went[base[c]] = version[d]
+                p = base[c]
+                went[p] = version[d]
                 mine.setdefault(c // 3, []).append(d)
-                todo.extend(n for n in around[base[c]] if n not in mine)
+                if p not in scans:
+                    scans[p] = reversed(around[p])
+                todo.append(scans[p])
         return mine
 
     out = {}
@@ -262,6 +274,9 @@ def add_shapes(doc, binary, versions, least=1e-6):
                     p, n = placed(m, p, n)
                     turn = math.copysign(1, sum(map(mul, m[:3], (m[5] * m[10] - m[6] * m[9], m[6] * m[8] - m[4] * m[10], m[4] * m[9] - m[5] * m[8]))))
                     n = [(x / d, y / d, z / d) for x, y, z in n for d in (turn * math.hypot(x, y, z) or 1,)]
+                # A blink usually leaves the rest of the character exactly still.
+                if least >= 0 and len(pos) % 3 == 0 and pos == p:
+                    continue
                 pair = partners(pos, p)
                 if pair is None:
                     raise ValueError(f'{shape}: the mesh of {name} is not the same ({len(p) // 3} triangles, was {len(pos) // 3}), so its points have no partners')
