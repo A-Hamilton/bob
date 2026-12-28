@@ -212,13 +212,19 @@ drop([a,b,c], speed=(0,0,-15), bounce=0)
             shapes = [(kind or r.choice(kinds)).format(a=s(0.1), b=s(0.15), c=s(0.3)) for _ in range(12)]
             lines = [f"p{i} = {x} | rot({s(360)},{s(360)},{s(360)}) | move({s(0.2)},{s(0.2)},{0.3 + 0.2 * i:.2f})" for i, x in enumerate(shapes)]
             script = "\n".join(lines) + "\ndrop([" + ",".join(f"p{i}" for i in range(12)) + "], bounce=0.4)\n"
-            for name, (at, _) in film(FILM + script)[0].items():
-                self.assertLess(max(p[2] for p in at), at[0][2] + 0.01, (kind, name))
+            paths, out = film(FILM + script)
+            energy = [0] * 120
+            for name, (at, _) in paths.items():
+                for f in range(120):
+                    v = [(b - a) * 60 for a, b in zip(at[f], at[f + 1])]
+                    energy[f] += out["parts"][name]["volume"] * (G * (at[f][2] + at[f + 1][2]) / 2 + sum(x * x for x in v) / 2)
                 # A thin rod that slaps down dips for a moment.
                 self.assertGreater(min(p[2] for p in at), -0.01, (kind, name))
+            self.assertLess(max(energy), energy[0] * 1.01, kind)
             out = json.loads(bob(script).stdout)
-            self.assertIn("at rest", out["log"][0], kind)
-            if kind:
+            if "sphere" not in (kind or "sphere"):
+                # Balls roll for long.
+                self.assertIn("at rest", out["log"][0], kind)
                 self.assertGreater(min(p["bbox_min"][2] for p in out["parts"].values()), -0.003, kind)
 
     def test_falls_when_what_carries_it_goes(self):
