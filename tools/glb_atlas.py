@@ -116,6 +116,10 @@ def pack(sizes):
 
 def tile(im, size, pad):
     """A picture of that size, with `pad` more pixels of it around, as it repeats."""
+    if im.size == (1, 1):
+        w, h = size
+        return Image.new('RGB', (w + 2 * pad, h + 2 * pad), im.getpixel((0, 0)))
+
     def around(im, x0, y0):
         (w, h), out = im.size, Image.new('RGB', (im.width + 2 * x0, im.height + 2 * y0))
         for x in range(x0 % w - w, out.width, w):

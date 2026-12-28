@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     from PIL import Image
@@ -164,6 +165,16 @@ class Merge(unittest.TestCase):
         self.assertEqual(sum('mesh' in n for n in doc['nodes']), 1)
         a, b = Look(self.dir / 'a.glb'), Look(self.dir / 'b.glb')
         self.assertEqual(a.triangles.keys(), b.triangles.keys())
+
+    def test_solid_tile_fills_the_padding_without_pasting_each_pixel(self):
+        colour = (173, 62, 95)
+        im = Image.new('RGB', (1, 1), colour)
+        # A solid map can take the size of a larger picture on the same part.
+        for w, h, pad in ((1, 1, 8), (13, 27, 3)):
+            with patch.object(Image.Image, 'paste', side_effect=AssertionError('unexpected paste')):
+                tile = glb_atlas.tile(im, (w, h), pad)
+            self.assertEqual(tile.size, (w + 2 * pad, h + 2 * pad))
+            self.assertEqual(tile.tobytes(), bytes(colour) * tile.width * tile.height)
 
     def test_pictures_go_into_an_atlas(self):
         script = PLAIN + PICTURED
