@@ -10,7 +10,7 @@ use crate::math::*;
 use crate::mesh::*;
 use crate::anim::{self, Path, Spring, Swing, Tip};
 use crate::blend::blend;
-use crate::fall::{Way, Tumble};
+use crate::fall::Tumble;
 use crate::flat;
 use crate::gauge::*;
 use crate::mend::*;
@@ -1275,10 +1275,11 @@ pub struct Interp {
     clip: usize,
     /// What jiggle() worked out, kept from frame to frame.
     swings: Vec<Swing>,
-    /// What drop() was told, for the end of the script, and the world that came of it, kept from frame to
-    /// frame. `back` is how many frames ago t was 0, if the world has to be made then; below 0 once it was.
-    drops: Drops,
-    pub world: Option<Box<Tumble>>,
+    /// The parts that drop() named, for the end of the script, each with four vectors (see `Tumble::add`), and the world that came
+    /// of it, kept from frame to frame. `back` is how many frames ago t was 0, if the world has to be made then; below 0 once it was.
+    drops: Vec<String>,
+    ways: Vec<V3>,
+    world: Option<Box<Tumble>>,
     pub back: Real,
     /// Set while a statement runs again at an earlier time: 1 to pass jiggle() by, 2 to stop there and
     /// leave what it was given in `asked`.
@@ -1286,9 +1287,8 @@ pub struct Interp {
     asked: Option<Value>,
     /// And the wind and gravity it was given.
     push: V3,
-    /// Whether the statement has called inst(), which gives a count, not a part, and whether it gives its value no name.
+    /// Whether the statement has called inst(), which gives a count, not a part, or drop().
     inst: bool,
-    lone: bool,
     /// Whether to put parts in `kept`: when the script runs for several frames, and not inside a
     /// function or a comprehension, where a place in the script has more than one value.
     pub keep: bool,
@@ -1310,24 +1310,6 @@ pub struct Interp {
     /// The variables with a part that were read.
     read: String,
     pub scene: Scene,
-}
-
-/// The parts that fall, by name, each with its way, and what they fall on, with a density below 0. Where the ground is,
-/// gravity, the time to show and the line of the script.
-#[derive(Drop)]
-struct Drops {
-    who: Vec<(String, Way)>,
-    floor: Real,
-    g: Real,
-    t: Real,
-    line: usize,
-}
-
-impl Drops {
-    #[inline(never)]
-    fn none() -> Drops {
-        Drops { who: Vec::new(), floor: rl(1e30), g: rl(9.81), t: rl(-1.0), line: 0 }
-    }
 }
 
 #[derive(Drop)]
@@ -2308,7 +2290,7 @@ pub fn once(warn: &mut Vec<String>, w: String) {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), defs: [1, 1], texts: Vec::new(), moving: false, swings: Vec::new(), drops: Drops::none(), world: None, back: rl(0.0), pick: 0, posing: false, still: false, clip: 0, again: 0, asked: None, push: V3::zero(), inst: false, lone: false, keep: false, set: 0, kept: Vec::new(), kept_at: Vec::new(), owed: Vec::new(), named: String::new(), more: false, timed: false, moved: String::new(), read: String::new() }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), defs: [1, 1], texts: Vec::new(), moving: false, swings: Vec::new(), drops: Vec::new(), ways: Vec::new(), world: None, back: rl(0.0), pick: 0, posing: false, still: false, clip: 0, again: 0, asked: None, push: V3::zero(), inst: false, keep: false, set: 0, kept: Vec::new(), kept_at: Vec::new(), owed: Vec::new(), named: String::new(), more: false, timed: false, moved: String::new(), read: String::new() }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -2434,7 +2416,7 @@ impl Interp {
                 (Expr::Name(_), _) => return Ok(v),
                 (_, Value::Num(x)) if assign && !x.is_finite() => words!(m!("non-finite numeric result ("), *x, ')'),
                 // As in Sculta, a lone part before any other is kept, as "result" (see run).
-                (_, x) if !assign && is_meshes(x) && !self.scene.parts.is_empty() => m!("a part made on a line of its own is thrown away; give it a name (part = ...)").fail(),
+                (_, x) if !assign && !self.inst && is_meshes(x) && !self.scene.parts.is_empty() => m!("a part made on a line of its own is thrown away; give it a name (part = ...)").fail(),
                 _ => return Ok(v),
             },
         };
@@ -2531,7 +2513,6 @@ impl Interp {
                     self.line = line;
                     self.inst = false;
                     self.timed = false;
-                    self.lone = false;
                     self.done.push((crate::text::st(name), e.clone()));
                     if is(name, late.0) {
                         std::mem::swap(&mut self.owed, &mut late.1);
@@ -2572,7 +2553,6 @@ impl Interp {
                     self.line = line;
                     self.inst = false;
                     self.timed = false;
-                    self.lone = true;
                     let v = self.stmt_value(e, line, false)?;
                     if is_meshes(&v) && self.scene.parts.is_empty() {
                         let mm = smoothed(shared(to_mesh(&v).unwrap()), self.scene.default_smooth);
@@ -2584,131 +2564,91 @@ impl Interp {
             }
         }
         free!(late);
-        if !self.moving && !self.drops.who.is_empty() && self.missing_assets.is_empty() { self.fall() } else { Ok(()) }
+        if !self.moving && !self.drops.is_empty() && self.missing_assets.is_empty() { self.fall() } else { Ok(()) }
     }
 
     /// drop("part" or [parts], ...): notes the names of what falls. `part | drop()` is the part that the statement makes.
     #[inline(never)]
     fn drop(&mut self, a: &Args) -> Result<Value, Fail> {
-        self.timed = true;
+        (self.timed, self.inst) = (true, true);
         let [speed, spin] = [w!("speed"), w!("spin")].map(|w| a.vec3(99, w, V3::zero()));
-        let [bounce, rub, density, mass, g, t] = [(w!("bounce"), 0.2), (w!("friction"), 0.5), (w!("density"), 1000.0), (w!("mass"), 0.0), (w!("gravity"), self.drops.g.get()), (w!("t"), self.drops.t.get())].map(|(w, x)| a.num(99, w, rl(x)));
-        let mut way = [speed, spin.mul(PI / 180.0), v3(bounce, rub, rl(0.0)), v3(density, mass, rl(0.0))];
+        let [bounce, rub, g, density, mass, floor] = [(w!("bounce"), 0.2), (w!("friction"), 0.5), (w!("gravity"), 9.81), (w!("density"), 1000.0), (w!("mass"), 0.0), (w!("floor"), 1e30)].map(|(w, x)| a.num(99, w, rl(x)));
+        if !(speed.len() + spin.len() + rub + density + mass + g < rl(1e12) && bounce * (1.0 - bounce) >= rl(0.0) && fmin(fmin(rub, mass), g) >= rl(0.0) && density > rl(0.0)) {
+            return Err(m!("drop: takes bounce= 0 to 1, friction=, gravity= and mass= from 0 and density= above 0").fail());
+        }
         let v = a.get(0, w!("parts")).unwrap_or(&Value::None);
-        let first = self.drops.who.len();
-        let r = if self.lone {
-            self.names(v, &way);
-            Value::None
-        } else {
-            self.drops.who.put((self.done.last().map_or(String::new(), |d| st(&d.0)), way));
-            v.clone()
-        };
-        let all = speed.len() + spin.len() + rub + density + mass + g + t.abs();
-        if self.drops.who.len() == first || !(all < rl(1e12) && bounce * (1.0 - bounce) >= rl(0.0) && fmin(fmin(rub, mass), g) >= rl(0.0) && density > rl(0.0)) {
-            return Err(m!("drop: takes parts with a name, bounce= 0 to 1, friction=, gravity= and mass= from 0, density= above 0: drop(\"ball\", speed=(0,2,0))").fail());
+        self.names(v);
+        while self.ways.len() < self.drops.len().times(4) {
+            for x in [speed, spin.mul(PI / 180.0), v3(bounce, rub, g), v3(density, mass, floor)] {
+                self.ways.put(x);
+            }
         }
-        way[3].x = rl(-1.0);
-        if let Some(v) = a.kw(w!("on")) {
-            self.names(v, &way);
-        }
-        let d = &mut self.drops;
-        (d.g, d.t, d.line) = (g, t, self.line);
-        if let Some(v) = a.kw(w!("floor")) {
-            d.floor = if let Value::Num(z) = v { *z } else { rl(-1e30) };
-        }
-        Ok(r)
+        Ok(v.clone())
     }
 
-    /// Notes `way` for the parts in `v`: names, variables or a list of these.
-    fn names(&mut self, v: &Value, way: &Way) {
-        for x in items(v) {
-            self.names(x, way);
+    /// Notes the parts in `v`, which are names, variables or a list of these, or the part that this statement makes.
+    #[inline(never)]
+    fn names(&mut self, v: &Value) {
+        if let Value::List(xs) = v {
+            for x in xs.iter() {
+                self.names(x);
+            }
+            return;
         }
         let name = match v {
-            Value::Mesh(m) => self.vars.iter().rev().find(|x| matches!(&x.1, Value::Mesh(o) if Arc::ptr_eq(m, o))).map_or("", |x| x.0.as_str()),
+            Value::Mesh(m) => self.vars.iter().rev().find(|x| matches!(&x.1, Value::Mesh(o) if Arc::ptr_eq(m, o))).map(|x| &x.0).or(self.done.last().map(|x| &x.0)).map_or("", |x| x.as_str()),
             _ => word(v),
         };
-        if !name.is_empty() {
-            self.drops.who.put((st(name), *way));
-        }
+        self.drops.put(st(name));
     }
 
     /// Lets the parts fall that drop() named: where they are at the time t, or, in a still, once they lie.
     #[inline(never)]
     fn fall(&mut self) -> Result<(), Fail> {
-        let d = std::mem::replace(&mut self.drops, Drops::none());
-        let r = self.fallen(&d);
-        let_go(d);
-        r
-    }
-
-    /// Makes the world for `d` as it is at t=0, unless it is as it was.
-    #[inline(never)]
-    fn begin(&mut self, d: &Drops) {
-        let sc = &self.scene;
-        let mut w = Tumble::new(unit_mm(&sc.units) * 0.001, d.g, sc.parts.len());
-        let all = !d.who.iter().any(|x| x.1[3].x < rl(0.0));
-        for (name, m) in &sc.parts {
-            let (lo, hi) = m.bbox();
-            let size = lo.to(hi);
-            if sc.shown(name) && size > rl(1e-9) && size < rl(1e9) && w.who.len() <= 1000 {
-                // The last line that names it counts.
-                let way = d.who.iter().rev().find(|x| named(name, &x.0)).map(|x| &x.1);
-                if all || way.is_some() {
-                    w.add(name, m, way.filter(|x| x[3].x > rl(0.0)));
+        let [f, mut n, fps] = self.time;
+        let sc = &mut self.scene;
+        // Seconds. The first run of the script for a film does not know yet that it is one.
+        let mut end = n / fps;
+        if n <= rl(1.0) {
+            n = sc.render.frames;
+            end = if n > rl(1.0) { n / sc.render.fps } else { rl(30.0) };
+        }
+        let tag = v3(rl(self.clip.f64()), n, end);
+        if !self.world.as_ref().is_some_and(|w| w.tag == tag) {
+            if f > rl(0.001) {
+                let first = self.back == rl(0.0);
+                self.back = f;
+                return if first { Ok(()) } else { Err(m!("drop: must be there at t=0 too").fail()) };
+            }
+            let mut w = Tumble::new(unit_mm(&sc.units) * 0.001, sc.parts.len(), std::mem::take(&mut self.ways));
+            w.tag = tag;
+            for (name, m) in &sc.parts {
+                if sc.shown(name) {
+                    // The last line that names it counts.
+                    w.add(name, m, self.drops.iter().rposition(|x| named(name, x)));
                 }
             }
+            renew(&mut self.world, Some(w));
         }
-        w.ready(d.floor);
-        let mut w = Some(w);
-        match (&mut self.world, &mut w) {
-            (Some(o), Some(w)) if o.mark == w.mark => std::mem::swap(&mut o.who, &mut w.who),
-            _ => std::mem::swap(&mut self.world, &mut w),
-        }
-        let_go(w);
-    }
-
-    #[inline(never)]
-    fn fallen(&mut self, d: &Drops) -> Result<(), Fail> {
-        let [f, n, fps] = self.time;
-        let start = f == rl(0.0);
-        let tag = v3(rl(self.clip.f64()), n, fps);
-        for (name, _) in &d.who {
-            if !self.scene.parts.iter().any(|p| named(&p.0, name) && self.scene.shown(&p.0)) {
-                return Err(words!(Line(d.line), m!(": drop: no part shown is named '"), name, '\''));
+        let Some(w) = &mut self.world else { return Ok(()) };
+        for x in &self.drops {
+            if !w.who.iter().any(|p| named(p, x)) || w.who.len() > 1000 {
+                return Err(words!(m!("drop: no part shown is named '"), x, m!("', or more than 1000 fall")));
             }
         }
-        if start {
-            self.begin(d);
-        } else if !self.world.as_ref().is_some_and(|w| w.tag == tag) {
-            let first = self.back == rl(0.0);
-            self.back = f;
-            return Err(if first { fail(String::new()) } else { m!("drop: must be there at t=0 too").fail() });
-        }
-        self.back = rl(0.0);
-        let Some(w) = &mut self.world else { return Ok(()) };
-        w.tag = tag;
-        if w.who.len() > 1000 {
-            return Err(m!("drop: at most 1000 parts").fail());
-        }
-        let sc = &mut self.scene;
-        // A film is worked out to its end, so that the log can tell when they lie.
-        let film = n > rl(1.0) || !sc.clips.is_empty() || sc.render.frames > rl(1.0);
-        let end = if film { fmax(n, sc.render.frames) / fps } else { rl(30.0) };
-        let t = if d.t >= rl(0.0) { d.t } else if n > rl(1.0) || !start { f / fps } else { end };
-        w.run(fmax(t, if start { end } else { rl(0.0) }));
-        if start {
+        w.run(end);
+        if f == rl(0.0) {
             sc.log.put(cat!(if w.rest { m!("drop: at rest after ") } else { m!("drop: still moving after ") }, Fixed(w.time(), 2), w!(" s")));
         }
         for (k, name) in w.who.iter().enumerate() {
             let Some(i) = sc.place(name) else { continue };
-            let m = w.moved(k, t);
             let p = sc.parts.at_mut(i);
             let mut c = p.1.dup();
             if c.pivot.is_none() {
                 // Its node turns about its middle, so that it goes straight from key to key.
                 c.pivot = Some(Box::new(Pivot { mode: 1, at: w.middle(k) }));
             }
+            let m = w.moved(k, if n > rl(1.0) { f / n * end } else { end });
             c.turn(&m);
             replace_by(&mut p.1, shared(c));
             if let Some(p) = sc.glb_instances.as_mut().and_then(|g| g.placements.at_mut(i).as_mut()) {

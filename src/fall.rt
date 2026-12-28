@@ -15,23 +15,18 @@ use crate::csg::{tri_box, Grid};
 use crate::math::*;
 use crate::mesh::*;
 use crate::render::{one_on, Lane};
-use crate::rig::{mark, mix};
 use crate::text::st;
 
 const O: f32 = 0.0;
 
 /// The most corners a body has.
-const MANY: usize = 64;
+const MANY: usize = 100;
 
 /// Parts of a step.
 const PARTS: usize = 6;
 
 /// When it has taken too long: how many looks at pairs, touches and points in the path there may be, about a microsecond each.
 const MOST: usize = 8_000_000;
-
-/// What a script says of a part that falls: its speed in m/s, its spin in radians per second, then (bounce, friction, 0)
-/// and (density in kg/m3, mass in kg, 0).
-pub type Way = [V3; 4];
 
 /// The columns of a matrix: what turns, and the place. Points have a 1 in the last lane, ways a 0.
 type Four = [Lane; 4];
@@ -44,15 +39,17 @@ struct Body {
     skin: f32,
     /// 1 / its mass.
     light: f32,
-    /// The distance of the farthest point.
+    /// The distances from the middle of the mass to the farthest point and to the nearest face.
     size: f32,
+    thin: f32,
     bounce: f32,
     rub: f32,
+    /// Gravity.
+    g: f32,
     /// How far it may get in this step.
     reach: f32,
-    /// For how long it has got nowhere, and how far it must get for that to end, in parts of its size.
+    /// For how long it has got nowhere.
     calm: f32,
-    dull: f32,
     /// Where its touches start.
     touch: usize,
     /// Whether it sleeps, and whether it lies on something.
@@ -113,17 +110,17 @@ pub struct Tumble {
     /// The steps made and the pairs looked at.
     steps: usize,
     work: usize,
-    /// Gravity, the length of a step, and that of a unit in metres.
-    g: f32,
+    /// The length of a step and that of a unit in metres.
     h: f32,
     unit: Real,
-    /// Where the lowest part starts.
+    /// Where the lowest part starts, the floor=, and what drop() was told.
     low: Real,
+    floor: Real,
+    ways: Vec<V3>,
     /// Whether nothing moves any more.
     pub rest: bool,
-    /// The clip, frames and frames per second that it is for, and a number that tells what it was made of.
+    /// The clip, the frames and the length that it is for.
     pub tag: V3,
-    pub mark: u64,
 }
 
 #[inline(always)]
@@ -287,11 +284,6 @@ fn cut(ps: &mut Vec<Lane>, p: &Lane, d: &Lane) {
     renew(ps, out);
 }
 
-/// The last ten bits of `h`, about 0.
-fn part(h: u32) -> f32 {
-    (h & 1023) as f32 - 511.5
-}
-
 impl Body {
     /// One that nothing moves.
     #[inline(never)]
@@ -301,7 +293,7 @@ impl Body {
         Body { go: [o; 5], out: i, from: i[3], easy: [o; 4], free: [o; 4], light: O, pts: std::array::from_fn(|_| {
             calm();
             o
-        }), many: 3, skin: O, size: O, bounce: O, rub: 1e30, reach: O, spot: o, calm: O, dull: 0.01, touch: 0, idle: false, held: false }
+        }), many: 3, skin: O, size: O, thin: O, g: O, bounce: O, rub: 1e30, reach: O, spot: o, calm: O, touch: 0, idle: false, held: false }
     }
 
     /// Its point farthest along `d`, without the skin.
@@ -310,17 +302,17 @@ impl Body {
         turn(&self.out, &top(&self.pts, self.many, &unturn(&self.out, d)))
     }
 
-    /// The outline of the face that looks against `n` or leans from it by up to `tilt`, clockwise as seen along `n`. Puts in `sum` a
+    /// The outline of the face that looks against `n` or leans from it by up to a twentieth, clockwise as seen along `n`. Puts in `sum` a
     /// way across that face, into the body, and gives how far it leans from `n`.
     #[inline(never)]
-    fn face(&self, n: &Lane, tilt: f32, out: &mut Vec<Lane>, sum: &mut Lane) -> f32 {
+    fn face(&self, n: &Lane, out: &mut Vec<Lane>, sum: &mut Lane) -> f32 {
         let m = all(O) - *n;
         let mut e = across(n);
         let mut last = all(O);
         let mut lean = O;
         for _ in 0..12 {
             calm();
-            let p = self.far(&mad(m, e, -tilt));
+            let p = self.far(&mad(m, e, -0.05));
             // From the first to this one.
             let d = p - *out.first().unwrap_or(&p);
             out.put(p);
@@ -341,30 +333,31 @@ impl Body {
         dot(*way, *n)
     }
 
-    /// Makes it what the mesh `m` falls as: its hull, or a ball if it has nearly the volume of one.
+    /// Makes it what the mesh `m` falls as: its hull, or a ball if it has nearly the volume of one. For `way` see `Tumble::new`.
     #[inline(never)]
-    fn fill(&mut self, m: &Mesh, way: &Way, unit: Real) {
+    fn fill(&mut self, m: &Mesh, way: &[V3; 4], unit: Real) {
         let (lo, hi) = m.bbox();
-        let much = lo.to(hi);
+        let thick = all(lo.to(hi).to_f32() * 0.01);
         let (mut vs, mut ts) = m.tri_mesh();
-        let solid = paired(&ts, vs.len()) && tri_volume(&vs, &ts) > much * much * much * 1e-6;
-        let much = much.to_f32();
-        // The sums of x x, x y, ... over the volume, or over the triangles of what is open. With a 1 in the last lane of each point
-        // they have the middle and the volume too. All of it is as if it were 1 long.
+        let solid = paired(&ts, vs.len());
         let one = self.from;
+        let lo = wide(&lo) - one;
         let mut ps = Vec::new();
         for p in &vs {
             calm();
-            ps.put((wide(p) - wide(&lo)) * all(1.0 / much) + one);
+            ps.put(wide(p) - lo);
         }
+        // The sums of x x, x y, ... over the volume. With the 1 in the last lane of each point they have the middle and the volume too.
         let mut c = [all(O); 4];
         for t in &ts {
+            calm();
             let (a, b, d) = (*ps.at(t[0] as usize), *ps.at(t[1] as usize), *ps.at(t[2] as usize));
-            let mut k = dot(cross(a, b), d);
-            let mut o = one;
-            if !solid {
-                // A sheet as thick as a hundredth of its length.
-                (k, o) = (len(&cross(b - a, d - a)) * 0.03, all(O));
+            let mut o = all(O);
+            // A sheet, or little of it for what is flat.
+            let mut k = len(&(cross(b - a, d - a) * thick));
+            if solid {
+                o = one;
+                k = k * 0.001 + dot(cross(a, b), d);
             }
             for p in rows(&mut [a, b, d, o, a + b + d + o]) {
                 calm();
@@ -372,64 +365,70 @@ impl Body {
             }
         }
         free!(vs, ts);
-        let k = high(c[3].to_array()[3], 1e-9);
+        let k = c[3].to_array()[3];
         let mid = c[3] * all(1.0 / k);
         gather(&mut c, &mid, &(mid * all(-k)));
-        self.from = wide(&lo) + (mid - one) * all(much);
+        self.from = lo + mid;
         self.out[3] = self.from;
-        let vol = k * much * much * much / 120.0;
+        let vol = high(k, -k) / 120.0;
         let u = unit.to_f32();
-        let mut heavy = way[3].x.to_f32() * u * u * u * vol;
+        self.light = 1.0 / (way[3].x.to_f32() * u * u * u * vol);
         if way[3].y > rl(0.0) {
-            heavy = way[3].y.to_f32();
+            self.light = 1.0 / way[3].y.to_f32();
         }
-        self.light = 1.0 / heavy;
-        // Its inertia, of a sheet as if it had a thickness.
+        // Its inertia.
         let i = &self.out;
-        let sum = k * 1e-5 + dot(c[0], i[0]) + dot(c[1], i[1]) + dot(c[2], i[2]);
+        let sum = dot(c[0], i[0]) + dot(c[1], i[1]) + dot(c[2], i[2]);
         for j in 0..3 {
             c[j] = (i[j] * all(sum) - c[j]) * all(1.0 / k);
         }
         self.free = inverse(&c);
-        for j in 0..3 {
-            self.free[j] *= all(self.light / (much * much));
-        }
-        self.easy = self.free;
         self.go[1] = wide(&way[1]) - one;
-        self.go[4] = turn(&c, &self.go[1]) * all(heavy * much * much);
-        self.go[0] = wide(&way[0].mul_far(1.0 / unit)) - one;
-        (self.bounce, self.rub) = (way[2].x.to_f32(), way[2].y.to_f32());
+        self.go[4] = turn(&c, &self.go[1]) * all(1.0 / self.light);
+        self.go[0] = (wide(&way[0]) - one) * all(1.0 / u);
+        (self.bounce, self.rub, self.g) = (way[2].x.to_f32(), way[2].y.to_f32(), way[2].z.to_f32() / u);
         for p in rows(&mut ps) {
             calm();
-            *p = (*p - mid) * all(much);
+            *p += one - mid;
             self.size = high(self.size, len(p));
-            *p += one;
         }
+        self.thin = self.size;
         if vol > self.size * self.size * self.size * 3.9 {
             // A ball.
-            self.skin = self.size;
-            (self.pts[0], self.many) = (one, 1);
+            (self.pts[0], self.many, self.skin) = (one, 1, self.size);
         } else {
+            // As many of its corners as show it to a few thousandths, tried in ways all round.
             self.many = 0;
-            // As many of its corners as show it to a few thousandths.
-            for i in 0..1000 {
-                let h = hash32(i);
-                let d = Lane::from_array([part(h), part(h >> 10), part(h >> 20), 0.0]);
+            let mut e = across(&i[2]);
+            let mut x: f32 = 0.0;
+            for _ in 0..1000 {
+                calm();
+                e = mad(e * all(0.9055), cross(self.out[2], e), 0.42434);
+                x += 1.50976;
+                if x > 1.0 {
+                    x -= 2.0;
+                }
+                let d = mad(e * all((1.0 - x * x).sqrt()), self.out[2], x);
                 let p = top(&ps, ps.len(), &d);
-                if self.many < MANY && dot(p - top(&self.pts, self.many, &d), d) > dot(p, d) * 0.004 {
+                let far = dot(p, d);
+                self.thin = low(self.thin, far);
+                if self.many < MANY && far - dot(top(&self.pts, self.many, &d), d) > far * 0.004 {
                     self.pts[self.many] = p;
                     self.many = self.many.up();
                 }
             }
         }
+        // Small things are quick: how long a step may be.
+        self.reach = high(((self.size * self.thin).sqrt() / self.g).sqrt() * 0.15, 1.0 / 960.0);
+        self.fall(O);
         free!(ps);
     }
 
     /// Makes it ready for a step of `h`.
     #[inline(never)]
-    fn settle(&mut self, h: f32, g: f32) {
+    fn settle(&mut self, h: f32) {
         (self.go[2], self.go[3]) = (all(O), all(O));
-        self.reach = (len(&self.go[0]) + len(&self.go[1]) * self.size + g * h) * h + self.size * 0.002;
+        self.reach = (len(&self.go[0]) + len(&self.go[1]) * self.size + self.g * h) * h + self.size * 0.002;
         self.held = false;
     }
 
@@ -442,16 +441,16 @@ impl Body {
 
     /// Lets it fall for the time `h`.
     #[inline(never)]
-    fn fall(&mut self, h: f32, g: f32) {
-        self.go[0] += Lane::from_array([0.0, 0.0, -g * h, 0.0]);
+    fn fall(&mut self, h: f32) {
+        self.go[0] += Lane::from_array([0.0, 0.0, -self.g * h, 0.0]);
         self.easy = [all(O); 4];
         for i in 0..3 {
-            gather(&mut self.easy, &turn(&self.out, &self.free[i]), &self.out[i]);
+            gather(&mut self.easy, &(turn(&self.out, &self.free[i]) * all(self.light)), &self.out[i]);
         }
         self.go[1] = turn(&self.easy, &self.go[4]);
         let w = 1.0 / high(len(&self.go[1]), 1e-30);
         // More than a third of a radian would look like less. What rolls or rocks is slowed a little.
-        let k = if self.held { g * h * self.rub * 0.05 / self.size } else { O };
+        let k = if self.held { self.g * h * self.rub * 0.2 / self.size } else { O };
         self.slow(high(low(1.0 - k * w, w / (h * 3.0)), O));
     }
 
@@ -469,10 +468,18 @@ impl Body {
         }
     }
 
-    /// How fast (`k` 0) it moves at `arm`, or how far in this step (2).
+    /// How fast it moves at `arm`.
     #[inline(never)]
-    fn pace(&self, arm: &Lane, k: usize) -> Lane {
-        *self.go.at(k) + cross(*self.go.at(k.up()), *arm)
+    fn pace(&self, arm: &Lane) -> Lane {
+        self.go[0] + cross(self.go[1], *arm)
+    }
+
+    /// How far it has moved at `arm` in this step.
+    #[inline(never)]
+    fn way(&self, arm: &Lane) -> Lane {
+        let mut a = *arm;
+        roll(&mut a, &self.go[3]);
+        self.go[2] + a - *arm
     }
 
     /// Pushes it by `d` at `arm`.
@@ -494,22 +501,20 @@ impl Body {
 
     /// Ends a step of `h`. Gives whether it lies.
     #[inline(never)]
-    fn end(&mut self, h: f32, g: f32) -> bool {
+    fn end(&mut self, h: f32) -> bool {
         let mut e = len(&self.go[0]) + len(&self.go[1]) * self.size;
         if !(e + len(&self.out[3]) < 1e12) {
             // Off to where numbers end.
             (self.out[3], self.calm, e) = (self.from, 1e15, O);
         }
-        e = e * e / (g * self.size);
-        // It lies when it gets nowhere for a while, though it may tremble: the longer since a hit, the less that counts.
+        // It lies when it gets nowhere for a while, though it may tremble.
         let to = turn(&self.out, &Lane::from_array([self.size, self.size, self.size, 1.0]));
-        if len(&(to - self.spot)) > self.size * self.dull {
+        if len(&(to - self.spot)) > self.size * 0.05 {
             (self.spot, self.calm) = (to, O);
-            self.dull = if e < 1.0 { low(self.dull * 1.05, 0.1) } else { 0.01 };
         }
         self.calm += h;
-        let slow = e < 1e-3;
-        let lies = self.calm * self.calm * g > self.size * 16.0;
+        let slow = e * e < self.g * self.size * 1e-3;
+        let lies = self.calm * self.calm * self.g > self.size * 16.0;
         self.idle = lies && slow;
         // It comes to rest little by little. Asleep it does not even creep.
         let k = if self.idle { O } else if slow && self.held { 0.95 } else { 1.0 };
@@ -554,19 +559,18 @@ fn clean(ts: &mut Vec<Touch>, from: usize, size: f32) {
 }
 
 impl Tumble {
-    /// A world for `n` parts, where a unit is `unit` metres long and gravity is `g` m/s2.
+    /// A world for `n` parts, where a unit is `unit` metres long. `ways` has four vectors for each line with drop(): the speed in m/s,
+    /// the spin in radians per second, (bounce, friction, gravity in m/s2) and (density in kg/m3, mass in kg, where the ground is).
     #[inline(never)]
-    pub fn new(unit: Real, g: Real, n: usize) -> Box<Tumble> {
-        let g = (g / unit).to_f32();
-        Box::new(Tumble { who: Vec::new(), bodies: filled(n.up(), Body::new()), walls: Vec::new(), boxes: Vec::new(), grid: Grid::new(Vec::new()), touches: Vec::new(), path: Vec::new(), steps: 0, work: 0, g, h: 1.0 / 60.0, unit, low: rl(0.0), rest: false, tag: V3::zero(), mark: 1 })
+    pub fn new(unit: Real, n: usize, ways: Vec<V3>) -> Box<Tumble> {
+        Box::new(Tumble { who: Vec::new(), bodies: filled(n.up(), Body::new()), walls: Vec::new(), boxes: Vec::new(), grid: Grid::new(Vec::new()), touches: Vec::new(), path: Vec::new(), steps: 0, work: 0, h: 1.0 / 60.0, unit, low: rl(0.0), floor: rl(1e30), ways, rest: false, tag: V3::zero() })
     }
 
-    /// Adds the part `m`, which falls if it has a `way`.
+    /// Adds the part `m`, which falls if there is a `line` for it.
     #[inline(never)]
-    pub fn add(&mut self, name: &str, m: &Mesh, way: Option<&Way>) {
+    pub fn add(&mut self, name: &str, m: &Mesh, line: Option<usize>) {
         self.low = fmin(self.low, m.bbox().0.z);
-        self.mark = mark(&m.verts, self.mark);
-        let Some(way) = way else {
+        let Some(k) = line else {
             let (mut vs, mut ts) = m.tri_mesh();
             for t in &ts {
                 let t = tri_points(&vs, t);
@@ -576,31 +580,24 @@ impl Tumble {
             free!(vs, ts);
             return;
         };
-        for x in way {
-            calm();
-            self.mark = mix(self.mark, *x);
-        }
+        let k = k.times(4);
+        self.floor = fmin(self.floor, self.ways.at(k.plus(3)).z);
         let b = self.bodies.at_mut(self.who.len());
-        b.fill(m, way, self.unit);
-        // Small things are quick.
-        self.h = high(low(self.h, (b.size / self.g).sqrt() * 0.12), 1.0 / 960.0);
+        b.fill(m, &[*self.ways.at(k), *self.ways.at(k.plus(1)), *self.ways.at(k.plus(2)), *self.ways.at(k.plus(3))], self.unit);
+        self.h = low(self.h, b.reach);
         self.who.put(st(name));
     }
 
-    /// To be called when all is there. The ground is at `floor`, or below all if that is above 1e29.
-    #[inline(never)]
-    pub fn ready(&mut self, floor: Real) {
-        let floor = if floor > rl(1e29) { self.low } else { floor };
-        self.mark = mix(self.mark, v3(rl(self.g as f64), floor, self.unit));
-        self.keep();
-        let [z, far, wide] = [floor.to_f32(), 1e6, 4e6];
-        self.walls.put([[-far, -far, z, 1.0], [wide, -far, z, 1.0], [-far, wide, z, 1.0], [0.0; 4]].map(|x| Lane::from_array(x)));
-        replace_by(&mut self.grid, Grid::new(std::mem::take(&mut self.boxes)));
-    }
-
-    /// Goes on until `t`, until all is at rest, or until it has taken too long.
+    /// Works it out up to the time `t`, or until all is at rest, or until it has taken too long.
     #[inline(never)]
     pub fn run(&mut self, t: Real) {
+        if self.path.is_empty() {
+            // The ground is below all if there is no floor=.
+            let z = if self.floor < rl(1e29) { self.floor } else { self.low }.to_f32();
+            self.walls.put([[-1e6, -1e6, z, 1.0], [4e6, -1e6, z, 1.0], [-1e6, 4e6, z, 1.0], [0.0; 4]].map(|x| Lane::from_array(x)));
+            replace_by(&mut self.grid, Grid::new(std::mem::take(&mut self.boxes)));
+            self.keep();
+        }
         // The step that `t` is in must have an end.
         while !self.rest && self.time() < t + self.h as f64 && self.path.len().plus(self.work) < MOST {
             self.step();
@@ -662,7 +659,7 @@ impl Tumble {
         let mut n = from;
         let (mut v, mut e) = (all(O), all(O));
         let mut k = 1.0;
-        for _ in 0..12 {
+        for _ in 0..8 {
             calm();
             let gap = x.apart(y, &n, &mut e);
             if gap - skin > reach {
@@ -685,11 +682,9 @@ impl Tumble {
             unit(&mut n);
         }
         let (mut ps, mut base) = (Vec::new(), Vec::new());
-        // More of it the deeper they are in each other.
-        let tilt = 0.05 - low((best - skin) / x.size, O);
         let (mut a, mut b) = (all(O), all(O));
-        let lean = x.face(&t.n, tilt, &mut ps, &mut a);
-        let deep = y.face(&(all(O) - t.n), tilt, &mut base, &mut b);
+        let lean = x.face(&t.n, &mut ps, &mut a);
+        let deep = y.face(&(all(O) - t.n), &mut base, &mut b);
         // A face is better than an edge if they are as good.
         best -= size * 2.0;
         for c in [all(O) - a, b] {
@@ -740,7 +735,7 @@ impl Tumble {
     #[inline(never)]
     fn start(&self, t: &mut Touch, from: usize, new: &mut Vec<Touch>) {
         let (x, y) = (self.bodies.at(t.who[0]), self.bodies.at(t.who[1]));
-        if find(new, from, t, x.size * 0.02, 0.9).is_some() {
+        if find(new, from, t, x.thin * 0.02, 0.9).is_some() {
             return;
         }
         t.flat = dot(t.n, t.j) > 0.99999;
@@ -749,7 +744,7 @@ impl Tumble {
         t.side = low(self.moves(t, &e), self.moves(t, &cross(t.n, e)));
         t.rub = low(x.rub, y.rub);
         t.bounce = high(x.bounce, y.bounce);
-        t.slow = self.g * x.size * 0.1;
+        t.slow = x.g * x.size * 0.1;
         // The last one that was near and pushed the same way.
         t.j = find(&self.touches, x.touch, t, x.size * 0.2, 0.9).map_or(all(O), |o| o.j);
         new.put(*t);
@@ -824,18 +819,13 @@ impl Tumble {
         renew(&mut self.touches, new);
     }
 
-    /// How fast (`k` 0), or how far in this step (2), the first body of a touch goes away from the second there.
-    #[inline(never)]
-    fn pace(&self, t: &Touch, k: usize) -> Lane {
-        self.bodies.at(t.who[0]).pace(&t.arm[0], k) - self.bodies.at(t.who[1]).pace(&t.arm[1], k)
-    }
-
     /// The touch `t` pushes: with `pass` 0 as it did before, else to take away the speeds at which its bodies slide (1 and 3) and come
     /// nearer (2 and 4); with 2, those that are in each other also go apart.
     #[inline(never)]
     fn press(&mut self, t: &mut Touch, h: f32, pass: usize) {
-        let u = self.pace(t, 0);
-        let (v, old, gap) = (dot(u, t.n), dot(t.j, t.n), t.gap + dot(self.pace(t, 2), t.n));
+        let (x, y) = (self.bodies.at(t.who[0]), self.bodies.at(t.who[1]));
+        let u = x.pace(&t.arm[0]) - y.pace(&t.arm[1]);
+        let (v, old, gap) = (dot(u, t.n), dot(t.j, t.n), t.gap + dot(x.way(&t.arm[0]) - y.way(&t.arm[1]), t.n));
         let mut was = t.j;
         if pass == 0 {
             was = all(O);
@@ -871,10 +861,10 @@ impl Tumble {
     #[inline(never)]
     fn step(&mut self) {
         let last = self.who.len();
-        let (g, h) = (self.g, self.h / PARTS as f32);
+        let h = self.h / PARTS as f32;
         for i in 0..last {
             calm();
-            self.bodies.at_mut(i).settle(self.h, g);
+            self.bodies.at_mut(i).settle(self.h);
         }
         self.touch();
         let mut ts = std::mem::take(&mut self.touches);
@@ -884,7 +874,7 @@ impl Tumble {
                 calm();
                 let b = self.bodies.at_mut(i);
                 if pass == 0 {
-                    b.fall(h, g);
+                    b.fall(h);
                 } else if pass == 3 {
                     b.go(h);
                 }
@@ -898,7 +888,7 @@ impl Tumble {
         self.rest = true;
         for i in 0..last {
             calm();
-            self.rest = self.bodies.at_mut(i).end(self.h, g) && self.rest;
+            self.rest = self.bodies.at_mut(i).end(self.h) && self.rest;
         }
         self.steps = self.steps.up();
         self.keep();
