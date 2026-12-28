@@ -48,7 +48,8 @@ def rust_strings(text):
 def py_strings(text):
     for m in re.finditer(r'("""|\'\'\')(.*?)\1', text, re.S):
         yield m.group(2)
-    for m in re.finditer(r'"((?:[^"\\\n]|\\.)*\\n(?:[^"\\\n]|\\.)*)"', text):
+    # Split at the first \n escape so an unfinished string scans its suffix only once.
+    for m in re.finditer(r'"((?:[^"\\\n]|\\[^n\n])*\\n(?:[^"\\\n]|\\.)*)"', text):
         try:
             yield bytes(m.group(1), "utf-8").decode("unicode_escape")
         except Exception:
