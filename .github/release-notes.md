@@ -13,4 +13,4 @@ Bob 1.4
 
 Thanks to Adam Hamilton, sivasaiboggu, YichengQiao, tingfeng, sangcodex, jpb1311, amShivRai, Spumiglio, SalmanDEmad, jzeng151, airworlds44, Simon Driescher, SiveAlice and RoamLoop Maintainers.
 
-The proved program for 64-bit Linux is `bob-linux-x86_64` (SIZE bytes). Install: see the [README](https://github.com/bndrwe/bob#readme).
+The proved program for 64-bit Linux is `bob-linux-x86_64` (1,232,658 bytes). Install: see the [README](https://github.com/bndrwe/bob#readme).
