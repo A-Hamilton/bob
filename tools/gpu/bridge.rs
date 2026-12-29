@@ -270,7 +270,7 @@ impl Driver {
         if self.cuda {
             let f: unsafe extern "C" fn(*mut u64, *const c_void, u32, *const i32, *const usize) -> i32 =
                 entry!(self.lib, "cuModuleLoadDataEx");
-            let code = [&unpacked(ptx)[..], b"\0"].concat();
+            let code = [&unpacked(ptx)?[..], b"\0"].concat();
             let mut log = vec![0u8; 8192];
             // CU_JIT_ERROR_LOG_BUFFER and its size.
             let (keys, values) = ([5, 6], [log.as_mut_ptr() as usize, log.len()]);
@@ -320,21 +320,28 @@ fn told() -> bool {
 }
 
 /// What build.py has packed: the size, then zlib data.
-fn unpacked(file: &[u8]) -> Vec<u8> {
-    crate::uv::inflate(&file[4..], u32::from_le_bytes([file[0], file[1], file[2], file[3]]) as usize)
+fn unpacked(file: &[u8]) -> Result<Vec<u8>, String> {
+    if file.len() < 4 {
+        return Err("incomplete packed kernel".to_owned());
+    }
+    Ok(crate::uv::inflate(&file[4..], u32::from_le_bytes([file[0], file[1], file[2], file[3]]) as usize))
 }
 
 /// The code that differs from `near` by these runs, each of which has a number of new bytes, then where in `near` to go
 /// on and for how many bytes, then the new bytes.
-fn differing(runs: &[u8], near: &[u8]) -> Vec<u8> {
+fn differing(runs: &[u8], near: &[u8]) -> Result<Vec<u8>, String> {
     let (mut code, mut runs) = (Vec::with_capacity(near.len()), runs);
     while runs.len() >= 12 {
         let [new, from, n] = [0, 4, 8].map(|i| u32::from_le_bytes([runs[i], runs[i + 1], runs[i + 2], runs[i + 3]]) as usize);
-        code.extend_from_slice(&runs[12..12 + new]);
-        code.extend_from_slice(&near[from..from + n]);
-        runs = &runs[12 + new..];
+        let end = 12usize.checked_add(new).ok_or("corrupt AMD kernel diff")?;
+        let near_end = from.checked_add(n).ok_or("corrupt AMD kernel diff")?;
+        let added = runs.get(12..end).ok_or("corrupt AMD kernel diff")?;
+        let reused = near.get(from..near_end).ok_or("corrupt AMD kernel diff")?;
+        code.extend_from_slice(added);
+        code.extend_from_slice(reused);
+        runs = &runs[end..];
     }
-    code
+    Ok(code)
 }
 
 /// The code for one kind of AMD card, as gfx1036 or gfx90a:sramecc+:xnack-. Many kinds share their code but for
@@ -342,24 +349,33 @@ fn differing(runs: &[u8], near: &[u8]) -> Vec<u8> {
 /// the name of the kind that this code is only the difference from, if any.
 fn object(file: &[u8], kind: &str) -> Result<Vec<u8>, String> {
     let kind = kind.split(':').next().unwrap_or_default();
+    let bad = || "corrupt AMD kernel bundle".to_owned();
+    if file.len() < 4 {
+        return Err(bad());
+    }
     let number = |at: usize| u32::from_le_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]]);
+    let count = number(0) as usize;
+    if !matches!(count.checked_mul(28).and_then(|n| n.checked_add(4)), Some(end) if end <= file.len()) {
+        return Err(bad());
+    }
     let word = |at: usize| text(&file[at..at + 8]);
-    let find = |kind: &str| (0..number(0) as usize).map(|i| 4 + i * 28).find(|&at| word(at) == kind);
-    let part = |at: usize| unpacked(&file[number(at + 12) as usize..number(at + 16) as usize]);
+    let find = |kind: &str| (0..count).map(|i| 4 + i * 28).find(|&at| word(at) == kind);
+    let part = |at: usize| unpacked(file.get(number(at + 12) as usize..number(at + 16) as usize).ok_or_else(bad)?);
     let Some(at) = find(kind) else {
         return Err(if kind.is_empty() { "the driver does not say what kind of card it is".to_owned() }
             else { format!("this kind of AMD card ({kind}) has no kernels in this build") });
     };
-    let mut code = part(at);
+    let mut code = part(at)?;
     if let Some(near) = find(&word(at + 20)) {
-        code = differing(&code, &part(near));
+        code = differing(&code, &part(near)?)?;
     }
     // In the head of the file, and in its note about the target.
-    code[48] = number(at + 8) as u8;
+    *code.get_mut(48).ok_or_else(bad)? = number(at + 8) as u8;
     let name = b"amdgcn-amd-amdhsa--gfx";
     if let Some(n) = code.windows(name.len()).position(|w| w == name) {
         let n = n + name.len() - 3;
-        code[n..n + kind.len()].copy_from_slice(kind.as_bytes());
+        let dst = n.checked_add(kind.len()).and_then(|end| code.get_mut(n..end)).ok_or_else(bad)?;
+        dst.copy_from_slice(kind.as_bytes());
     }
     Ok(code)
 }
