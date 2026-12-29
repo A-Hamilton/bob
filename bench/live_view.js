@@ -80,7 +80,22 @@ const [url, script, skin, shots] = process.argv.slice(2);
   near(view.look, await page.evaluate(() => [goal.at[0], -goal.at[2], goal.at[1]]));
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => /^Path traced/.test(document.getElementById('note').textContent), null, {timeout: 60000});
-  await page.waitForFunction(() => document.querySelector('#pic img').naturalWidth > 0); await shot('render'); await page.click('#xshot');
+  await page.waitForFunction(() => document.querySelector('#pic img').naturalWidth > 0); await shot('render');
+  async function renderView(button, width, height) {
+    await page.setViewportSize({width, height});
+    const request = page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/render');
+    await page.click(button);
+    const body = (await request).postDataJSON();
+    assert(body.view);
+    near([body.aspect], [width / height]);
+    near([body.view.fov], await page.evaluate(a => [2 * Math.atan(halfTan(goal, a)) * 180 / Math.PI], width / height));
+  }
+  // Check the request after resizing with the comparison pane open, without tracing more pictures.
+  await page.route('**/render', route => route.fulfill({status: 204}));
+  await renderView('#again', 720, 960);
+  await renderView('#fine', 901, 600);
+  await page.unroute('**/render'); await page.click('#xshot');
+  await page.setViewportSize({width: 800, height: 560});
   // Skins, node animation and instancing.
   const b64 = fs.readFileSync(skin).toString('base64');
   await page.evaluate(b => { state.hints = {}; moved = false; show(Uint8Array.from(atob(b), c => c.charCodeAt(0)).buffer, 999); play(false); }, b64);
