@@ -6,11 +6,11 @@ Bob 1.4
 - **Holes in textures:** the alpha of a PNG cuts leaves, fences and lace, also for light and shadows.
 - **Flat shapes:** `plane()` and `sheet()` can have no thickness, `flip()` turns a face around, and `mesh()` takes UVs.
 - **Films:** what stands still is made once and kept for all frames.
-- **Live preview:** flying starts from the view you are in.
+- **Live preview:** flying starts from the view you are in, and renders keep the shape of the window.
 - **Shader patterns in game engines:** `tools/glb_bake.py` bakes them into a GLB as textures.
 - **Fewer tokens:** after an edit, the MCP server reports only the parts that changed.
 - Many fixes in batch runs, the texture atlas, quick renders and the tools.
 
-Thanks to Adam Hamilton, sivasaiboggu, YichengQiao, tingfeng, sangcodex, jpb1311, amShivRai, Spumiglio, SalmanDEmad and RoamLoop Maintainers.
+Thanks to Adam Hamilton, sivasaiboggu, YichengQiao, tingfeng, sangcodex, jpb1311, amShivRai, Spumiglio, SalmanDEmad, jzeng151, airworlds44, Simon Driescher, SiveAlice and RoamLoop Maintainers.
 
 The proved program for 64-bit Linux is `bob-linux-x86_64` (SIZE bytes). Install: see the [README](https://github.com/bndrwe/bob#readme).
