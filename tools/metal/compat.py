@@ -52,7 +52,7 @@ def convert(name: str, source: str) -> str:
     if name in ("main", "kernel"):
         edit('#![targets("x86_64-linux")]', "")
     if name == "kernel":
-        edit("ghost { from std.List use Mem, Nodup };", "")
+        edit("ghost { from std.List use Mem, Nodup, Perm };", "")
         # Rattle's own steps through a text; Rust has the whole check in its library.
         start = source.index("    let mut i = 0;\n    while i < bytes.len() {")
         end = "    Some(unsafe { std::str::from_utf8_unchecked(bytes) })\n"

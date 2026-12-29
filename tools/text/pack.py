@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Pack src/lines.txt, src/anim.txt, the messages in the sources (`m!("...")`), src/spec.txt and src/files.txt into
-src/packed.rt, which Bob unpacks when it needs them. The pieces (`t!`) go there too, as they are,
+src/packed.rt, which Bob unpacks when it needs them. The pieces (`t!` and `p!`) go there too, as they are,
 since each on its own would take 16 bytes or more.
 
 Run it after each change to a text or a message. Zopfli makes the data about 450 bytes shorter: with its program on
@@ -92,6 +92,9 @@ pub const DATA: &[u8] = b"\\0\\0{lit}";
 
 /// The messages as they are, for `m!`, which looks up where each one is when Bob is built. This is not in the program.
 pub const MESSAGES: &str = "{literal(messages())}";
+
+/// The texts of `p!`, which share what is the same at their ends.
+pub const POOL: &str = "{literal(pool(written("p")))}";
 
 /// The texts of `t!`, with their pairs replaced.
 pub const TIGHT: &[u8] = b"{literal(pool([squeezed(t) for t in written("t")]))}";

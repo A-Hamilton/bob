@@ -32,7 +32,8 @@ pub enum Tok {
     Num(Real),
     Str(String),
     Id(String),
-    Sym(String),
+    /// A symbol: its byte, 0 for one of two, and the OP_ operator that it is, or 255.
+    Sym(u8, u8),
     Nl,
     Eof,
 }
@@ -45,7 +46,7 @@ impl Clone for Tok {
             Tok::Num(x) => Tok::Num(*x),
             Tok::Str(s) => Tok::Str(st(s)),
             Tok::Id(s) => Tok::Id(st(s)),
-            Tok::Sym(s) => Tok::Sym(st(s)),
+            Tok::Sym(c, op) => Tok::Sym(*c, *op),
             Tok::Nl => Tok::Nl,
             Tok::Eof => Tok::Eof,
         }
@@ -97,7 +98,9 @@ impl<'a> crate::text::Piece for TokText<'a> {
         match self.0 {
             Tok::Num(v) => put!(*out, *v),
             Tok::Str(x) => put!(*out, '"', x, '"'),
-            Tok::Id(x) | Tok::Sym(x) => put!(*out, '\'', x, '\''),
+            Tok::Id(x) => put!(*out, '\'', x, '\''),
+            Tok::Sym(0, op) => put!(*out, '\'', op_name(*op), '\''),
+            Tok::Sym(c, _) => put!(*out, '\'', *c as char, '\''),
             Tok::Nl => put!(*out, t!("end of line")),
             Tok::Eof => put!(*out, t!("end of script")),
         }
@@ -109,6 +112,17 @@ fn is_id_start(c: u8) -> bool {
 }
 fn is_digit(c: u8) -> bool {
     c >= b'0' && c <= b'9'
+}
+
+/// Moves the token out of a list that is of no use then.
+#[inline(never)]
+fn taken(from: &mut Token) -> Token {
+    Token { t: std::mem::replace(&mut from.t, Tok::Nl), line: from.line, col: from.col }
+}
+
+#[inline(never)]
+fn add(out: &mut Vec<Token>, t: Tok, line: usize, col: usize) {
+    out.put(Token { t, line, col });
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Fail> {
@@ -142,7 +156,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Fail> {
         }
         if c == b'\n' {
             if depth <= 0 {
-                out.put(Token { t: Tok::Nl, line, col });
+                add(&mut out, Tok::Nl, line, col);
             }
             line = line.plus(1);
             i = i.plus(1);
@@ -151,7 +165,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Fail> {
         }
         if c == b' ' || c == b'\t' || c == b'\r' || c == b';' {
             if c == b';' && depth <= 0 {
-                out.put(Token { t: Tok::Nl, line, col });
+                add(&mut out, Tok::Nl, line, col);
             }
             i = i.plus(1);
             continue;
@@ -177,7 +191,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Fail> {
             }
             let text = src.span(s, i);
             let v = match parse_num(text) { Some(x) => x, None => return Err(words!(pos(line, col), t!(": bad number '"), text, '\'')) };
-            out.put(Token { t: Tok::Num(v), line, col });
+            add(&mut out, Tok::Num(v), line, col);
             continue;
         }
         if is_id_start(c) {
@@ -185,7 +199,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Fail> {
             while i < b.len() && (is_id_start(b[i]) || is_digit(b[i])) {
                 i = i.plus(1);
             }
-            out.put(Token { t: Tok::Id(st(src.span(s, i))), line, col });
+            add(&mut out, Tok::Id(st(src.span(s, i))), line, col);
             continue;
         }
         if c == b'"' || c == b'\'' {
@@ -202,15 +216,18 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Fail> {
             if i >= b.len() {
                 return Err(words!(pos(sl, col), m!(": unterminated string")));
             }
-            out.put(Token { t: Tok::Str(st(src.span(s, i))), line, col });
+            add(&mut out, Tok::Str(st(src.span(s, i))), line, col);
             i = i.plus(1);
             continue;
         }
-        let two = src.get(i..i.plus(2)).unwrap_or("");
-        if two.len() == 2 && sym_op(two, OP_FLOOR_DIV, OP_GE).is_some() {
-            out.put(Token { t: Tok::Sym(st(two)), line, col });
-            i += 2;
-            continue;
+        // Those of two bytes end in = or have the first twice.
+        if let Some(d) = b.get(i.plus(1)) && (*d == b'=' || *d == c) {
+            let op = op_of(src.span(i, i.plus(2)));
+            if op != 255 {
+                add(&mut out, Tok::Sym(0, op), line, col);
+                i += 2;
+                continue;
+            }
         }
         if c == b'(' || c == b'[' || c == b'{' {
             if depth == 0 {
@@ -227,8 +244,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Fail> {
             e = e.plus(1);
         }
         let one = src.span(i, e);
-        if has("+-*/%()[]{},=|:<>.", one) {
-            out.put(Token { t: Tok::Sym(st(one)), line, col });
+        // The operators come first.
+        if let Some(k) = find("+-*/%<>()[]{},=|:.", one, 0) {
+            add(&mut out, Tok::Sym(c, if k < 7 { op_of(one) } else { 255 }), line, col);
             i = i.plus(1);
             continue;
         }
@@ -240,37 +258,26 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Fail> {
         return Err(words!(end, t!(": missing '"), close, t!("' for the '"), c as char, w!("' at "), at));
     }
     let (line, col) = (end.0 as usize, end.1 as usize);
-    out.put(Token { t: Tok::Nl, line, col });
-    out.put(Token { t: Tok::Eof, line, col });
+    add(&mut out, Tok::Nl, line, col);
+    add(&mut out, Tok::Eof, line, col);
     // Join lines: a line starting with '|' continues the previous one, and so
     // does a line after one that ends with '|' or a binary operator.
     let mut joined: Vec<Token> = Vec::new();
     let mut k = 0;
     while k < out.len() {
-        let t = out[k].clone();
-        if t.t == Tok::Nl {
-            let mut j = k;
-            while j < out.len() && out[j].t == Tok::Nl {
-                j = j.plus(1);
+        let mut next = k.plus(1);
+        if out[k].t == Tok::Nl {
+            while next < out.len() && out[next].t == Tok::Nl {
+                next = next.plus(1);
             }
-            let next_pipe = j < out.len() && sym_is(&out[j].t, b'|');
-            let prev_cont = match joined.last() {
-                Some(p) => match &p.t {
-                    Tok::Sym(s) => s.len() == 1 && has("|+-*/=", s),
-                    _ => false,
-                },
-                None => true,
-            };
-            if next_pipe || prev_cont {
-                k = j;
+            let next_pipe = next < out.len() && sym_is(&out[next].t, b'|');
+            if next_pipe || joined.last().is_none_or(|p| matches!(p.t, Tok::Sym(b'|' | b'+' | b'-' | b'*' | b'/' | b'=', _))) {
+                k = next;
                 continue;
             }
-            joined.put(t);
-            k = j;
-            continue;
         }
-        joined.put(t);
-        k = k.plus(1);
+        joined.put(taken(out.at_mut(k)));
+        k = next;
     }
     Ok(joined)
 }
@@ -315,7 +322,7 @@ pub enum Stmt {
 #[inline(never)]
 fn sym_is(t: &Tok, c: u8) -> bool {
     match t {
-        Tok::Sym(x) => x.len() == 1 && x.as_bytes().first() == Some(&c),
+        Tok::Sym(x, _) => *x == c,
         _ => false,
     }
 }
@@ -384,7 +391,7 @@ impl Parser {
     #[inline(never)]
     fn op_at(&self, lo: u8, hi: u8) -> Option<u8> {
         match self.peek() {
-            Tok::Sym(x) => sym_op(x, lo, hi),
+            Tok::Sym(_, op) if *op >= lo && *op <= hi => Some(*op),
             _ => None,
         }
     }
@@ -410,7 +417,7 @@ impl Parser {
     }
     #[inline(never)]
     fn expect(&mut self, c: u8) {
-        if !self.skip(c) {
+        if !self.skip(c) && self.err.is_none() {
             self.fail(words!(self.at(), t!(": expected '"), c as char, t!("', found "), TokText(self.peek())));
         }
     }
@@ -1355,6 +1362,7 @@ fn reads(e: &Expr, n: &str) -> bool {
 fn unread(prog: &Vec<Stmt>, n: &str, mut e: &Expr) -> bool {
     let mut k = 1;
     while k > 0 {
+        crate::math::calm();
         let Expr::Call(it, _, _) = e else { return false };
         let Some(x) = it.1.first() else { return false };
         k = which(&it.0, "bind mat smooth");
@@ -2218,11 +2226,10 @@ fn op_name(op: u8) -> &'static str {
 /// The OP_ constants as they are written, in their order.
 const OP_NAMES: &str = "+ - * / // % ** == != < > <= >= and or";
 
-/// The operator in lo..=hi (OP_ constants) written `s`.
+/// The operator written `s`, an OP_ constant, or 255.
 #[inline(never)]
-fn sym_op(s: &str, lo: u8, hi: u8) -> Option<u8> {
-    let k = which(s, OP_NAMES);
-    if k >= lo as usize && k <= hi as usize { Some(k as u8) } else { None }
+fn op_of(s: &str) -> u8 {
+    which(s, OP_NAMES).min(255) as u8
 }
 
 /// Index `n` into a list of `len`, from its end when negative.
@@ -2312,7 +2319,7 @@ impl Interp {
                 return Ok(p.clone());
             }
         }
-        let mut p = if k < 7 { parse(&unpacked(k))? } else { parse(s)? };
+        let mut p = if k < 7 { parse(&unpacked(k, 0, usize::MAX))? } else { parse(s)? };
         for x in sets {
             crate::cli::set_var(&mut p, x)?;
         }
@@ -2827,6 +2834,7 @@ impl Interp {
                 Value::Num(v) => Ok(Value::Num(-v)),
                 Value::List(mut xs) => {
                     for x in xs.iter_mut() {
+                        crate::math::calm();
                         match x {
                             Value::Num(v) => *v = -*v,
                             _ => return Err(m!("cannot negate a list of non-numbers").fail()),
@@ -2912,6 +2920,7 @@ impl Interp {
                 }
                 let mut kw = Vec::new();
                 for (k, alias, v) in kwargs {
+                    crate::math::calm();
                     kw.put((k.as_str(), *alias, self.eval(v)?));
                 }
                 // A part that is only measured is still shown and written.
@@ -3126,6 +3135,7 @@ impl Interp {
         let first = self.scene.clips.is_empty();
         let mut bad = if first { "" } else { "a second call" };
         for i in 0..a.pos.len().plus(a.kw.len()) {
+            crate::math::calm();
             let (w, v) = match a.pos.get(i) {
                 Some(v) => (word(v), None),
                 None => {
@@ -6258,7 +6268,7 @@ fn place(mut m: BoxMesh, a: &Args) -> Result<BoxMesh, Fail> {
 /// topic, everything for `all`, and for another word what is said of it.
 #[inline(never)]
 pub fn spec_text(t: &str) -> String {
-    let s = unpacked(6);
+    let s = unpacked(6, 0, usize::MAX);
     if w!("all").is(t) {
         return s;
     }
@@ -6317,10 +6327,11 @@ fn has_word(s: &str, t: &str) -> bool {
 /// One of the packed texts. 0, 1 and 2 are the skeletons that come with Bob (biped, bird, quadruped), as
 /// lists of (name, head, tail, parent) at a size of 1 (biped: its height; bird: its wingspan; quadruped:
 /// the height of its shoulders), facing -y; 3 is a 3MF file; 4 the motions; 5 the messages; 6 the
-/// language; from 7 on the patterns of files.txt.
+/// language; from 7 on the patterns of files.txt. Gives the `len` bytes from `at` on, or as many as there are.
 #[inline(never)]
-pub fn unpacked(k: usize) -> String {
-    let (from, end) = (*packed::STARTS.at(k) as usize, *packed::STARTS.at(k.up()) as usize);
+pub fn unpacked(k: usize, at: usize, len: usize) -> String {
+    let from = (*packed::STARTS.at(k) as usize).plus(at);
+    let end = from.saturating_add(len).min(*packed::STARTS.at(k.up()) as usize);
     let b = crate::uv::inflate(packed::DATA, end);
     st(kernel::text(b.span(from, end)).unwrap_or(""))
 }
