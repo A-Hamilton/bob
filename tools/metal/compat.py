@@ -82,7 +82,7 @@ def convert(name: str, source: str) -> str:
     elif name == "render":
         # Bob 1.0 uses portable SIMD, still unstable in rustc. Keep stable Rust installs working.
         edit("mod draw;", '#[path = "draw.rs"]\nmod draw;')
-        edit("use std::simd::cmp::SimdPartialOrd;", "mod lanes;")
+        edit("use std::simd::cmp::SimdPartialOrd;", "pub(crate) mod lanes;")
         edit("use std::simd::{f32x4, f32x8, f64x2, f64x4, simd_swizzle, Select};", "use lanes::{f32x4, f32x8, f64x2, f64x4};")
         source = re.sub(r"simd_swizzle!\((\w+), ", r"lanes::swizzle(\1, ", source)
         edit("use std::simd::num::SimdFloat;", "")
@@ -110,6 +110,9 @@ def convert(name: str, source: str) -> str:
     elif name == "fall":
         edit("use std::num::MaybeNan;", "")
         edit("MaybeNan<f32>", "f32")
+        edit("use std::simd::simd_swizzle;", "use crate::render::lanes::{swizzle, swizzle_two};")
+        source = re.sub(r"simd_swizzle!\((\w+), \[", r"swizzle(\1, [", source)
+        source = re.sub(r"simd_swizzle!\((\w+), (\w+), ", r"swizzle_two(\1, \2, ", source)
         source = source.replace("MaybeNan::<f32>::new(", "f32::from(")
     elif name == "real":
         # Rust f64 already admits NaNs and float-to-integer casts saturate.
