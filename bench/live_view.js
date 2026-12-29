@@ -43,8 +43,24 @@ const [url, script, skin, shots] = process.argv.slice(2);
     return [(dot(d, r) / t / aspect() + 1) / 2 * canvas.clientWidth, (1 - dot(d, u) / t) / 2 * canvas.clientHeight]; });
   await page.mouse.dblclick(...at); near(await page.evaluate(() => goal.at), [2, 0, 0], .02);
   // Path traced picture beside the model.
-  await page.click('#render'); await page.waitForFunction(() => /^Path traced/.test(document.getElementById('note').textContent), null, {timeout: 60000});
-  await page.waitForFunction(() => document.querySelector('#pic img').naturalWidth > 0); await shot('render'); await page.click('#xshot');
+  async function renderView(button, width, height) {
+    await page.setViewportSize({width, height});
+    const request = page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/render');
+    await page.click(button);
+    const body = (await request).postDataJSON();
+    assert(body.view);
+    near([body.aspect], [width / height]);
+    near([body.view.fov], await page.evaluate(a => [2 * Math.atan(halfTan(goal, a)) * 180 / Math.PI], width / height));
+  }
+  await renderView('#render', 800, 560);
+  await page.waitForFunction(() => /^Path traced/.test(document.getElementById('note').textContent), null, {timeout: 60000});
+  await page.waitForFunction(() => document.querySelector('#pic img').naturalWidth > 0); await shot('render');
+  // Check the request after resizing with the comparison pane open, without tracing more pictures.
+  await page.route('**/render', route => route.fulfill({status: 204}));
+  await renderView('#again', 720, 960);
+  await renderView('#fine', 901, 600);
+  await page.unroute('**/render'); await page.click('#xshot');
+  await page.setViewportSize({width: 800, height: 560});
   // Skins, node animation and instancing.
   const b64 = fs.readFileSync(skin).toString('base64');
   await page.evaluate(b => { state.hints = {}; moved = false; show(Uint8Array.from(atob(b), c => c.charCodeAt(0)).buffer, 999); play(false); }, b64);
