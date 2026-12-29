@@ -48,7 +48,8 @@ struct Body {
     g: f32,
     /// How far it may get in this step.
     reach: f32,
-    /// For how long it has got nowhere.
+    /// Where it was when it last got somewhere, and for how long it has not.
+    spot: Lane,
     calm: f32,
     /// Where its touches start.
     touch: usize,
@@ -80,9 +81,6 @@ struct Touch {
     /// Which triangle it is, or after those which body.
     id: usize,
     gap: f32,
-    /// The mass that moves along n and across.
-    heavy: f32,
-    side: f32,
     rub: f32,
     bounce: f32,
     /// The square of the speed below which nothing bounces, and how fast they leave each other once they hit.
@@ -176,7 +174,9 @@ fn len(v: &Lane) -> f32 {
 /// Makes `v` long as 1.
 #[inline(never)]
 fn unit(v: &mut Lane) {
-    *v = *v * all(1.0 / high(len(v), 1e-30));
+    // The last lane stays 0, also after numbers that are rounded.
+    let k = 1.0 / high(len(v), 1e-30);
+    *v = *v * Lane::from_array([k, k, k, O]);
 }
 
 /// What `m` makes of `v`.
@@ -288,7 +288,7 @@ impl Body {
         Body { go: [o; 5], out: i, from: i[3], easy: [o; 4], free: [o; 4], light: O, pts: std::array::from_fn(|_| {
             calm();
             o
-        }), many: 3, skin: O, size: O, thin: O, g: O, bounce: O, rub: 1e30, reach: O, calm: O, touch: 0, idle: false, held: false }
+        }), many: 3, skin: O, size: O, thin: O, g: O, bounce: O, rub: 1e30, reach: O, spot: o, calm: O, touch: 0, idle: false, held: false }
     }
 
     /// Its point farthest along `d`, without the skin.
@@ -330,7 +330,7 @@ impl Body {
 
     /// Makes it what the mesh `m` falls as: its hull, or a ball if it has nearly the volume of one. For `way` see `Tumble::new`.
     #[inline(always)]
-    fn fill(&mut self, m: &Mesh, way: &Four, unit: Real) {
+    fn fill(&mut self, m: &Mesh, way: &Four, unit: Real) -> f32 {
         let (lo, hi) = m.bbox();
         let thick = all(lo.to(hi).to_f32() * 0.01);
         let (mut vs, mut ts) = m.tri_mesh();
@@ -407,18 +407,13 @@ impl Body {
             }
         }
         // Small things are quick: how long a step may be.
-        self.reach = high(((self.size * self.thin).sqrt() / self.g).sqrt() * 0.15, 1.0 / 960.0);
+        let h = high(((self.size * self.thin).sqrt() / self.g).sqrt() * 0.15, 1.0 / 960.0);
         self.fall(O);
+        self.end(1.0 / 60.0);
         free!(ps);
+        h
     }
 
-    /// Makes it ready for a step of `h`.
-    #[inline(never)]
-    fn settle(&mut self, h: f32) {
-        (self.go[2], self.go[3]) = (all(O), all(O));
-        self.reach = (len(&self.go[0]) + len(&self.go[1]) * self.size + self.g * h) * h + self.size * 0.002;
-        self.held = false;
-    }
 
     /// Leaves it `k` of its spin.
     #[inline(never)]
@@ -499,16 +494,22 @@ impl Body {
     #[inline(never)]
     fn end(&mut self, h: f32) -> bool {
         let e = len(&self.go[0]) + len(&self.go[1]) * self.size;
-        // It lies when it has been slow for a while.
-        let slow = e * e < self.g * self.size * 0.012;
-        self.calm = if slow { self.calm + h } else { O };
+        // It lies when it has been slow and got nowhere for a while, though it may tremble.
+        if len(&(self.out[3] - self.spot)) > self.size * 0.05 || e * e > self.g * self.size * 0.1 {
+            (self.spot, self.calm) = (self.out[3], O);
+        }
+        self.calm += h;
         let calm = self.calm * self.calm * self.g / self.size;
         let lies = calm > 25.0;
         self.idle = lies;
         // It comes to rest little by little. Asleep it does not even creep.
-        let k = if self.idle { O } else if calm > 1.0 { 0.96 } else { 1.0 };
+        let k = if self.idle { O } else if calm > 4.0 { 0.96 } else { 1.0 };
         self.go[0] *= all(k);
         self.slow(k);
+        // And ready for the next one.
+        (self.go[2], self.go[3]) = (all(O), all(O));
+        self.reach = (e + self.g * h) * h + self.size * 0.002;
+        self.held = false;
         lies
     }
 }
@@ -556,8 +557,7 @@ impl Tumble {
         let way = self.ways.at(k);
         self.floor = low(self.floor, way[3].to_array()[2]);
         let b = self.bodies.at_mut(self.who.len());
-        b.fill(m, way, self.unit);
-        self.h = low(self.h, b.reach);
+        self.h = low(self.h, b.fill(m, way, self.unit));
         self.who.put(st(name));
     }
 
@@ -704,9 +704,6 @@ impl Tumble {
         if find(new, from, t, x.thin * 0.02, 0.9).is_some() {
             return;
         }
-        t.heavy = self.moves(t, &t.n);
-        // About what the end of a rod or the corner of a box has.
-        t.side = 0.25 / (x.light + y.light);
         t.rub = low(x.rub, y.rub);
         t.bounce = high(x.bounce, y.bounce);
         t.slow = x.g * x.size * 0.1;
@@ -723,7 +720,7 @@ impl Tumble {
         let Body { out: [_, _, _, at], reach, .. } = *self.bodies.at(a);
         let mut up = all(O);
         let y = self.bodies.at_mut(b);
-        let mut t = Touch { n: at - y.out[3], j: up, arm: [up; 2], who: [a, b], id, gap: O, heavy: O, side: O, rub: O, bounce: O, slow: O, back: O };
+        let mut t = Touch { n: at - y.out[3], j: up, arm: [up; 2], who: [a, b], id, gap: O, rub: O, bounce: O, slow: O, back: O };
         let reach = reach + y.reach;
         if b == last {
             let w = self.walls.at(id);
@@ -784,6 +781,13 @@ impl Tumble {
         let u = x.pace(&t.arm[0]) - y.pace(&t.arm[1]);
         let (v, old, gap) = (dot(u, t.n), dot(t.j, t.n), t.gap + dot(x.way(&t.arm[0]) - y.way(&t.arm[1]), t.n));
         let mut was = t.j;
+        // Which way it pushes, across for the friction, and the mass that this moves.
+        let mut d = t.n;
+        if pass % 2 > 0 {
+            d = mad(u, d, -v);
+            unit(&mut d);
+        }
+        let k = self.moves(t, &d);
         if pass == 0 {
             was = all(O);
             if t.back > O {
@@ -794,7 +798,7 @@ impl Tumble {
             }
         } else if pass % 2 > 0 {
             // Sliding, up to what the friction can hold.
-            let mut c = mad(was, u, -t.side);
+            let mut c = mad(was, d, -dot(u, d) * k);
             c = mad(c, t.n, -dot(c, t.n));
             t.j = mad(t.n * all(old), c, low(old * t.rub / high(len(&c), 1e-30), 1.0));
         } else {
@@ -804,11 +808,11 @@ impl Tumble {
                 x = if pass > 2 && old == O { O } else { -gap / h - v };
             } else if t.back == O && pass == 2 {
                 // As a stiff spring that does not swing.
-                x = (gap * -0.0728 / h - v) * 0.971 - old * 0.0287 / high(t.heavy, 1e-30);
+                x = (gap * -0.0728 / h - v) * 0.971 - old * 0.0287 / k;
             }
-            t.j = mad(was, t.n, high(x * t.heavy, -old));
+            t.j = mad(was, t.n, high(x * k, -old));
         }
-        let mut d = t.j - was;
+        d = t.j - was;
         self.bodies.at_mut(t.who[0]).push(&t.arm[0], &d);
         d = all(O) - d;
         self.bodies.at_mut(t.who[1]).push(&t.arm[1], &d);
@@ -819,10 +823,6 @@ impl Tumble {
     fn step(&mut self) {
         let last = self.who.len();
         let h = self.h / PARTS as f32;
-        for i in 0..last {
-            calm();
-            self.bodies.at_mut(i).settle(self.h);
-        }
         self.touch();
         let mut ts = std::mem::take(&mut self.touches);
         for k in 0..count(PARTS.times(5)) {

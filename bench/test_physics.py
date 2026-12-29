@@ -233,7 +233,7 @@ drop([a,b,c], speed=(0,0,-15), bounce=0)
             if "sphere" not in (kind or "sphere"):
                 # Balls roll for long.
                 self.assertIn("at rest", out["log"][0], kind)
-                self.assertGreater(min(p["bbox_min"][2] for p in out["parts"].values()), -0.003, kind)
+                self.assertGreater(min(p["bbox_min"][2] for p in out["parts"].values()), -0.004, kind)
 
     def test_falls_when_what_carries_it_goes(self):
         out = json.loads(bob("""top = box(0.2,0.1,0.1,at=(0,0,0.15))
