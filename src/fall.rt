@@ -116,7 +116,7 @@ pub struct Tumble {
     /// Where the lowest part starts, the floor=, and what drop() was told.
     low: Real,
     floor: Real,
-    ways: Vec<V3>,
+    ways: Vec<(V3, V3)>,
     /// Whether nothing moves any more.
     pub rest: bool,
     /// The clip that it is for.
@@ -335,7 +335,7 @@ impl Body {
 
     /// Makes it what the mesh `m` falls as: its hull, or a ball if it has nearly the volume of one. For `way` see `Tumble::new`.
     #[inline(always)]
-    fn fill(&mut self, m: &Mesh, way: &[V3; 4], unit: Real) {
+    fn fill(&mut self, m: &Mesh, go: &(V3, V3), how: &(V3, V3), unit: Real) {
         let (lo, hi) = m.bbox();
         let thick = all(lo.to(hi).to_f32() * 0.01);
         let (mut vs, mut ts) = m.tri_mesh();
@@ -372,9 +372,9 @@ impl Body {
         self.out[3] = self.from;
         let vol = high(k, -k) / 120.0;
         let u = unit.to_f32();
-        self.light = 1.0 / (way[3].x.to_f32() * u * u * u * vol);
-        if way[3].y > rl(0.0) {
-            self.light = 1.0 / way[3].y.to_f32();
+        self.light = 1.0 / (how.1.x.to_f32() * u * u * u * vol);
+        if how.1.y > rl(0.0) {
+            self.light = 1.0 / how.1.y.to_f32();
         }
         // Its inertia.
         let i = &self.out;
@@ -383,10 +383,10 @@ impl Body {
             c[j] = (i[j] * all(sum) - c[j]) * all(1.0 / k);
         }
         self.free = inverse(&c);
-        self.go[1] = wide(&way[1]) - one;
+        self.go[1] = (wide(&go.1) - one) * all(0.017453293);
         self.go[4] = turn(&c, &self.go[1]) * all(1.0 / self.light);
-        self.go[0] = (wide(&way[0]) - one) * all(1.0 / u);
-        (self.bounce, self.rub, self.g) = (way[2].x.to_f32(), way[2].y.to_f32(), way[2].z.to_f32() / u);
+        self.go[0] = (wide(&go.0) - one) * all(1.0 / u);
+        (self.bounce, self.rub, self.g) = (how.0.x.to_f32(), how.0.y.to_f32(), how.0.z.to_f32() / u);
         for p in rows(&mut ps) {
             calm();
             *p += one - mid;
@@ -559,7 +559,7 @@ impl Tumble {
     /// A world for `n` parts, where a unit is `unit` metres long. `ways` has four vectors for each line with drop(): the speed in m/s,
     /// the spin in radians per second, (bounce, friction, gravity in m/s2) and (density in kg/m3, mass in kg, where the ground is).
     #[inline(never)]
-    pub fn new(unit: Real, n: usize, ways: Vec<V3>) -> Box<Tumble> {
+    pub fn new(unit: Real, n: usize, ways: Vec<(V3, V3)>) -> Box<Tumble> {
         Box::new(Tumble { who: Vec::new(), bodies: filled(n.up(), Body::new()), walls: Vec::new(), boxes: Vec::new(), grid: Grid::new(Vec::new()), touches: Vec::new(), path: Vec::new(), steps: 0, work: 0, h: 1.0 / 60.0, unit, low: rl(0.0), floor: rl(1e30), ways, rest: false, clip: 0 })
     }
 
@@ -577,10 +577,11 @@ impl Tumble {
             free!(vs, ts);
             return;
         };
-        let k = k.times(4);
-        self.floor = fmin(self.floor, self.ways.at(k.plus(3)).z);
+        let k = k.times(2);
+        let (go, how) = (self.ways.at(k), self.ways.at(k.plus(1)));
+        self.floor = fmin(self.floor, how.1.z);
         let b = self.bodies.at_mut(self.who.len());
-        b.fill(m, &[*self.ways.at(k), *self.ways.at(k.plus(1)), *self.ways.at(k.plus(2)), *self.ways.at(k.plus(3))], self.unit);
+        b.fill(m, go, how, self.unit);
         self.h = low(self.h, b.reach);
         self.who.put(st(name));
     }
@@ -721,7 +722,7 @@ impl Tumble {
     }
 
     /// The mass that a push at `t` along `d` moves.
-    #[inline(never)]
+    #[inline(always)]
     fn moves(&self, t: &Touch, d: &Lane) -> f32 {
         1.0 / (self.bodies.at(t.who[0]).ease(&t.arm[0], d) + self.bodies.at(t.who[1]).ease(&t.arm[1], d))
     }
@@ -733,9 +734,9 @@ impl Tumble {
         if find(new, from, t, x.thin * 0.02, 0.9).is_some() {
             return;
         }
-        let e = across(&t.n);
         t.heavy = self.moves(t, &t.n);
-        t.side = low(self.moves(t, &e), self.moves(t, &cross(t.n, e)));
+        // About what the end of a rod or the corner of a box has.
+        t.side = 0.25 / (x.light + y.light);
         t.rub = low(x.rub, y.rub);
         t.bounce = high(x.bounce, y.bounce);
         t.slow = x.g * x.size * 0.1;
@@ -749,7 +750,7 @@ impl Tumble {
     fn pair(&mut self, a: usize, id: usize, new: &mut Vec<Touch>) {
         let last = self.bodies.len().minus(1);
         let b = if id < self.walls.len() { last } else { id.minus(self.walls.len()) };
-        let Body { out: [_, _, _, at], reach, touch, .. } = *self.bodies.at(a);
+        let Body { out: [_, _, _, at], reach, .. } = *self.bodies.at(a);
         let mut up = all(O);
         let y = self.bodies.at_mut(b);
         let mut t = Touch { n: at - y.out[3], j: up, arm: [up; 2], who: [a, b], id, gap: O, heavy: O, side: O, rub: O, bounce: O, slow: O, back: O, flat: false };
@@ -764,8 +765,6 @@ impl Tumble {
                 up = all(O) - up;
             }
             t.n = up;
-        } else if let Some(o) = find(&self.touches, touch, &t, 1e30, -1e30) {
-            t.n = o.n;
         }
         t.n += Lane::from_array([0.0, 0.0, 1e-12, 0.0]);
         unit(&mut t.n);
