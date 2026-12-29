@@ -1275,12 +1275,11 @@ pub struct Interp {
     clip: usize,
     /// What jiggle() worked out, kept from frame to frame.
     swings: Vec<Swing>,
-    /// The parts that drop() named, for the end of the script, each with four vectors (see `Tumble::add`), and the world that came
-    /// of it, kept from frame to frame. `back` is how many frames ago t was 0, if the world has to be made then; below 0 once it was.
+    /// The parts that drop() named, for the end of the script, each with four vectors (see `Tumble::new`), and the world that came
+    /// of it, kept from frame to frame.
     drops: Vec<String>,
     ways: Vec<V3>,
     world: Option<Box<Tumble>>,
-    pub back: Real,
     /// Set while a statement runs again at an earlier time: 1 to pass jiggle() by, 2 to stop there and
     /// leave what it was given in `asked`.
     again: usize,
@@ -2290,7 +2289,7 @@ pub fn once(warn: &mut Vec<String>, w: String) {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), defs: [1, 1], texts: Vec::new(), moving: false, swings: Vec::new(), drops: Vec::new(), ways: Vec::new(), world: None, back: rl(0.0), pick: 0, posing: false, still: false, clip: 0, again: 0, asked: None, push: V3::zero(), inst: false, keep: false, set: 0, kept: Vec::new(), kept_at: Vec::new(), owed: Vec::new(), named: String::new(), more: false, timed: false, moved: String::new(), read: String::new() }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, eval_depth: 0, line: 0, loose: None, err_at: None, strict: true, assets: Vec::new(), missing_assets: Vec::new(), time: [rl(0.0), rl(1.0), rl(30.0)], binds: Vec::new(), held: Held::new(), done: Vec::new(), moves: Vec::new(), defs: [1, 1], texts: Vec::new(), moving: false, swings: Vec::new(), drops: Vec::new(), ways: Vec::new(), world: None, pick: 0, posing: false, still: false, clip: 0, again: 0, asked: None, push: V3::zero(), inst: false, keep: false, set: 0, kept: Vec::new(), kept_at: Vec::new(), owed: Vec::new(), named: String::new(), more: false, timed: false, moved: String::new(), read: String::new() }
     }
 
     /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -2301,7 +2300,6 @@ impl Interp {
         std::mem::swap(&mut self.binds, &mut old.binds);
         std::mem::swap(&mut self.swings, &mut old.swings);
         std::mem::swap(&mut self.world, &mut old.world);
-        self.back = old.back;
         std::mem::swap(&mut self.moves, &mut old.moves);
         std::mem::swap(&mut self.kept, &mut old.kept);
         std::mem::swap(&mut self.kept_at, &mut old.kept_at);
@@ -2605,41 +2603,33 @@ impl Interp {
     /// Lets the parts fall that drop() named: where they are at the time t, or, in a still, once they lie.
     #[inline(never)]
     fn fall(&mut self) -> Result<(), Fail> {
-        let [f, mut n, fps] = self.time;
+        let [f, mut n, mut fps] = self.time;
         let sc = &mut self.scene;
-        // Seconds. The first run of the script for a film does not know yet that it is one.
-        let mut end = n / fps;
         if n <= rl(1.0) {
-            n = sc.render.frames;
-            end = if n > rl(1.0) { n / sc.render.fps } else { rl(30.0) };
+            // The first run of the script for a film does not know yet that it is one. A still shows all at rest.
+            (n, fps) = (sc.render.frames, sc.render.fps);
         }
-        let tag = v3(rl(self.clip.f64()), n, end);
-        if !self.world.as_ref().is_some_and(|w| w.tag == tag) {
-            if f > rl(0.001) {
-                let first = self.back == rl(0.0);
-                self.back = f;
-                return if first { Ok(()) } else { Err(m!("drop: must be there at t=0 too").fail()) };
-            }
+        let film = n > rl(1.0);
+        let end = if film { n / fps } else { rl(30.0) };
+        if !self.world.as_ref().is_some_and(|w| w.clip == self.clip) {
             let mut w = Tumble::new(unit_mm(&sc.units) * 0.001, sc.parts.len(), std::mem::take(&mut self.ways));
-            w.tag = tag;
+            w.clip = self.clip;
             for (name, m) in &sc.parts {
                 if sc.shown(name) {
                     // The last line that names it counts.
                     w.add(name, m, self.drops.iter().rposition(|x| named(name, x)));
                 }
             }
+            for x in &self.drops {
+                if !w.who.iter().any(|p| named(p, x)) || w.who.len() > 1000 {
+                    return Err(words!(m!("drop: no part shown is named '"), x, m!("', or more than 1000 fall")));
+                }
+            }
+            w.run(end);
+            sc.log.put(cat!(if w.rest { m!("drop: at rest after ") } else { m!("drop: still moving after ") }, Fixed(w.time(), 2), w!(" s")));
             renew(&mut self.world, Some(w));
         }
         let Some(w) = &mut self.world else { return Ok(()) };
-        for x in &self.drops {
-            if !w.who.iter().any(|p| named(p, x)) || w.who.len() > 1000 {
-                return Err(words!(m!("drop: no part shown is named '"), x, m!("', or more than 1000 fall")));
-            }
-        }
-        w.run(end);
-        if f == rl(0.0) {
-            sc.log.put(cat!(if w.rest { m!("drop: at rest after ") } else { m!("drop: still moving after ") }, Fixed(w.time(), 2), w!(" s")));
-        }
         for (k, name) in w.who.iter().enumerate() {
             let Some(i) = sc.place(name) else { continue };
             let p = sc.parts.at_mut(i);
@@ -2648,7 +2638,7 @@ impl Interp {
                 // Its node turns about its middle, so that it goes straight from key to key.
                 c.pivot = Some(Box::new(Pivot { mode: 1, at: w.middle(k) }));
             }
-            let m = w.moved(k, if n > rl(1.0) { f / n * end } else { end });
+            let m = w.moved(k, if film { f / fps } else { end });
             c.turn(&m);
             replace_by(&mut p.1, shared(c));
             if let Some(p) = sc.glb_instances.as_mut().and_then(|g| g.placements.at_mut(i).as_mut()) {
