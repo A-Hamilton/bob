@@ -27,6 +27,8 @@ line](#how-to-use-it). If you want to support future work on Bob,
 - **Fur, weather and buildings:** `fur()` grows hair, grass or plush on any part, `snow()`, `rain()`,
   `fog()` and `wind()` fill the air, and
   `mat("windows")` puts lit rooms behind the glass of a whole street of houses.
+- **Things that fall:** `drop("brick")` and a wall of bricks comes down. Bob works out every hit, bounce and roll,
+  so nobody animates it by hand.
 - **Moving characters:** skeletons, walk cycles, hair and straps that swing, and GLB files with
   named clips for game engines.
 - **Made for agents:** the core language fits on one screen (`bob spec`, about 1,200 tokens), the
@@ -126,7 +128,7 @@ and needs only the card's driver, or on Linux with an AMD card ROCm's HIP librar
 ([Windows](tools/gpu/README.md)):
 
 ```sh
-curl -fL --create-dirs -o ~/.local/bin/bob-gpu https://github.com/bndrwe/bob/releases/download/v1.3.3/bob-gpu-linux-x86_64
+curl -fL --create-dirs -o ~/.local/bin/bob-gpu https://github.com/bndrwe/bob/releases/download/v1.4/bob-gpu-linux-x86_64
 chmod +x ~/.local/bin/bob-gpu
 bob-gpu devices                             # the cards that it can use
 bob-gpu render --out house.png house.pipe
@@ -140,7 +142,7 @@ For FBX files with rigs, clips and blend shapes there is `bob-fbx`, a program of
 ([Windows and macOS](docs/FBX.md)):
 
 ```sh
-curl -fL --create-dirs -o ~/.local/bin/bob-fbx https://github.com/bndrwe/bob/releases/download/v1.3.3/bob-fbx-linux-x86_64
+curl -fL --create-dirs -o ~/.local/bin/bob-fbx https://github.com/bndrwe/bob/releases/download/v1.4/bob-fbx-linux-x86_64
 chmod +x ~/.local/bin/bob-fbx
 bob-fbx eval --scene --out scene.fbx scene.pipe
 ```
@@ -241,6 +243,11 @@ More scenes are in [examples/](examples).
   backdrop, while the sky still lights the model. There are GPU builds: [bob-gpu](tools/gpu/README.md), a
   separate download for NVIDIA and AMD cards on Linux and Windows (AMD is experimental). Also experimental: [Metal](tools/metal/README.md) for Apple Silicon and
   [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on Windows.
+- **Physics:** `drop()` lets parts fall, hit each other, bounce, stack and roll. Name them, give a speed if they are
+  thrown, and Bob works out the motion: a picture shows them at rest, a film or an animated GLB shows the fall. Up to
+  1,000 parts, each solid and rigid; parts that stand still hold the others, a bowl for example
+  ([falling_apples.pipe](examples/falling_apples.pipe), [wrecking_ball.pipe](examples/wrecking_ball.pipe),
+  [dominoes.pipe](examples/dominoes.pipe)).
 - **Animation:** anything can move, with keyframes, paths and motion blur; Bob writes PNG frames, a
   looping GIF, a Y4M video or an animated GLB
   ([below](#animation)).

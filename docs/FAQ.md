@@ -66,6 +66,25 @@ another way is a still in it. STL, OBJ and 3MF have frame 0. Each frame is a ful
 `bob spec anim` is the short reference. [examples/animation.pipe](../examples/animation.pipe)
 swings a pendulum while the camera circles.
 
+## Does Bob have physics?
+
+Yes. `drop(parts)` makes parts fall, hit, bounce, stack and roll. All other parts stand still and hold them:
+
+```
+bowl = revolve([(0,0),(0.09,0),(0.2,0.09),(0.24,0.16),(0.23,0.165),(0.185,0.1),(0.08,0.015),(0,0.015)])
+_apple = sphere(0.04) | mat("plastic", color="#a81820")
+inst(_apple, name="apple", at=[(0.05*(i%2), 0, 0.2+0.09*i) for i in range(8)])
+drop("apple")
+```
+
+As a still, this is a bowl with apples lying in it. With `render(frames=75, fps=30)` it is a film of the fall, and
+`--out f.glb` writes it as an animated GLB. `speed=` and `spin=` throw a part; `bounce=`, `friction=`, `density=` or
+`mass=` and `gravity=` say how it behaves (`bob spec drop`).
+
+Parts are rigid: they do not bend or break, but a wall of 200 bricks breaks into its bricks. There are no hinges, ropes, cloth or
+liquids. Parts moved by the script do not push falling ones. A hollow part that falls counts as closed. Up to 1,000 parts fall;
+200 boxes take one to two seconds to work out, lumpy shapes longer. Keep lengths in metres, or set `gravity=` to match.
+
 ## Does Bob have rigging and joints?
 
 Yes. `skeleton("biped"|"bird"|"quadruped", size)`, or your own list of bones, `pose()` turns the
