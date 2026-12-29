@@ -90,7 +90,14 @@ class Physics(unittest.TestCase):
             self.assertAlmostEqual(z[f], 2 - G * (f / 60) ** 2 / 2, delta=0.008)
         low = z.index(min(z[:60]))
         self.assertAlmostEqual(low / 60, math.sqrt(2 * 1.9 / G), delta=0.02)
-        self.assertAlmostEqual(max(z[low:]) - 0.1, 1.9 * 0.25, delta=0.01)
+        # It turns back up to a sixth of a step early: at 6.1 m/s that is 17 mm, of which a half counts here.
+        self.assertAlmostEqual(max(z[low:]) - 0.1, 1.9 * 0.25, delta=0.013)
+
+    def test_a_perfect_bounce_neither_gains_nor_loses(self):
+        for high in (1.0, 1.7):
+            paths, _ = film(FILM + f"ball = sphere(0.1, at=(0,0,{high}))\ndrop(ball, bounce=1)\n")
+            z = [p[2] for p in paths["ball"][0]]
+            self.assertAlmostEqual(max(z[z.index(min(z[:50])):]), high, delta=0.005)
 
     def test_slides_as_far_as_friction_lets_it(self):
         for mu in (0.2, 0.5):
