@@ -53,18 +53,24 @@ def convert(name: str, source: str) -> str:
         edit('#![targets("x86_64-linux")]', "")
     if name == "kernel":
         edit("ghost { from std.List use Mem, Nodup };", "")
+        # Rattle's own steps through a text; Rust has the whole check in its library.
+        start = source.index("    let mut i = 0;\n    while i < bytes.len() {")
+        end = "    Some(unsafe { std::str::from_utf8_unchecked(bytes) })\n"
+        edit(source[start:source.index(end, start) + len(end)], "    std::str::from_utf8(bytes).ok()\n")
         # Bob's contracts are single-line annotations immediately before a body.
         source = re.sub(r"^    ensures \{ [^{}\n]+ \}$(?=\n\{)", "", source, flags=re.M)
     elif name == "main":
         # The heap is Rattle's too: the other programs have that of their system.
         edit("#[global_allocator]\nstatic HEAP: pool::Heap = pool::Heap;\n", "")
         edit("mod at;", "mod kernel;\nmod elementary;\nmod at;")
-    elif name in ("mesh", "export"):
-        edit("kernel::", "crate::kernel::")
     elif name == "cli":
+        # Rust gives the arguments as texts, and ends the program itself where one is none.
+        start = source.index("    while let Some(a) = all.next_bytes() {")
+        end = "\n    }\n"
+        edit(source[start:source.index(end, start) + len(end)], "    for a in all {\n        args.put(a);\n    }\n")
         edit(" + Copy + Unconditional {", " + Copy {")
         # Rattle's write-failure handler takes a message and a source location.
-        edit("core::panicking::abort_at(", "write_failed(", 2)
+        edit("core::panicking::abort_at(", "write_failed(", 3)
         start = source.index("    use std::os::{fd::AsRawFd, linux::fstat")
         edit(source[start:source.index("    let name = if there {", start)], PLACE)
         edit("film.into_inner().2", 'film.into_inner().expect("a frame panicked").2')
@@ -119,6 +125,9 @@ def convert(name: str, source: str) -> str:
         # As Rattle works them out: the system's own differ in the last bit.
         edit("x.$f($($y)?)", "crate::elementary::$f(x $(, $y)?)")
         edit("self.0.powi(e)", "crate::elementary::powi(self.0, e)")
+
+    if name not in ("main", "kernel"):
+        source = re.sub(r"(?<![\w:])kernel::", "crate::kernel::", source)
 
     # Keep rustc style allowances local to translated modules.
     if name != "main":
