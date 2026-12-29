@@ -8,11 +8,15 @@
 // - The writable data, which are nearly all zeros, when what they hold fits there too: see `sow`.
 // - The table of relocations but for a number each, and the last page of the constants, when all of
 //   that fits there: see `fold`.
+// - The gaps between functions, and those of them that are there twice: see `pack`.
 
 #![targets("x86_64-linux")]
 
+mod pack;
+
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_NOTE: u32 = 4;
 const PT_PHDR: u32 = 6;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -55,6 +59,12 @@ fn set(b: &mut Vec<u8>, at: usize, n: usize, v: u64) {
 fn strip(mut b: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     if b.len() < 64 || b.get(0..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1][..]) {
         return Err("not a 64-bit little-endian ELF file");
+    }
+    // Where the code has bytes that nothing uses, and how many.
+    let mut free = (0, 0);
+    if let Some((x, at, n)) = pack::pack(&b) {
+        b = x;
+        free = (at, n / PAGE * PAGE);
     }
     let bad = "malformed program headers";
     let phoff = word(&b, 32, 8).ok_or(bad)? as usize;
@@ -135,7 +145,7 @@ fn strip(mut b: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     set(&mut b, 60, 2, 0);
     set(&mut b, 62, 2, 0);
     let b = join(&b).unwrap_or(b);
-    Ok(code.and_then(|n| fold(&b, n).or_else(|| sow(&b, n))).unwrap_or(b))
+    Ok(code.and_then(|n| fold(&b, n, free).or_else(|| sow(&b, n))).unwrap_or(b))
 }
 
 /// The same program in one page less, if it is laid out as Rattle's linker does: a page of headers
@@ -378,8 +388,9 @@ fn runs(b: &[u8], out: &mut Vec<u8>) {
 /// left, and the last page of the constants, if it is not a full one, moves behind the headers too.
 /// The loader makes that page of zeros, and the program starts at what fills it, takes away the
 /// right to write to it, fills the data, relocates, and goes on where it began before, with a table
-/// of relocations that is empty.
-fn fold(b: &[u8], size: usize) -> Option<Vec<u8>> {
+/// of relocations that is empty. The code loses the pages `free`, an address and a number of bytes:
+/// what is before and behind them are segments of their own.
+fn fold(b: &[u8], size: usize, free: (usize, usize)) -> Option<Vec<u8>> {
     let phoff = word(b, 32, 8)? as usize;
     let phnum = word(b, 56, 2)? as usize;
     let [first, still, code, data] = loads(b)?;
@@ -538,8 +549,13 @@ fn fold(b: &[u8], size: usize) -> Option<Vec<u8>> {
     out.extend_from_slice(text);
     set(&mut out, last + empty, 4, (word(text, empty, 4)?).wrapping_sub(bytes as u64) & 0xffff_ffff);
     set(&mut out, 24, 8, from as u64);
-    // The headers, with one for the page behind that of the constants.
-    set(&mut out, 56, 2, phnum as u64 + 1);
+    let (before, gap) = (free.0.saturating_sub(code_to), free.1);
+    if before + gap >= size {
+        return None;
+    }
+    out.drain(last + before..last + before + gap);
+    // The headers, with one for the page behind that of the constants, and one for the code behind
+    // what it loses. Nothing reads the note.
     let mut h = phoff;
     let mut i = 0;
     while i < phnum {
@@ -565,15 +581,21 @@ fn fold(b: &[u8], size: usize) -> Option<Vec<u8>> {
             put(flags, PAGE, still_to, still_n - PAGE, (still_n - PAGE) as u64);
             put(flags | PF_W as u64, 0, page, 0, PAGE as u64);
         } else if old == code {
-            put(flags, last, code_to, size, size as u64);
+            if gap > 0 && before > 0 {
+                put(flags, last, code_to, before, before as u64);
+            }
+            let rest = if gap > 0 { before + gap } else { 0 };
+            put(flags, last + rest - gap, code_to + rest, size - rest, (size - rest) as u64);
         } else if old == data {
             put(flags, 0, data_to, 0, memory);
-        } else {
+        } else if kind != PT_NOTE {
             put(flags, goes(offset), goes(address), n, memory);
         }
         i += 1;
     }
-    Some(out)
+    set(&mut out, 56, 2, (h - phoff) as u64 / SEGMENT as u64);
+    // The dynamic segment follows.
+    if h > dynamic { None } else { Some(out) }
 }
 
 #[unconfined]
