@@ -56,16 +56,27 @@ fn set(b: &mut Vec<u8>, at: usize, n: usize, v: u64) {
 }
 
 /// The stripped copy, or why there is none.
-fn strip(mut b: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+fn strip(b: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     if b.len() < 64 || b.get(0..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1][..]) {
         return Err("not a 64-bit little-endian ELF file");
     }
-    // Where the code has bytes that nothing uses, and how many.
-    let mut free = (0, 0);
-    if let Some((x, at, n)) = pack::pack(&b) {
-        b = x;
-        free = (at, n / PAGE * PAGE);
+    let Some((packed, code)) = pack::pack(&b, PAGE) else {
+        return Ok(trim(b, None)?.0);
+    };
+    let (out, used) = trim(packed, Some(code))?;
+    // Again, with the room that is left in the first page, now that this is known.
+    if let Some((packed, code)) = pack::pack(&b, used) {
+        let (less, again) = trim(packed, Some(code))?;
+        if again == used && less.len() < out.len() {
+            return Ok(less);
+        }
     }
+    Ok(out)
+}
+
+/// What is left of the program `b`, whose functions may be packed, and how many bytes `fold` writes
+/// into the first page, or a whole page if it does nothing.
+fn trim(mut b: Vec<u8>, packed: Option<pack::Code>) -> Result<(Vec<u8>, usize), &'static str> {
     let bad = "malformed program headers";
     let phoff = word(&b, 32, 8).ok_or(bad)? as usize;
     let phentsize = word(&b, 54, 2).ok_or(bad)? as usize;
@@ -145,7 +156,17 @@ fn strip(mut b: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     set(&mut b, 60, 2, 0);
     set(&mut b, 62, 2, 0);
     let b = join(&b).unwrap_or(b);
-    Ok(code.and_then(|n| fold(&b, n, free).or_else(|| sow(&b, n))).unwrap_or(b))
+    let Some(size) = code else {
+        return Ok((b, PAGE));
+    };
+    // Packed code that is the first page's can go nowhere else.
+    if let Some(out) = fold(&b, size, &packed) {
+        return Ok(out);
+    }
+    match packed {
+        Some(x) if !x.first.is_empty() => Err("the first page has no room"),
+        _ => Ok((sow(&b, size).unwrap_or(b), PAGE)),
+    }
 }
 
 /// The same program in one page less, if it is laid out as Rattle's linker does: a page of headers
@@ -388,9 +409,10 @@ fn runs(b: &[u8], out: &mut Vec<u8>) {
 /// left, and the last page of the constants, if it is not a full one, moves behind the headers too.
 /// The loader makes that page of zeros, and the program starts at what fills it, takes away the
 /// right to write to it, fills the data, relocates, and goes on where it began before, with a table
-/// of relocations that is empty. The code loses the pages `free`, an address and a number of bytes:
-/// what is before and behind them are segments of their own.
-fn fold(b: &[u8], size: usize, free: (usize, usize)) -> Option<Vec<u8>> {
+/// of relocations that is empty. Packed code ends early, may be in the first page too, and loses whole
+/// pages of what is free: what is before and behind these are segments of their own. Tells how many
+/// bytes the first page has but for code.
+fn fold(b: &[u8], size: usize, packed: &Option<pack::Code>) -> Option<(Vec<u8>, usize)> {
     let phoff = word(b, 32, 8)? as usize;
     let phnum = word(b, 56, 2)? as usize;
     let [first, still, code, data] = loads(b)?;
@@ -475,6 +497,12 @@ fn fold(b: &[u8], size: usize, free: (usize, usize)) -> Option<Vec<u8>> {
     }
     let count = bytes / 24;
     // The instructions that name the table, now from its start to its start.
+    let (mut size, mut before, mut gap) = (size, 0, 0);
+    if let Some(x) = packed {
+        size = size.min(x.stop.checked_sub(code_to)?);
+        before = x.free.0.saturating_sub(code_to);
+        gap = x.free.1 / PAGE * PAGE;
+    }
     let text = b.get(code_at..code_at + size)?;
     let (mut found, mut i) = (0, 0);
     let mut empty = 0;
@@ -537,19 +565,21 @@ fn fold(b: &[u8], size: usize, free: (usize, usize)) -> Option<Vec<u8>> {
     more.append(&mut filled);
     more.append(&mut list);
     let total = from + more.len();
-    if total > PAGE {
+    let first_page = packed.as_ref().map_or(&[][..], |x| x.first.as_slice());
+    if total + first_page.len() > PAGE {
         return None;
     }
     out.resize(to, 0);
     out.extend_from_slice(between);
     out.resize(from, 0);
     out.append(&mut more);
-    out.resize(PAGE, 0);
+    // Code is at the end of the page.
+    out.resize(PAGE - first_page.len(), 0);
+    out.extend_from_slice(first_page);
     out.extend_from_slice(b.get(still_at..last)?);
     out.extend_from_slice(text);
     set(&mut out, last + empty, 4, (word(text, empty, 4)?).wrapping_sub(bytes as u64) & 0xffff_ffff);
     set(&mut out, 24, 8, from as u64);
-    let (before, gap) = (free.0.saturating_sub(code_to), free.1);
     if before + gap >= size {
         return None;
     }
@@ -576,7 +606,8 @@ fn fold(b: &[u8], size: usize, free: (usize, usize)) -> Option<Vec<u8>> {
             h += SEGMENT;
         };
         if old == first {
-            put(flags | PF_X as u64, 0, 0, total, total as u64);
+            let n = if first_page.is_empty() { total } else { PAGE };
+            put(flags | PF_X as u64, 0, 0, n, n as u64);
         } else if old == still {
             put(flags, PAGE, still_to, still_n - PAGE, (still_n - PAGE) as u64);
             put(flags | PF_W as u64, 0, page, 0, PAGE as u64);
@@ -595,7 +626,7 @@ fn fold(b: &[u8], size: usize, free: (usize, usize)) -> Option<Vec<u8>> {
     }
     set(&mut out, 56, 2, (h - phoff) as u64 / SEGMENT as u64);
     // The dynamic segment follows.
-    if h > dynamic { None } else { Some(out) }
+    if h > dynamic { None } else { Some((out, total)) }
 }
 
 #[unconfined]

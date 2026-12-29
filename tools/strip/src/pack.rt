@@ -6,13 +6,14 @@
 //   without the jump.
 // - The constants that the compiler puts behind a function's code go apart from it, each once, where
 //   they may overlap.
-// - What gets free is in one place, so whole pages of the code have nothing in them.
+// - Some go into what the first page has left.
+// - What gets free is at the end of the code, and in one place before that if it is more.
 // What is behind some functions are tables, whose format is the linker's affair. So these functions
 // stay where they are, and so does each that a word of such a table, or of the data, may lead to.
 // Where anything is not as expected, nothing is packed. `test_the_code_does_the_same` in
 // ../test_strip.py follows both programs through all of their code.
 
-use crate::{SHF_ALLOC, SHF_EXECINSTR, word};
+use crate::{PAGE, SHF_ALLOC, SHF_EXECINSTR, word};
 
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
@@ -23,6 +24,8 @@ const FILL: u8 = 0xcc;
 const AHEAD: usize = 16;
 /// Where constants may start.
 const ALIGN: usize = 8;
+/// What has fewer bytes fills gaps.
+const SMALL: usize = 64;
 
 /// What an instruction does to the order in which things run.
 #[derive(Clone, Copy, PartialEq)]
@@ -206,7 +209,8 @@ struct Far {
 struct Function {
     at: usize,
     size: usize,
-    /// How many bytes of it are code and tables of jumps, without what fills up at the end.
+    /// How many bytes of it are code and tables of jumps, without what fills up at the end, but for
+    /// one byte of that, a trap, if the code leads there.
     code: usize,
     fars: Vec<Far>,
     /// Where its constants start, or its size, and the places that lead there.
@@ -224,7 +228,9 @@ fn read(b: &[u8], at: usize, size: usize) -> Option<Function> {
     let (mut starts, mut shorts, mut tables) = (Vec::new(), Vec::new(), Vec::new());
     let (mut fars, mut leas): (Vec<Far>, Vec<Far>) = (Vec::new(), Vec::new());
     let (mut pool, mut stop, mut i, mut code) = (end, end, at, at);
-    let (mut goes_on, mut jumps, mut stays) = (true, None, false);
+    let (mut goes_on, mut jumps, mut stays, mut traps) = (true, None, false, false);
+    // Behind it is only what fills up, not the next function.
+    let ends = end % 16 != 0;
     while i < stop {
         let s = step(b, i)?;
         let next = i + s.n;
@@ -246,7 +252,7 @@ fn read(b: &[u8], at: usize, size: usize) -> Option<Function> {
             let far = Far { at: place - at, end: next - at, to: target };
             let inside = target >= at && target < end;
             match s.way {
-                Way::Near | Way::Jump if inside && target > at => shorts.push(target),
+                Way::Near | Way::Jump if inside && target > at || ends && target == end => shorts.push(target),
                 // To its own start: a loop or a call, which stays as it is wherever it goes.
                 Way::Near | Way::Jump if target == at => fars.push(far),
                 Way::Lea(register) if inside && target > at => {
@@ -284,12 +290,13 @@ fn read(b: &[u8], at: usize, size: usize) -> Option<Function> {
                 }
                 _ => fars.push(far),
             }
-            // To its own end: that is not known to lead to the next function, so nothing moves here.
-            stays |= target == end && end % 16 != 0;
         }
         i = next;
     }
-    stays |= shorts.iter().any(|x| *x == end);
+    if shorts.contains(&end) {
+        traps = ends && pool == end;
+        stays |= !traps;
+    }
     if shorts.iter().any(|x| *x != end && starts.binary_search(x).is_err()) {
         return None;
     }
@@ -312,8 +319,15 @@ fn read(b: &[u8], at: usize, size: usize) -> Option<Function> {
         jumps = None;
         t += 1;
     }
-    // What goes on behind its last instruction may be no code at all.
-    stays |= goes_on;
+    // It goes on behind its last instruction, but nothing leads there on purpose: either that asks
+    // the system to end the thread, or this is no code at all, and leads nowhere.
+    if goes_on {
+        stays |= !fars.is_empty() && b.get(code - 2..code) != Some(&[0x0f, 0x05][..]);
+        code = end;
+        traps |= ends && pool == end;
+    }
+    let code = if traps { end + 1 } else { code };
+    let jumps = if traps { None } else { jumps };
     Some(Function { at, size, code: code - at, fars, pool: pool - at, leas, jumps, stays })
 }
 
@@ -383,16 +397,23 @@ fn overlap(mut pools: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     }
 }
 
-/// The rooms that are left. What comes goes to the end of the first with room.
+/// The rooms that are left. What comes goes to the end of the first with room, or to the start of the
+/// last one.
 #[derive(Drop)]
 struct Rooms(Vec<(usize, usize)>);
 
 impl Rooms {
     fn place(&mut self, n: usize, align: usize) -> Option<usize> {
-        for (from, to) in self.0.iter_mut() {
-            let at = to.checked_sub(n)? / align * align;
-            if at >= *from {
-                *to = at;
+        let count = self.0.len();
+        for (i, (from, to)) in self.0.iter_mut().enumerate() {
+            let up = i + 1 == count;
+            let at = if up { from.next_multiple_of(align) } else { to.saturating_sub(n) / align * align };
+            if at >= *from && at + n <= *to {
+                if up {
+                    *from = at + n;
+                } else {
+                    *to = at;
+                }
                 return Some(at);
             }
         }
@@ -405,8 +426,19 @@ fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// The packed program, and an address in its code from which so many bytes are free.
-pub fn pack(b: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
+/// Where the packed code is.
+#[derive(Drop)]
+pub struct Code {
+    /// Where it ends.
+    pub stop: usize,
+    /// An address before that from which so many bytes are free.
+    pub free: (usize, usize),
+    /// What of it is at the end of the program's first page.
+    pub first: Vec<u8>,
+}
+
+/// The packed program. Its first page has room for code from `used` on.
+pub fn pack(b: &[u8], used: usize) -> Option<(Vec<u8>, Code)> {
     let table = word(b, 40, 8)? as usize;
     let (each, count) = (word(b, 58, 2)? as usize, word(b, 60, 2)? as usize);
     let (mut symbols, mut relocations, mut others) = (None, None, Vec::new());
@@ -590,12 +622,17 @@ pub fn pack(b: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
         }
     }
     rooms.0.push((start, to));
-    // The largest one comes last, so what gets free is there.
-    let largest = (0..rooms.0.len()).max_by_key(|i| rooms.0[*i].1 - rooms.0[*i].0)?;
-    let room = rooms.0.remove(largest);
-    rooms.0.push(room);
+    // The largest one comes late, and that at the end of the code last.
+    let last = rooms.0.remove(0);
+    if used < PAGE {
+        rooms.0.push((used, PAGE));
+    }
+    rooms.0.sort_by_key(|x| x.1 - x.0);
+    rooms.0.push(last);
     let length = |i: usize| all[i].code - if then[i].is_some() { 5 } else { 0 };
+    // What moves as one: constants, or functions, of which this is the first one.
     let mut place: Vec<usize> = all.iter().map(|f| f.at).collect();
+    let mut units: Vec<(usize, usize, Vec<u8>)> = Vec::new();
     for i in keep.iter().rev().filter(|i| !follows[**i]) {
         let mut n = 0;
         let mut next = Some(*i);
@@ -604,12 +641,7 @@ pub fn pack(b: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
             n += length(x);
             next = then[x];
         }
-        let at = rooms.place(n, 1)?;
-        let mut next = Some(*i);
-        while let Some(x) = next {
-            place[x] += at;
-            next = then[x];
-        }
+        units.push((n, *i, Vec::new()));
     }
     let constants = |i: usize| b.get(all[i].at + all[i].pool..all[i].at + all[i].size);
     let mut pools = Vec::new();
@@ -619,11 +651,23 @@ pub fn pack(b: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
             pools.push(x.to_vec());
         }
     }
-    let mut pools: Vec<(Vec<u8>, usize)> = overlap(pools).into_iter().map(|x| (x, 0)).collect();
-    pools.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then(a.0.cmp(&b.0)));
-    for (x, at) in pools.iter_mut() {
-        *at = rooms.place(x.len(), ALIGN)?;
-        put(&mut out, *at, x)?;
+    units.extend(overlap(pools).into_iter().map(|x| (x.len(), 0, x)));
+    // Large ones stay in order, small ones come last, by size: they fill the rooms that are left.
+    units.sort_by_key(|x| usize::MAX - if x.0 < SMALL { x.0 } else { SMALL });
+    let mut pools: Vec<(Vec<u8>, usize)> = Vec::new();
+    for (n, i, constants) in units {
+        if constants.is_empty() {
+            let at = rooms.place(n, 1)?;
+            let mut next = Some(i);
+            while let Some(x) = next {
+                place[x] += at;
+                next = then[x];
+            }
+        } else {
+            let at = rooms.place(n, ALIGN)?;
+            put(&mut out, at, &constants)?;
+            pools.push((constants, at));
+        }
     }
     let goes = |to: usize| find(to).map_or(to, |k| place[same[k]]);
     for (i, f) in all.iter().enumerate() {
@@ -651,6 +695,10 @@ pub fn pack(b: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
         let to = goes(word(b, at, 8)? as usize) as u64;
         put(&mut out, at, &to.to_le_bytes())?;
     }
-    let (at, to) = *rooms.0.last()?;
-    Some((out, at, to - at))
+    let stop = rooms.0.pop()?.0;
+    let from = rooms.0.iter().find(|x| x.0 == used).map_or(PAGE, |x| x.1);
+    let (at, to) = rooms.0.iter().copied().filter(|x| x.0 >= start).max_by_key(|x| x.1 - x.0).unwrap_or((stop, stop));
+    let first = out.get(from..PAGE)?.to_vec();
+    out.get_mut(from..PAGE)?.copy_from_slice(b.get(from..PAGE)?);
+    Some((out, Code { stop, free: (at, to - at), first }))
 }

@@ -77,8 +77,8 @@ def made(data):
 
 
 def code(data):
-    """The address and the bytes of the code, which may be two segments."""
-    parts = [(a, data[o:o + n]) for f, o, a, n, _ in segments(data, LOAD) if f & 1 and a]
+    """The address and the bytes of the code, which may be some segments."""
+    parts = [(a, data[o:o + n]) for f, o, a, n, _ in segments(data, LOAD) if f & 1]
     out = bytearray()
     for address, part in parts:
         out += b"\xcc" * (address - parts[0][0] - len(out)) + part
@@ -289,7 +289,11 @@ class Strip(unittest.TestCase):
                         break
                     cut = n - (4 if wide else 1)
                     self.assertEqual(here[:cut], there_too[:cut], hex(a))
-                    if target != end or target in sizes:
+                    if target == end and target not in sizes:
+                        # Behind the function: a trap.
+                        here_too = b + n + (i32(there_too, n - 4) if wide else struct.unpack("<b", there_too[-1:])[0])
+                        self.assertEqual((old[target - start], new[here_too - there]), (0xcc, 0xcc))
+                    else:
                         todo.append((target, b + n + (i32(there_too, n - 4) if wide else struct.unpack("<b", there_too[-1:])[0])))
                     if op == "jmp":
                         break
