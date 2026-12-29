@@ -217,6 +217,12 @@ mesh; each level turns every face into one quad per corner (4 per face on a quad
 and `surface_area`. The text report prints `V=` (vertices) and `F=` (faces). `bob inspect` on an
 STL counts triangles, because STL stores triangles.
 
+`tris` counts the evaluated part, not necessarily the triangles in the file. For instance, a
+GLB can use fewer triangles on a flat face, or add strands from `fur(export=true)`. Run
+`python3 bench/check_glb.py model.glb` on the export. For triangle lists it counts each mesh
+once, then once per node that uses it, across all nodes in the file. Two copies of the same
+mesh can therefore double the second count without changing the first.
+
 ## Can Bob import `.blend` files? What about OBJ and STL?
 
 `load("file.obj")` reads a mesh, and so it goes for STL, GLB, glTF, 3MF, PLY and OFF. `import()` is the
