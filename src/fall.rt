@@ -26,10 +26,10 @@ const MANY: usize = 100;
 const PARTS: usize = 6;
 
 /// When it has taken too long: how many looks at pairs, touches and points in the path there may be, about a microsecond each.
-const MOST: usize = 8_000_000;
+const MOST: usize = 2_000_000;
 
 /// The columns of a matrix: what turns, and the place. Points have a 1 in the last lane, ways a 0.
-type Four = [Lane; 4];
+pub type Four = [Lane; 4];
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -61,8 +61,6 @@ struct Body {
     /// How it is turned and where it is, and where it was at first.
     out: Four,
     from: Lane,
-    /// Where one point of it was when it last got somewhere.
-    spot: Lane,
     /// The inverse of its inertia, now and as it was at first.
     easy: Four,
     free: Four,
@@ -112,9 +110,8 @@ pub struct Tumble {
     h: f32,
     unit: Real,
     /// Where the lowest part starts, the floor=, and what drop() was told.
-    low: Real,
-    floor: Real,
-    ways: Vec<(V3, V3)>,
+    floor: f32,
+    ways: Vec<Four>,
     /// Whether nothing moves any more.
     pub rest: bool,
     /// The clip that it is for.
@@ -144,7 +141,7 @@ fn count(n: usize) -> usize {
 
 /// The point `p`.
 #[inline(never)]
-fn wide(p: &V3) -> Lane {
+pub fn wide(p: &V3) -> Lane {
     Lane::from_array([p.x.to_f32(), p.y.to_f32(), p.z.to_f32(), 1.0])
 }
 
@@ -291,7 +288,7 @@ impl Body {
         Body { go: [o; 5], out: i, from: i[3], easy: [o; 4], free: [o; 4], light: O, pts: std::array::from_fn(|_| {
             calm();
             o
-        }), many: 3, skin: O, size: O, thin: O, g: O, bounce: O, rub: 1e30, reach: O, spot: o, calm: O, touch: 0, idle: false, held: false }
+        }), many: 3, skin: O, size: O, thin: O, g: O, bounce: O, rub: 1e30, reach: O, calm: O, touch: 0, idle: false, held: false }
     }
 
     /// Its point farthest along `d`, without the skin.
@@ -333,7 +330,7 @@ impl Body {
 
     /// Makes it what the mesh `m` falls as: its hull, or a ball if it has nearly the volume of one. For `way` see `Tumble::new`.
     #[inline(always)]
-    fn fill(&mut self, m: &Mesh, go: &(V3, V3), how: &(V3, V3), unit: Real) {
+    fn fill(&mut self, m: &Mesh, way: &Four, unit: Real) {
         let (lo, hi) = m.bbox();
         let thick = all(lo.to(hi).to_f32() * 0.01);
         let (mut vs, mut ts) = m.tri_mesh();
@@ -364,22 +361,21 @@ impl Body {
         self.out[3] = self.from;
         let vol = high(k, -k) / 120.0;
         let u = unit.to_f32();
-        self.light = 1.0 / (how.1.x.to_f32() * u * u * u * vol);
-        if how.1.y > rl(0.0) {
-            self.light = 1.0 / how.1.y.to_f32();
-        }
+        let [dense, mass, _, _] = way[3].to_array();
+        self.light = 1.0 / if mass > O { mass } else { dense * u * u * u * vol };
         // Its inertia.
         let i = &self.out;
-        let sum = dot(c[0], i[0]) + dot(c[1], i[1]) + dot(c[2], i[2]);
+        let sum = c[0].to_array()[0] + c[1].to_array()[1] + c[2].to_array()[2];
         for j in 0..3 {
             c[j] = (i[j] * all(sum) - c[j]) * all(1.0 / k);
         }
         self.free = inverse(&c);
-        self.go[1] = (wide(&go.1) - one) * all(0.017453293);
+        self.go[1] = (way[1] - one) * all(0.017453293);
         self.go[4] = turn(&c, &self.go[1]) * all(1.0 / self.light);
-        self.go[0] = (wide(&go.0) - one) * all(1.0 / u);
-        (self.bounce, self.rub, self.g) = (how.0.x.to_f32(), how.0.y.to_f32(), how.0.z.to_f32() / u);
-        for p in rows(&mut ps) {
+        self.go[0] = (way[0] - one) * all(1.0 / u);
+        [self.bounce, self.rub, self.g, _] = way[2].to_array();
+        self.g /= u;
+        for p in ps.iter_mut() {
             calm();
             *p += one - mid;
             self.size = high(self.size, len(p));
@@ -446,8 +442,18 @@ impl Body {
         self.slow(high(low(1.0 - k * w, w / (h * 3.0)), O));
     }
 
-    /// Moves it for the time `h`.
+    /// The first and the fourth pass over the touches begin with this.
     #[inline(never)]
+    fn part(&mut self, h: f32, pass: usize) {
+        if pass == 0 {
+            self.fall(h);
+        } else if pass == 3 {
+            self.go(h);
+        }
+    }
+
+    /// Moves it for the time `h`.
+    #[inline(always)]
     fn go(&mut self, h: f32) {
         let (v, w) = (self.go[0] * all(h), self.go[1] * all(h));
         self.go[2] += v;
@@ -476,7 +482,7 @@ impl Body {
     #[inline(never)]
     fn push(&mut self, arm: &Lane, d: &Lane) {
         let c = cross(*arm, *d);
-        self.held = self.held || dot(*d, *d) > O;
+        self.held = true;
         self.go[0] = mad(self.go[0], *d, self.light);
         self.go[1] += turn(&self.easy, &c);
         self.go[4] += c;
@@ -493,17 +499,14 @@ impl Body {
     #[inline(never)]
     fn end(&mut self, h: f32) -> bool {
         let e = len(&self.go[0]) + len(&self.go[1]) * self.size;
-        // It lies when it gets nowhere for a while, though it may tremble.
-        let to = turn(&self.out, &Lane::from_array([self.size, self.size, self.size, 1.0]));
-        if len(&(to - self.spot)) > self.size * 0.05 {
-            (self.spot, self.calm) = (to, O);
-        }
-        self.calm += h;
-        let slow = e * e < self.g * self.size * 1e-3;
-        let lies = self.calm * self.calm * self.g > self.size * 16.0;
-        self.idle = lies && slow;
+        // It lies when it has been slow for a while.
+        let slow = e * e < self.g * self.size * 0.012;
+        self.calm = if slow { self.calm + h } else { O };
+        let calm = self.calm * self.calm * self.g / self.size;
+        let lies = calm > 25.0;
+        self.idle = lies;
         // It comes to rest little by little. Asleep it does not even creep.
-        let k = if self.idle { O } else if slow && self.held { 0.95 } else { 1.0 };
+        let k = if self.idle { O } else if calm > 1.0 { 0.96 } else { 1.0 };
         self.go[0] *= all(k);
         self.slow(k);
         lies
@@ -532,29 +535,28 @@ impl Tumble {
     /// A world for `n` parts, where a unit is `unit` metres long. `ways` has four vectors for each line with drop(): the speed in m/s,
     /// the spin in radians per second, (bounce, friction, gravity in m/s2) and (density in kg/m3, mass in kg, where the ground is).
     #[inline(never)]
-    pub fn new(unit: Real, n: usize, ways: Vec<(V3, V3)>) -> Box<Tumble> {
-        Box::new(Tumble { who: Vec::new(), bodies: filled(n.up(), Body::new()), walls: Vec::new(), boxes: Vec::new(), grid: Grid::new(Vec::new()), touches: Vec::new(), path: Vec::new(), steps: 0, work: 0, h: 1.0 / 60.0, unit, low: rl(0.0), floor: rl(1e30), ways, rest: false, clip: 0 })
+    pub fn new(unit: Real, n: usize, ways: Vec<Four>) -> Box<Tumble> {
+        Box::new(Tumble { who: Vec::new(), bodies: filled(n.up(), Body::new()), walls: Vec::new(), boxes: Vec::new(), grid: Grid::new(Vec::new()), touches: Vec::new(), path: Vec::new(), steps: 0, work: 0, h: 1.0 / 60.0, unit, floor: O, ways, rest: false, clip: 0 })
     }
 
     /// Adds the part `m`, which falls if there is a `line` for it.
     #[inline(never)]
     pub fn add(&mut self, name: &str, m: &Mesh, line: Option<usize>) {
-        self.low = fmin(self.low, m.bbox().0.z);
+        self.floor = low(self.floor, m.bbox().0.z.to_f32());
         let Some(k) = line else {
             let (mut vs, mut ts) = m.tri_mesh();
             for t in &ts {
-                let t = tri_points(&vs, t);
-                self.boxes.put(tri_box(t[0], t[1], t[2]));
-                self.walls.put([wide(&t[0]), wide(&t[1]), wide(&t[2]), all(O)]);
+                let [a, b, c] = tri_points(&vs, t);
+                self.boxes.put(tri_box(a, b, c));
+                self.walls.put([wide(&a), wide(&b), wide(&c), all(O)]);
             }
             free!(vs, ts);
             return;
         };
-        let k = k.times(2);
-        let (go, how) = (self.ways.at(k), self.ways.at(k.plus(1)));
-        self.floor = fmin(self.floor, how.1.z);
+        let way = self.ways.at(k);
+        self.floor = low(self.floor, way[3].to_array()[2]);
         let b = self.bodies.at_mut(self.who.len());
-        b.fill(m, go, how, self.unit);
+        b.fill(m, way, self.unit);
         self.h = low(self.h, b.reach);
         self.who.put(st(name));
     }
@@ -562,8 +564,7 @@ impl Tumble {
     /// Works it out up to the time `t`, or until all is at rest, or until it has taken too long.
     #[inline(never)]
     pub fn run(&mut self, t: Real) {
-        // The ground is below all if there is no floor=.
-        let z = if self.floor < rl(1e29) { self.floor } else { self.low }.to_f32();
+        let z = self.floor;
         self.walls.put([[-1e6, -1e6, z, 1.0], [4e6, -1e6, z, 1.0], [-1e6, 4e6, z, 1.0], [0.0; 4]].map(|x| Lane::from_array(x)));
         replace_by(&mut self.grid, Grid::new(std::mem::take(&mut self.boxes)));
         self.keep();
@@ -606,13 +607,8 @@ impl Tumble {
         let mut f = [mad(a[0], b[0] - a[0], x), mad(a[1], b[1] - a[1], x), all(O), all(O)];
         square(&mut f);
         f[3] = mad(a[3], b[3] - a[3], x) - turn(&f, &self.bodies.at(i).from);
-        let c = f.map(|x| x.to_array());
-        let mut m = [rl(0.0); 12];
-        for i in 0..count(12) {
-            calm();
-            *m.at_mut(i) = rl(*c.at(i % 4).at(i / 4) as f64);
-        }
-        Mat { m }
+        let [a, b, c, d] = f.map(thin);
+        Mat { m: [a.x, b.x, c.x, d.x, a.y, b.y, c.y, d.y, a.z, b.z, c.z, d.z] }
     }
 
     /// Finds where the bodies of `t` touch or may within `reach` and adds that to `new`. The way in `t` from the second to the first is
@@ -773,11 +769,10 @@ impl Tumble {
                     self.pair(a, self.walls.len().plus(b), &mut new);
                 }
             }
-            self.work = self.work.plus(near.len().times(4));
+            self.work = self.work.plus(near.len());
             self.bodies.at_mut(a).touch = first;
         }
         let_go(near);
-        self.work = self.work.plus(new.len().times(2));
         renew(&mut self.touches, new);
     }
 
@@ -835,11 +830,7 @@ impl Tumble {
             for i in 0..last {
                 calm();
                 let b = self.bodies.at_mut(i);
-                if pass == 0 {
-                    b.fall(h);
-                } else if pass == 3 {
-                    b.go(h);
-                }
+                b.part(h, pass);
             }
             for t in ts.iter_mut() {
                 calm();
