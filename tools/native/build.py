@@ -75,7 +75,7 @@ def host(work):
     shutil.copy(HERE / "host.rs", work)
     edit(work / "main.rs", ("mod kernel;", "mod kernel;\nmod host;"), ("    cli::run();", "    host::start(cli::run);"))
     edit(work / "cli.rs",
-         ("String::from_utf8(b)", "crate::host::text(b)"),
+         ("crate::kernel::text(&b).map(|s| st(s)).ok_or_else(", "crate::host::text(b).ok().ok_or_else("),
          ("""match std::thread::available_parallelism() {
         Ok(n) => n.get(),
         Err(_) => 4,
@@ -85,14 +85,14 @@ def host(work):
 
 def words(work):
     """The system's own words for its errors: those in text.rs are Linux's, by Linux's numbers."""
-    edit(work / "text.rs", ("""Some(code) => put!(*out, errno_text(code), " (os error ", code, ')'),""", "Some(_) => out.push_str(&e.to_string()),"))
+    edit(work / "text.rs", ("""Some(code) => put!(*out, errno_text(code), t!(" (os error "), code, ')'),""", "Some(_) => out.push_str(&e.to_string()),"))
 
 
 def windows(work):
     """Folders of Windows end in a backslash as well, and patterns such as *.pipe are left to the program."""
     edit(work / "cli.rs",
          ("after(path, b'/')", "path.split(['/', '\\\\']).last().unwrap_or(\"\")"),
-         ("for a in std::env::args() {", "for a in crate::host::args() {"),
+         ("let mut all = std::env::args();", "let all = crate::host::args();"),
          # Hard links share a volume and file ID; fall back to the canonical path when FileIdInfo is unavailable.
          (PLACE + "    let name = if there { &stat[..if all { stat.len() } else { 16 }] } else { path.as_bytes() };",
           """    let stat = crate::host::file_id(path);

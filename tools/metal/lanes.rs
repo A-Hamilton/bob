@@ -2,7 +2,7 @@
 //! Keep lane order, comparisons (including NaNs) and mask bits identical to std::simd.
 #![allow(non_camel_case_types)]
 use std::array::from_fn;
-use std::ops::{Add, AddAssign, BitAnd, BitOr, BitXor, BitXorAssign, Div, Mul, MulAssign, Neg, Not, Shl, Shr, Sub};
+use std::ops::{Add, AddAssign, BitAnd, BitOr, BitXor, BitXorAssign, Div, Mul, MulAssign, Neg, Not, Shl, Shr, Sub, SubAssign};
 
 pub(crate) type f32x4 = Lanes<4, f32>;
 pub(crate) type f32x8 = Lanes<8, f32>;
@@ -57,6 +57,11 @@ pub(crate) fn swizzle<const N: usize, T: Copy>(a: Lanes<N, T>, at: [usize; N]) -
     Lanes(at.map(|i| a.0[i]))
 }
 
+/// The same of `a` and, from `N` on, `b`.
+pub(crate) fn swizzle_two<const N: usize, T: Copy>(a: Lanes<N, T>, b: Lanes<N, T>, at: [usize; N]) -> Lanes<N, T> {
+    Lanes(at.map(|i| if i < N { a.0[i] } else { b.0[i - N] }))
+}
+
 /// A lock as Rattle has it: nothing is left locked by a thread that panicked.
 pub(crate) struct Mutex<T>(std::sync::Mutex<T>);
 
@@ -92,6 +97,7 @@ macro_rules! assign {
     };
 }
 assign!(AddAssign, add_assign, Add, +);
+assign!(SubAssign, sub_assign, Sub, -);
 assign!(MulAssign, mul_assign, Mul, *);
 assign!(BitXorAssign, bitxor_assign, BitXor, ^);
 
