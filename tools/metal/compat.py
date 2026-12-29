@@ -110,7 +110,8 @@ def convert(name: str, source: str) -> str:
     elif name == "fall":
         edit("use std::num::MaybeNan;", "")
         edit("MaybeNan<f32>", "f32")
-        edit("use std::simd::simd_swizzle;", "use crate::render::lanes::{swizzle, swizzle_two};")
+        edit("use std::simd::cmp::SimdPartialOrd;", "")
+        edit("use std::simd::{f32x8, simd_swizzle};", "use crate::render::lanes::{f32x8, swizzle, swizzle_two};")
         source = re.sub(r"simd_swizzle!\((\w+), \[", r"swizzle(\1, [", source)
         source = re.sub(r"simd_swizzle!\((\w+), (\w+), ", r"swizzle_two(\1, \2, ", source)
         source = source.replace("MaybeNan::<f32>::new(", "f32::from(")
