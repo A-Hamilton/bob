@@ -17,7 +17,7 @@ use crate::mesh::*;
 use crate::render::{one_on, Lane};
 use crate::text::st;
 use std::num::MaybeNan;
-use std::simd::cmp::SimdPartialOrd;
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::{f32x8, simd_swizzle};
 
 /// A number that may be none: what is computed with it leaves nothing to prove.
@@ -197,6 +197,12 @@ fn less(a: Lane, b: Lane, k: Small) -> Lane {
     a - b * all(k)
 }
 
+/// Whether `v` is not all 0.
+#[inline(always)]
+fn some(v: &Lane) -> bool {
+    v.simd_ne(all(O)).any()
+}
+
 #[inline(never)]
 fn len(v: &Lane) -> Small {
     dot(*v, *v).sqrt()
@@ -294,15 +300,13 @@ fn top(ps: &[Eight], n: usize, d: &mut Lane) {
         }
         let w = a * f32x8::from_array(*x) + b * f32x8::from_array(*y) + c * f32x8::from_array(*z);
         let mut bits = w.simd_gt(f32x8::splat(far)).to_bitmask();
-        if bits != 0 {
-            let w = w.to_array();
-            while bits != 0 {
-                let j = bits.trailing_zeros() as usize % 8;
-                if w[j] > far {
-                    (far, best) = (w[j], Lane::from_array([x[j], y[j], z[j], 1.0]));
-                }
-                bits &= bits.wrapping_sub(1);
+        let w = w.to_array();
+        while bits != 0 {
+            let j = bits.trailing_zeros() as usize % 8;
+            if w[j] > far {
+                (far, best) = (w[j], Lane::from_array([x[j], y[j], z[j], 1.0]));
             }
+            bits &= bits.wrapping_sub(1);
         }
         i = i.wrapping_add(one);
     }
@@ -560,8 +564,11 @@ impl Body {
     #[inline(never)]
     fn push(&mut self, arm: &Lane, d: &Lane, deep: bool) {
         self.deep = self.deep || deep;
-        let mut c = cross(*arm, *d);
         self.held = true;
+        if !some(d) {
+            return;
+        }
+        let mut c = cross(*arm, *d);
         self.go[0] = mad(self.go[0], *d, self.light);
         self.go[4] += c;
         bend(&self.easy, &mut c);
@@ -891,57 +898,60 @@ impl Tumble {
     fn press(&mut self, t: &mut Touch, h: Small, pass: usize) {
         let last = self.who.len();
         let (x, y) = (self.bodies.at(t.who[0]), self.bodies.at(t.who[1]));
-        let u = x.pace(&t.arm[0]) - y.pace(&t.arm[1]);
-        let (v, old) = (dot(u, t.n), dot(t.j, t.n));
         // They move only between the third pass and the fourth, which does not ask.
         if pass % 4 == 0 {
             t.now = t.gap + dot(x.way(&t.arm[0]) - y.way(&t.arm[1]), t.n);
         }
         let gap = t.now;
-        let mut was = t.j;
-        // Which way it pushes, across for the friction, and the mass that this moves.
-        let mut d = t.n;
-        if pass % 2 > 0 {
-            d = less(u, d, v);
-            unit(&mut d);
-        }
-        let mut k = t.mass;
-        if pass % 2 > 0 || pass == 0 {
-            k = x.ease(&t.arm[0], &d);
-            if t.who[1] < last {
-                k += y.ease(&t.arm[1], &d);
+        let (mut was, mut d) = (t.j, all(O));
+        // Without a push there is no friction.
+        if pass % 2 == 0 || some(&was) {
+            let u = x.pace(&t.arm[0]) - y.pace(&t.arm[1]);
+            let (v, old) = (dot(u, t.n), dot(t.j, t.n));
+            // Which way it pushes, across for the friction, and the mass that this moves.
+            d = t.n;
+            if pass % 2 > 0 {
+                d = less(u, d, v);
+                unit(&mut d);
             }
-            k = I / k;
+            let mut k = t.mass;
+            if pass % 2 > 0 || pass == 0 {
+                k = x.ease(&t.arm[0], &d);
+                if t.who[1] < last {
+                    k += y.ease(&t.arm[1], &d);
+                }
+                k = I / k;
+                if pass == 0 {
+                    t.mass = k;
+                }
+            }
             if pass == 0 {
-                t.mass = k;
+                was = all(O);
+                if t.back > O {
+                    // It has bounced.
+                    (t.back, t.j) = (O, was);
+                } else if old == O && v < O && v * v > x.g * x.size * 0.1 && gap + v * h <= O {
+                    // Without what it gained in this part, as it turns back a little early.
+                    t.back = -(v + x.g * h) * high(x.bounce, y.bounce);
+                }
+            } else if pass % 2 > 0 {
+                // Sliding, up to what the friction can hold.
+                let mut c = less(was, d, dot(u, d) * k);
+                c = less(c, t.n, dot(c, t.n));
+                t.j = mad(t.n * all(old), c, low(old * low(x.rub, y.rub) / high(len(&c), 1e-30), I));
+            } else {
+                let mut to = t.back - v;
+                if t.back == O && gap > O {
+                    // Later it may come as near as it is.
+                    to = if pass > 2 && old == O { O } else { -gap / h - v };
+                } else if t.back == O && pass == 2 {
+                    // As a stiff spring that does not swing.
+                    to = -high(gap, -x.size * 0.1) * 0.07 / h - v - old * 0.03 / k;
+                }
+                t.j = mad(was, t.n, high(to * k, -old));
             }
+            d = t.j - was;
         }
-        if pass == 0 {
-            was = all(O);
-            if t.back > O {
-                // It has bounced.
-                (t.back, t.j) = (O, was);
-            } else if old == O && v < O && v * v > x.g * x.size * 0.1 && gap + v * h <= O {
-                // Without what it gained in this part, as it turns back a little early.
-                t.back = -(v + x.g * h) * high(x.bounce, y.bounce);
-            }
-        } else if pass % 2 > 0 {
-            // Sliding, up to what the friction can hold.
-            let mut c = less(was, d, dot(u, d) * k);
-            c = less(c, t.n, dot(c, t.n));
-            t.j = mad(t.n * all(old), c, low(old * low(x.rub, y.rub) / high(len(&c), 1e-30), I));
-        } else {
-            let mut to = t.back - v;
-            if t.back == O && gap > O {
-                // Later it may come as near as it is.
-                to = if pass > 2 && old == O { O } else { -gap / h - v };
-            } else if t.back == O && pass == 2 {
-                // As a stiff spring that does not swing.
-                to = -high(gap, -x.size * 0.1) * 0.07 / h - v - old * 0.03 / k;
-            }
-            t.j = mad(was, t.n, high(to * k, -old));
-        }
-        d = t.j - was;
         // What is in another gets out before it lies.
         let deep = gap < -x.size * 0.02;
         self.bodies.at_mut(t.who[0]).push(&t.arm[0], &d, deep);
