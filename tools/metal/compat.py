@@ -101,6 +101,10 @@ def convert(name: str, source: str) -> str:
         edit("    ghost with_last: { Self → T → Self };\n\n", "")
         edit("    ghost with_last = { λ old x. old ++ [ x ] };\n\n", "")
         edit("x: T)\n        ensures { self.new ≡ with_last self.old x };", "x: T);")
+    elif name == "fall":
+        edit("use std::num::MaybeNan;", "")
+        edit("MaybeNan<f32>", "f32")
+        source = source.replace("MaybeNan::<f32>::new(", "f32::from(")
     elif name == "real":
         # Rust f64 already admits NaNs and float-to-integer casts saturate.
         edit("use std::num::MaybeNan;", "")
