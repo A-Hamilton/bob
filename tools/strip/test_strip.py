@@ -43,6 +43,36 @@ def relocations(data):
     raise AssertionError("no segment holds the table of relocations")
 
 
+def folded(data):
+    """Whether the program starts at what `fold` in tools/strip writes."""
+    start, = struct.unpack_from("<Q", data, 24)
+    return data[start:start + 2] == b"\x31\xc9"
+
+
+def made(data):
+    """What the start of a folded program writes, by address, and where it goes on, for a program that is loaded at 0."""
+    start, = struct.unpack_from("<Q", data, 24)
+    to = lambda i: start + i + 4 + struct.unpack_from("<i", data, start + i)[0]
+    at, page, writable, go_on = to(5), to(12), to(24), to(95)
+    assert (to(36), to(43), to(77)) == (writable, 0, page)
+    found = {}
+    for address, size in ((page, PAGE), (writable, segments(data, LOAD)[-1][4])):
+        out = bytearray()
+        while True:
+            skip, n = data[at:at + 2]
+            out += bytes(skip) + data[at + 2:at + 2 + n]
+            at += 2 + n
+            if not n:
+                break
+        found[address] = out + bytes(min(size, 4 * PAGE) - len(out))
+    place = 0
+    for v, in struct.iter_unpack("<I", data[at:at + 4 * struct.unpack_from("<I", data, start + 48)[0]]):
+        place += 8 * (v >> 21)
+        struct.pack_into("<Q", found[writable], place, v & 0x1fffff)
+        place += 8
+    return found, go_on
+
+
 class Strip(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -65,6 +95,26 @@ class Strip(unittest.TestCase):
         entry, = struct.unpack_from("<Q", self.data, 24)
         self.assertTrue(any(flags & 1 and a <= entry < a + n for flags, _, a, n, _ in loads))
 
+    def test_the_start_writes_what_is_not_in_the_file(self):
+        if not folded(self.data) or not WHOLE.is_file():
+            self.skipTest("needs a folded program and bob_with_symbols")
+        whole = WHOLE.read_bytes()
+        found, go_on = made(self.data)
+        self.assertEqual(go_on, struct.unpack_from("<Q", whole, 24)[0])
+        self.assertEqual(relocations(self.data)[1][RELASZ], 0)
+        before = memory(whole)
+        for address, out in found.items():
+            start = max(a for a in before if a <= address)
+            old = bytearray(before[start][address - start:][:PAGE])
+            old += bytes(PAGE - len(old))
+            for place, info, target in struct.iter_unpack("<QQQ", relocations(whole)[0]):
+                self.assertEqual(info, 8, "R_X86_64_RELATIVE")
+                if address <= place < address + PAGE:
+                    struct.pack_into("<Q", old, place - address, target)
+            # The linker fills up the last page of a segment with 0xcc.
+            self.assertEqual(out[:PAGE].rstrip(b"\0"), old.rstrip(b"\xcc").rstrip(b"\0"))
+            self.assertFalse(any(out[PAGE:]))
+
     def test_table_of_relocations_is_whole(self):
         table, named = relocations(self.data)
         self.assertEqual(len(table), named[RELASZ])
@@ -76,7 +126,8 @@ class Strip(unittest.TestCase):
         if not WHOLE.is_file():
             self.skipTest("needs bob_with_symbols")
         whole = WHOLE.read_bytes()
-        self.assertEqual(relocations(self.data)[0], relocations(whole)[0])
+        if not folded(self.data):
+            self.assertEqual(relocations(self.data)[0], relocations(whole)[0])
         before = memory(whole)
         for flags, offset, address, filesz, _ in segments(self.data, LOAD):
             if address == 0:
@@ -90,9 +141,9 @@ class Strip(unittest.TestCase):
 
     def test_data_are_written_at_the_start(self):
         """The writable data are not in the file: a list behind the start tells what they hold."""
-        load, = [x for x in segments(self.data, LOAD) if x[0] & 2]
-        if load[3]:
-            self.skipTest("the data are in the file")
+        load = segments(self.data, LOAD)[-1]
+        if load[3] or folded(self.data):
+            self.skipTest("the data are in the file, or `fold` wrote the start")
         start, = struct.unpack_from("<Q", self.data, 24)
         far, near, count = [struct.unpack_from("<I", self.data, start + at)[0] for at in (10, 3, 15)]
         self.assertEqual(start + 14 + far, load[2])
