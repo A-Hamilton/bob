@@ -37,20 +37,28 @@ FLOAT = 5126
 
 
 def read_glb(path):
-    data = open(path, 'rb').read()
+    with open(path, 'rb') as f:
+        data = f.read()
+    if len(data) < 12:
+        raise ValueError(f'{path}: cut short')
     magic, version, length = struct.unpack_from('<III', data, 0)
     if magic != GLB_MAGIC or version != 2:
         raise ValueError(f'{path}: not a glTF 2.0 GLB')
+    if length < 12 or length > len(data):
+        raise ValueError(f'{path}: cut short')
     off, doc, binary = 12, None, b''
     while off < length:
+        if off + 8 > length:
+            raise ValueError(f'{path}: cut short')
         size, kind = struct.unpack_from('<II', data, off)
+        end = off + 8 + size
+        if end > length:
+            raise ValueError(f'{path}: cut short')
         if kind == JSON_CHUNK:
-            doc = json.loads(data[off + 8:off + 8 + size])
+            doc = json.loads(data[off + 8:end])
         elif kind == BIN_CHUNK:
-            binary = memoryview(data)[off + 8:off + 8 + size]
-        off += 8 + size
-    if off > len(data):
-        raise ValueError(f'{path}: cut short')
+            binary = memoryview(data)[off + 8:end]
+        off = end
     if doc is None:
         raise ValueError(f'{path}: no JSON chunk')
     return doc, bytearray(binary)

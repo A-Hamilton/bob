@@ -192,11 +192,21 @@ class UvTests(unittest.TestCase):
             path = os.path.join(d, 'a.glb')
             write_glb(path, {'asset': {'version': '2.0'}, 'buffers': [{'byteLength': 8}]}, bytearray(8))
             read_glb(path)
-            data = open(path, 'rb').read()
-            with open(path, 'wb') as f:
-                f.write(data[:-4])
-            with self.assertRaisesRegex(ValueError, 'cut short'):
-                read_glb(path)
+            with open(path, 'rb') as f:
+                data = f.read()
+            for cut in (data[:-4], data[:8], data[:16], data[:22]):
+                with open(path, 'wb') as f:
+                    f.write(cut)
+                with self.assertRaisesRegex(ValueError, 'cut short'):
+                    read_glb(path)
+            # Declared length shorter than a chunk header or body must also fail cleanly.
+            for bad_len in (8, 16, 22):
+                patched = bytearray(data)
+                struct.pack_into('<I', patched, 8, bad_len)
+                with open(path, 'wb') as f:
+                    f.write(patched)
+                with self.assertRaisesRegex(ValueError, 'cut short'):
+                    read_glb(path)
 
     def test_camera_only_scene_stays_json_only(self):
         doc = {
