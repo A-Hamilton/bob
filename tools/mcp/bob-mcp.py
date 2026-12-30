@@ -376,14 +376,20 @@ def png_read(data):
     pos, idat, ihdr = 8, [], None
     while pos + 8 <= len(data):
         n, kind = struct.unpack(">I4s", data[pos : pos + 8])
+        if pos + 12 + n > len(data):
+            raise ValueError("truncated PNG chunk")
         body = data[pos + 8 : pos + 8 + n]
         if kind == b"IHDR":
+            if n != 13:
+                raise ValueError("invalid PNG header")
             ihdr = struct.unpack(">IIBBBBB", body)
         elif kind == b"IDAT":
             idat.append(body)
         elif kind == b"IEND":
             break
         pos += 12 + n
+    if ihdr is None:
+        raise ValueError("missing PNG header")
     w, h, depth, color, _, _, interlace = ihdr
     ch = {0: 1, 2: 3, 4: 2, 6: 4}.get(color)
     if w < 1 or h < 1 or depth != 8 or ch is None or interlace:
@@ -1095,10 +1101,25 @@ def tool_live(args, job):
             )
             try:
                 info = json.loads(proc.stdout.readline())
-            except ValueError:
-                raise ToolError("the live preview did not start: " + proc.stderr.read().decode("utf-8", "replace").strip()[-500:])
-            if fast:
-                info["fast"] = True
+                if not isinstance(info, dict) or not isinstance(info.get("url"), str):
+                    raise ValueError("unexpected startup reply")
+                if fast:
+                    info["fast"] = True
+            except BaseException as exc:
+                if proc.poll() is None:
+                    try:
+                        stop(proc)
+                    except OSError:
+                        pass
+                try:
+                    err = proc.stderr.read().decode("utf-8", "replace").strip()[-500:] if isinstance(exc, ValueError) else ""
+                finally:
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            pipe.close()
+                if isinstance(exc, ValueError):
+                    raise ToolError("the live preview did not start: " + (err or str(exc))) from exc
+                raise
             _previews[key] = (proc, info)
     end = time.monotonic() + 30
     want = None

@@ -577,6 +577,53 @@ def test_png_filters():
         check(False, "png: truncated filter 2 row should raise ValueError")
     except ValueError:
         check(True, "png: truncated filter 2 row raises ValueError")
+    # Truncated chunks, malformed IHDR, and missing IHDR must raise ValueError instead of struct.error/TypeError.
+    ihdr_ok = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    for name, bad in (
+        ("truncated chunk", b"\x89PNG\r\n\x1a\n" + ihdr_ok[:-2]),
+        ("short IHDR", b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", b"\x00" * 5) + chunk(b"IEND", b"")),
+        ("missing IHDR", b"\x89PNG\r\n\x1a\n" + chunk(b"IEND", b"")),
+    ):
+        try:
+            m.png_read(bad)
+            check(False, "png: %s should raise ValueError" % name)
+        except ValueError:
+            check(True, "png: %s raises ValueError" % name)
+
+
+def test_live_start_cleanup(d):
+    m = load_server()
+    script = os.path.join(d, "bad_live.pipe")
+    with open(script, "w", encoding="utf-8") as f:
+        f.write("p = box(1)\n")
+    real_popen = subprocess.Popen
+    cases = (
+        ("exits with stderr", "import sys; sys.stderr.write('boom\\n'); sys.stderr.flush(); sys.exit(1)", "boom"),
+        ("hangs after bad json", "import sys, time; sys.stdout.write('oops\\n'); sys.stdout.flush(); time.sleep(60)", "did not start"),
+        ("returns non-dict json", "import sys, time; sys.stdout.write('null\\n'); sys.stdout.flush(); time.sleep(60)", "unexpected startup reply"),
+        ("missing url field", "import sys, time; sys.stdout.write('{}\\n'); sys.stdout.flush(); time.sleep(60)", "unexpected startup reply"),
+    )
+    for name, code, want in cases:
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            if len(cmd) > 1 and str(cmd[1]).endswith("bob-live.py"):
+                p = real_popen([sys.executable, "-c", code], **kwargs)
+                spawned.append(p)
+                return p
+            return real_popen(cmd, **kwargs)
+
+        with patch.object(m.subprocess, "Popen", side_effect=fake_popen):
+            try:
+                m.tool_live({"path": "bad_live.pipe", "cwd": d, "fast": True}, types.SimpleNamespace(cancelled=False))
+                check(False, "live_start_cleanup: %s should raise ToolError" % name)
+            except m.ToolError as e:
+                check(want in str(e), "live_start_cleanup: %s reports %r (got %r)" % (name, want, str(e)))
+        proc = spawned[0]
+        check(proc.poll() is not None, "live_start_cleanup: %s reaped child" % name)
+        check(all(pipe.closed for pipe in (proc.stdin, proc.stdout, proc.stderr)),
+              "live_start_cleanup: %s closed pipes" % name)
+        check(not m._previews, "live_start_cleanup: %s left _previews empty" % name)
 
 
 def test_preview_edges():
@@ -890,6 +937,7 @@ def main():
         test_cancel_before_worker_starts()
         test_thin_png_shrink(d)
         test_png_filters()
+        test_live_start_cleanup(d)
         test_preview_edges()
         test_small_preview()
         test_set_values()
